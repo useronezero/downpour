@@ -43,7 +43,7 @@ If another download manager's extension is on, turn it off. Otherwise both grab 
 - Limits speed or data when you want it to, for everything or for one download.
 
 **Never starting over**
-- Continues after a lost connection, a restart, or a crash.
+- Continues after a lost connection, a restart, or a crash, if the server allows it.
 - When a link has expired, **Update link** carries on with a new one and keeps everything you have.
 - Neighbouring parts overlap and have to match. What arrives damaged is fetched again.
 

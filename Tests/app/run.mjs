@@ -78,7 +78,7 @@ const tests = {
       await until('the copy to run', () => fs.existsSync(moved) && fs.existsSync(path.join(home, 'app-path')) && sh('pgrep', '-f', moved).trim(), 30);
       check(p.exitCode !== null, 'the first one is still open'); check(fs.readdirSync(goal).join() === 'Downpour.app' && !fs.existsSync(path.join(goal, 'Downpour.app/old')), 'mixed with the older app: ' + fs.readdirSync(goal));
       check(!sh('xattr', '-r', path.join(goal, 'Downpour.app')).includes('quarantine'), 'still marked as downloaded'); sh('codesign', '--verify', '--strict', '--deep', path.join(goal, 'Downpour.app'));
-      check(fs.readFileSync(path.join(home, 'app-path'), 'utf8') === path.join(goal, 'Downpour.app'), 'the browser would look for it in the old place');
+      check(fs.realpathSync(fs.readFileSync(path.join(home, 'app-path'), 'utf8')) === fs.realpathSync(path.join(goal, 'Downpour.app')), 'the browser would look for it in the old place');
     } finally { try { sh('pkill', '-KILL', '-f', moved); } catch {} p.kill('SIGKILL'); }
   },
   async 'gets the video helper, and replaces it when there is a newer one'() {

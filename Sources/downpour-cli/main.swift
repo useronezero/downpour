@@ -35,7 +35,8 @@ while let c = option("--cookie") {
 let user = option("--user")?.split(separator: ":", maxSplits: 1).map(String.init)
 guard let raw = args.first, let url = URL(string: raw) else { print("usage: downpour-cli <url> -o <file>"); exit(2) }
 
-let spec = RequestSpec(url: url, headers: headers, cookies: cookies, username: user?.first, password: user?.last)
+let referrer = headers.removeValue(forKey: "Referer")
+let spec = RequestSpec(url: url, referrer: referrer, headers: headers, cookies: cookies, username: user?.first, password: user?.last)
 
 // "--grab <links deep>" lists the files that a website links to. "--types zip,pdf" looks for those only.
 if let depth = option("--grab").flatMap(Int.init) {

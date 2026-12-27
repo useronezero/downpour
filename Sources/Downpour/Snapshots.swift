@@ -68,11 +68,13 @@ enum Snapshots {
             // The new-download card with a ZIP opened up, and one that is in the list already.
             let zip = c.add(offer("/bundle.zip", "Holiday photos.zip"), provisional: true); c.begin(zip); w.ask(about: zip)
             let twin = c.add(offer("/quick?size=88000000", "Field recordings.zip"), provisional: true); c.begin(twin); w.ask(about: twin)
+            w.showNew(for: offer("/slow?size=50000000", "From a link on a web page.dmg"), startNow: false)
+            let linked = c.downloads.last!
             w.showGrab(start: base + "/site/")
             w.check(finished[1])
             w.showVideoTools()
             try? await Task.sleep(for: .seconds(2.5))
-            shoot("card-\(zip.id)", "card-zip"); shoot("card-\(twin.id)", "card-twin"); shoot("check-\(finished[1].id)", "check"); shoot("tools", "tools")
+            shoot("card-\(zip.id)", "card-zip"); shoot("card-\(twin.id)", "card-twin"); shoot("card-\(linked.id)", "card-linked"); shoot("check-\(finished[1].id)", "check"); shoot("tools", "tools")
             if let key = w.open.keys.first(where: { $0.hasPrefix("grab-") }) { shoot(key, "grab") }
             // Two queues, and a data limit that has been reached.
             c.settings.queues.append(Queue(id: "night", name: "Overnight"))
