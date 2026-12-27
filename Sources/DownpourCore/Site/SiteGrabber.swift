@@ -1,0 +1,249 @@
+import Foundation
+
+/// What to look for on a website, and how far to go.
+public struct GrabPlan: Codable, Equatable, Sendable {
+    /// Which pages may be read.
+    public enum Reach: String, Codable, CaseIterable, Sendable {
+        /// Only the folder that the first page is in, and folders below it.
+        case folder
+        /// The same website.
+        case site
+        /// Also its subdomains, such as "files." and "www.".
+        case domain
+    }
+
+    public var start: URL
+    /// How many links away from the first page to go. 0 reads only that page.
+    public var depth = 1
+    public var reach = Reach.site
+    /// File name extensions. Empty means everything that isn't a web page.
+    public var types: Set<String> = []
+    /// Files often live on another server than the pages.
+    public var filesFromElsewhere = true
+    /// Bytes. Leaves out icons and thumbnails.
+    public var minimum: Int64 = 0
+    public var mostPages = 500
+
+    public init(start: URL) { self.start = start }
+
+    func mayRead(_ url: URL) -> Bool {
+        let host = url.host?.lowercased() ?? "", home = start.host?.lowercased() ?? ""
+        switch reach {
+        case .folder:
+            let folder = start.path.hasSuffix("/") || start.path.isEmpty ? start.path : (start.path as NSString).deletingLastPathComponent
+            let below = folder.hasSuffix("/") || folder.isEmpty ? folder : folder + "/"
+            return host == home && (url.path + "/").hasPrefix(below)
+        case .site: return Self.bare(host) == Self.bare(home)
+        case .domain: return Self.domain(host) == Self.domain(home)
+        }
+    }
+
+    func wants(_ name: String) -> Bool {
+        let ext = (name as NSString).pathExtension.lowercased()
+        return types.isEmpty ? !ext.isEmpty && !Self.pages.contains(ext) && !Self.parts.contains(ext) : types.contains(ext)
+    }
+
+    private static func bare(_ host: String) -> String { host.hasPrefix("www.") ? String(host.dropFirst(4)) : host }
+
+    /// "files.example.co.uk" → "example.co.uk".
+    static func domain(_ host: String) -> String {
+        let parts = host.split(separator: ".")
+        guard parts.count > 2, !parts.allSatisfy({ $0.allSatisfy(\.isNumber) }) else { return host }
+        let isDouble = parts.last!.count == 2 && ["co", "com", "org", "net", "ac", "gov", "edu"].contains(String(parts[parts.count - 2]))
+        return parts.suffix(isDouble ? 3 : 2).joined(separator: ".")
+    }
+
+    /// Extensions that lead to another page rather than to a file.
+    static let pages: Set<String> = ["", "html", "htm", "xhtml", "shtml", "php", "php3", "php5", "asp", "aspx", "jsp", "jspx", "cgi", "cfm", "do", "action"]
+    /// What pages are made of. Nobody wants these in a list of downloads.
+    private static let parts: Set<String> = ["css", "js", "mjs", "json", "map", "woff", "woff2", "ttf", "eot", "rss", "atom"]
+}
+
+/// Reads a website page by page and lists the files it links to.
+public final class SiteGrabber: @unchecked Sendable {
+    public struct Found: Identifiable, Equatable, Sendable {
+        public var id: Int
+        public var url: URL
+        public var page: URL
+        public var text: String?
+        public var name: String
+        /// Unknown until the server has been asked.
+        public var size: Int64?
+    }
+
+    public struct Progress: Equatable, Sendable {
+        public var pagesRead = 0
+        public var pagesKnown = 1
+        public var isDone = false
+        /// There was more, but this is as far as the plan goes.
+        public var hitLimit = false
+        public var title: String?
+        /// Why nothing at all could be read.
+        public var problem: String?
+        public init() {}
+    }
+
+    private let plan: GrabPlan
+    private let spec: RequestSpec
+    private let session: URLSession
+    private var task: Task<Void, Never>?
+    private let lock = NSLock()
+
+    // Guarded by `lock`.
+    private var progress = Progress()
+    private var found: [Found] = []
+    private var changed = Set<Int>()
+
+    /// - Parameter spec: who to be: the browser's cookies, for sites that need a login.
+    public init(plan: GrabPlan, spec: RequestSpec? = nil, proxy: ProxySettings? = nil) {
+        self.plan = plan
+        self.spec = spec ?? RequestSpec(url: plan.start)
+        let jar = URLSessionConfiguration.ephemeral.httpCookieStorage
+        self.spec.fill(jar)
+        // Enough to be quick, but few enough not to be a nuisance to a small server.
+        session = URLSession(configuration: .download(jar: jar, proxy: proxy, perHost: 6))
+    }
+
+    deinit { task?.cancel(); session.invalidateAndCancel() }
+
+    public func start() {
+        guard task == nil else { return }
+        task = Task { [weak self] in await self?.run() }
+    }
+    public func stop() {
+        task?.cancel()
+        lock.withLock { progress.isDone = true }
+    }
+
+    /// What is new since the last call. Files whose size has become known are reported again.
+    public func news() -> (Progress, [Found]) {
+        lock.withLock {
+            defer { changed = [] }
+            return (progress, changed.sorted().map { found[$0] })
+        }
+    }
+
+    // MARK: - Reading
+
+    private struct Stop: Sendable { var url: URL; var from: URL?; var depth: Int; var text: String? }
+    private struct Read: Sendable { var stop: Stop; var page: PageScan.Page?; var address: URL; var file: ResourceInfo?; var problem: DownloadError? }
+
+    private func run() async {
+        var waiting = [Stop(url: plan.start, from: nil, depth: 0, text: nil)], next = 0
+        var known: Set<URL> = [plan.start], files = Set<URL>()
+        var read = 0
+
+        await withTaskGroup(of: Read?.self) { group in
+            var active = 0
+            while !Task.isCancelled {
+                while active < 6, next < waiting.count, read + active < plan.mostPages {
+                    let stop = waiting[next]
+                    next += 1
+                    active += 1
+                    group.addTask { [weak self] in await self?.read(stop) }
+                }
+                guard active > 0, let result = await group.next() else { break }
+                active -= 1
+                guard let r = result else { continue }
+                read += 1
+
+                if let file = r.file, files.insert(r.stop.url).inserted, plan.wants(file.suggestedName) {
+                    // It didn't look like a file, but that is what came back.
+                    add(r.stop.url, on: r.stop.from ?? plan.start, text: r.stop.text, name: file.suggestedName, size: file.total)
+                }
+                for reference in r.page?.references ?? [] {
+                    let url = reference.url, isPage = [.link, .frame].contains(reference.kind) && GrabPlan.pages.contains(url.pathExtension.lowercased())
+                    if isPage {
+                        let depth = r.stop.depth + (reference.kind == .frame ? 0 : 1)
+                        guard depth <= plan.depth, plan.mayRead(url), !Self.isRisky(url), known.insert(url).inserted else { continue }
+                        waiting.append(Stop(url: url, from: r.address, depth: depth, text: reference.text))
+                    } else if !reference.isMinor, reference.instead == nil, ![.style, .script].contains(reference.kind), files.insert(url).inserted, plan.filesFromElsewhere || plan.mayRead(url) {
+                        let name = FileNaming.name(disposition: nil, url: url, mime: nil)
+                        if plan.wants(name) { add(url, on: r.address, text: reference.text, name: name, size: nil) }
+                    }
+                }
+                lock.withLock {
+                    progress.pagesRead = read
+                    progress.pagesKnown = min(waiting.count, plan.mostPages)
+                    progress.hitLimit = waiting.count > plan.mostPages
+                    if r.stop.from == nil { progress.title = r.page?.title; progress.problem = r.problem?.message }
+                }
+            }
+            group.cancelAll()
+        }
+        if !Task.isCancelled { await measure() }
+        lock.withLock { progress.isDone = true }
+    }
+
+    private func add(_ url: URL, on page: URL, text: String?, name: String, size: Int64?) {
+        lock.withLock {
+            changed.insert(found.count)
+            found.append(Found(id: found.count, url: url, page: page, text: text, name: name, size: size))
+        }
+    }
+
+    private func read(_ stop: Stop) async -> Read? {
+        var request = spec.urlRequest(to: stop.url)
+        request.timeoutInterval = 20
+        request.setValue("text/html,application/xhtml+xml,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        request.setValue("gzip, deflate, br", forHTTPHeaderField: "Accept-Encoding")
+        if let from = stop.from { request.setValue(from.absoluteString, forHTTPHeaderField: "Referer") }
+        for attempt in 0..<3 {
+            if attempt > 0 { try? await Task.sleep(for: .seconds(Double(attempt))) }
+            if Task.isCancelled { return nil }
+            do {
+                let (body, response) = try await session.bytes(for: request)
+                guard let http = response as? HTTPURLResponse else { return nil }
+                let address = http.url ?? stop.url
+                guard (200..<300).contains(http.statusCode) else {
+                    body.task.cancel()
+                    if http.statusCode >= 500 || http.statusCode == 429, attempt < 2 { continue }
+                    return Read(stop: stop, address: address, problem: .http(http.statusCode))
+                }
+                let type = http.value(forHTTPHeaderField: "Content-Type")
+                let info = ResourceInfo(http)
+                guard info.dispositionName == nil, type == nil || type!.lowercased().contains("html") else {
+                    body.task.cancel()
+                    var file = info
+                    file.total = http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init)
+                    return Read(stop: stop, address: address, file: file)
+                }
+                // A link that stays on the site can still lead away from it.
+                guard stop.from == nil || plan.mayRead(address) else { body.task.cancel(); return Read(stop: stop, address: address) }
+                var data = Data()
+                for try await byte in body { data.append(byte); if data.count >= 8 << 20 { break } }
+                return Read(stop: stop, page: PageScan.html(PageScan.text(of: data, contentType: type), at: address), address: address)
+            } catch {
+                if Task.isCancelled { return nil }
+                if attempt == 2 { return Read(stop: stop, address: stop.url, problem: DownloadError(error)) }
+            }
+        }
+        return nil
+    }
+
+    /// With the user's cookies, following a link like these could do something they would regret.
+    static func isRisky(_ url: URL) -> Bool {
+        let text = (url.path + "?" + (url.query ?? "")).lowercased()
+        return text.range(of: #"(log|sign)[-_]?(out|off)|unsubscribe|(^|[/?&=_-])(delete|remove|destroy|cancel|unfollow|block|add-to-cart|addtocart|buy|checkout)([/?&=_-]|$)"#, options: .regularExpression) != nil
+    }
+
+    // MARK: - Sizes
+
+    /// Asks for the sizes, a few at a time, once all pages have been read.
+    private func measure() async {
+        let list = lock.withLock { found.filter { $0.size == nil }.prefix(2000) }
+        await withTaskGroup(of: Void.self) { group in
+            for (n, f) in list.enumerated() {
+                if n >= 8 { await group.next() }
+                if Task.isCancelled { break }
+                group.addTask { [weak self] in
+                    guard let self else { return }
+                    var request = spec.urlRequest(to: f.url, range: "bytes=0-0")
+                    request.setValue(f.page.absoluteString, forHTTPHeaderField: "Referer")
+                    guard let info = try? await Probe.look(request, session, 15), let size = info.total else { return }
+                    lock.withLock { self.found[f.id].size = size; _ = self.changed.insert(f.id) }
+                }
+            }
+        }
+    }
+}

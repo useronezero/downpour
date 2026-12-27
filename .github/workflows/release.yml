@@ -1,0 +1,28 @@
+# Builds and publishes a release when a version tag such as v1.2.0 is pushed.
+name: Release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+jobs:
+  release:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag and the app agree
+        run: test "v$(plutil -extract CFBundleShortVersionString raw Assets/Info.plist)" = "$GITHUB_REF_NAME"
+      - run: scripts/release.sh dist
+      - name: Record what these files were built from
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-checksums: dist/SHA256SUMS
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" --title "Downpour ${GITHUB_REF_NAME#v}" --notes-file "docs/releases/$GITHUB_REF_NAME.md"
+          dist/Downpour.dmg dist/Downpour.zip dist/Downpour-extension-Chrome.zip dist/Downpour-extension-Firefox.xpi dist/SHA256SUMS

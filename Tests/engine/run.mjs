@@ -1,0 +1,301 @@
+// Runs the engine against hostile servers, several at a time. Usage: node run.mjs [name filter]
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { serveFTP } from './ftp-server.mjs';
+import { serve, Content } from './hostile-server.mjs';
+
+const cli = path.resolve(import.meta.dirname, '../../.build/debug/downpour-cli');
+const dir = fs.mkdtempSync(path.join(process.env.TEST_TMP ?? os.tmpdir(), 'engine-'));
+const MB = 1e6;
+
+function run(name, args, { killAfterBytes } = {}) {
+  return new Promise(resolve => {
+    const out = path.join(dir, name);
+    const p = spawn(cli, [...args, '-o', out]);
+    let text = '', err = '';
+    p.stdout.on('data', d => text += d);
+    p.stderr.on('data', d => err += d);
+    if (killAfterBytes) {
+      const timer = setInterval(() => {
+        try {
+          const s = JSON.parse(fs.readFileSync(out + '.state'));
+          if (s.map.segments.reduce((n, [a, , w]) => n + w - a, 0) >= killAfterBytes) { clearInterval(timer); p.kill('SIGKILL'); }
+        } catch {}
+      }, 50);
+    }
+    const guard = setTimeout(() => p.kill('SIGKILL'), 40000);
+    p.on('close', () => { clearTimeout(guard); let r; try { r = JSON.parse(text); } catch { r = { result: 'killed', err }; } resolve({ ...r, out }); });
+  });
+}
+const sha = f => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+const check = (ok, why) => { if (!ok) throw new Error(why); };
+const same = (r, want) => { check(r.result === 'finished', r.result + ' ' + (r.err ?? '')); check(sha(r.out) === want, 'CONTENT DIFFERS'); };
+
+const tests = {
+  async 'fast: 200 MB, no limits'() {
+    const s = await serve({ size: 200 * MB });
+    const r = await run('fast', [s.url + '/f.bin']);
+    same(r, s.sha());
+    return `${(200 / r.seconds).toFixed(0)} MB/s, ${s.stats.peak} at once`;
+  },
+  async 'throttled per connection: 16 beat 1'() {
+    const s = await serve({ size: 48 * MB, perConn: 1 * MB });
+    const r = await run('throttle', [s.url + '/f.bin', '-n', '16']);
+    same(r, s.sha());
+    check(r.seconds < 7, `took ${r.seconds}`); // one connection would need 48 s
+    return `${r.seconds.toFixed(1)}s instead of 48s, ${s.stats.peak} at once`;
+  },
+  async '32 connections'() {
+    const s = await serve({ size: 64 * MB, perConn: 1 * MB });
+    const r = await run('c32', [s.url + '/f.bin', '-n', '32']);
+    same(r, s.sha()); check(s.stats.peak >= 30, `peak ${s.stats.peak}`);
+    return `${r.seconds.toFixed(1)}s, ${s.stats.peak} at once, ${s.stats.requests} requests`;
+  },
+  async 'no range support'() {
+    const s = await serve({ size: 8 * MB, noRange: true, perConn: 8 * MB });
+    const r = await run('norange', [s.url + '/f.bin']);
+    same(r, s.sha()); check(r.resumable === false, 'should not be resumable');
+  },
+  async 'answers 200 to bytes=0- but supports ranges'() {
+    const s = await serve({ size: 30 * MB, lazyRange: true, perConn: 2 * MB });
+    const r = await run('lazy', [s.url + '/f.bin']);
+    same(r, s.sha()); check(r.resumable === true && r.seconds < 5, `${r.resumable} ${r.seconds}`);
+    return `${r.seconds.toFixed(1)}s, ${s.stats.peak} at once`;
+  },
+  async 'unknown size, chunked'() {
+    const s = await serve({ size: 5 * MB + 123, chunked: true, noRange: true });
+    same(await run('chunked', [s.url + '/f.bin']), s.sha());
+  },
+  async 'server allows 4, answers 503 to the rest'() {
+    const s = await serve({ size: 24 * MB, perConn: 1.5 * MB, maxConn: 4, refuse: 503 });
+    const r = await run('max503', [s.url + '/f.bin']);
+    same(r, s.sha()); check(s.stats.refused < 40, `hammered: ${s.stats.refused} refusals`);
+    return `${r.seconds.toFixed(1)}s, ${s.stats.refused} refusals`;
+  },
+  async 'server allows 3, resets the rest'() {
+    const s = await serve({ size: 18 * MB, perConn: 1.5 * MB, maxConn: 3, refuse: 'reset' });
+    const r = await run('maxreset', [s.url + '/f.bin']);
+    same(r, s.sha());
+    return `${r.seconds.toFixed(1)}s, ${s.stats.refused} refusals`;
+  },
+  async 'server allows 3, ignores the rest'() {
+    const s = await serve({ size: 18 * MB, perConn: 1.5 * MB, maxConn: 3, refuse: 'hang' });
+    const r = await run('maxhang', [s.url + '/f.bin', '--stall', '3']);
+    same(r, s.sha());
+    return `${r.seconds.toFixed(1)}s`;
+  },
+  async 'connections keep dropping'() {
+    const s = await serve({ size: 40 * MB, perConn: 4 * MB, drop: { chance: 0.6, within: 2 * MB } });
+    const r = await run('drop', [s.url + '/f.bin']);
+    same(r, s.sha()); check(s.stats.dropped > 5, 'nothing dropped');
+    return `${s.stats.dropped} drops survived, ${(s.stats.sent / 40 / MB * 100 - 100).toFixed(0)}% extra data`;
+  },
+  async 'one connection crawls at 20 KB/s'() {
+    const s = await serve({ size: 32 * MB, perConn: 2 * MB, crawl: { index: 5, speed: 20000 } });
+    const r = await run('crawl', [s.url + '/f.bin', '-n', '8']);
+    same(r, s.sha()); check(r.seconds < 8, `waited for the slow one: ${r.seconds}s`);
+    return `${r.seconds.toFixed(1)}s (2 MB on the slow one alone would take 100s)`;
+  },
+  async 'wrong part sent now and then'() {
+    const s = await serve({ size: 30 * MB, perConn: 5 * MB, wrongPart: 0.25 });
+    same(await run('wrongpart', [s.url + '/f.bin']), s.sha());
+  },
+  async 'a block repeated in the stream'() {
+    const s = await serve({ size: 60 * MB, glitch: { kind: 'repeat', chance: 0.3 } });
+    const r = await run('repeat', [s.url + '/f.bin']);
+    same(r, s.sha()); check(s.stats.glitches > 0, 'nothing was damaged');
+    return `${s.stats.glitches} damaged streams caught, ${((s.stats.sent - 60 * MB) / MB).toFixed(0)} MB fetched again`;
+  },
+  async 'a few bytes lost in the stream'() {
+    const s = await serve({ size: 60 * MB, glitch: { kind: 'lose', chance: 0.5 } });
+    const r = await run('lose', [s.url + '/f.bin']);
+    same(r, s.sha()); check(s.stats.glitches > 0, 'nothing was damaged');
+    return `${s.stats.glitches} damaged streams caught`;
+  },
+  async 'damage in a file that needs only one connection'() {
+    const s = await serve({ size: 400000, glitch: { kind: 'repeat', chance: 0.5 } });
+    for (let i = 0; i < 6; i++) same(await run('small' + i, [s.url + '/f.bin']), s.sha());
+    return `${s.stats.glitches} caught`;
+  },
+  async 'two different files behind one address'() {
+    // Same size, same headers, random content: only the joins can tell.
+    const s = await serve({ size: 12 * MB, twins: true, perConn: 6 * MB });
+    const r = await run('twins', [s.url + '/f.bin']);
+    check(r.result === 'finished', r.result);
+    check([new Content(12 * MB, 1).sha(), new Content(12 * MB, 2).sha()].includes(sha(r.out)), 'a mixture of both');
+  },
+  async 'redirects, cookie set on the way'() {
+    const s = await serve({ size: 10 * MB, redirect: true, cookie: 'hop=1' });
+    const r = await run('redirect', [s.url + '/start']);
+    // /start and /hop must be visited once, not once per connection.
+    same(r, s.sha()); check(r.name === 'file.bin', r.name);
+  },
+  async 'signed link expires mid-download'() {
+    const s = await serve({ size: 30 * MB, redirect: true, linkLife: 1500, perConn: 1 * MB, cutAt: 1.2 * MB });
+    const r = await run('signed', [s.url + '/start']);
+    same(r, s.sha());
+    return `${r.seconds.toFixed(1)}s`;
+  },
+  async 'link dies for good'() {
+    const s = await serve({ size: 60 * MB, perConn: 1 * MB, dieAfter: 1500, cutAt: 1 * MB });
+    const r = await run('dead', [s.url + '/f.bin']);
+    check(r.result.includes('linkExpired(403)'), r.result);
+    return `kept ${(r.received / MB).toFixed(0)} MB for a fresh link`;
+  },
+  async 'cookie from the browser'() {
+    const s = await serve({ size: 3 * MB, cookie: 'session=a=b==' });
+    same(await run('cookie', [s.url + '/f.bin', '--cookie', 'session=a=b==@127.0.0.1']), s.sha());
+  },
+  async 'cookies do not leak to another host'() {
+    const other = await serve({ size: 3 * MB });
+    const s = await serve({ redirect: other.url.replace('127.0.0.1', 'localhost'), size: 1 });
+    const r = await run('leak', [s.url + '/start', '--cookie', 'session=x@127.0.0.1', '--header', 'Authorization=Bearer t']);
+    same(r, other.sha());
+    check(other.stats.headers.every(h => !h.authorization && !(h.cookie ?? '').includes('session')), 'leaked: ' + JSON.stringify(other.stats.headers[0]));
+  },
+  async 'password: right, then missing'() {
+    const s = await serve({ size: 3 * MB, auth: 'basic' });
+    same(await run('auth', [s.url + '/f.bin', '--user', 'bob:secret']), s.sha());
+    const r = await run('auth2', [s.url + '/f.bin']);
+    check(r.result.includes('authRequired'), r.result);
+  },
+  async 'server busy at first'() {
+    const s = await serve({ size: 3 * MB, failFirst: 3 });
+    same(await run('busy', [s.url + '/f.bin']), s.sha());
+  },
+  async '404'() {
+    const s = await serve({ size: 1, status: 404 });
+    const r = await run('404', [s.url + '/f.bin']);
+    check(r.result.includes('http(404)') && r.seconds < 1, r.result);
+  },
+  async 'empty file'() {
+    const s = await serve({ size: 0 });
+    const r = await run('empty', [s.url + '/f.bin']);
+    check(r.result === 'finished' && fs.statSync(r.out).size === 0, r.result);
+  },
+  async 'one byte'() { const s = await serve({ size: 1 }); same(await run('tiny', [s.url + '/f.bin']), s.sha()); },
+  async 'server chokes on Range header'() {
+    const s = await serve({ size: 3 * MB, rejectRangeHeader: 400 });
+    same(await run('norangehdr', [s.url + '/f.bin']), s.sha());
+  },
+  async 'gzip encoding forced on'() {
+    const s = await serve({ size: 2 * MB, gzip: true });
+    same(await run('gzip', [s.url + '/f.bin']), s.sha());
+  },
+  async 'mirrors disagree about ETag'() {
+    const s = await serve({ size: 20 * MB, etagFlap: true, perConn: 2 * MB });
+    const r = await run('etag', [s.url + '/f.bin']);
+    same(r, s.sha()); check(s.stats.peak > 8, `peak ${s.stats.peak}`);
+  },
+  async 'pause and resume'() {
+    const s = await serve({ size: 40 * MB, perConn: 1 * MB });
+    const a = await run('pause', [s.url + '/f.bin', '--stop-after', String(20 * MB)]);
+    check(a.result === 'stopped', a.result);
+    const before = s.stats.sent;
+    const b = await run('pause', [s.url + '/f.bin']);
+    same(b, s.sha());
+    const extra = s.stats.sent - 40 * MB;
+    check(extra < 4 * MB, `fetched ${extra} twice`);
+    return `${(extra / 1000).toFixed(0)} KB fetched twice`;
+  },
+  async 'killed (kill -9) and resumed'() {
+    const s = await serve({ size: 60 * MB, perConn: 1 * MB });
+    const a = await run('kill9', [s.url + '/f.bin'], { killAfterBytes: 20 * MB });
+    check(a.result === 'killed', a.result);
+    const b = await run('kill9', [s.url + '/f.bin']);
+    same(b, s.sha());
+    return `${((s.stats.sent - 60 * MB) / MB).toFixed(0)} MB fetched twice`;
+  },
+  async 'file replaced while paused'() {
+    const s = await serve({ size: 30 * MB, perConn: 1 * MB, swapAfter: 1800 });
+    await run('swap', [s.url + '/f.bin', '--stop-after', String(8 * MB)]);
+    await new Promise(r => setTimeout(r, 1500));
+    const b = await run('swap', [s.url + '/f.bin']);
+    check(b.result.includes('fileChanged'), b.result);
+  },
+  async 'resumed after the redirect target is gone'() {
+    const files = [await serve({ size: 20 * MB, perConn: 1 * MB }), await serve({ size: 20 * MB, perConn: 4 * MB })];
+    const front = await serve({ redirect: files[0].url, size: 1 });
+    const a = await run('moved', [front.url + '/start', '--stop-after', String(6 * MB)]);
+    check(a.result === 'stopped', a.result);
+    files[0].close(); front.close();
+    const again = await serve({ redirect: files[1].url, size: 1, port: front.port });
+    const b = await run('moved', [again.url + '/start']);
+    same(b, files[1].sha()); check(files[1].stats.sent < 15 * MB, 'started over');
+  },
+  async 'speed limit 2 MB/s'() {
+    const s = await serve({ size: 12 * MB });
+    const r = await run('limit', [s.url + '/f.bin', '-l', String(2 * MB)]);
+    same(r, s.sha()); check(r.seconds > 5 && r.seconds < 7.5, `took ${r.seconds}`);
+    return `${(12 / r.seconds).toFixed(2)} MB/s`;
+  },
+  async 'speed limit without range support'() {
+    const s = await serve({ size: 12 * MB, noRange: true });
+    const r = await run('limit2', [s.url + '/f.bin', '-l', String(2 * MB)]);
+    same(r, s.sha()); check(r.seconds > 4.5 && r.seconds < 8, `took ${r.seconds}`);
+    return `${(12 / r.seconds).toFixed(2)} MB/s`;
+  },
+  async 'no range support and drops: starts over'() {
+    let n = 0;
+    const s = await serve({ size: 6 * MB, noRange: true, drop: { chance: 0.7, within: 5 * MB } });
+    const r = await run('startover', [s.url + '/f.bin']);
+    if (r.result === 'finished') same(r, s.sha()); else check(r.result.includes('network'), r.result);
+    return `${s.stats.dropped} drops, ${r.result}`;
+  },
+  async 'FTP: several connections'() {
+    const s = await serveFTP({ size: 24 * MB, perConn: 1 * MB });
+    const r = await run('ftp', [s.url + '/pub/f.bin']);
+    same(r, s.sha()); check(r.seconds < 7 && s.stats.peak >= 6 && r.resumable === true, `${r.seconds}s, ${s.stats.peak} at once`);
+    return `${r.seconds.toFixed(1)}s instead of 24s, ${s.stats.peak} at once`;
+  },
+  async 'FTP: only two allowed'() {
+    const s = await serveFTP({ size: 6 * MB, perConn: 1 * MB, maxConn: 2 });
+    const r = await run('ftp2', [s.url + '/f.bin']);
+    same(r, s.sha()); check(s.stats.refused < 20, `${s.stats.refused} refusals`);
+    return `${r.seconds.toFixed(1)}s, ${s.stats.refused} refusals`;
+  },
+  async 'FTP: cannot start in the middle'() { const s = await serveFTP({ size: 5 * MB, noRest: true }); same(await run('ftprest', [s.url + '/f.bin']), s.sha()); },
+  async 'FTP: does not know the size'() { const s = await serveFTP({ size: 5 * MB, noSize: true }); same(await run('ftpsize', [s.url + '/f.bin']), s.sha()); },
+  async 'FTP: connections keep dropping'() { const s = await serveFTP({ size: 12 * MB, drop: 0.5 }); same(await run('ftpdrop', [s.url + '/f.bin']), s.sha()); return `${s.stats.logins} logins`; },
+  async 'FTP: password, and a missing file'() {
+    const s = await serveFTP({ size: 2 * MB, login: 'bob:se cret' });
+    same(await run('ftpauth', [s.url + '/f.bin', '--user', 'bob:se cret']), s.sha());
+    const a = await run('ftpauth2', [s.url + '/f.bin']); check(a.result.includes('authRequired'), a.result);
+    const b = await run('ftpgone', [s.url + '/other.bin', '--user', 'bob:se cret']); check(b.result.includes('http(404)') && b.seconds < 3, `${b.result} ${b.seconds}`);
+  },
+  async 'FTP: pause and resume'() {
+    const s = await serveFTP({ size: 16 * MB, perConn: 1 * MB });
+    const a = await run('ftppause', [s.url + '/f.bin', '--stop-after', String(8 * MB)]); check(a.result === 'stopped', a.result);
+    const before = s.stats.sent; same(await run('ftppause', [s.url + '/f.bin']), s.sha());
+    check(s.stats.sent - before < 12 * MB, `fetched ${((s.stats.sent - before) / MB).toFixed(1)} MB again`);
+    return `${((s.stats.sent - before) / MB).toFixed(1)} MB for the second half`;
+  },
+  async 'FTP: speed limit'() {
+    const s = await serveFTP({ size: 8 * MB }); const r = await run('ftplimit', [s.url + '/f.bin', '-l', String(2 * MB)]);
+    same(r, s.sha()); check(r.seconds > 2.8 && r.seconds < 6, `took ${r.seconds}`); return `${(8 / r.seconds).toFixed(2)} MB/s`;
+  },
+  async 'server does not exist'() {
+    const r = await run('nohost', ['http://127.0.0.1:9/f.bin']);
+    check(r.result.startsWith('failed') && r.seconds < 8, `${r.result} ${r.seconds}`);
+    return `gave up after ${r.seconds.toFixed(1)}s`;
+  },
+};
+
+const filter = process.argv[2]?.toLowerCase();
+const shard = /^(\d+)\/(\d+)$/.exec(filter ?? '');
+const names = Object.keys(tests).filter((n, i) => shard ? i % +shard[2] === shard[1] - 1 : !filter || n.toLowerCase().includes(filter));
+let failed = 0, next = 0;
+const t0 = Date.now();
+await Promise.all(Array.from({ length: shard ? 4 : 6 }, async () => {
+  while (next < names.length) {
+    const name = names[next++];
+    try { console.log(`  ok   ${name}${(note => note ? ` — ${note}` : '')(await tests[name]())}`); }
+    catch (e) { failed++; console.log(`  FAIL ${name}: ${e.message}`); }
+  }
+}));
+fs.rmSync(dir, { recursive: true, force: true });
+console.log(`${names.length - failed}/${names.length} passed in ${((Date.now() - t0) / 1000).toFixed(0)}s`);
+process.exit(failed ? 1 : 0);

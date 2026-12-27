@@ -1,0 +1,333 @@
+import AppKit
+import DownpourCore
+import SwiftUI
+import UniformTypeIdentifiers
+
+/// Dialogs that appear over the browser and take the keyboard without switching apps.
+private final class FloatingPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override func cancelOperation(_ sender: Any?) { performClose(sender) }
+}
+
+/// Opens, reuses and closes every window.
+@MainActor
+final class WindowManager: NSObject, NSWindowDelegate {
+    let center: DownloadCenter
+    weak var browser: BrowserLink?
+    private(set) var open: [String: NSWindow] = [:]
+    private var onClose: [String: () -> Void] = [:]
+    private var cards: [UUID: CardState] = [:]
+
+    let tools: VideoTools
+    let updater: Updater
+
+    init(center: DownloadCenter, tools: VideoTools, updater: Updater) { self.center = center; self.tools = tools; self.updater = updater }
+
+    // MARK: Full windows
+
+    func showMain() {
+        window("main", title: "Downpour", size: NSSize(width: 900, height: 620)) { MainView(center: self.center, windows: self) }
+    }
+
+    func showSettings(_ tab: SettingsPane.Tab = .general) {
+        if open["settings"] == nil {
+            let tabs = NSTabViewController()
+            tabs.tabStyle = .toolbar
+            for t in SettingsPane.Tab.allCases {
+                let host = NSHostingController(rootView: SettingsPane(center: center, windows: self, tab: t))
+                host.sizingOptions = [.preferredContentSize]
+                host.title = t.title
+                let item = NSTabViewItem(viewController: host)
+                item.image = NSImage(systemSymbolName: t.symbol, accessibilityDescription: nil)
+                tabs.addTabViewItem(item)
+            }
+            let w = NSWindow(contentViewController: tabs)
+            w.styleMask = [.titled, .closable]
+            w.toolbarStyle = .preference
+            adopt(w, "settings", "Settings")
+            w.center()
+        }
+        (open["settings"]?.contentViewController as? NSTabViewController)?.selectedTabViewItemIndex = SettingsPane.Tab.allCases.firstIndex(of: tab) ?? 0
+        if Trace.isOn { return Trace.note("window Settings") }
+        NSApp.activate()
+        open["settings"]?.makeKeyAndOrderFront(nil)
+    }
+
+    func showBrowserSetup() {
+        guard let browser else { return }
+        browser.problems = Browsers.register() // there may be a new browser since the app was opened
+        window("browser", title: "Connect a browser", resizable: false) { BrowserSetupView(link: browser) { self.close("browser") } }
+    }
+
+    func showVideoTools() {
+        window("tools", title: "Video helper", resizable: false) { VideoToolsView(tools: self.tools) { self.close("tools") } }
+    }
+
+    func showUpdate() {
+        window("update", title: "Software update", resizable: false) { UpdateView(updater: self.updater) { self.close("update") } }
+    }
+
+    // MARK: Dialogs
+
+    func showAdd() {
+        panel("add", title: "Add links") { AddLinksView { urls in self.close("add"); self.add(urls) } }
+    }
+
+    /// One link is asked about like any other download. Several are chosen from a list.
+    func add(_ urls: [URL]) {
+        if urls.count == 1 { showNew(for: .init(request: RequestSpec(url: urls[0]))) }
+        else if urls.count > 1 { showLinks(urls.map { LinkItem(offer: .init(request: RequestSpec(url: $0)), text: nil) }, title: nil) }
+    }
+
+    /// Starts fetching at once and asks where to put it, so the time spent reading the question isn't wasted.
+    func showNew(for offer: DownloadCenter.Offer) {
+        let d = center.add(offer, provisional: true)
+        center.begin(d)
+        ask(about: d)
+    }
+
+    func ask(about d: Download) { showCard(d, floating: true) }
+    func showProgress(_ d: Download) { showCard(d, floating: false) }
+
+    func updateLink(_ d: Download) {
+        showProgress(d)
+        cards[d.id]?.isUpdatingLink = true
+    }
+
+    private func showCard(_ d: Download, floating: Bool) {
+        let key = "card-\(d.id)", state = cards[d.id] ?? CardState()
+        cards[d.id] = state
+        panel(key, title: d.isProvisional ? "New download" : d.record.name, floating: floating) { DownloadCard(d: d, center: self.center, windows: self, state: state) }
+        onClose[key] = { [unowned self] in
+            cards[d.id] = nil
+            // Closing the question means no. Closing anything later only hides it.
+            if d.isProvisional { center.remove([d], deleteFiles: false) }
+        }
+    }
+
+    /// The question has been answered: the same window now shows progress.
+    /// - Parameter picking: only these files out of a ZIP.
+    func accept(_ d: Download, name: String, folder: URL, later: Bool, queue: String = Queue.main, picking: [ZipIndex.Entry]? = nil) {
+        if let picking { center.confirm(d, picking: picking, folder: folder, later: later, queue: queue) }
+        else { center.confirm(d, name: name, folder: folder, later: later, queue: queue) }
+        guard !later, center.settings.showProgressWindow || d.status == .finished, let w = open["card-\(d.id)"] as? NSPanel else { return closeCard(d) }
+        w.title = d.record.name
+        w.isFloatingPanel = false
+        w.level = .normal
+        w.styleMask.insert(.miniaturizable)
+    }
+
+    func closeCard(_ d: Download) { close("card-\(d.id)") }
+
+    /// Comes to the front, but never takes the keyboard from whatever the user is typing in.
+    func showComplete(_ d: Download) {
+        let key = "card-\(d.id)"
+        if let w = open[key] {
+            w.title = "Download finished"
+            if Trace.isOn { return Trace.note("panel Download finished") }
+            if w.isMiniaturized { w.deminiaturize(nil) }
+            w.orderFrontRegardless()
+        } else { showCard(d, floating: false); open[key]?.title = "Download finished" }
+    }
+
+    func showLinks(_ links: [LinkItem], title: String?) {
+        let key = "links-\(UUID())"
+        window(key, title: title ?? "Choose downloads", size: NSSize(width: 720, height: 480)) {
+            LinksView(links: links, center: self.center) { chosen, startNow in
+                self.close(key)
+                let added = chosen.map { self.center.add($0.offer) }
+                self.center.enqueue(added)
+                if startNow { self.center.startQueue() }
+                self.showMain()
+            } cancel: { self.close(key) }
+        }
+    }
+
+    func failed(_ d: Download) {
+        // An open card already shows what went wrong. Otherwise open one, unless it is one of a batch.
+        if open["card-\(d.id)"] == nil, !d.record.inQueue, !d.isProvisional, center.settings.showProgressWindow { showProgress(d) }
+    }
+
+    func allDone(_ action: WhenDone) {
+        let verb: String
+        switch action {
+        case .quit: verb = "quit"
+        case .sleep: verb = "put this Mac to sleep"
+        case .shutDown: verb = "shut this Mac down"
+        case .nothing, .open: return
+        }
+        panel("power", title: "Downloads finished") {
+            CountdownView(message: "Everything has been downloaded. Downpour will \(verb) in") { go in
+                self.close("power")
+                guard go else { return }
+                switch action {
+                case .sleep: Power.sleep()
+                case .shutDown: Power.shutDown()
+                default: Power.quit()
+                }
+            }
+        }
+    }
+
+    // MARK: Websites and lists
+
+    func showGrab(start: String = "", spec: RequestSpec? = nil) {
+        let key = "grab-\(UUID())"
+        window(key, title: "Grab a website", size: NSSize(width: 760, height: 560)) { GrabView(center: self.center, windows: self, start: start, spec: spec) { self.close(key) } }
+    }
+
+    func importList() {
+        let p = NSOpenPanel()
+        p.message = "Choose a text file with links, a saved web page, or an .ef2 file exported from Internet Download Manager."
+        p.prompt = "Import"
+        NSApp.activate()
+        guard p.runModal() == .OK, let file = p.url, let data = try? Data(contentsOf: file, options: .mappedIfSafe) else { return }
+        let offers = Links.offers(in: data)
+        if offers.isEmpty {
+            let a = NSAlert()
+            a.messageText = "No links found"
+            a.informativeText = "“\(file.lastPathComponent)” doesn’t contain any web addresses."
+            a.runModal()
+        } else { showLinks(offers.map { LinkItem(offer: $0) }, title: file.lastPathComponent) }
+    }
+
+    func export(_ list: [Record]) {
+        let p = NSSavePanel()
+        let idm = UTType(filenameExtension: "ef2") ?? .data
+        p.allowedContentTypes = [.plainText, idm]
+        p.isExtensionHidden = false
+        if #available(macOS 15, *) { p.showsContentTypes = true }
+        p.nameFieldStringValue = list.count == 1 ? (list[0].name as NSString).deletingPathExtension : "Links"
+        p.message = "Saves the web address of \(list.count == 1 ? "this download" : "these \(list.count) downloads"). Choose .ef2 to open the list in Internet Download Manager."
+        NSApp.activate()
+        guard p.runModal() == .OK, let file = p.url else { return }
+        do { try Links.export(list, forIDM: file.pathExtension.lowercased() == "ef2").write(to: file) } catch { NSAlert(error: error).runModal() }
+    }
+
+    func chooseFolder(for list: [Download]) {
+        let p = NSOpenPanel()
+        p.canChooseDirectories = true
+        p.canChooseFiles = false
+        p.canCreateDirectories = true
+        p.prompt = "Move here"
+        p.directoryURL = list.first?.record.folder
+        NSApp.activate()
+        if p.runModal() == .OK, let folder = p.url { list.forEach { center.move($0, to: folder) } }
+    }
+
+    func check(_ d: Download) {
+        panel("check-\(d.id)", title: "Check file", floating: false) { CheckFileView(name: d.record.name, file: d.record.file) }
+    }
+
+    /// The small window that links can be dropped on, from any browser.
+    func setDropTarget(_ on: Bool) {
+        guard on != (open["drop"] != nil) else { return }
+        guard on else { return close("drop") }
+        let p = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 76, height: 76), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        p.contentViewController = NSHostingController(rootView: DropTarget(center: center, windows: self))
+        p.isFloatingPanel = true
+        p.level = .floating
+        p.hidesOnDeactivate = false
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
+        p.isMovableByWindowBackground = true
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        adopt(p, "drop", "Drop target")
+        if !p.setFrameUsingName("drop target"), let area = NSScreen.main?.visibleFrame { p.setFrameOrigin(NSPoint(x: area.maxX - 100, y: area.midY)) }
+        p.setFrameAutosaveName("drop target")
+        if !Trace.isOn { p.orderFrontRegardless() }
+    }
+
+    // MARK: Plumbing
+
+    private func window<V: View>(_ key: String, title: String, size: NSSize? = nil, resizable: Bool = true, @ViewBuilder _ content: () -> V) {
+        if open[key] == nil {
+            let host = NSHostingController(rootView: content())
+            host.sceneBridgingOptions = [.toolbars]
+            if size == nil { host.sizingOptions = [.preferredContentSize] }
+            let w = NSWindow(contentViewController: host)
+            w.styleMask = [.titled, .closable, .miniaturizable]
+            if resizable { w.styleMask.insert(.resizable) }
+            if let size { w.setContentSize(size) }
+            if key == "main" {
+                w.styleMask.insert(.fullSizeContentView)
+                w.toolbarStyle = .unified
+                w.minSize = NSSize(width: 640, height: 400)
+                w.center()
+                w.setFrameAutosaveName("main")
+            } else { w.center() }
+            adopt(w, key, title)
+        }
+        if Trace.isOn { return Trace.note("window \(title)") }
+        NSApp.activate()
+        open[key]?.makeKeyAndOrderFront(nil)
+    }
+
+    private func panel<V: View>(_ key: String, title: String, floating: Bool = true, @ViewBuilder _ content: () -> V) {
+        if open[key] == nil {
+            let host = NSHostingController(rootView: content())
+            host.sizingOptions = [.preferredContentSize]
+            let p = FloatingPanel(contentViewController: host)
+            p.styleMask = [.titled, .closable, .nonactivatingPanel]
+            if key.hasPrefix("card-") {
+                // The card shows the name itself. The title is still there for the Window menu and VoiceOver.
+                p.styleMask.insert(.fullSizeContentView)
+                p.titlebarAppearsTransparent = true
+                p.titleVisibility = .hidden
+                p.isMovableByWindowBackground = true
+            }
+            if !floating { p.styleMask.insert(.miniaturizable) }
+            p.isFloatingPanel = floating
+            p.level = floating ? .floating : .normal
+            p.hidesOnDeactivate = false
+            p.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+            adopt(p, key, title)
+            place(p)
+        }
+        if Trace.isOn { return Trace.note("panel \(title)") }
+        open[key]?.makeKeyAndOrderFront(nil)
+        open[key]?.orderFrontRegardless()
+    }
+
+    private func adopt(_ w: NSWindow, _ key: String, _ title: String) {
+        w.title = title
+        w.identifier = NSUserInterfaceItemIdentifier(key)
+        w.isReleasedWhenClosed = false
+        w.delegate = self
+        open[key] = w
+    }
+
+    /// Centred on the screen being used, stepping down and right when there are several.
+    private func place(_ w: NSWindow) {
+        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+        guard let area = screen?.visibleFrame else { return w.center() }
+        w.layoutIfNeeded()
+        let others = open.values.filter { $0 is FloatingPanel && $0 !== w && $0.isVisible }.count
+        let step = CGFloat(others % 8) * 24
+        w.setFrameOrigin(NSPoint(x: area.midX - w.frame.width / 2 + step, y: area.midY - w.frame.height / 2 + area.height * 0.08 - step))
+    }
+
+    func close(_ key: String) { open[key]?.close() }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let w = notification.object as? NSWindow, let key = w.identifier?.rawValue, open[key] === w else { return }
+        open[key] = nil
+        onClose.removeValue(forKey: key)?()
+        // Let the click that closed it finish before taking its view apart.
+        DispatchQueue.main.async { w.contentViewController = nil }
+    }
+}
+
+/// For the browser tests: notes which windows would have opened, instead of putting them on screen.
+enum Trace {
+    static let file = ProcessInfo.processInfo.environment["DOWNPOUR_TRACE"].map { URL(fileURLWithPath: $0) }
+    static var isOn: Bool { file != nil }
+    static func note(_ line: String) {
+        guard let file else { return }
+        if !FileManager.default.fileExists(atPath: file.path) { FileManager.default.createFile(atPath: file.path, contents: nil) }
+        guard let h = try? FileHandle(forWritingTo: file) else { return }
+        h.seekToEndOfFile()
+        h.write(Data((line + "\n").utf8))
+    }
+}

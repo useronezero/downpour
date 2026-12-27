@@ -1,0 +1,76 @@
+#include "CurlShim.h"
+#include <curl/curl.h>
+#include <pthread.h>
+#include <string.h>
+
+const int FTP_STOPPED = CURLE_WRITE_ERROR, FTP_LOGIN_DENIED = CURLE_LOGIN_DENIED, FTP_NO_SUCH_FILE = CURLE_REMOTE_FILE_NOT_FOUND,
+          FTP_ACCESS_DENIED = CURLE_REMOTE_ACCESS_DENIED, FTP_NO_RESUME = CURLE_FTP_COULDNT_USE_REST, FTP_NO_HOST = CURLE_COULDNT_RESOLVE_HOST,
+          FTP_CANNOT_CONNECT = CURLE_COULDNT_CONNECT, FTP_PARTIAL = CURLE_PARTIAL_FILE;
+
+static pthread_once_t once = PTHREAD_ONCE_INIT;
+static void start(void) { curl_global_init(CURL_GLOBAL_DEFAULT); }
+
+static size_t receive(char *data, size_t size, size_t count, void *p) {
+    const ftp_request *r = p;
+    return r->receive(data, size * count, r->context) ? size * count : 0;
+}
+/// Directory listings and header lines are of no interest.
+static size_t ignore(char *data, size_t size, size_t count, void *p) { (void)data; (void)p; return size * count; }
+static int progress(void *p, curl_off_t a, curl_off_t b, curl_off_t c, curl_off_t d) {
+    (void)a; (void)b; (void)c; (void)d;
+    const ftp_request *r = p;
+    return r->go_on(r->context) ? 0 : 1;
+}
+
+ftp_session *ftp_open(void) {
+    pthread_once(&once, start);
+    return (ftp_session *)curl_easy_init();
+}
+void ftp_close(ftp_session *session) { if (session) curl_easy_cleanup((CURL *)session); }
+
+ftp_result ftp_fetch(const ftp_request *r) {
+    ftp_result result = { .code = CURLE_FAILED_INIT, .size = -1, .modified = -1 };
+    CURL *c = (CURL *)r->session;
+    if (!c) return result;
+    curl_easy_reset(c); // forgets the options, but not the connection
+    curl_easy_setopt(c, CURLOPT_URL, r->url);
+    curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "ftp,ftps");
+    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(c, CURLOPT_ERRORBUFFER, result.message);
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 15L);
+    curl_easy_setopt(c, CURLOPT_FTP_RESPONSE_TIMEOUT, (long)r->patience);
+    curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1L);
+    curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, (long)r->patience);
+    curl_easy_setopt(c, CURLOPT_FTP_FILEMETHOD, CURLFTPMETHOD_SINGLECWD);
+    curl_easy_setopt(c, CURLOPT_FILETIME, 1L);
+    if (r->skip_size) curl_easy_setopt(c, CURLOPT_IGNORE_CONTENT_LENGTH, 1L);
+    if (r->user) curl_easy_setopt(c, CURLOPT_USERNAME, r->user);
+    if (r->password) curl_easy_setopt(c, CURLOPT_PASSWORD, r->password);
+    if (r->proxy) curl_easy_setopt(c, CURLOPT_PROXY, r->proxy);
+    curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, ignore);
+    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, progress);
+    curl_easy_setopt(c, CURLOPT_XFERINFODATA, r);
+    char range[64];
+    if (r->only_look) {
+        curl_easy_setopt(c, CURLOPT_NOBODY, 1L);
+        curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, ignore);
+    } else {
+        curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, receive);
+        curl_easy_setopt(c, CURLOPT_WRITEDATA, r);
+        if (r->count >= 0) {
+            snprintf(range, sizeof range, "%lld-%lld", (long long)r->from, (long long)(r->from + r->count - 1));
+            curl_easy_setopt(c, CURLOPT_RANGE, range);
+        }
+    }
+    result.code = curl_easy_perform(c);
+    curl_off_t n = -1, t = -1;
+    curl_easy_getinfo(c, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &n);
+    curl_easy_getinfo(c, CURLINFO_FILETIME_T, &t);
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &result.reply);
+    result.size = n;
+    result.modified = t;
+    if (!result.message[0]) strlcpy(result.message, curl_easy_strerror(result.code), sizeof result.message);
+    curl_easy_setopt(c, CURLOPT_ERRORBUFFER, NULL); // it is about to go out of scope
+    return result;
+}

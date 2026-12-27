@@ -1,0 +1,228 @@
+import XCTest
+@testable import DownpourCore
+
+final class ParsingTests: XCTestCase {
+    func testContentDisposition() {
+        let cases: [(String, String?)] = [
+            (#"attachment; filename="report.pdf""#, "report.pdf"),
+            ("attachment; filename=report.pdf", "report.pdf"),
+            ("attachment;filename=a b.zip;size=3", "a b.zip"),
+            (#"attachment; filename="fallback.txt"; filename*=UTF-8''na%C3%AFve%20caf%C3%A9.txt"#, "naïve café.txt"),
+            (#"attachment; filename*=utf-8'en'%e2%82%ac%20rates.csv"#, "€ rates.csv"),
+            (#"attachment; filename="semi;colon.txt""#, "semi;colon.txt"),
+            (#"attachment; filename="say \"hi\".txt""#, #"say "hi".txt"#),
+            (#"attachment; filename="my%20file.zip""#, "my file.zip"),
+            (#"attachment; filename="100%.txt""#, "100%.txt"),
+            ("attachment; filename==?UTF-8?B?0YTQsNC50LsudHh0?=", "файл.txt"),
+            (#"filename="nodisposition.bin""#, "nodisposition.bin"),
+            ("inline", nil), ("attachment; filename=\"\"", nil), ("", nil),
+            // UTF-8 that arrived decoded as Latin-1
+            (String(data: Data(#"attachment; filename="日本.zip""#.utf8), encoding: .isoLatin1)!, "日本.zip"),
+        ]
+        for (header, expected) in cases { XCTAssertEqual(FileNaming.dispositionName(header), expected, header) }
+    }
+
+    func testDangerousNames() {
+        XCTAssertEqual(FileNaming.sanitize("../../etc/passwd"), "passwd")
+        XCTAssertEqual(FileNaming.sanitize(#"C:\Users\me\file.txt"#), "file.txt")
+        XCTAssertEqual(FileNaming.sanitize(".bashrc"), "bashrc")
+        XCTAssertEqual(FileNaming.sanitize(".."), "download")
+        XCTAssertEqual(FileNaming.sanitize("a:b\n.txt"), "a_b_.txt")
+        XCTAssertFalse(FileNaming.sanitize("exe.\u{202E}gpj").unicodeScalars.contains("\u{202E}"))
+        let long = FileNaming.sanitize(String(repeating: "é", count: 400) + ".mp4")
+        XCTAssertLessThanOrEqual(long.utf8.count, 220)
+        XCTAssertTrue(long.hasSuffix(".mp4"))
+    }
+
+    func testNamesFromAddresses() {
+        func name(_ s: String, _ mime: String? = nil) -> String { FileNaming.name(disposition: nil, url: URL(string: s)!, mime: mime) }
+        XCTAssertEqual(name("https://x.com/a/My%20File.zip?token=1"), "My File.zip")
+        XCTAssertEqual(name("https://x.com/download.php?id=4", "application/zip"), "download.zip")
+        XCTAssertEqual(name("https://x.com/get/12345", "application/pdf; charset=binary"), "12345.pdf")
+        XCTAssertEqual(name("https://x.com/", "text/html"), "x.com.html")
+        XCTAssertEqual(name("https://x.com/app-1.2.3", "application/octet-stream"), "app-1.2.3")
+    }
+
+    func testUniqueNames() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for n in ["a.tar.gz", "b.txt", "b (1).txt"] { FileManager.default.createFile(atPath: dir.appendingPathComponent(n).path, contents: nil) }
+        XCTAssertEqual(FileNaming.unique("a.tar.gz", in: dir).lastPathComponent, "a (1).tar.gz")
+        XCTAssertEqual(FileNaming.unique("b.txt", in: dir).lastPathComponent, "b (2).txt")
+        XCTAssertEqual(FileNaming.unique("c.txt", in: dir).lastPathComponent, "c.txt")
+    }
+
+    func testContentRange() {
+        XCTAssertEqual(ContentRange("bytes 5-9/100")?.start, 5)
+        XCTAssertEqual(ContentRange("bytes 5-9/100")?.total, 100)
+        XCTAssertNil(ContentRange("bytes 5-9/*")?.total)
+        XCTAssertEqual(ContentRange("bytes */100")?.total, 100)
+        XCTAssertNil(ContentRange("nonsense")); XCTAssertNil(ContentRange(nil))
+    }
+
+    func testPlaylistDetails() throws {
+        let base = URL(string: "https://cdn.x/v/index.m3u8?t=1")!
+        let p = try HLSPlaylist("""
+        #EXTM3U
+        #EXT-X-MEDIA-SEQUENCE:7
+        #EXT-X-KEY:METHOD=AES-128,URI="k,1.key",IV=0x0000000000000000000000000000002A
+        #EXTINF:4.5,title, with comma
+        #EXT-X-BYTERANGE:100@50
+        a.ts
+        #EXTINF:4,
+        #EXT-X-BYTERANGE:200
+        a.ts
+        #EXT-X-KEY:METHOD=NONE
+        #EXTINF:1.5
+        /root/b.ts
+        #EXT-X-ENDLIST
+        """, base: base)
+        XCTAssertEqual(p.segments.map(\.range), [50..<150, 150..<350, nil])
+        XCTAssertEqual(p.segments[0].key?.url.absoluteString, "https://cdn.x/v/k,1.key")
+        XCTAssertEqual(p.segments[0].key?.iv?.last, 0x2A)
+        XCTAssertNil(p.segments[2].key)
+        XCTAssertEqual(p.segments[2].url.absoluteString, "https://cdn.x/root/b.ts")
+        XCTAssertEqual(p.segments.map(\.sequence), [7, 8, 9])
+        XCTAssertEqual(p.duration, 10)
+        XCTAssertFalse(p.isLive); XCTAssertFalse(p.isProtected)
+        XCTAssertThrowsError(try HLSPlaylist("<html>", base: base))
+    }
+
+    func testDRMIsRecognised() throws {
+        let base = URL(string: "https://x/")!
+        func isProtected(_ keys: String) throws -> Bool { try HLSPlaylist("#EXTM3U\n\(keys)\n#EXTINF:1,\na.ts\n#EXT-X-ENDLIST", base: base).isProtected }
+        XCTAssertTrue(try isProtected(#"#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://x",KEYFORMAT="com.apple.streamingkeydelivery""#))
+        XCTAssertTrue(try isProtected(#"#EXT-X-KEY:METHOD=AES-128,URI="data:x",KEYFORMAT="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed""#))
+        XCTAssertFalse(try isProtected(#"#EXT-X-KEY:METHOD=AES-128,URI="k""#))
+    }
+
+    func testManifestTemplates() throws {
+        let xml = """
+        <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT1M0.5S"><BaseURL>media/</BaseURL><Period>
+        <AdaptationSet mimeType="video/mp4"><SegmentTemplate timescale="10" startNumber="3" initialization="$RepresentationID$/i.mp4" media="$RepresentationID$/$Number%04d$.m4s">
+        <SegmentTimeline><S t="0" d="200" r="1"/><S d="205"/></SegmentTimeline></SegmentTemplate>
+        <Representation id="v1" bandwidth="100" width="1920" height="800"/></AdaptationSet>
+        <AdaptationSet contentType="audio" mimeType="audio/mp4"><SegmentTemplate duration="20" startNumber="1" media="a-$Time$-$$.m4s"/><Representation id="a1" bandwidth="9"/></AdaptationSet>
+        </Period></MPD>
+        """
+        let mpd = try DASHManifest(Data(xml.utf8), base: URL(string: "https://x/y/m.mpd")!)
+        XCTAssertEqual(mpd.duration, 60.5)
+        XCTAssertEqual(mpd.video[0].parts.map(\.url.absoluteString), ["i.mp4", "0003.m4s", "0004.m4s", "0005.m4s"].map { "https://x/y/media/v1/" + $0 })
+        let audio = try XCTUnwrap(mpd.bestAudio(for: mpd.video[0]))
+        XCTAssertEqual(audio.parts.map(\.url.lastPathComponent), ["a-0-$.m4s", "a-20-$.m4s", "a-40-$.m4s", "a-60-$.m4s"])
+        XCTAssertEqual(MediaInspector.label(height: 800, width: 1920, fps: 23.9), "1080p")
+        XCTAssertEqual(MediaInspector.label(height: 1920, width: 1080, fps: 60), "1080p60")
+        XCTAssertEqual(MediaInspector.label(height: 2160, width: 3840, fps: nil), "4K")
+    }
+
+    func testLinks() {
+        XCTAssertEqual(Links.expand("http://x/a[08-11].jpg").map(\.lastPathComponent), ["a08.jpg", "a09.jpg", "a10.jpg", "a11.jpg"])
+        XCTAssertEqual(Links.expand("http://x/[a-c][1-2]").count, 6)
+        XCTAssertEqual(Links.find(in: "see https://a.b/c.zip and\n<https://d.e/f>, ftp://no https://a.b/c.zip").count, 2)
+    }
+
+    func testToolErrorsAreReadable() {
+        XCTAssertEqual(ToolDownload.explain("WARNING: x\nERROR: [youtube] dQw4w9WgXcQ: Private video. Sign in"), "yt-dlp says: Private video. Sign in")
+        XCTAssertEqual(ToolDownload.explain("ERROR: Unsupported URL: https://x"), "No downloadable video was found on this page.")
+    }
+
+    func testReadingWhatYtDlpFound() throws {
+        let page = URL(string: "https://site.example/watch")!
+        func offer(_ json: String) throws -> MediaOffer { MediaInspector.offer(try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]), page: page) }
+        // A plain file: nothing is known about it, which JSON writes as null.
+        XCTAssertEqual(try offer(#"{"title":"Clip","formats":[{"format_id":"0","ext":"mp4","height":null,"vcodec":null,"acodec":null}]}"#).choices.map(\.label), ["Best quality"])
+        let full = try offer(#"{"title":"Film","duration":125,"formats":[{"vcodec":"none","acodec":"mp4a","filesize":1000},{"vcodec":"avc1.4d","acodec":"none","height":720,"fps":30,"filesize":5000},{"vcodec":"vp9","acodec":"none","height":1080,"fps":60,"filesize":9000},{"vcodec":"none","acodec":"none","height":90,"ext":"mhtml"}]}"#)
+        XCTAssertEqual(full.choices.map(\.label), ["1080p60", "720p", "Audio only"])
+        XCTAssertEqual(full.choices.map(\.size), [10000, 6000, 1000])
+        XCTAssertEqual(full.choices[0].detail, "2:05")
+        XCTAssertNotNil(try offer(#"{"title":"Live","is_live":true,"formats":[{"vcodec":"avc1","height":720}]}"#).problem)
+        XCTAssertNotNil(try offer(#"{"formats":[]}"#).problem)
+    }
+
+    func testOldSettingsFilesStillLoad() throws {
+        let s = try JSONDecoder().decode(Settings.self, from: Data(#"{"connections":8,"askBeforeDownload":"nonsense","unknown":1}"#.utf8))
+        XCTAssertEqual(s.connections, 8)
+        XCTAssertTrue(s.askBeforeDownload)
+        XCTAssertEqual(s.category(for: "x.MKV").id, "video")
+        XCTAssertEqual(s.category(for: "noext").id, "other")
+    }
+
+    func testSchedules() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Europe/Berlin")!
+        func at(_ day: Int, _ h: Int, _ m: Int = 0) -> Date { calendar.date(from: DateComponents(year: 2026, month: 3, day: day, hour: h, minute: m))! } // 1 March 2026 is a Sunday
+        var s = Schedule()
+        s.start = 120; s.stop = 420
+        XCTAssertFalse(s.starts(after: at(2, 1, 59), until: at(2, 2), calendar: calendar), "switched off")
+        s.isOn = true
+        XCTAssertTrue(s.starts(after: at(2, 1, 59), until: at(2, 2), calendar: calendar))
+        XCTAssertFalse(s.starts(after: at(2, 2), until: at(2, 2, 1), calendar: calendar), "only once")
+        XCTAssertTrue(s.starts(after: at(1, 23), until: at(2, 5), calendar: calendar), "the Mac was asleep at two")
+        XCTAssertTrue(s.stops(after: at(2, 6, 59), until: at(2, 7), calendar: calendar))
+        s.days = [2] // Mondays
+        XCTAssertFalse(s.starts(after: at(3, 1, 59), until: at(3, 2), calendar: calendar))
+
+        // From Monday evening until Tuesday morning.
+        s.start = 23 * 60; s.stop = 6 * 60
+        XCTAssertTrue(s.starts(after: at(2, 22, 59), until: at(2, 23), calendar: calendar))
+        XCTAssertTrue(s.stops(after: at(3, 5, 59), until: at(3, 6), calendar: calendar))
+        XCTAssertFalse(s.stops(after: at(2, 5, 59), until: at(2, 6), calendar: calendar), "that run would have begun on Sunday")
+
+        // Every two hours between 8 and 14.
+        s.start = 8 * 60; s.stop = 14 * 60; s.every = 120
+        let runs = (0..<24 * 60).filter { s.starts(after: at(2, 0).addingTimeInterval(Double($0 - 1) * 60), until: at(2, 0).addingTimeInterval(Double($0) * 60), calendar: calendar) }
+        XCTAssertEqual(runs, [480, 600, 720])
+    }
+
+    func testSiteRules() {
+        var s = Settings()
+        s.connections = 16
+        s.sites = [SiteRule(host: "example.com", connections: 4), SiteRule(host: "slow.example.com", connections: 1), SiteRule(host: "", connections: 9)]
+        XCTAssertEqual(s.connections(for: "example.com"), 4)
+        XCTAssertEqual(s.connections(for: "dl.example.com"), 4)
+        XCTAssertEqual(s.connections(for: "a.slow.EXAMPLE.com"), 1)
+        XCTAssertEqual(s.connections(for: "notexample.com"), 16)
+        XCTAssertEqual(s.connections(for: nil), 16)
+    }
+
+    func testImportingAndExportingLists() {
+        let ef2 = "<\r\nhttps://example.com/one.zip\r\nreferer: https://example.com/page?a=1\r\nUser-Agent: Old Browser/1.0\r\ncookie: a=1; b=x=y; c=\r\n>\r\n<\r\nhttps://example.com/two.iso\r\n>\r\n"
+        for data in [Data(ef2.utf8), ef2.data(using: .utf16)!] {
+            let offers = Links.offers(in: data)
+            XCTAssertEqual(offers.map(\.request.url.lastPathComponent), ["one.zip", "two.iso"])
+            XCTAssertEqual(offers[0].request.referrer, "https://example.com/page?a=1")
+            XCTAssertEqual(offers[0].request.userAgent, "Old Browser/1.0")
+            XCTAssertEqual(offers[0].request.cookies.map { "\($0.name)=\($0.value)" }, ["a=1", "b=x=y", "c="])
+        }
+        XCTAssertEqual(Links.offers(in: Data("https://a.com/1.zip\nhttps://a.com/1.zip\n nonsense ftp\nhttp://b.com/2.zip".utf8)).count, 2)
+        XCTAssertEqual(Links.offers(in: Data("<a href='https://a.com/x?a=1&amp;b=2'>x</a>".utf8)).map(\.request.url.absoluteString), ["https://a.com/x?a=1&b=2"])
+
+        let offer = Links.offers(in: Data(ef2.utf8))[0]
+        let record = Record(request: offer.request, page: offer.page, name: "one.zip", folder: URL(fileURLWithPath: "/tmp"), category: "other", part: URL(fileURLWithPath: "/tmp/x"))
+        XCTAssertEqual(String(decoding: Links.export([record], forIDM: false), as: UTF8.self), "https://example.com/one.zip\n")
+        XCTAssertEqual(Links.offers(in: Links.export([record], forIDM: true)).first?.request.referrer, "https://example.com/page?a=1")
+    }
+
+    func testPatternsCannotExplode() {
+        XCTAssertEqual(Links.expand("https://x.com/[1-3]-[a-b].jpg").count, 6)
+        XCTAssertEqual(Links.expand("https://x.com/[1-9999]/[1-9999]/[1-9999].jpg").count, 0)
+        XCTAssertEqual(Links.expand("https://x.com/[0-9223372036854775807].jpg").count, 0)
+    }
+
+    func testChecksums() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("abc".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let sums: [(Checksum, String)] = [(.md5, "900150983cd24fb0d6963f7d28e17f72"), (.sha1, "a9993e364706816aba3e25717850c26c9cd0d89d"),
+                                          (.sha256, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")]
+        for (kind, sum) in sums {
+            let real = try await kind.compute(file)
+            XCTAssertEqual(real, sum)
+            let found = Checksum.find(in: "SHA256 (thing.iso) = \(sum.uppercased())  thing.iso")
+            XCTAssertEqual(found?.kind, kind)
+            XCTAssertEqual(found?.value, sum)
+        }
+        XCTAssertNil(Checksum.find(in: "no sums here, deadbeef"))
+    }
+}

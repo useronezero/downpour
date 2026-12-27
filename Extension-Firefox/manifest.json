@@ -1,0 +1,14 @@
+{
+  "manifest_version": 2,
+  "name": "Downpour",
+  "description": "Sends downloads and videos to the Downpour app on this Mac.",
+  "version": "1.0.0",
+  "browser_specific_settings": { "gecko": { "id": "downpour@useronezero.github.io", "strict_min_version": "140.0", "data_collection_permissions": { "required": ["none"] } } },
+  "permissions": ["contextMenus", "cookies", "downloads", "nativeMessaging", "scripting", "storage", "tabs", "webRequest", "webRequestBlocking", "http://*/*", "https://*/*"],
+  "background": { "page": "background.html" },
+  "content_scripts": [
+    { "matches": ["http://*/*", "https://*/*"], "js": ["content.js"], "all_frames": true, "run_at": "document_start" }
+  ],
+  "browser_action": { "default_popup": "popup.html", "default_title": "Downpour", "default_icon": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png" } },
+  "icons": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png" }
+}

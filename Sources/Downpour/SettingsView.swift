@@ -1,0 +1,269 @@
+import DownpourCore
+import ServiceManagement
+import SwiftUI
+
+struct SettingsPane: View {
+    enum Tab: CaseIterable, Hashable {
+        case general, speed, folders, browser, queues, network
+        var title: String { switch self { case .general: "General"; case .speed: "Speed"; case .folders: "Folders"; case .browser: "Browser"; case .queues: "Queues"; case .network: "Network" } }
+        var symbol: String { switch self { case .general: "gearshape"; case .speed: "speedometer"; case .folders: "folder"; case .browser: "globe"; case .queues: "list.bullet.rectangle"; case .network: "network" } }
+        fileprivate var height: CGFloat { switch self { case .general: 600; case .speed: 480; case .folders: 560; case .browser: 500; case .queues: 540; case .network: 330 } }
+    }
+    @Bindable var center: DownloadCenter
+    let windows: WindowManager
+    let tab: Tab
+
+    var body: some View {
+        Group {
+            switch tab { case .general: general; case .speed: speed; case .folders: folders; case .browser: browser; case .queues: QueueSettings(center: center); case .network: network }
+        }
+        .formStyle(.grouped)
+        .tint(Palette.water)
+        .frame(width: 560, height: tab.height)
+    }
+
+    private var general: some View {
+        Form {
+            Section("When a download starts") {
+                Toggle("Ask where to save it", isOn: $center.settings.askBeforeDownload)
+                Toggle("Show its progress window", isOn: $center.settings.showProgressWindow)
+            }
+            Section("When a download finishes") {
+                Toggle("Show it, ready to open", isOn: $center.settings.showCompleteWindow)
+                Toggle("Play a sound", isOn: $center.settings.playSound)
+                LabeledContent {
+                    if center.settings.script != nil { Button("Remove") { center.settings.script = nil } }
+                    Button("Choose…", action: chooseScript)
+                } label: {
+                    Text("Hand it to a program")
+                    Text(center.settings.script.map { ($0 as NSString).lastPathComponent } ?? "Such as a virus scanner or your own script")
+                }
+            }
+            Section {
+                Toggle("Continue unfinished downloads when Downpour opens", isOn: $center.settings.resumeAtLaunch)
+                Toggle("Show in menu bar", isOn: $center.settings.showMenuBarIcon)
+                Toggle("Open at login", isOn: Binding { SMAppService.mainApp.status == .enabled } set: { on in
+                    if on { try? SMAppService.mainApp.register() } else { try? SMAppService.mainApp.unregister() }
+                })
+                Toggle("Offer to download links to files when I copy them", isOn: $center.settings.watchClipboard)
+                Toggle("Show a small window to drop links on", isOn: $center.settings.showDropTarget)
+                Toggle("Tell me about new versions of Downpour", isOn: $center.settings.checkForUpdates)
+            }
+        }
+    }
+
+    private func chooseScript() {
+        let p = NSOpenPanel()
+        p.message = "Choose an app or a script. It gets every finished file."
+        p.directoryURL = URL(fileURLWithPath: "/Applications")
+        guard p.runModal() == .OK, let u = p.url else { return }
+        guard u.pathExtension == "app" || FileManager.default.isExecutableFile(atPath: u.path) else {
+            let a = NSAlert()
+            a.messageText = "“\(u.lastPathComponent)” isn’t a program"
+            a.informativeText = "To use a script, make it executable first: chmod +x \(u.lastPathComponent)"
+            a.runModal()
+            return
+        }
+        center.settings.script = u.path
+    }
+
+    private var speed: some View {
+        Form {
+            Section {
+                Picker("Connections for each download", selection: $center.settings.connections) { ForEach([1, 2, 4, 8, 12, 16, 24, 32], id: \.self) { Text("\($0)").tag($0) } }
+            } footer: {
+                Text("More connections are usually faster. If a server allows fewer, Downpour notices and uses what it can.").modifier(Footnote())
+            }
+            Section {
+                ForEach($center.settings.sites) { $site in
+                    HStack {
+                        TextField("Website", text: $site.host, prompt: Text(verbatim: "example.com")).labelsHidden()
+                        Picker("Connections", selection: $site.connections) { ForEach([1, 2, 4, 8, 12, 16, 24, 32], id: \.self) { Text("\($0)").tag($0) } }.labelsHidden().fixedSize()
+                        Button { center.settings.sites.removeAll { $0.id == site.id } } label: { Image(systemName: "minus.circle") }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Remove")
+                    }
+                }
+                Button("Add website") { center.settings.sites.append(SiteRule(host: "", connections: 1)) }
+            } header: { Text("A different number for some websites") }
+            Section {
+                Toggle("Limit total speed", isOn: $center.settings.limitOn)
+                LabeledContent("Limit") {
+                    HStack {
+                        TextField("", value: Binding { Double(center.settings.limit) / 1_000_000 } set: { center.settings.limit = max(10_000, Int64($0 * 1_000_000)) }, format: .number.precision(.fractionLength(0...2)))
+                            .labelsHidden().frame(width: 70).multilineTextAlignment(.trailing)
+                        Text("MB/s")
+                    }
+                }
+                .disabled(!center.settings.limitOn)
+            }
+            Section {
+                Toggle("Limit how much is downloaded", isOn: $center.settings.quota.isOn)
+                LabeledContent("At most") {
+                    HStack {
+                        TextField("", value: Binding { Double(center.settings.quota.bytes) / 1_000_000_000 } set: { center.settings.quota.bytes = max(1_000_000, Int64($0 * 1_000_000_000)) }, format: .number.precision(.fractionLength(0...3)))
+                            .labelsHidden().frame(width: 60).multilineTextAlignment(.trailing)
+                        Text("GB every")
+                        TextField("", value: Binding { center.settings.quota.hours } set: { center.settings.quota.hours = max(1, $0) }, format: .number).labelsHidden().frame(width: 40).multilineTextAlignment(.trailing)
+                        Text("hours")
+                    }
+                }
+                .disabled(!center.settings.quota.isOn)
+            } footer: {
+                Text(center.settings.quota.isOn ? "\(Words.size(center.dataUsed)) used so far. Downloads stop at the limit and go on by themselves later." : "For internet plans that slow down after a certain amount of data.").modifier(Footnote())
+            }
+        }
+    }
+
+    private var folders: some View {
+        Form {
+            Section {
+                FolderRow(title: "Download folder", path: $center.settings.folder)
+                Toggle("Sort downloads into a folder for each type", isOn: $center.settings.sortByCategory)
+            }
+            ForEach($center.settings.categories) { $c in
+                if c.id != Category.other.id {
+                    Section {
+                        if !Category.defaults.contains(where: { $0.id == c.id }) {
+                            LabeledContent("Name") {
+                                HStack { TextField("", text: $c.name).labelsHidden(); Button("Remove") { center.settings.categories.removeAll { $0.id == c.id } } }
+                            }
+                        }
+                        FolderRow(title: "Folder", path: Binding { c.folder ?? center.settings.folder(for: c).path } set: { c.folder = $0 }, reset: c.folder == nil ? nil : { c.folder = nil })
+                        LabeledContent("File types") {
+                            TextField("", text: Binding { c.extensions.joined(separator: " ") } set: { c.extensions = $0.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init) }, axis: .vertical).labelsHidden()
+                        }
+                    } header: { Text(c.name) }
+                }
+            }
+            Section {
+                Button("Add type") { center.settings.categories.insert(Category(id: UUID().uuidString, name: "New type", symbol: "folder", extensions: []), at: 0) }
+            } footer: { Text("Downloads go into the first type that knows their extension.").modifier(Footnote()) }
+        }
+    }
+
+    private var browser: some View {
+        Form {
+            Section {
+                Toggle("Take over downloads from the browser", isOn: $center.settings.captureOn)
+                Toggle("Show a download button on videos", isOn: $center.settings.captureVideo)
+            } footer: {
+                Text("Hold Option while clicking a link to let the browser download it instead.").modifier(Footnote())
+            }
+            Section("Leave to the browser") {
+                LabeledContent("Files smaller than") {
+                    HStack {
+                        TextField("", value: Binding { center.settings.captureMinimum / 1000 } set: { center.settings.captureMinimum = max(0, $0) * 1000 }, format: .number).labelsHidden().frame(width: 70).multilineTextAlignment(.trailing)
+                        Text("KB")
+                    }
+                }
+                TextField("File types", text: list($center.settings.skipExtensions), prompt: Text("None"))
+                TextField("Websites", text: list($center.settings.skipHosts), prompt: Text("None"))
+            }
+            Section {
+                VideoToolsRow(tools: windows.tools)
+            } header: { Text("Videos from YouTube and similar sites") }
+            Section {
+                LabeledContent(windows.browser?.names.isEmpty == false ? "Connected to \(windows.browser!.names.formatted())" : "No browser connected") { Button("Connect a browser…") { windows.showBrowserSetup() } }
+            }
+        }
+    }
+
+    private func list(_ values: Binding<[String]>) -> Binding<String> {
+        Binding { values.wrappedValue.joined(separator: " ") } set: { values.wrappedValue = $0.lowercased().split { $0 == " " || $0 == "," }.map(String.init) }
+    }
+
+    private var network: some View {
+        Form {
+            Section("Proxy") {
+                Picker("Connect through", selection: Binding { center.settings.proxy?.kind } set: { kind in
+                    center.settings.proxy = kind.map { ProxySettings(kind: $0, host: center.settings.proxy?.host ?? "", port: center.settings.proxy?.port ?? 8080) }
+                }) {
+                    Text("This Mac's settings").tag(ProxySettings.Kind?.none)
+                    Text("HTTP proxy").tag(ProxySettings.Kind?.some(.http))
+                    Text("SOCKS proxy").tag(ProxySettings.Kind?.some(.socks))
+                }
+                if center.settings.proxy != nil {
+                    TextField("Server", text: Binding { center.settings.proxy?.host ?? "" } set: { center.settings.proxy?.host = $0 })
+                    TextField("Port", value: Binding { center.settings.proxy?.port ?? 0 } set: { center.settings.proxy?.port = $0 }, format: .number.grouping(.never))
+                }
+            }
+            LoginsSection()
+        }
+    }
+}
+
+private struct FolderRow: View {
+    let title: String
+    @Binding var path: String
+    var reset: (() -> Void)?
+
+    var body: some View {
+        LabeledContent(title) {
+            HStack {
+                Text((path as NSString).abbreviatingWithTildeInPath).lineLimit(1).truncationMode(.head).foregroundStyle(.secondary)
+                if let reset { Button("Reset", action: reset) }
+                Button("Choose…") {
+                    let p = NSOpenPanel()
+                    p.canChooseDirectories = true
+                    p.canChooseFiles = false
+                    p.canCreateDirectories = true
+                    p.directoryURL = URL(fileURLWithPath: path)
+                    if p.runModal() == .OK, let url = p.url { path = url.path }
+                }
+            }
+        }
+    }
+}
+
+private struct LoginsSection: View {
+    @State private var logins = Logins.all()
+
+    var body: some View {
+        Section {
+            if logins.isEmpty { Text("None saved").foregroundStyle(.secondary) }
+            ForEach(logins, id: \.host) { l in
+                LabeledContent(l.host) {
+                    HStack { Text(l.user).foregroundStyle(.secondary); Button("Remove") { Logins.remove(host: l.host); logins = Logins.all() } }
+                }
+            }
+        } header: { Text("Saved logins") } footer: { Text("Downpour asks for a password when a site needs one, and keeps it in your keychain.").modifier(Footnote()) }
+    }
+}
+
+/// Site passwords, kept in the user's keychain.
+enum Logins {
+    private static let label = "Downpour site login"
+    private static func query(_ host: String) -> [CFString: Any] { [kSecClass: kSecClassInternetPassword, kSecAttrServer: host, kSecAttrLabel: label] }
+
+    static func save(host: String, user: String, password: String) {
+        remove(host: host)
+        var q = query(host)
+        q[kSecAttrAccount] = user
+        q[kSecValueData] = Data(password.utf8)
+        SecItemAdd(q as CFDictionary, nil)
+    }
+
+    static func find(host: String) -> (user: String, password: String)? {
+        var q = query(host)
+        q[kSecReturnAttributes] = true
+        q[kSecReturnData] = true
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess, let r = result as? [CFString: Any],
+              let user = r[kSecAttrAccount] as? String, let data = r[kSecValueData] as? Data else { return nil }
+        return (user, String(decoding: data, as: UTF8.self))
+    }
+
+    static func all() -> [(host: String, user: String)] {
+        let q: [CFString: Any] = [kSecClass: kSecClassInternetPassword, kSecAttrLabel: label, kSecReturnAttributes: true, kSecMatchLimit: kSecMatchLimitAll]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess, let list = result as? [[CFString: Any]] else { return [] }
+        return list.compactMap { r in (r[kSecAttrServer] as? String).map { ($0, r[kSecAttrAccount] as? String ?? "") } }.sorted { $0.host < $1.host }
+    }
+
+    static func remove(host: String) { SecItemDelete(query(host) as CFDictionary) }
+}
+
+struct Footnote: ViewModifier {
+    func body(content: Content) -> some View {
+        content.foregroundStyle(.secondary).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+    }
+}

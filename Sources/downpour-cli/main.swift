@@ -1,0 +1,98 @@
+import DownpourCore
+import Foundation
+
+// downpour-cli <url> -o <file> [-n connections] [-l bytes/s] [--header k=v] [--cookie n=v@domain]
+//   [--stop-after bytes] [--user u:p] [--timeline]
+// Prints one line of JSON when done. Used by the test suite.
+
+var args = Array(CommandLine.arguments.dropFirst())
+func option(_ name: String) -> String? {
+    guard let i = args.firstIndex(of: name), i + 1 < args.count else { return nil }
+    defer { args.removeSubrange(i...(i + 1)) }
+    return args[i + 1]
+}
+func flag(_ name: String) -> Bool {
+    guard let i = args.firstIndex(of: name) else { return false }
+    args.remove(at: i)
+    return true
+}
+
+var options = EngineOptions()
+if let n = option("-n").flatMap(Int.init) { options.connections = n }
+if let n = option("--stall").flatMap(Double.init) { options.stallTimeout = n }
+if let n = option("--attempts").flatMap(Int.init) { options.maxAttempts = n }
+let limit = option("-l").flatMap(Int64.init) ?? 0
+let stopAfter = option("--stop-after").flatMap(Int64.init)
+let output = URL(fileURLWithPath: option("-o") ?? "download.out")
+let timeline = flag("--timeline")
+var headers: [String: String] = [:]
+while let h = option("--header") { let p = h.split(separator: "=", maxSplits: 1); headers[String(p[0])] = String(p[1]) }
+var cookies: [BrowserCookie] = []
+while let c = option("--cookie") {
+    let at = c.split(separator: "@"), p = at[0].split(separator: "=", maxSplits: 1)
+    cookies.append(BrowserCookie(name: String(p[0]), value: String(p[1]), domain: String(at[1])))
+}
+let user = option("--user")?.split(separator: ":", maxSplits: 1).map(String.init)
+guard let raw = args.first, let url = URL(string: raw) else { print("usage: downpour-cli <url> -o <file>"); exit(2) }
+
+let spec = RequestSpec(url: url, headers: headers, cookies: cookies, username: user?.first, password: user?.last)
+
+// "--inspect" lists the qualities of a stream; "--pick <label>" downloads one of them.
+let inspecting = flag("--inspect"), pick = option("--pick"), viaTool = flag("--page")
+var job: any DownloadJob = url.scheme?.hasPrefix("ftp") == true ? FTPDownload(spec: spec, part: output.appendingPathExtension("part"), state: output.appendingPathExtension("state"), options: options, limiters: [RateLimiter(bytesPerSecond: limit)]) : SegmentedDownload(spec: spec, part: output.appendingPathExtension("part"), state: output.appendingPathExtension("state"),
+                                             options: options, limiters: [RateLimiter(bytesPerSecond: limit)])
+if inspecting || pick != nil {
+    let offer = await (viaTool ? MediaInspector.inspectPage(url) : MediaInspector.inspect(spec))
+    if inspecting || offer.choices.isEmpty {
+        for c in offer.choices { print("\(c.label) | \(c.detail ?? "-") | \(c.size ?? 0)") }
+        if let problem = offer.problem { print("problem: \(problem)") }
+        exit(0)
+    }
+    guard let choice = offer.choices.first(where: { $0.label == pick }), let source = choice.source else { print("no such choice"); exit(1) }
+    let work = output.appendingPathExtension("work")
+    let limiters = [RateLimiter(bytesPerSecond: limit)]
+    if case .tool(let page, let format, let sort, let ext) = source {
+        job = ToolDownload(page: page, format: format, sort: sort, ext: ext, work: work, estimate: choice.size, options: options, limiters: limiters)
+    } else {
+        job = StreamDownload(spec: spec, source: source, work: work, options: options, limiters: limiters)
+    }
+}
+let started = Date()
+var name = ""
+var peak = 0
+
+func report(_ result: String) -> Never {
+    let s = job.snapshot()
+    let fields: [String: Any] = ["result": result, "name": name, "seconds": Date().timeIntervalSince(started),
+                                 "received": s.received, "total": s.total ?? -1, "resumable": s.resumable as Any? ?? "unknown", "peak": peak, "repairs": (job as? SegmentedDownload)?.repairs ?? 0]
+    print(String(decoding: try! JSONSerialization.data(withJSONObject: fields, options: .sortedKeys), as: UTF8.self))
+    exit(result == "finished" || result == "stopped" ? 0 : 1)
+}
+
+job.onEvent = { event in
+    switch event {
+    case .ready(let info): name = info.suggestedName
+    case .finished(let file):
+        try? FileManager.default.removeItem(at: output)
+        try! FileManager.default.moveItem(at: file, to: output)
+        report("finished")
+    case .failed(let error): report("failed: \(error)")
+    }
+}
+job.start()
+
+let timer = DispatchSource.makeTimerSource(queue: .global())
+var ticks = 0
+timer.schedule(deadline: .now() + 0.05, repeating: 0.05)
+timer.setEventHandler {
+    let s = job.snapshot()
+    peak = max(peak, s.connections.filter { $0.status == .receiving }.count)
+    ticks += 1
+    if timeline, ticks % 10 == 0 {
+        FileHandle.standardError.write(Data(String(format: "%5.1fs %9lld %8.0f KB/s conns %d %@\n", Date().timeIntervalSince(started), s.received,
+                                                   s.speed / 1000, s.connections.filter { $0.status == .receiving }.count, "\(s.phase)").utf8))
+    }
+    if let stopAfter, s.received >= stopAfter { timer.cancel(); job.stop { report("stopped") } }
+}
+timer.resume()
+while true { try? await Task.sleep(for: .seconds(3600)) }

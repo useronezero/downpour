@@ -1,0 +1,103 @@
+import Foundation
+
+/// Runs optional command-line helpers (ffmpeg, yt-dlp) if the user has them.
+public enum Tool {
+    /// Where Downpour puts the ones it fetched itself.
+    static var folder: URL { DownloadCenter.defaultHome.appendingPathComponent("Tools", isDirectory: true) }
+    static var managedTool: URL { folder.appendingPathComponent("yt-dlp/yt-dlp_macos") }
+    static var managedEngine: URL { folder.appendingPathComponent("qjs") }
+
+    /// Apps don't see the shell's PATH, so look where package managers put things.
+    public static func find(_ name: String) -> URL? {
+        if name == "yt-dlp", FileManager.default.isExecutableFile(atPath: managedTool.path) { return managedTool }
+        if ProcessInfo.processInfo.environment["DOWNPOUR_NO_TOOLS"] != nil { return nil } // for testing the built-in paths
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let folders = ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "\(home)/.local/bin", "\(home)/bin", "/run/current-system/sw/bin"]
+        return folders.map { URL(fileURLWithPath: $0).appendingPathComponent(name) }
+            .first { FileManager.default.isExecutableFile(atPath: $0.path) }
+    }
+
+    struct Result { var status: Int32; var output: Data; var errors: String }
+
+    /// Gives a finished file to the program the user chose for that, such as a virus scanner.
+    static func handOver(_ file: URL, to program: String) async {
+        let program = URL(fileURLWithPath: program)
+        if program.pathExtension == "app" {
+            _ = try? await run(URL(fileURLWithPath: "/usr/bin/open"), ["-g", "-a", program.path, file.path])
+        } else { _ = try? await run(program, [file.path]) }
+    }
+
+    /// Cancelling the surrounding task interrupts the process and waits for it to exit.
+    static func run(_ tool: URL, _ arguments: [String], in directory: URL? = nil, onLine: (@Sendable (String) -> Void)? = nil) async throws -> Result {
+        let process = Process()
+        process.executableURL = tool
+        process.arguments = arguments
+        process.currentDirectoryURL = directory
+        process.standardInput = FileHandle.nullDevice
+        var environment = ProcessInfo.processInfo.environment
+        environment["PATH"] = tool.deletingLastPathComponent().path + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        environment["PYTHONUNBUFFERED"] = "1"
+        environment["PYTHONIOENCODING"] = "utf-8"
+        process.environment = environment
+        let out = Pipe(), err = Pipe()
+        process.standardOutput = out
+        process.standardError = err
+
+        let output = Collector(onLine: onLine), errors = Collector(onLine: nil)
+        out.fileHandleForReading.readabilityHandler = { output.take($0) }
+        err.fileHandleForReading.readabilityHandler = { errors.take($0) }
+
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            let status: Int32 = try await withCheckedThrowingContinuation { c in
+                process.terminationHandler = { c.resume(returning: $0.terminationStatus) }
+                do { try process.run() } catch {
+                    process.terminationHandler = nil
+                    c.resume(throwing: error)
+                }
+            }
+            await output.finish(); await errors.finish()
+            try Task.checkCancellation()
+            return Result(status: status, output: output.data, errors: String(decoding: errors.data, as: UTF8.self))
+        } onCancel: {
+            if process.isRunning { process.interrupt() }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 3) { if process.isRunning { process.terminate() } }
+        }
+    }
+
+    private final class Collector: @unchecked Sendable {
+        private let lock = NSLock()
+        private var bytes = Data()
+        private var line = Data()
+        private var ended = false
+        private let onLine: (@Sendable (String) -> Void)?
+
+        init(onLine: (@Sendable (String) -> Void)?) { self.onLine = onLine }
+        var data: Data { lock.withLock { bytes } }
+
+        func take(_ handle: FileHandle) {
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                handle.readabilityHandler = nil
+                lock.withLock { ended = true }
+                return
+            }
+            var lines: [String] = []
+            lock.withLock {
+                bytes.append(chunk)
+                guard onLine != nil else { return }
+                line.append(chunk)
+                while let i = line.firstIndex(of: 10) {
+                    lines.append(String(decoding: line[line.startIndex..<i], as: UTF8.self))
+                    line.removeSubrange(line.startIndex...i)
+                }
+            }
+            if let onLine { lines.forEach(onLine) }
+        }
+
+        /// The process has exited, but its last words may still be in the pipe.
+        func finish() async {
+            for _ in 0..<100 where !lock.withLock({ ended }) { try? await Task.sleep(for: .milliseconds(10)) }
+        }
+    }
+}

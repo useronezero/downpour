@@ -1,0 +1,841 @@
+import Foundation
+import Observation
+
+/// Owns every download: starts, stops, queues and remembers them.
+@MainActor @Observable
+public final class DownloadCenter {
+    public private(set) var downloads: [Download] = []
+    /// The queues that are at work.
+    public private(set) var runningQueues = Set<String>()
+    public private(set) var speed: Double = 0
+    /// Total speed over the last minute and a half, oldest first.
+    public private(set) var history: [Double] = []
+    /// Set once the data limit has been used up: when downloading goes on.
+    public private(set) var dataLimitUntil: Date?
+    public var settings: Settings { didSet { if settings != oldValue { settingsChanged(from: oldValue) } } }
+
+    // The app hangs its windows, sounds and notifications on these.
+    @ObservationIgnored public var onReady: ((Download, ResourceInfo) -> Void)?
+    @ObservationIgnored public var onFinished: ((Download) -> Void)?
+    @ObservationIgnored public var onFailed: ((Download, DownloadError) -> Void)?
+    @ObservationIgnored public var onQueueDone: ((Queue) -> Void)?
+    /// Everything is done, and the user wanted this to happen next: quit, sleep or shut down.
+    @ObservationIgnored public var onAllDone: ((WhenDone) -> Void)?
+    @ObservationIgnored public var onOpen: ((URL) -> Void)?
+    @ObservationIgnored public var onSettings: ((Settings) -> Void)?
+    /// Looks up a saved password for a host.
+    @ObservationIgnored public var credentials: ((String) -> (user: String, password: String)?)?
+
+    @ObservationIgnored private let home: URL
+    @ObservationIgnored private let limiter = RateLimiter()
+    @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var activity: NSObjectProtocol?
+    @ObservationIgnored private var dirty = false
+    @ObservationIgnored private var ticks = 0
+    /// The queues that "Pause all" stopped.
+    @ObservationIgnored private var pausedQueues = Set<String>()
+    /// How many finished files each queue is checking for changes.
+    @ObservationIgnored private var checking: [String: Int] = [:]
+    @ObservationIgnored private var farewell: WhenDone?
+    @ObservationIgnored private var data = DataUse()
+    @ObservationIgnored var retryDelay: TimeInterval = 30
+    @ObservationIgnored private var lastSave = Date.distantPast
+    @ObservationIgnored private var lastScheduleCheck = Date()
+    /// Downloads waiting for the browser to hand over a new link to the same file.
+    @ObservationIgnored private var awaitingLink: [UUID: Date] = [:]
+
+    public init(home: URL? = nil) {
+        self.home = home ?? Self.defaultHome
+        try? FileManager.default.createDirectory(at: self.home.appendingPathComponent("State"), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let decoder = JSONDecoder()
+        settings = (try? Data(contentsOf: self.home.appendingPathComponent("settings.json"))).flatMap { try? decoder.decode(Settings.self, from: $0) } ?? Settings()
+        if let data = try? Data(contentsOf: self.home.appendingPathComponent("downloads.json")) {
+            if let records = try? decoder.decode([Record].self, from: data) {
+                downloads = records.map(Download.init)
+            } else {
+                // Never lose the list to a damaged file: set it aside.
+                try? data.write(to: self.home.appendingPathComponent("downloads-unreadable.json"))
+            }
+        }
+        limiter.limit = settings.limitOn ? settings.limit : 0
+        if let saved = (try? Data(contentsOf: self.home.appendingPathComponent("data-use.json"))).flatMap({ try? decoder.decode(DataUse.self, from: $0) }) { data = saved }
+        if settings.quota.isOn, data.used >= settings.quota.bytes, data.ends(settings.quota) > Date() { dataLimitUntil = data.ends(settings.quota) }
+
+        let interrupted = downloads.filter { $0.status == .running || $0.record.waitsForData }
+        interrupted.forEach { $0.record.status = $0.record.inQueue ? .queued : .paused }
+        if settings.resumeAtLaunch, !interrupted.isEmpty {
+            DispatchQueue.main.async { [self] in
+                interrupted.filter { !$0.record.inQueue }.forEach(begin)
+                Set(interrupted.filter(\.record.inQueue).map(\.record.queue)).forEach { startQueue($0) }
+            }
+        }
+        let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.tick() } }
+        RunLoop.main.add(t, forMode: .common) // keeps updating while a menu is open or a window is resized
+        timer = t
+    }
+
+    public nonisolated static var defaultHome: URL {
+        if let custom = ProcessInfo.processInfo.environment["DOWNPOUR_HOME"] { return URL(fileURLWithPath: custom, isDirectory: true) }
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Downpour", isDirectory: true)
+    }
+
+    public subscript(id: UUID) -> Download? { downloads.first { $0.id == id } }
+    /// Everything the user has agreed to.
+    public var visible: [Download] { downloads.filter { !$0.isProvisional } }
+    public var active: [Download] { downloads.filter { $0.isRunning && !$0.isProvisional } }
+
+    // MARK: - Adding
+
+    public struct Offer: Sendable {
+        public var request: RequestSpec
+        public var name: String?
+        public var size: Int64?
+        public var source: MediaSource?
+        public var page: URL?
+        /// Where to save it, if not in the folder for its type.
+        public var folder: URL?
+        public init(request: RequestSpec, name: String? = nil, size: Int64? = nil, source: MediaSource? = nil, page: URL? = nil, folder: URL? = nil) {
+            self.request = request; self.name = name; self.size = size; self.source = source; self.page = page; self.folder = folder
+        }
+    }
+
+    /// - Parameter provisional: start fetching, but keep it out of the list until `confirm`.
+    @discardableResult
+    public func add(_ offer: Offer, provisional: Bool = false) -> Download {
+        let name = offer.name.map(FileNaming.sanitize) ?? FileNaming.name(disposition: nil, url: offer.request.url, mime: nil)
+        let category = settings.category(for: name)
+        let folder = offer.folder ?? settings.folder(for: category)
+        let id = UUID()
+        var request = offer.request
+        if request.url.user != nil, var parts = URLComponents(url: request.url, resolvingAgainstBaseURL: false) {
+            // "https://name:password@example.com": keep that where passwords are looked after.
+            request.username = request.username ?? parts.user
+            request.password = request.password ?? parts.password
+            parts.user = nil
+            parts.password = nil
+            request.url = parts.url ?? request.url
+        }
+        var record = Record(id: id, request: request, source: offer.source, page: offer.page, name: name, folder: folder, category: category.id,
+                            part: folder.appendingPathComponent(name + ".downpour"))
+        if offer.source != nil {
+            record.part = home.appendingPathComponent("Streams/\(id.uuidString)", isDirectory: true)
+        } else {
+            record.part = FileNaming.unique(record.part.lastPathComponent, in: folder) { url in downloads.contains { $0.record.part == url } }
+        }
+        record.total = offer.size
+        if record.request.username == nil, let host = offer.request.url.host, let login = credentials?(host) {
+            record.request.username = login.user
+            record.request.password = login.password
+        }
+        let download = Download(record)
+        download.isProvisional = provisional
+        downloads.append(download)
+        dirty = true
+        return download
+    }
+
+    /// Something already in the list that came from the same address.
+    public func twin(of d: Download) -> Download? {
+        downloads.last { $0 !== d && !$0.isProvisional && $0.record.request.url == d.record.request.url && $0.record.source == d.record.source }
+    }
+
+    /// The user agreed to a provisional download, perhaps with changes.
+    /// - Parameter queue: the queue to wait in, for "Download later".
+    public func confirm(_ d: Download, name: String, folder: URL, later: Bool, queue: String = Queue.main) {
+        d.isProvisional = false
+        let sameVolume = Self.volume(folder) == Self.volume(d.record.folder)
+        d.record.name = FileNaming.sanitize(name)
+        d.record.folder = folder
+        d.record.category = settings.category(for: d.record.name).id
+        if !sameVolume, d.record.source == nil {
+            // Finishing on another disk would mean copying the whole file at the end, so move now.
+            let old = d.record.part
+            halt(d) { [self] in
+                try? FileManager.default.removeItem(at: old)
+                try? FileManager.default.removeItem(at: state(d))
+                d.record.received = 0
+                d.record.part = FileNaming.unique(d.record.name + ".downpour", in: folder)
+                if later { enqueue([d], to: queue) } else { begin(d) }
+            }
+        } else if later {
+            if d.status == .running { halt(d) { [self] in enqueue([d], to: queue) } } else { enqueue([d], to: queue) }
+        } else if d.status != .finished, d.status != .running {
+            begin(d)
+        } else if d.status == .finished {
+            settle(d) // it was quicker than the user
+        }
+        dirty = true
+    }
+
+    /// The user only wants some of the files in a ZIP. What has arrived of the archive is of no use for that.
+    public func confirm(_ d: Download, picking entries: [ZipIndex.Entry], folder: URL, later: Bool, queue: String = Queue.main) {
+        guard !entries.isEmpty else { return }
+        d.isProvisional = false
+        let old = d.record.part
+        halt(d) { [self] in
+            try? FileManager.default.removeItem(at: old)
+            try? FileManager.default.removeItem(at: state(d))
+            if let whole = finishedFiles.removeValue(forKey: d.id) { try? FileManager.default.removeItem(at: whole) }
+            // One file goes by its own name, several into a folder named after the archive.
+            d.record.name = entries.count == 1 ? FileNaming.sanitize(entries[0].name) : (d.record.name as NSString).deletingPathExtension
+            d.record.category = settings.category(for: d.record.name).id
+            d.record.source = .zip(entries: entries)
+            d.record.part = home.appendingPathComponent("Streams/\(d.id.uuidString)", isDirectory: true)
+            d.record.folder = folder
+            d.record.total = entries.reduce(0) { $0 + $1.packedSize }
+            d.record.received = 0
+            d.record.status = .paused
+            d.record.version = nil
+            d.live = JobSnapshot()
+            if later { enqueue([d], to: queue) } else { begin(d) }
+        }
+        dirty = true
+    }
+
+    private static func volume(_ url: URL) -> String? {
+        var u = url
+        while !FileManager.default.fileExists(atPath: u.path), u.path != "/" { u.deleteLastPathComponent() }
+        return (try? u.resourceValues(forKeys: [.volumeUUIDStringKey]))?.volumeUUIDString
+    }
+
+    // MARK: - Running
+
+    public func begin(_ d: Download) {
+        guard d.job == nil, d.status != .finished else { return }
+        if dataLimitUntil != nil, !d.isProvisional {
+            d.record.waitsForData = true
+            d.record.status = d.record.inQueue ? .queued : .paused
+            d.record.error = nil
+            dirty = true
+            return
+        }
+        d.record.waitsForData = false
+        d.record.notBefore = nil
+        if d.record.request.username != nil, d.record.request.password == nil, let login = d.record.request.url.host.flatMap({ credentials?($0) }) {
+            d.record.request.username = login.user
+            d.record.request.password = login.password
+        }
+        var options = EngineOptions()
+        options.connections = d.record.connections ?? settings.connections(for: d.record.request.url.host)
+        options.proxy = settings.proxy
+        let limiters = [limiter, d.limiter]
+        do {
+            try FileManager.default.createDirectory(at: d.record.part.deletingLastPathComponent(), withIntermediateDirectories: true)
+        } catch {
+            return failed(d, .cannotWrite(error.localizedDescription))
+        }
+
+        let job: any DownloadJob
+        switch d.record.source {
+        case nil where ["ftp", "ftps"].contains(d.record.request.url.scheme?.lowercased()):
+            job = FTPDownload(spec: d.record.request, part: d.record.part, state: state(d), options: options, limiters: limiters)
+        case nil:
+            job = SegmentedDownload(spec: d.record.request, part: d.record.part, state: state(d), options: options, limiters: limiters)
+        case .tool(let page, let format, let sort, let ext):
+            job = ToolDownload(page: page, format: format, sort: sort, ext: ext, work: d.record.part, estimate: d.record.total, options: options, limiters: limiters)
+        case .site(let plan):
+            job = SiteCopy(spec: d.record.request, plan: plan, work: d.record.part, options: options, limiters: limiters)
+        case .some(let source):
+            job = StreamDownload(spec: d.record.request, source: source, work: d.record.part, options: options, limiters: limiters)
+        }
+        job.onEvent = { [weak self, weak d, weak job] event in
+            DispatchQueue.main.async { MainActor.assumeIsolated {
+                // A stopped job can still have an event on its way here.
+                guard let self, let d, let job, d.job === job else { return }
+                self.handle(event, d)
+            } }
+        }
+        d.job = job
+        d.live = JobSnapshot()
+        d.live.phase = .connecting
+        d.record.status = .running
+        d.record.error = nil
+        dirty = true
+        job.start()
+        updateActivity()
+    }
+
+    /// Starts one that was waiting in a queue. From now on it is on its own.
+    public func startNow(_ d: Download) {
+        d.record.inQueue = false
+        begin(d)
+    }
+
+    private func handle(_ event: JobEvent, _ d: Download) {
+        switch event {
+        case .ready(let info):
+            d.record.previousRequest = nil
+            if d.record.source == nil {
+                d.record.version = FileVersion(etag: info.etag, lastModified: info.lastModified, size: info.total)
+                if let total = info.total { d.record.total = total }
+                // The browser's name wins. Otherwise use the server's, now that it is known.
+                if d.isProvisional || d.record.received == 0, nameIsGuess(d) {
+                    d.record.name = info.suggestedName
+                    let category = settings.category(for: d.record.name)
+                    if d.record.folder == settings.folder(for: settings.category(id: d.record.category)) { d.record.folder = settings.folder(for: category) }
+                    d.record.category = category.id
+                }
+            }
+            onReady?(d, info)
+        case .finished(let file):
+            finished(d, file)
+        case .failed(let error):
+            failed(d, error)
+        }
+    }
+
+    private func nameIsGuess(_ d: Download) -> Bool {
+        d.record.name == FileNaming.name(disposition: nil, url: d.record.request.url, mime: nil)
+    }
+
+    private func finished(_ d: Download, _ file: URL) {
+        d.live = d.job?.snapshot() ?? d.live
+        count(d.live, for: d)
+        d.job = nil
+        d.record.status = .finished
+        d.record.finished = Date()
+        d.record.error = nil
+        let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int64) ?? d.live.received
+        d.record.total = size
+        d.record.received = size
+        if d.record.source?.isVideo == true {
+            // Joining may have produced a different container than expected.
+            let stem = (d.record.name as NSString).deletingPathExtension
+            let wanted = (d.record.name as NSString).pathExtension
+            let actual = file.pathExtension
+            if !(wanted == "m4a" && actual == "mp4"), wanted.lowercased() != actual { d.record.name = stem + "." + actual }
+        }
+        finishedFiles[d.id] = file
+        dirty = true
+        updateActivity()
+        if !d.isProvisional { settle(d) }
+        advance(d.record.queue)
+    }
+
+    @ObservationIgnored private var finishedFiles: [UUID: URL] = [:]
+    /// Names promised to files that are still on their way to their folder.
+    @ObservationIgnored private var destinations: [UUID: URL] = [:]
+
+    /// Moves a complete file to where the user wants it.
+    private func settle(_ d: Download) {
+        guard let file = finishedFiles.removeValue(forKey: d.id) else { return }
+        let folder = d.record.folder
+        let replaces = d.record.replaces, staysCurrent = d.record.inQueue && settings.queue(d.record.queue).keepsUpToDate
+        // Ignoring case, as Mac disks do.
+        let target = replaces ? d.record.file : FileNaming.unique(d.record.name, in: folder) { url in destinations.values.contains { $0.path.lowercased() == url.path.lowercased() } }
+        destinations[d.id] = target
+        let source = d.record.request.url, page = d.record.page ?? d.record.request.referrer.flatMap(URL.init(string:))
+        let work = d.record.source == nil ? nil : d.record.part
+        // Between two disks this is a copy, which can take a while.
+        DispatchQueue.global(qos: .userInitiated).async {
+            var problem: String?
+            do {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                if replaces, FileManager.default.fileExists(atPath: target.path) {
+                    // An outdated copy isn't missed. Anything else can be fetched back out of the Trash.
+                    if staysCurrent { try FileManager.default.removeItem(at: target) } else { try FileManager.default.trashItem(at: target, resultingItemURL: nil) }
+                }
+                try FileManager.default.moveItem(at: file, to: target)
+                Provenance.mark(target, source: source, page: page)
+                if let work { try? FileManager.default.removeItem(at: work) }
+            } catch { problem = error.localizedDescription }
+            DispatchQueue.main.async { [self] in MainActor.assumeIsolated {
+                destinations[d.id] = nil
+                if let problem {
+                    failed(d, .cannotWrite(problem))
+                    return
+                }
+                d.record.name = target.lastPathComponent
+                d.record.replaces = false
+                if !staysCurrent {
+                    // Nothing more to fetch, so don't keep the keys to the user's accounts around.
+                    d.record.request.cookies = []
+                    d.record.request.headers = [:]
+                    d.record.request.password = nil
+                }
+                dirty = true
+                onFinished?(d)
+                if let script = settings.script { Task.detached { await Tool.handOver(target, to: script) } }
+                let next = d.record.after
+                d.record.after = .nothing
+                carryOn(with: next, open: target)
+            } }
+        }
+    }
+
+    private func failed(_ d: Download, _ reason: DownloadError) {
+        var error = reason
+        if let old = d.record.previousRequest {
+            // The updated link was no good. Go back to the old one, so nothing has been lost.
+            d.record.previousRequest = nil
+            if d.record.received > 0 { d.record.request = old }
+            if reason == .fileChanged || reason == .cannotResume { error = .differentFile }
+        }
+        if let s = d.job?.snapshot(), s.received > 0 || d.record.received == 0 { count(s, for: d); absorb(s, into: d) }
+        d.job = nil
+        d.record.error = error
+        dirty = true
+        updateActivity()
+        let queue = settings.queue(d.record.queue)
+        if d.record.inQueue, runningQueues.contains(queue.id), !error.isPermanent, d.record.tries < queue.retries {
+            // Perhaps the server is only having a bad moment. Let the others go first.
+            d.record.tries += 1
+            d.record.status = .queued
+            d.record.notBefore = Date().addingTimeInterval(retryDelay)
+            if let i = downloads.firstIndex(where: { $0 === d }) { downloads.append(downloads.remove(at: i)) }
+        } else {
+            d.record.status = .failed
+            onFailed?(d, error)
+        }
+        advance(d.record.queue)
+    }
+
+    private func absorb(_ s: JobSnapshot, into d: Download) {
+        d.live = s
+        if s.received > 0 || s.phase == .downloading { d.record.received = s.received }
+        if let total = s.total { d.record.total = total }
+        if let r = s.resumable { d.record.resumable = r }
+    }
+
+    public func pause(_ d: Download) {
+        d.record.inQueue = false
+        d.record.waitsForData = false
+        if d.status == .queued { d.record.status = .paused; dirty = true; return }
+        halt(d) {}
+        advance(d.record.queue)
+    }
+
+    /// Undoes `pauseAll`. Downloads parked for later stay parked, unless their queue was running.
+    public func resumeAll() {
+        for d in downloads where d.status == .paused || d.status == .failed && d.record.error?.needsFreshLink != true { begin(d) }
+        pausedQueues.forEach { startQueue($0) }
+    }
+
+    public func pauseAll() {
+        pausedQueues = runningQueues
+        runningQueues = []
+        for d in downloads where d.job != nil && !d.isProvisional { halt(d, leaving: d.record.inQueue ? .queued : .paused) {} }
+    }
+
+    private func halt(_ d: Download, leaving status: Record.Status = .paused, then next: @escaping @MainActor () -> Void) {
+        guard let job = d.job else { return next() }
+        d.job = nil
+        d.record.status = status
+        dirty = true
+        job.stop { [weak self] in
+            DispatchQueue.main.async { MainActor.assumeIsolated {
+                // Unless it was started again in the meantime.
+                if d.job == nil {
+                    self?.count(job.snapshot(), for: d)
+                    self?.absorb(job.snapshot(), into: d)
+                }
+                self?.updateActivity()
+                next()
+            } }
+        }
+    }
+
+    /// Throws away what has been downloaded and starts again.
+    public func startOver(_ d: Download) {
+        halt(d) { [self] in
+            try? FileManager.default.removeItem(at: d.record.part)
+            try? FileManager.default.removeItem(at: state(d))
+            d.record.received = 0
+            d.record.status = .paused
+            d.record.finished = nil
+            d.record.activeSeconds = 0
+            d.live = JobSnapshot()
+            begin(d)
+        }
+    }
+
+    public func remove(_ list: [Download], deleteFiles: Bool) {
+        for d in list {
+            let wasFinished = d.status == .finished && finishedFiles[d.id] == nil
+            awaitingLink[d.id] = nil
+            halt(d) { [self] in
+                if !wasFinished { try? FileManager.default.removeItem(at: d.record.part) }
+                if let orphan = finishedFiles.removeValue(forKey: d.id) { try? FileManager.default.removeItem(at: orphan) }
+                try? FileManager.default.removeItem(at: state(d))
+            }
+            if deleteFiles, wasFinished { try? FileManager.default.trashItem(at: d.record.file, resultingItemURL: nil) }
+        }
+        let ids = Set(list.map(\.id))
+        downloads.removeAll { ids.contains($0.id) }
+        dirty = true
+        runningQueues.forEach(advance)
+    }
+
+    // MARK: - Adjusting
+
+    public func setConnections(_ n: Int, for d: Download) {
+        d.record.connections = n
+        d.job?.setConnections(n)
+        dirty = true
+    }
+
+    public func setLimit(_ bytes: Int64, for d: Download) {
+        d.record.limit = bytes
+        d.limiter.limit = bytes
+        d.job?.limitChanged()
+        dirty = true
+    }
+
+    public func rename(_ d: Download, to name: String) {
+        let clean = FileNaming.sanitize(name)
+        guard clean != d.record.name else { return }
+        if d.status == .finished {
+            let target = FileNaming.unique(clean, in: d.record.folder)
+            guard (try? FileManager.default.moveItem(at: d.record.file, to: target)) != nil else { return }
+            d.record.name = target.lastPathComponent
+        } else { d.record.name = clean }
+        d.record.category = settings.category(for: d.record.name).id
+        dirty = true
+    }
+
+    /// Puts it in another folder: the file itself if it is finished, otherwise once it is.
+    public func move(_ d: Download, to folder: URL) {
+        guard folder != d.record.folder else { return }
+        if d.status == .finished, finishedFiles[d.id] == nil {
+            let target = FileNaming.unique(d.record.name, in: folder)
+            guard (try? FileManager.default.moveItem(at: d.record.file, to: target)) != nil else { return }
+            d.record.name = target.lastPathComponent
+        }
+        d.record.folder = folder
+        dirty = true
+    }
+
+    public func setAfter(_ action: WhenDone, for d: Download) { d.record.after = action; dirty = true }
+    public func setReplaces(_ on: Bool, for d: Download) { d.record.replaces = on; dirty = true }
+
+    /// Supplies the password a site asked for, and tries again.
+    public func signIn(_ d: Download, user: String, password: String) {
+        d.record.request.username = user
+        d.record.request.password = password
+        begin(d)
+    }
+
+    /// Sockets rarely survive sleep. Waiting for them to time out would waste a minute.
+    public func reconnectAll() { downloads.forEach { $0.job?.reconnect() } }
+
+    // MARK: - Fresh links
+
+    /// The next matching link the browser sends will be used to continue this download.
+    public func awaitLink(for d: Download) { awaitingLink[d.id] = Date().addingTimeInterval(15 * 60) }
+    public func isAwaitingLink(_ d: Download) -> Bool { (awaitingLink[d.id] ?? .distantPast) > Date() }
+
+    public func claimFreshLink(_ offer: Offer) -> Download? {
+        awaitingLink = awaitingLink.filter { $0.value > Date() }
+        let match = downloads.first { d in
+            guard awaitingLink[d.id] != nil else { return false }
+            if let size = offer.size, size > 0, let total = d.record.total, d.record.source == nil { return size == total }
+            return offer.name.map(FileNaming.sanitize) == d.record.name || awaitingLink.count == 1
+        }
+        guard let match else { return nil }
+        awaitingLink[match.id] = nil
+        replaceLink(match, with: offer.request)
+        return match
+    }
+
+    /// Continues an unfinished download from a link the user pasted. Everything already downloaded is
+    /// kept, and the engine checks that the new link leads to the same file before adding to it.
+    public func updateLink(_ d: Download, to url: URL) {
+        var request = d.record.request
+        request.url = url
+        // A new address may well mean a new login token, but the site's cookies are still good.
+        request.headers = request.headers.filter { $0.key.lowercased() != "authorization" }
+        if case .hls = d.record.source { d.record.source = .hls(playlist: url, audio: nil) }
+        replaceLink(d, with: request)
+    }
+
+    public func replaceLink(_ d: Download, with request: RequestSpec) {
+        guard d.status != .finished else { return }
+        awaitingLink[d.id] = nil
+        halt(d) { [self] in
+            d.record.previousRequest = d.record.request
+            d.record.request = request
+            // The old redirect target is what expired.
+            if let data = try? Data(contentsOf: state(d)), var saved = try? JSONDecoder().decode(SegmentedDownload.SavedState.self, from: data) {
+                saved.finalURL = request.url
+                try? JSONEncoder().encode(saved).write(to: state(d), options: .atomic)
+            }
+            begin(d)
+        }
+    }
+
+    // MARK: - Queues
+
+    public func isRunning(queue id: String) -> Bool { runningQueues.contains(id) }
+    /// What a queue still has to do, in the order it will do it.
+    public func waiting(in id: String) -> [Download] { downloads.filter { $0.status == .queued && $0.record.queue == id } }
+
+    public func enqueue(_ list: [Download], to id: String = Queue.main) {
+        for d in list where d.status != .running && d.status != .finished {
+            d.record.status = .queued
+            d.record.inQueue = true
+            d.record.queue = settings.queue(id).id
+            d.record.tries = 0
+            d.record.notBefore = nil
+            d.record.error = nil
+        }
+        dirty = true
+        advance(id)
+    }
+
+    public func startQueue(_ id: String = Queue.main) {
+        pausedQueues.remove(id)
+        runningQueues.insert(id)
+        for d in waiting(in: id) { d.record.notBefore = nil; d.record.tries = 0 }
+        if settings.queue(id).keepsUpToDate { lookForChanges(in: id) }
+        advance(id)
+    }
+
+    public func stopQueue(_ id: String = Queue.main) {
+        runningQueues.remove(id)
+        for d in downloads where d.isRunning && d.record.inQueue && d.record.queue == id { halt(d, leaving: .queued) {} }
+    }
+
+    private func advance(_ id: String) {
+        guard runningQueues.contains(id), dataLimitUntil == nil else { return }
+        let queue = settings.queue(id), now = Date()
+        var running = downloads.filter { $0.isRunning && $0.record.inQueue && $0.record.queue == id }.count
+        var isWaiting = checking[id, default: 0] > 0
+        for d in waiting(in: id) where d.job == nil {
+            if let time = d.record.notBefore, time > now { isWaiting = true; continue }
+            guard running < queue.maxActive else { return }
+            begin(d)
+            if d.isRunning { running += 1 }
+        }
+        guard running == 0, !isWaiting else { return }
+        runningQueues.remove(id)
+        onQueueDone?(queue)
+        carryOn(with: queue.after, open: queue.opens.map { URL(fileURLWithPath: $0) })
+    }
+
+    /// Asks the server about every finished file in a queue, and downloads those that are out of date.
+    private func lookForChanges(in id: String) {
+        let proxy = settings.proxy
+        for d in downloads where d.status == .finished && d.record.inQueue && d.record.queue == id && d.record.source == nil {
+            guard let known = d.record.version else { continue }
+            checking[id, default: 0] += 1
+            Task { [weak self] in
+                let now = try? await Probe.look(d.record.request, proxy: proxy)
+                guard let self else { return }
+                checking[id, default: 1] -= 1
+                if let now, d.status == .finished, known.differs(from: FileVersion(etag: now.etag, lastModified: now.lastModified, size: now.total)) {
+                    d.record.replaces = true
+                    d.record.received = 0
+                    d.record.total = now.total
+                    d.record.activeSeconds = 0
+                    d.record.status = .queued
+                    dirty = true
+                }
+                advance(id)
+            }
+        }
+    }
+
+    // MARK: - Afterwards
+
+    private func carryOn(with action: WhenDone, open file: URL?) {
+        switch action {
+        case .nothing: break
+        case .open: if let file { onOpen?(file) }
+        case .quit, .sleep, .shutDown: farewell = action
+        }
+    }
+
+    /// Nobody wants their Mac to go to sleep under a download that has nothing to do with it.
+    private func sayGoodbyeIfIdle() {
+        guard let action = farewell, runningQueues.isEmpty, destinations.isEmpty, downloads.allSatisfy({ $0.job == nil }) else { return }
+        farewell = nil
+        onAllDone?(action)
+    }
+
+    // MARK: - Data limit
+
+    /// What has been downloaded since the current period began.
+    struct DataUse: Codable, Equatable {
+        var began = Date.distantPast
+        var used: Int64 = 0
+        func ends(_ quota: Quota) -> Date { began.addingTimeInterval(Double(quota.hours) * 3600) }
+    }
+
+    public var dataUsed: Int64 { data.ends(settings.quota) > Date() ? data.used : 0 }
+
+    /// Adds what arrived since the last look.
+    private func count(_ s: JobSnapshot, for d: Download) {
+        guard settings.quota.isOn, s.received > d.record.received else { return }
+        if data.ends(settings.quota) <= Date() { data = DataUse(began: Date()) }
+        data.used += s.received - d.record.received
+    }
+
+    private func checkDataLimit() {
+        if let until = dataLimitUntil, Date() >= until { return liftDataLimit() }
+        if dataLimitUntil == nil {
+            guard settings.quota.isOn, data.used >= settings.quota.bytes, data.ends(settings.quota) > Date() else { return }
+            dataLimitUntil = data.ends(settings.quota)
+        }
+        for d in downloads where d.job != nil && !d.isProvisional {
+            // One that has everything only needs a moment to finish.
+            if case .processing = d.live.phase { continue }
+            if let total = d.live.total, d.live.totalIsExact, d.live.received >= total { continue }
+            d.record.waitsForData = true
+            halt(d, leaving: d.record.inQueue ? .queued : .paused) {}
+        }
+    }
+
+    /// The period is over, or the user doesn't want to wait.
+    public func liftDataLimit(startingAgain: Bool = true) {
+        if startingAgain { data = DataUse() }
+        dataLimitUntil = nil
+        for d in downloads where d.record.waitsForData {
+            d.record.waitsForData = false
+            if !d.record.inQueue { begin(d) }
+        }
+        runningQueues.forEach(advance)
+        dirty = true
+    }
+
+    /// Reorders the list, which is also the order the queue works in.
+    public func move(_ ids: Set<UUID>, by offset: Int) {
+        let order = offset < 0 ? Array(downloads.indices) : downloads.indices.reversed()
+        for i in order where ids.contains(downloads[i].id) {
+            let j = i + offset
+            guard downloads.indices.contains(j), !ids.contains(downloads[j].id) else { continue }
+            downloads.swapAt(i, j)
+        }
+        dirty = true
+    }
+
+    private func checkSchedules() {
+        let now = Date()
+        defer { lastScheduleCheck = now }
+        for q in settings.queues {
+            if q.schedule.stops(after: lastScheduleCheck, until: now) { stopQueue(q.id) }
+            if q.schedule.starts(after: lastScheduleCheck, until: now) { startQueue(q.id) }
+        }
+    }
+
+    // MARK: - Housekeeping
+
+    private func tick() {
+        var sum = 0.0
+        for d in downloads {
+            guard let job = d.job else { continue }
+            let s = job.snapshot()
+            if s != d.live, s.phase != .idle { count(s, for: d); absorb(s, into: d) }
+            if s.phase == .downloading { d.record.activeSeconds += 0.25 }
+            if !d.isProvisional { sum += s.speed }
+            dirty = true
+        }
+        if speed != sum { speed = sum }
+        ticks += 1
+        if ticks % 4 == 0, sum > 0 || history.contains(where: { $0 > 0 }) { history = Array((history + [sum]).suffix(90)) }
+        checkDataLimit()
+        // Something may have been waiting for another try.
+        if ticks % 4 == 0 { runningQueues.forEach(advance) }
+        sayGoodbyeIfIdle()
+        if Date().timeIntervalSince(lastScheduleCheck) > 5 { checkSchedules() }
+        if dirty, Date().timeIntervalSince(lastSave) > 2 { save() }
+    }
+
+    private func updateActivity() {
+        let busy = downloads.contains { $0.job != nil }
+        if busy, activity == nil {
+            activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled], reason: "Downloading")
+        } else if !busy, let a = activity {
+            ProcessInfo.processInfo.endActivity(a)
+            activity = nil
+        }
+    }
+
+    private func state(_ d: Download) -> URL { home.appendingPathComponent("State/\(d.id.uuidString).json") }
+
+    public func save() {
+        dirty = false
+        lastSave = Date()
+        // Passwords belong in the keychain, not in a file.
+        write(downloads.filter { !$0.isProvisional }.map { d in
+            var r = d.record
+            r.request.password = nil
+            r.previousRequest?.password = nil
+            return r
+        }, to: "downloads.json")
+        if settings.quota.isOn { write(data, to: "data-use.json") }
+    }
+
+    private func write(_ value: some Encodable, to name: String) {
+        let url = home.appendingPathComponent(name)
+        guard let data = try? JSONEncoder().encode(value) else { return }
+        try? data.write(to: url, options: .atomic)
+        // The list can contain cookies for unfinished downloads.
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    private func settingsChanged(from old: Settings) {
+        write(settings, to: "settings.json")
+        let limit = settings.limitOn ? settings.limit : 0
+        if limiter.limit != limit {
+            limiter.limit = limit
+            downloads.forEach { $0.job?.limitChanged() }
+        }
+        if settings.connections != old.connections || settings.sites != old.sites {
+            for d in downloads where d.record.connections == nil { d.job?.setConnections(settings.connections(for: d.record.request.url.host)) }
+        }
+        if settings.queues != old.queues {
+            // What was in a deleted queue moves to the main one.
+            let known = Set(settings.queues.map(\.id))
+            for d in downloads where !known.contains(d.record.queue) { d.record.queue = Queue.main; dirty = true }
+            runningQueues.formIntersection(known)
+            runningQueues.forEach(advance)
+        }
+        if settings.quota != old.quota, dataLimitUntil != nil {
+            if !settings.quota.isOn || data.used < settings.quota.bytes || data.ends(settings.quota) <= Date() { liftDataLimit(startingAgain: false) }
+            else { dataLimitUntil = data.ends(settings.quota) }
+        }
+        onSettings?(settings)
+    }
+
+    /// Saves everything and stops cleanly. Calls back when it is safe to quit.
+    public func shutDown(_ done: @escaping () -> Void) {
+        timer?.invalidate()
+        let group = DispatchGroup()
+        for d in downloads {
+            guard let job = d.job else { continue }
+            if d.isProvisional { d.record.status = .paused }
+            group.enter()
+            job.stop { DispatchQueue.main.async { MainActor.assumeIsolated { self.absorb(job.snapshot(), into: d); group.leave() } } }
+        }
+        group.notify(queue: .main) { MainActor.assumeIsolated {
+            for d in self.downloads where d.isProvisional { try? FileManager.default.removeItem(at: d.record.part) }
+            // Still marked as running, so the next launch picks them up again.
+            self.save()
+            done()
+        } }
+    }
+}
+
+/// Marks files the way browsers do, so macOS checks downloaded apps before opening them and Finder can
+/// show where a file came from.
+enum Provenance {
+    static func mark(_ file: URL, source: URL, page: URL?) {
+        if (try? file.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
+            let inside = FileManager.default.enumerator(at: file, includingPropertiesForKeys: [.isRegularFileKey])
+            while let next = inside?.nextObject() as? URL { if (try? next.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true { mark(next, source: source, page: page) } }
+            return
+        }
+        var url = file
+        var values = URLResourceValues()
+        var info: [String: Any] = [kLSQuarantineTypeKey as String: kLSQuarantineTypeWebDownload, kLSQuarantineAgentNameKey as String: "Downpour",
+                                   kLSQuarantineTimeStampKey as String: Date(), kLSQuarantineDataURLKey as String: source]
+        if let page { info[kLSQuarantineOriginURLKey as String] = page }
+        values.quarantineProperties = info
+        try? url.setResourceValues(values)
+
+        let origins = [source.absoluteString] + (page.map { [$0.absoluteString] } ?? [])
+        if let data = try? PropertyListSerialization.data(fromPropertyList: origins, format: .binary, options: 0) {
+            _ = data.withUnsafeBytes { setxattr(file.path, "com.apple.metadata:kMDItemWhereFroms", $0.baseAddress, data.count, 0, 0) }
+        }
+    }
+}

@@ -1,0 +1,172 @@
+import Foundation
+import UniformTypeIdentifiers
+
+/// What a server says about a file, taken from its response headers.
+public struct ResourceInfo: Equatable, Sendable {
+    public var finalURL: URL
+    public var total: Int64?
+    public var mime: String?
+    /// The name the server asked for, if it did.
+    public var dispositionName: String?
+    public var etag: String?
+    public var lastModified: String?
+
+    public var suggestedName: String { FileNaming.name(disposition: dispositionName, url: finalURL, mime: mime) }
+}
+
+public enum FileNaming {
+    // MARK: Content-Disposition
+
+    /// Reads the file name out of a Content-Disposition header, following RFC 6266 plus the ways
+    /// real servers get it wrong.
+    public static func dispositionName(_ header: String?) -> String? {
+        guard let header, !header.isEmpty else { return nil }
+        // HTTP headers arrive decoded as Latin-1, but servers usually mean UTF-8.
+        let text = header.data(using: .isoLatin1).flatMap { String(data: $0, encoding: .utf8) } ?? header
+        let parameters = parse(text)
+
+        if let extended = parameters["filename*"] {
+            let parts = extended.split(separator: "'", maxSplits: 2, omittingEmptySubsequences: false)
+            if parts.count == 3, let name = percentDecode(String(parts[2]), charset: String(parts[0])), !name.isEmpty { return name }
+            if let name = extended.removingPercentEncoding, !name.isEmpty { return name }
+        }
+        guard let plain = parameters["filename"], !plain.isEmpty else { return nil }
+        if plain.hasPrefix("=?"), let decoded = mimeWord(plain) { return decoded }
+        // "%20" in a plain filename is not standard, but it is common and browsers decode it.
+        if plain.contains("%"), let decoded = plain.removingPercentEncoding { return decoded }
+        return plain
+    }
+
+    private static func parse(_ header: String) -> [String: String] {
+        var result: [String: String] = [:]
+        var i = header.startIndex
+        // Skip the disposition type itself, unless the header starts straight with a parameter.
+        if let semicolon = header.firstIndex(of: ";"), !header[..<semicolon].contains("=") { i = header.index(after: semicolon) }
+        while i < header.endIndex {
+            guard let equals = header[i...].firstIndex(of: "=") else { break }
+            let key = header[i..<equals].trimmingCharacters(in: CharacterSet(charactersIn: "; \t")).lowercased()
+            i = header.index(after: equals)
+            while i < header.endIndex, header[i] == " " { i = header.index(after: i) }
+            var value = ""
+            if i < header.endIndex, header[i] == "\"" {
+                i = header.index(after: i)
+                while i < header.endIndex, header[i] != "\"" {
+                    if header[i] == "\\", let next = header.index(i, offsetBy: 1, limitedBy: header.endIndex), next < header.endIndex,
+                       header[next] == "\"" || header[next] == "\\" { i = next }
+                    value.append(header[i])
+                    i = header.index(after: i)
+                }
+                if i < header.endIndex { i = header.index(after: i) }
+            } else {
+                while i < header.endIndex, header[i] != ";" { value.append(header[i]); i = header.index(after: i) }
+                value = value.trimmingCharacters(in: .whitespaces)
+            }
+            if !key.isEmpty, result[key] == nil { result[key] = value }
+            while i < header.endIndex, header[i] == ";" || header[i] == " " { i = header.index(after: i) }
+        }
+        return result
+    }
+
+    private static func percentDecode(_ s: String, charset: String) -> String? {
+        var bytes: [UInt8] = []
+        var it = Array(s.utf8)[...]
+        while let b = it.popFirst() {
+            if b == UInt8(ascii: "%"), it.count >= 2, let v = UInt8(String(decoding: it.prefix(2), as: UTF8.self), radix: 16) {
+                bytes.append(v); it = it.dropFirst(2)
+            } else { bytes.append(b) }
+        }
+        let latin = charset.lowercased().hasPrefix("iso-8859-1")
+        return String(data: Data(bytes), encoding: latin ? .isoLatin1 : .utf8) ?? String(data: Data(bytes), encoding: .isoLatin1)
+    }
+
+    /// `=?UTF-8?B?...?=`, as sent by some mail-derived servers.
+    private static func mimeWord(_ s: String) -> String? {
+        let parts = s.dropFirst(2).split(separator: "?", maxSplits: 3, omittingEmptySubsequences: false)
+        guard parts.count >= 3 else { return nil }
+        let body = String(parts[2])
+        switch parts[1].uppercased() {
+        case "B": return Data(base64Encoded: body).flatMap { String(data: $0, encoding: .utf8) }
+        case "Q": return percentDecode(body.replacingOccurrences(of: "_", with: " ").replacingOccurrences(of: "=", with: "%"), charset: "utf-8")
+        default: return nil
+        }
+    }
+
+    // MARK: Choosing a name
+
+    public static func name(disposition: String?, url: URL, mime: String?) -> String {
+        if let disposition { return withExtension(sanitize(disposition), mime: mime) }
+        let last = url.lastPathComponent
+        if last == "/" || last.isEmpty {
+            // Named after the site. ".com" is not a file type, so don't mistake it for one.
+            let type = mime?.split(separator: ";").first.flatMap { preferredExtension($0.trimmingCharacters(in: .whitespaces).lowercased()) }
+            return sanitize(url.host ?? "download") + (type.map { "." + $0 } ?? "")
+        }
+        return withExtension(sanitize(last), mime: mime)
+    }
+
+    /// Adds an extension when there isn't one, or when a script name like "download.php" hides the real type.
+    static func withExtension(_ name: String, mime: String?) -> String {
+        let ext = (name as NSString).pathExtension.lowercased()
+        let scripts: Set<String> = ["php", "asp", "aspx", "jsp", "cgi", "ashx", "do", "action"]
+        let looksReal = !ext.isEmpty && ext.count <= 10 && ext.allSatisfy { $0.isLetter || $0.isNumber } && !ext.allSatisfy(\.isNumber)
+        if looksReal && !scripts.contains(ext) { return name }
+        guard let mime = mime?.split(separator: ";").first.map({ $0.trimmingCharacters(in: .whitespaces).lowercased() }),
+              let wanted = preferredExtension(mime) else { return name }
+        return (scripts.contains(ext) ? (name as NSString).deletingPathExtension : name) + "." + wanted
+    }
+
+    static func preferredExtension(_ mime: String) -> String? {
+        let known = [
+            "application/x-7z-compressed": "7z", "application/x-rar-compressed": "rar", "application/vnd.rar": "rar",
+            "application/x-apple-diskimage": "dmg", "application/zip": "zip", "application/x-zip-compressed": "zip",
+            "application/gzip": "gz", "application/x-gzip": "gz", "application/x-xz": "xz", "application/x-bzip2": "bz2",
+            "application/x-iso9660-image": "iso", "application/x-msdownload": "exe", "application/vnd.android.package-archive": "apk",
+            "video/mp4": "mp4", "video/webm": "webm", "video/x-matroska": "mkv", "video/quicktime": "mov", "video/mp2t": "ts",
+            "audio/mpeg": "mp3", "audio/mp4": "m4a", "audio/webm": "weba", "audio/ogg": "ogg", "audio/flac": "flac", "audio/wav": "wav",
+        ]
+        if let ext = known[mime] { return ext }
+        if mime == "application/octet-stream" || mime == "binary/octet-stream" || mime == "application/force-download" { return nil }
+        return UTType(mimeType: mime)?.preferredFilenameExtension
+    }
+
+    /// Makes a name safe to use as a single path component.
+    public static func sanitize(_ raw: String) -> String {
+        var name = (raw as NSString).lastPathComponent
+        if name.contains("\\") { name = name.split(separator: "\\").last.map(String.init) ?? name }
+        name = String(name.unicodeScalars.map { scalar -> Character in
+            // Includes the invisible characters that can disguise "gpj.exe" as "exe.jpg".
+            let v = scalar.value
+            if v < 32 || v == 127 || scalar == "/" || scalar == ":" { return "_" }
+            if (0x202A...0x202E).contains(v) || (0x2066...0x2069).contains(v) || v == 0x200E || v == 0x200F { return "_" }
+            return Character(scalar)
+        })
+        name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        while name.hasPrefix(".") { name.removeFirst() }
+        if name.isEmpty { return "download" }
+        // File systems allow 255 bytes. Leave room for " (12)" and the partial-file suffix.
+        let limit = 220
+        if name.utf8.count > limit {
+            let ext = (name as NSString).pathExtension
+            var stem = (name as NSString).deletingPathExtension
+            let room = limit - (ext.isEmpty || ext.utf8.count > 20 ? 0 : ext.utf8.count + 1)
+            while stem.utf8.count > room { stem.removeLast() }
+            name = ext.isEmpty || ext.utf8.count > 20 ? stem : stem + "." + ext
+        }
+        return name
+    }
+
+    /// "movie.mp4" → "movie (1).mp4" if the first is taken. `isTaken` lets callers count unfinished downloads too.
+    public static func unique(_ name: String, in directory: URL, isTaken: (URL) -> Bool = { _ in false }) -> URL {
+        func free(_ url: URL) -> Bool { !FileManager.default.fileExists(atPath: url.path) && !isTaken(url) }
+        let first = directory.appendingPathComponent(name)
+        if free(first) { return first }
+        var stem = (name as NSString).deletingPathExtension
+        var ext = (name as NSString).pathExtension
+        if (stem as NSString).pathExtension.lowercased() == "tar" { ext = "tar." + ext; stem = (stem as NSString).deletingPathExtension }
+        for n in 1... {
+            let candidate = directory.appendingPathComponent(ext.isEmpty ? "\(stem) (\(n))" : "\(stem) (\(n)).\(ext)")
+            if free(candidate) { return candidate }
+        }
+        return first
+    }
+}

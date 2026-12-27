@@ -1,0 +1,225 @@
+import AppKit
+import DownpourCore
+import Security
+import SwiftUI
+
+/// Finds new versions on GitHub, and puts them in place of this one.
+@MainActor @Observable
+final class Updater {
+    static let repository = "useronezero/downpour"
+    static let website = URL(string: "https://github.com/\(repository)")!
+
+    enum State: Equatable { case idle, looking, current, available, fetching(Double), ready, failed(String) }
+    private(set) var state = State.idle
+    private(set) var release: GitHubRelease?
+    @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private weak var center: DownloadCenter?
+    @ObservationIgnored @AppStorage("skippedVersion") private var skipped = ""
+    @ObservationIgnored @AppStorage("lastUpdateCheck") private var lastCheck = 0.0
+
+    let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
+
+    /// A version worth mentioning without being asked.
+    var offered: String? {
+        guard let release, state != .looking, GitHubRelease.isNewer(release.version, than: version), release.version != skipped else { return nil }
+        return release.version
+    }
+
+    /// Looks once a day, unless the user would rather not.
+    func start(_ center: DownloadCenter) {
+        self.center = center
+        guard ProcessInfo.processInfo.environment["DOWNPOUR_HOME"] == nil || ProcessInfo.processInfo.environment["DOWNPOUR_GITHUB"] != nil else { return }
+        let look: @MainActor () -> Void = { [weak self] in
+            guard let self, self.center?.settings.checkForUpdates == true, Date().timeIntervalSince1970 - lastCheck > 86000 else { return }
+            check(quietly: true)
+        }
+        timer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { _ in MainActor.assumeIsolated { look() } }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { MainActor.assumeIsolated { look() } }
+    }
+
+    func check(quietly: Bool = false) {
+        switch state { case .looking, .fetching, .ready: return; default: break }
+        state = .looking
+        Task {
+            do {
+                let found = try await GitHubRelease.latest(Self.repository)
+                release = found
+                lastCheck = Date().timeIntervalSince1970
+                state = GitHubRelease.isNewer(found.version, than: version) ? .available : .current
+            } catch { state = quietly ? .idle : .failed(DownloadError(error).message) }
+        }
+    }
+
+    func skip() { skipped = release?.version ?? "" }
+
+    /// Fetches the new version, checks it, swaps it in, and starts it.
+    func install() {
+        guard let release, state == .available || isFailed else { return }
+        guard let asset = release.assets.first(where: { $0.name == "Downpour.zip" }), Installer.canReplaceItself else {
+            NSWorkspace.shared.open(release.page)
+            return
+        }
+        state = .fetching(0)
+        Task {
+            do {
+                let work = DownloadCenter.defaultHome.appendingPathComponent("Update", isDirectory: true)
+                try? FileManager.default.removeItem(at: work)
+                defer { try? FileManager.default.removeItem(at: work) }
+                let zip = work.appendingPathComponent("Downpour.zip"), size = Double(max(1, asset.size))
+                try await asset.fetch(to: zip) { done in Task { @MainActor in if case .fetching = self.state { self.state = .fetching(min(1, Double(done) / size)) } } }
+                let app = try await Installer.unpack(zip, in: work)
+                try Installer.check(app, version: release.version)
+                _ = try FileManager.default.replaceItemAt(Bundle.main.bundleURL, withItemAt: app)
+                state = .ready
+                Installer.restart()
+            } catch { state = .failed(DownloadError(error).message) }
+        }
+    }
+
+    var isFailed: Bool { if case .failed = state { true } else { false } }
+}
+
+struct UpdateView: View {
+    let updater: Updater
+    let close: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            switch updater.state {
+            case .idle, .looking:
+                ProgressView { Text("Looking for a new version") }.frame(maxWidth: .infinity)
+            case .current:
+                Text("You have the newest version").font(.title3.weight(.semibold))
+                Text("Downpour \(updater.version)").foregroundStyle(.secondary)
+                HStack { Spacer(); Button("OK", action: close).primary() }
+            case .available, .fetching, .ready, .failed:
+                Text("Downpour \(updater.release?.version ?? "") is available").font(.title3.weight(.semibold))
+                Text("You have \(updater.version).").foregroundStyle(.secondary)
+                if let notes = updater.release?.notes, !notes.isEmpty {
+                    ScrollView { Text(Self.plain(notes)).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }
+                        .frame(height: 150).padding(12).background(Palette.sky.opacity(0.7), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                if case .failed(let why) = updater.state { Label(why, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Palette.clay).fixedSize(horizontal: false, vertical: true) }
+                if case .fetching(let share) = updater.state { ProgressView(value: share) }
+                HStack {
+                    Button("Skip this version") { updater.skip(); close() }
+                    Spacer()
+                    Button("Later", action: close).keyboardShortcut(.cancelAction)
+                    Button(updater.state == .ready ? "Restarting" : "Install and restart") { updater.install() }.primary().disabled(isBusy)
+                }
+            }
+        }
+        .padding(22)
+        .frame(width: 420)
+        .tint(Palette.water)
+    }
+
+    private var isBusy: Bool { if case .fetching = updater.state { true } else { updater.state == .ready } }
+
+    /// Release notes are written for the web. A few symbols are all that has to go.
+    static func plain(_ notes: String) -> AttributedString {
+        let lines = notes.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n", omittingEmptySubsequences: false).map { line -> String in
+            let line = line.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("#") { return "**" + line.drop { $0 == "#" || $0 == " " } + "**" }
+            return line.hasPrefix("- ") || line.hasPrefix("* ") ? "• " + line.dropFirst(2) : line
+        }
+        return (try? AttributedString(markdown: lines.joined(separator: "\n"), options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(notes)
+    }
+}
+
+/// Getting the app to where it belongs, and swapping it for a newer one.
+@MainActor
+enum Installer {
+    private static var here: URL { Bundle.main.bundleURL }
+    private static var isTest: Bool { ProcessInfo.processInfo.environment["DOWNPOUR_HOME"] != nil }
+
+    static var canReplaceItself: Bool { here.pathExtension == "app" && !isInTemporaryPlace && FileManager.default.isWritableFile(atPath: here.deletingLastPathComponent().path) && FileManager.default.isWritableFile(atPath: here.path) }
+
+    /// Opened straight from the disk image, or from Downloads, where macOS runs a hidden copy that is gone
+    /// after a restart. Browsers would then look for the helper in a place that no longer exists.
+    private static var isInTemporaryPlace: Bool {
+        if here.path.contains("/AppTranslocation/") { return true }
+        return (try? here.resourceValues(forKeys: [.volumeIsReadOnlyKey]).volumeIsReadOnly) == true
+    }
+
+    /// Returns true if the app is on its way to the Applications folder and will start again from there.
+    static func offerToMove() -> Bool {
+        guard here.pathExtension == "app", !isTest else { return false }
+        let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first?.path ?? "/nowhere"
+        guard isInTemporaryPlace || here.path.hasPrefix(downloads + "/") else { return false }
+
+        let system = URL(fileURLWithPath: "/Applications"), own = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")
+        let folder = FileManager.default.isWritableFile(atPath: system.path) ? system : own, target = folder.appendingPathComponent("Downpour.app")
+        let a = NSAlert()
+        a.messageText = "Move Downpour to your Applications folder?"
+        a.informativeText = "Your browser can only find it there. Downpour then opens from its new place."
+        a.addButton(withTitle: "Move and open")
+        a.addButton(withTitle: "Quit")
+        NSApp.activate()
+        guard a.runModal() == .alertFirstButtonReturn else { exit(0) }
+        // An older copy that is still open would carry on, and send the new one away again.
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "").filter { $0 != .current }
+        others.forEach { $0.terminate() }
+        for _ in 0..<60 where others.contains(where: { !$0.isTerminated }) { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            if FileManager.default.fileExists(atPath: target.path) { try FileManager.default.trashItem(at: target, resultingItemURL: nil) }
+            try FileManager.default.copyItem(at: here, to: target)
+            // The user has just approved this app. Without this, macOS would keep running a hidden copy.
+            let clean = Process()
+            clean.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+            clean.arguments = ["-d", "-r", "com.apple.quarantine", target.path]
+            clean.standardError = FileHandle.nullDevice
+            try clean.run()
+            clean.waitUntilExit()
+        } catch {
+            NSAlert(error: error).runModal()
+            return false
+        }
+        restart(target)
+        return true
+    }
+
+    static func unpack(_ zip: URL, in folder: URL) async throws -> URL {
+        let out = folder.appendingPathComponent("new", isDirectory: true)
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        p.arguments = ["-x", "-k", zip.path, out.path]
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+            p.terminationHandler = { $0.terminationStatus == 0 ? c.resume() : c.resume(throwing: DownloadError.damaged) }
+            do { try p.run() } catch { p.terminationHandler = nil; c.resume(throwing: error) }
+        }
+        return out.appendingPathComponent("Downpour.app")
+    }
+
+    /// The right app, the right version, and not a byte changed since it was signed. If this copy was signed
+    /// by a known developer, the new one has to be as well.
+    static func check(_ app: URL, version: String) throws {
+        let wrong = DownloadError.unsupported("The new version isn’t what it should be, so it wasn’t installed.")
+        guard let bundle = Bundle(url: app), bundle.bundleIdentifier == Bundle.main.bundleIdentifier, bundle.infoDictionary?["CFBundleShortVersionString"] as? String == version else { throw wrong }
+        var code: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(app as CFURL, [], &code) == errSecSuccess, let code else { throw wrong }
+        var rule: SecRequirement?
+        if let team = team(of: here) { SecRequirementCreateWithString("anchor apple generic and certificate leaf[subject.OU] = \"\(team)\"" as CFString, [], &rule) }
+        guard SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate), rule) == errSecSuccess else { throw wrong }
+    }
+
+    private static func team(of app: URL) -> String? {
+        var code: SecStaticCode?, info: CFDictionary?
+        guard SecStaticCodeCreateWithPath(app as CFURL, [], &code) == errSecSuccess, let code,
+              SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess else { return nil }
+        return (info as? [CFString: Any])?[kSecCodeInfoTeamIdentifier] as? String
+    }
+
+    /// A small script waits for this copy to finish, so that nothing is cut off, and opens the app again.
+    static func restart(_ app: URL? = nil) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        // Apps opened this way don't inherit the environment, so tests pass theirs along.
+        let passed = ["DOWNPOUR_HOME", "DOWNPOUR_TRACE"].flatMap { name in ProcessInfo.processInfo.environment[name].map { ["--env", "\(name)=\($0)"] } ?? [] }
+        p.arguments = ["-c", "while /bin/kill -0 \"$1\" 2>/dev/null; do /bin/sleep 0.2; done; shift; exec /usr/bin/open \"$@\"", "sh", "\(ProcessInfo.processInfo.processIdentifier)"]
+            + (passed.isEmpty ? [] : ["-n"] + passed) + [(app ?? here).path]
+        try? p.run()
+        Power.quit()
+    }
+}

@@ -1,0 +1,312 @@
+import AppKit
+import DownpourCore
+import Observation
+
+enum Browsers {
+    /// Who the helper may talk to. The first is fixed by the "key" in the extension's manifest. A copy that is
+    /// installed from a web store gets a number of its own, which has to be added here.
+    static let extensionIDs = ["fnheghheckheihongclbiippiplcicoc"]
+    static let firefoxID = "downpour@useronezero.github.io"
+    static let hostName = "io.github.useronezero.downpour"
+
+    enum Family { case chromium, firefox }
+
+    struct Browser: Identifiable, Hashable {
+        var name: String
+        var id: String // bundle identifier
+        var family: Family
+        /// Folders inside Application Support that it may look in for helpers.
+        var data: [String]
+        var app: URL
+    }
+
+    private static let chromium: [(name: String, id: String, data: String)] = [
+        ("Chrome", "com.google.Chrome", "Google/Chrome"), ("Brave", "com.brave.Browser", "BraveSoftware/Brave-Browser"), ("Edge", "com.microsoft.edgemac", "Microsoft Edge"),
+        ("Arc", "company.thebrowser.Browser", "Arc/User Data"), ("Dia", "company.thebrowser.dia", "Dia/User Data"), ("Comet", "ai.perplexity.comet", "Comet"),
+        ("ChatGPT Atlas", "com.openai.atlas", "com.openai.atlas/browser-data/host"), ("Vivaldi", "com.vivaldi.Vivaldi", "Vivaldi"), ("Opera", "com.operasoftware.Opera", "com.operasoftware.Opera"),
+        ("Opera GX", "com.operasoftware.OperaGX", "com.operasoftware.OperaGX"), ("Helium", "net.imput.helium", "net.imput.helium"), ("Yandex", "ru.yandex.desktop.yandex-browser", "Yandex/YandexBrowser"),
+        ("Chrome Beta", "com.google.Chrome.beta", "Google/Chrome Beta"), ("Chrome Dev", "com.google.Chrome.dev", "Google/Chrome Dev"), ("Chrome Canary", "com.google.Chrome.canary", "Google/Chrome Canary"),
+        ("Chromium", "org.chromium.Chromium", "Chromium"),
+    ]
+
+    /// Every browser on this Mac that Downpour can work with, the well-known ones first.
+    @MainActor private(set) static var installed = find()
+
+    @MainActor private static func find() -> [Browser] {
+        let workspace = NSWorkspace.shared
+        var list = chromium.compactMap { b in workspace.urlForApplication(withBundleIdentifier: b.id).map { Browser(name: b.name, id: b.id, family: .chromium, data: [b.data], app: $0) } }
+        // New ones appear all the time, and most of them are Chrome underneath.
+        for app in workspace.urlsForApplications(toOpen: URL(string: "https://example.com")!) {
+            guard let bundle = Bundle(url: app), let id = bundle.bundleIdentifier, !list.contains(where: { $0.id == id }) else { continue }
+            let name = app.deletingPathExtension().lastPathComponent
+            if isFirefox(app) {
+                // Regular Firefox only accepts extensions that Mozilla has signed.
+                if hasSignedAddOn || !["org.mozilla.firefox"].contains(id) { list.append(Browser(name: name, id: id, family: .firefox, data: ["Mozilla", name], app: app)) }
+            } else if isChromium(app) {
+                let product = bundle.object(forInfoDictionaryKey: "CrProductDirName") as? String
+                list.append(Browser(name: name, id: id, family: .chromium, data: [product, name, id].compactMap { $0 }, app: app))
+            }
+        }
+        return list
+    }
+
+    private static func isFirefox(_ app: URL) -> Bool { FileManager.default.fileExists(atPath: app.appendingPathComponent("Contents/Resources/browser/omni.ja").path) }
+    private static func isChromium(_ app: URL) -> Bool {
+        let frameworks = app.appendingPathComponent("Contents/Frameworks")
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: frameworks.path)) ?? []
+        // Apps made with Electron contain the same files, but have no extensions.
+        return names.contains { $0.hasSuffix("Framework.framework") && !$0.hasPrefix("Electron") && FileManager.default.fileExists(atPath: frameworks.appendingPathComponent($0 + "/Resources/chrome_100_percent.pak").path) }
+    }
+
+    /// Where the extension lives once unpacked. Browsers load it from here on every start.
+    static var extensionFolder: URL { DownloadCenter.defaultHome.appendingPathComponent("Downpour extension", isDirectory: true) }
+    static var addOn: URL { DownloadCenter.defaultHome.appendingPathComponent("Downpour for Firefox.xpi") }
+    /// True if this copy of the app comes with an add-on that every Firefox accepts.
+    static var hasSignedAddOn: Bool { Bundle.main.object(forInfoDictionaryKey: "DownpourSignedAddOn") as? Bool == true }
+
+    /// Tells each installed browser where to find the helper, and unpacks the extension. Runs at every
+    /// launch, because the app may have been moved or updated. Returns the browsers where that didn't work.
+    @MainActor @discardableResult
+    static func register() -> Set<String> {
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return [] }
+        unpackExtension()
+        // Tests run with their own home folder and must not touch the user's browsers.
+        guard ProcessInfo.processInfo.environment["DOWNPOUR_HOME"] == nil else { return [] }
+        installed = find()
+        return register(in: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0], installed)
+    }
+
+    @MainActor static func register(in support: URL, _ browsers: [Browser]) -> Set<String> {
+        var problems = Set<String>()
+        for b in browsers {
+            var worked = false
+            for (n, folder) in b.data.enumerated() {
+                let place = support.appendingPathComponent(folder)
+                // Only the first is certain. The others count if the browser has made them.
+                guard n == 0 || FileManager.default.fileExists(atPath: place.path) else { continue }
+                do { try writeManifest(to: place.appendingPathComponent("NativeMessagingHosts"), for: b.family); worked = true } catch {}
+            }
+            if !worked { problems.insert(b.id) }
+        }
+        // Brave, Helium and others built on Chrome only look in Chrome's own folder.
+        if browsers.contains(where: { $0.family == .chromium }) { try? writeManifest(to: support.appendingPathComponent("Google/Chrome/NativeMessagingHosts"), for: .chromium) }
+        return problems
+    }
+
+    static func writeManifest(to folder: URL, for family: Family) throws {
+        var manifest: [String: Any] = [
+            "name": hostName, "description": "Passes downloads to Downpour", "type": "stdio",
+            "path": Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/downpour-host").path,
+        ]
+        switch family {
+        case .chromium: manifest["allowed_origins"] = extensionIDs.map { "chrome-extension://\($0)/" }
+        case .firefox: manifest["allowed_extensions"] = [firefoxID]
+        }
+        let data = try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        let file = folder.appendingPathComponent(hostName + ".json")
+        if (try? Data(contentsOf: file)) == data { return }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try data.write(to: file, options: .atomic)
+    }
+
+    static var bundledVersion: String? { Bundle.main.url(forResource: "Extension", withExtension: nil).flatMap(version) }
+
+    private static func version(of folder: URL) -> String? {
+        let manifest = (try? Data(contentsOf: folder.appendingPathComponent("manifest.json"))).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        return manifest?["version"] as? String
+    }
+
+    private static func unpackExtension() {
+        let fm = FileManager.default
+        if let bundled = Bundle.main.url(forResource: "Downpour", withExtension: "xpi"), !fm.contentsEqual(atPath: bundled.path, andPath: addOn.path) {
+            try? fm.removeItem(at: addOn)
+            try? fm.copyItem(at: bundled, to: addOn)
+        }
+        guard let bundled = Bundle.main.url(forResource: "Extension", withExtension: nil), version(of: bundled) != version(of: extensionFolder) else { return }
+        try? fm.createDirectory(at: extensionFolder, withIntermediateDirectories: true)
+        // Replace the contents and keep the folder, since browsers remember the folder.
+        for old in (try? fm.contentsOfDirectory(at: extensionFolder, includingPropertiesForKeys: nil)) ?? [] { try? fm.removeItem(at: old) }
+        for new in (try? fm.contentsOfDirectory(at: bundled, includingPropertiesForKeys: nil)) ?? [] {
+            try? fm.copyItem(at: new, to: extensionFolder.appendingPathComponent(new.lastPathComponent))
+        }
+    }
+}
+
+/// Talks to the browser extension.
+@MainActor @Observable
+final class BrowserLink {
+    private(set) var clients: [SocketServer.Client: String] = [:]
+    var names: [String] { Set(clients.values).sorted() }
+    /// Browsers that macOS keeps Downpour away from.
+    var problems = Set<String>()
+
+    @ObservationIgnored private let center: DownloadCenter
+    @ObservationIgnored private let windows: WindowManager
+    @ObservationIgnored private var server: SocketServer?
+    @ObservationIgnored private let marker = DownloadCenter.defaultHome.appendingPathComponent("browser-connected")
+
+    /// The browser keeps its own copy of a download going until we confirm that ours works.
+    private struct Question { var client: SocketServer.Client; var id: Any; var mime: String?; var size: Int64? }
+    @ObservationIgnored private var questions: [UUID: Question] = [:]
+
+    init(center: DownloadCenter, windows: WindowManager) { self.center = center; self.windows = windows }
+
+    var everConnected: Bool { FileManager.default.fileExists(atPath: marker.path) }
+
+    /// False if another copy of the app is already running.
+    func start() -> Bool {
+        server = SocketServer { [weak self] client, message in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.received(message, from: client) } }
+        } onClose: { [weak self] client in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.clients[client] = nil } }
+        }
+        return server != nil
+    }
+
+    func stop() { server?.stop() }
+    func sendSettings() { server?.broadcast(settingsMessage("settings")) }
+
+    private func settingsMessage(_ type: String) -> [String: Any] {
+        let s = center.settings
+        return ["type": type, "captureOn": s.captureOn, "captureVideo": s.captureVideo, "captureMinimum": s.captureMinimum, "skipHosts": s.skipHosts,
+                "skipExtensions": s.skipExtensions, "hasTool": Tool.find("yt-dlp") != nil, "extensionVersion": Browsers.bundledVersion ?? ""]
+    }
+
+    // MARK: - Messages
+
+    private func received(_ m: [String: Any], from client: SocketServer.Client) {
+        switch m["type"] as? String {
+        case "hello":
+            clients[client] = m["browser"] as? String ?? "browser"
+            FileManager.default.createFile(atPath: marker.path, contents: nil)
+            client.send(settingsMessage("welcome"))
+        case "show": windows.showMain()
+        case "download": takeOver(m, client)
+        case "add":
+            // Chosen from the right-click menu, so problems are shown rather than handed back.
+            if let request = request(m) {
+                if let d = center.claimFreshLink(.init(request: request)) { return windows.showProgress(d) }
+                let d = center.add(.init(request: request, name: m["name"] as? String, page: page(m)), provisional: true)
+                center.begin(d)
+                present(d)
+            }
+        case "inspect": inspect(m, client)
+        case "tools": windows.showVideoTools()
+        #if DEBUG
+        // Lets the tests press these buttons.
+        case "test-update":
+            let updater = windows.updater
+            updater.check()
+            Task { while updater.state == .looking { try? await Task.sleep(for: .milliseconds(50)) }; updater.install(); while updater.state != .ready, !updater.isFailed { try? await Task.sleep(for: .milliseconds(50)) }; Trace.note("update \(updater.state)") }
+        case "test-tools":
+            let tools = windows.tools
+            Task { let new = await tools.update(force: true); Trace.note("tools \(tools.state) \(tools.version ?? "-") \(new)") }
+        #endif
+        case "site": if let request = request(m) { windows.showGrab(start: request.url.absoluteString, spec: request) }
+        case "grab": grab(m)
+        case "links": chooseLinks(m)
+        case "settings":
+            var s = center.settings
+            if let on = m["captureOn"] as? Bool { s.captureOn = on }
+            if let on = m["captureVideo"] as? Bool { s.captureVideo = on }
+            if let host = m["skipHost"] as? String, !s.skipHosts.contains(host) { s.skipHosts.append(host) }
+            if let host = m["unskipHost"] as? String { s.skipHosts.removeAll { $0 == host } }
+            center.settings = s
+        default: break
+        }
+    }
+
+    private func request(_ m: [String: Any], url: String? = nil) -> RequestSpec? {
+        guard let text = url ?? m["url"] as? String, let url = URL(string: text), Links.schemes.contains(url.scheme?.lowercased() ?? ""), url.host != nil else { return nil }
+        let cookies = (m["cookies"] as? [[String: Any]] ?? []).compactMap { c -> BrowserCookie? in
+            guard let name = c["name"] as? String, let value = c["value"] as? String, let domain = c["domain"] as? String else { return nil }
+            return BrowserCookie(name: name, value: value, domain: domain, path: c["path"] as? String ?? "/", secure: c["secure"] as? Bool ?? false, hostOnly: c["hostOnly"] as? Bool ?? true)
+        }
+        return RequestSpec(url: url, referrer: m["referrer"] as? String, userAgent: m["userAgent"] as? String, headers: m["headers"] as? [String: String] ?? [:], cookies: cookies)
+    }
+
+    private func page(_ m: [String: Any]) -> URL? { (m["page"] as? String).flatMap(URL.init(string:)).flatMap { ["http", "https"].contains($0.scheme ?? "") ? $0 : nil } }
+    private func number(_ v: Any?) -> Int64? { (v as? NSNumber).map(\.int64Value).flatMap { $0 > 0 ? $0 : nil } }
+
+    // MARK: Taking over a download
+
+    private func takeOver(_ m: [String: Any], _ client: SocketServer.Client) {
+        guard let id = m["id"], let request = request(m) else { return client.send(["type": "answer", "id": m["id"] ?? NSNull(), "taken": false]) }
+        let offer = DownloadCenter.Offer(request: request, name: m["name"] as? String, size: number(m["size"]), page: page(m))
+        if let d = center.claimFreshLink(offer) {
+            client.send(["type": "answer", "id": id, "taken": true])
+            return windows.showProgress(d)
+        }
+        let d = center.add(offer, provisional: true)
+        questions[d.id] = Question(client: client, id: id, mime: m["mime"] as? String, size: offer.size)
+        center.begin(d)
+        // The browser won't wait for ever before asking its own questions.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 11) { [weak self] in MainActor.assumeIsolated { self?.decline(d, "The server didn't answer in time.") } }
+    }
+
+    /// The engine reached the server. Is it really the file the browser was about to save?
+    func ready(_ d: Download, _ info: ResourceInfo) {
+        guard let q = questions[d.id] else { return }
+        if let expected = q.size, let total = info.total, expected != total { return decline(d, "The server sent something else.") }
+        // Links that work once, or only with a login we don't have, usually lead to a web page.
+        let isPage = info.mime?.lowercased().hasPrefix("text/html") == true, wantedPage = q.mime?.lowercased().hasPrefix("text/html") == true
+        if isPage, !wantedPage { return decline(d, "The server sent a web page instead of the file.") }
+        questions[d.id] = nil
+        q.client.send(["type": "answer", "id": q.id, "taken": true])
+        present(d)
+    }
+
+    /// Returns true if the browser is still looking after this download, so nobody needs to be told.
+    func failed(_ d: Download) -> Bool {
+        guard questions[d.id] != nil else { return false }
+        decline(d, d.record.error?.message ?? "")
+        return true
+    }
+
+    private func decline(_ d: Download, _ why: String) {
+        guard let q = questions.removeValue(forKey: d.id) else { return }
+        q.client.send(["type": "answer", "id": q.id, "taken": false, "why": why])
+        center.remove([d], deleteFiles: false)
+    }
+
+    private func present(_ d: Download) {
+        if center.settings.askBeforeDownload { return windows.ask(about: d) }
+        center.confirm(d, name: d.record.name, folder: d.record.folder, later: false)
+        if d.status == .running, center.settings.showProgressWindow { windows.showProgress(d) }
+    }
+
+    // MARK: Video and links
+
+    private func inspect(_ m: [String: Any], _ client: SocketServer.Client) {
+        guard let id = m["id"], let request = request(m) else { return }
+        let isPage = m["kind"] as? String == "page", proxy = center.settings.proxy, tools = windows.tools
+        Task {
+            let offer = isPage ? await MediaInspector.inspectPage(request.url) { await tools.update(force: true) } : await MediaInspector.inspect(request, proxy: proxy)
+            let choices = (try? JSONEncoder().encode(offer.choices)).flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? []
+            client.send(["type": "offer", "id": id, "title": offer.title ?? NSNull(), "choices": choices, "problem": offer.problem ?? NSNull()])
+        }
+    }
+
+    private func grab(_ m: [String: Any]) {
+        guard let json = m["choice"], let data = try? JSONSerialization.data(withJSONObject: json), let choice = try? JSONDecoder().decode(MediaChoice.self, from: data),
+              let request = request(m, url: choice.url.absoluteString) else { return }
+        let title = (m["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Video"
+        // Slashes in a title are punctuation, not folders.
+        let name = title.replacingOccurrences(of: "/", with: "-") + "." + choice.ext
+        let d = center.add(.init(request: request, name: name, size: choice.size, source: choice.source, page: page(m)), provisional: true)
+        center.begin(d)
+        present(d)
+    }
+
+    private func chooseLinks(_ m: [String: Any]) {
+        guard let list = m["links"] as? [[String: Any]] else { return }
+        let items = list.compactMap { l -> LinkItem? in
+            guard let url = l["url"] as? String, var r = request(m, url: url) else { return nil }
+            // Only keep the cookies this link could need.
+            let host = "." + (r.url.host ?? "").lowercased()
+            r.cookies = r.cookies.filter { host.hasSuffix("." + $0.domain.lowercased().trimmingPrefix(".")) }
+            return LinkItem(offer: .init(request: r, page: page(m)), text: l["text"] as? String)
+        }
+        if !items.isEmpty { windows.showLinks(items, title: (m["title"] as? String).map { "Downloads on “\($0)”" }) }
+    }
+}

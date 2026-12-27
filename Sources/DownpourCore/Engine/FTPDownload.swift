@@ -1,0 +1,308 @@
+import CurlShim
+import Foundation
+
+/// Downloads a file from an FTP server over several connections. FTP is old and simple, so this is too: every
+/// connection is a thread that fetches one range after another.
+public final class FTPDownload: DownloadJob, @unchecked Sendable {
+    public var onEvent: ((JobEvent) -> Void)?
+
+    private let spec: RequestSpec
+    private let part: URL
+    private let state: URL
+    private let options: EngineOptions
+    private let limiters: [RateLimiter]
+    /// FTP servers rarely allow more, and the rest would only be refused.
+    private static let most = 8
+
+    private let lock = NSLock()
+    // Guarded by `lock`.
+    private var map: SegmentMap?
+    private var file: PartFile?
+    private var streamed: Int64 = 0
+    private var workers: [Worker] = []
+    private var wanted: Int
+    private var isRunning = false
+    private var phase = JobPhase.idle
+    private var modified: String?
+    private var canResume = true
+    /// The server wouldn't tell the size, so whether the file exists only shows when it arrives.
+    private var isBlind = false
+    private var meter = SpeedMeter()
+    private var failures = 0
+    private var lastProblem: DownloadError?
+    private var stopping: [() -> Void] = []
+    private var lastSave = 0.0
+
+    public init(spec: RequestSpec, part: URL, state: URL, options: EngineOptions, limiters: [RateLimiter]) {
+        self.spec = spec; self.part = part; self.state = state; self.options = options; self.limiters = limiters
+        wanted = min(Self.most, options.connections)
+    }
+
+    // MARK: - Control
+
+    public func start() {
+        let mayStart: Bool = lock.withLock { defer { isRunning = true; phase = .connecting }; return !isRunning }
+        if mayStart { Thread.detachNewThread { self.run() } }
+    }
+
+    public func stop(completion: (() -> Void)?) {
+        let isIdle: Bool = lock.withLock {
+            if !isRunning { return true }
+            if let completion { stopping.append(completion) }
+            isRunning = false
+            return false
+        }
+        if isIdle { completion?() }
+    }
+
+    public func setConnections(_ count: Int) { lock.withLock { wanted = max(1, min(Self.most, count)) } }
+    public func limitChanged() {}
+    public func reconnect() { lock.withLock { workers.forEach { $0.isCancelled = true } } }
+
+    public func snapshot() -> JobSnapshot {
+        lock.withLock {
+            var s = JobSnapshot()
+            s.phase = phase
+            s.received = map?.received ?? streamed
+            s.total = map?.total
+            s.resumable = map != nil && canResume
+            meter.sample(s.received)
+            s.speed = phase == .downloading ? meter.rate : 0
+            s.connections = workers.map { ConnectionInfo(id: $0.id, received: $0.bytes, speed: $0.meter.rate, status: $0.bytes > 0 ? .receiving : .connecting) }
+            if let map, map.total > 0 {
+                let total = Double(map.total)
+                s.spans = map.segments.map { Stretch(start: Double($0.start) / total, filled: Double($0.written) / total, end: Double($0.end) / total, active: $0.owner != nil && !$0.isDone) }
+            }
+            return s
+        }
+    }
+
+    // MARK: - The thread in charge
+
+    private func run() {
+        switch prepare() {
+        case .failure(let error): return end(.failed(error))
+        case .success: break
+        }
+        var id = 0
+        while true {
+            enum Step { case wait, more, done, stop, fail(DownloadError) }
+            let step: Step = lock.withLock {
+                let now = monotonicNow()
+                workers.forEach { $0.meter.sample($0.bytes, at: now) }
+                if !isRunning { return .stop }
+                if map?.isComplete == true, workers.isEmpty { return .done }
+                if let lastProblem, workers.isEmpty, lastProblem.isPermanent || failures > 8 { return .fail(lastProblem) }
+                if map?.isComplete != true, workers.count < (map == nil || !canResume ? 1 : wanted), failures == 0 || workers.isEmpty { return .more }
+                return .wait
+            }
+            switch step {
+            case .wait: Thread.sleep(forTimeInterval: 0.05)
+            case .done: return end(.finished)
+            case .stop:
+                while lock.withLock({ !workers.isEmpty }) { Thread.sleep(forTimeInterval: 0.02) }
+                return end(.stopped)
+            case .fail(let error): return end(.failed(error))
+            case .more:
+                let pause = lock.withLock { failures == 0 ? 0 : min(20, 0.5 * pow(2, Double(failures - 1))) }
+                let until = monotonicNow() + pause
+                while monotonicNow() < until, lock.withLock({ isRunning }) { Thread.sleep(forTimeInterval: 0.05) }
+                id += 1
+                let w = Worker(id: id, job: self)
+                lock.withLock { workers.append(w) }
+                Thread.detachNewThread { self.work(w) }
+                // One after the other, as servers tend to dislike a crowd at the door.
+                Thread.sleep(forTimeInterval: 0.03)
+            }
+            if lock.withLock({ monotonicNow() - lastSave > 2 }) { save() }
+        }
+    }
+
+    private func end(_ last: JobPhase) {
+        if last != .finished { save() }
+        let (waiting, size): ([() -> Void], Int64) = lock.withLock {
+            let size = map?.total ?? streamed
+            if last == .finished { file?.truncate(to: size); file?.barrier() }
+            file = nil
+            phase = last
+            isRunning = false
+            defer { stopping = [] }
+            return (stopping, size)
+        }
+        _ = size
+        if last == .finished { try? FileManager.default.removeItem(at: state) }
+        waiting.forEach { $0() }
+        if case .failed(let error) = last { onEvent?(.failed(error)) }
+        if last == .finished { onEvent?(.finished(part)) }
+    }
+
+    /// Finds out how large the file is, and what is left of an earlier try.
+    private func prepare() -> Result<Void, DownloadError> {
+        var look = ftp_result()
+        for attempt in 0..<4 {
+            guard lock.withLock({ isRunning }) else { return .success(()) }
+            look = fetch(from: 0, count: -1, onlyLook: true, Worker(id: 0, job: self))
+            if look.code == 0 || error(for: look).isPermanent { break }
+            Thread.sleep(forTimeInterval: 0.5 * pow(2, Double(attempt)))
+        }
+        if look.code == FTP_NO_SUCH_FILE {
+            // It may only mean that the server doesn't answer such questions. Ask for the file itself.
+            do { let opened = try PartFile(url: part, size: nil, startOver: true); lock.withLock { file = opened; isBlind = true } } catch { return .failure(DownloadError(error)) }
+            return .success(())
+        }
+        guard look.code == 0 else { return lock.withLock { isRunning } ? .failure(error(for: look)) : .success(()) }
+        let date = look.modified > 0 ? "\(look.modified)" : nil, size = look.size >= 0 ? look.size : nil
+
+        let saved = (try? Data(contentsOf: state)).flatMap { try? JSONDecoder().decode(SegmentedDownload.SavedState.self, from: $0) }
+        let onDisk = (try? FileManager.default.attributesOfItem(atPath: part.path)[.size] as? Int64) ?? -1
+        do {
+            if let saved, saved.map.received > 0, onDisk == saved.map.total {
+                guard size == saved.map.total, saved.lastModified == nil || date == nil || saved.lastModified == date else { return .failure(.fileChanged) }
+                let opened = try PartFile(url: part, size: size, startOver: false)
+                lock.withLock { map = saved.map; file = opened }
+            } else {
+                let opened = try PartFile(url: part, size: size, startOver: true)
+                lock.withLock { map = size.map { SegmentMap(total: $0) }; file = opened }
+            }
+        } catch { return .failure(DownloadError(error)) }
+        lock.withLock { modified = date; phase = .downloading }
+        onEvent?(.ready(ResourceInfo(finalURL: spec.url, total: size, mime: nil, dispositionName: nil, etag: nil, lastModified: date)))
+        return .success(())
+    }
+
+    private func save() {
+        let (current, target, date) = lock.withLock { lastSave = monotonicNow(); return (map, file, modified) }
+        guard let current, current.received > 0 else { return }
+        target?.barrier()
+        if let data = try? JSONEncoder().encode(SegmentedDownload.SavedState(map: current, etag: nil, lastModified: date, finalURL: spec.url)) { try? data.write(to: state, options: .atomic) }
+    }
+
+    // MARK: - One connection
+
+    fileprivate final class Worker {
+        let id: Int
+        unowned let job: FTPDownload
+        // Guarded by the job's lock.
+        var bytes: Int64 = 0
+        var meter = SpeedMeter()
+        var isCancelled = false
+        // Only used by its own thread.
+        var position: Int64 = 0
+        var problem: DownloadError?
+        let session = ftp_open()
+        init(id: Int, job: FTPDownload) { self.id = id; self.job = job }
+        deinit { ftp_close(session) }
+    }
+
+    private func work(_ w: Worker) {
+        defer { lock.withLock { map?.release(w.id); workers.removeAll { $0 === w } } }
+        while true {
+            enum Job { case range(Int64, Int64), whole, nothing }
+            let next: Job = lock.withLock {
+                guard isRunning, !w.isCancelled, workers.count <= max(1, wanted) else { return .nothing }
+                guard map != nil else { return .whole }
+                map!.release(w.id)
+                let speeds = Dictionary(uniqueKeysWithValues: workers.map { ($0.id, $0.meter.rate) })
+                guard let claim = map!.claim(by: w.id, minSplit: 1 << 20, speedOf: { speeds[$0].flatMap { $0 > 0 ? $0 : nil } }) else { return .nothing }
+                return .range(claim.segment.written, claim.segment.end - claim.segment.written)
+            }
+            let result: ftp_result
+            switch next {
+            case .nothing: return
+            case .whole:
+                w.position = 0
+                lock.withLock { streamed = 0 }
+                result = fetch(from: 0, count: -1, onlyLook: false, w)
+            case .range(let from, let count):
+                w.position = from
+                result = fetch(from: from, count: count, onlyLook: false, w)
+            }
+            let isFinished: Bool = lock.withLock {
+                guard map != nil else {
+                    if result.code == 0 { map = SegmentMap(total: streamed); _ = map!.claim(by: w.id, minSplit: 1) { _ in nil }; _ = map!.reserve(0, count: Int(streamed), for: w.id); map!.commit(for: w.id) }
+                    return result.code == 0
+                }
+                return map!.segment(ownedBy: w.id)?.isDone ?? true
+            }
+            if isFinished { lock.withLock { failures = 0; lastProblem = nil }; continue }
+
+            let isOver = lock.withLock { !isRunning || w.isCancelled }
+            if isOver { return }
+            lock.withLock {
+                // As long as others are getting through, this only means one connection too many.
+                if workers.count > 1 { wanted = max(1, workers.count - 1); return }
+                if result.code == FTP_NO_RESUME, canResume {
+                    // Then all of it has to come in one go.
+                    canResume = false
+                    let total = map?.total
+                    map = total.map { SegmentMap(total: $0) }
+                    return
+                }
+                lastProblem = w.problem ?? error(for: result)
+                failures = w.bytes > 0 ? 1 : failures + 1
+            }
+            return
+        }
+    }
+
+    private func fetch(from: Int64, count: Int64, onlyLook: Bool, _ w: Worker) -> ftp_result {
+        let user = spec.username, password = spec.password
+        let proxy = options.proxy.map { "\($0.kind == .http ? "http" : "socks5h")://\($0.host):\($0.port)" }
+        return withExtendedLifetime(w) {
+            spec.url.absoluteString.withCString { url in with(user) { user in with(password) { password in with(proxy) { proxy in
+                // A server that can't start in the middle is asked for everything from the beginning.
+                let isWhole = !lock.withLock({ canResume }) || count < 0
+                var request = ftp_request(session: w.session, url: url, user: user, password: password, proxy: proxy, from: from, count: isWhole ? -1 : count, only_look: onlyLook, skip_size: lock.withLock { isBlind }, patience: 25,
+                    receive: { data, n, context in Unmanaged<Worker>.fromOpaque(context!).takeUnretainedValue().take(data!, n) },
+                    go_on: { context in let w = Unmanaged<Worker>.fromOpaque(context!).takeUnretainedValue(); return w.job.lock.withLock { w.job.isRunning && !w.isCancelled } },
+                    context: Unmanaged.passUnretained(w).toOpaque())
+                return ftp_fetch(&request)
+            } } } }
+        }
+    }
+
+    private func with<R>(_ s: String?, _ body: (UnsafePointer<CChar>?) -> R) -> R { if let s { return s.withCString { body($0) } } else { return body(nil) } }
+
+    fileprivate func received(_ data: UnsafeRawPointer, _ n: Int, _ w: Worker) -> Bool {
+        lock.lock()
+        guard isRunning, !w.isCancelled, let file else { lock.unlock(); return false }
+        var count = n
+        if map != nil {
+            guard let accepted = map!.reserve(w.position, count: n, for: w.id) else { lock.unlock(); return false }
+            count = accepted
+        }
+        lock.unlock()
+        do { try file.write(Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: data), count: n, deallocator: .none), count: count, at: w.position) } catch {
+            w.problem = DownloadError(error)
+            return false
+        }
+        if w.position == 0, lock.withLock({ defer { if isBlind { phase = .downloading } }; return isBlind && phase == .connecting }) {
+            onEvent?(.ready(ResourceInfo(finalURL: spec.url, total: nil, mime: nil, dispositionName: nil, etag: nil, lastModified: nil)))
+        }
+        w.position += Int64(count)
+        let isDone: Bool = lock.withLock {
+            w.bytes += Int64(count)
+            guard map != nil else { streamed += Int64(count); return false }
+            return map!.commit(for: w.id)
+        }
+        let wait = limiters.map { $0.charge(count) }.max() ?? 0
+        if wait > 0 { Thread.sleep(forTimeInterval: min(wait, 10)) }
+        // Someone else has taken over the rest of this range.
+        return !(isDone && count < n)
+    }
+
+    private func error(for r: ftp_result) -> DownloadError {
+        var r = r
+        let message = withUnsafeBytes(of: &r.message) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        switch r.code {
+        case FTP_LOGIN_DENIED: return r.reply == 421 ? .network("The server is full. Trying again later may help.") : .authRequired(nil)
+        case FTP_NO_SUCH_FILE: return .http(404)
+        case FTP_ACCESS_DENIED: return r.reply == 550 ? .http(404) : .network(message)
+        default: return r.reply == 550 ? .http(404) : .network(message)
+        }
+    }
+}
+
+extension FTPDownload.Worker {
+    fileprivate func take(_ data: UnsafeRawPointer, _ n: Int) -> Bool { job.received(data, n, self) }
+}

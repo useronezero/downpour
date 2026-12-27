@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Downpour</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <img src="icons/48.png" alt="" width="30" height="30">
+    <div>
+      <h1>Downpour</h1>
+      <p id="status">Connecting</p>
+    </div>
+    <button id="open" type="button">Open app</button>
+  </header>
+
+  <section id="found" aria-live="polite"></section>
+
+  <section class="settings">
+    <label><span>Take over downloads</span><input id="capture" type="checkbox" role="switch"></label>
+    <label id="siteRow"><span>Also on <b id="site"></b></span><input id="onSite" type="checkbox" role="switch"></label>
+    <label><span>Button on videos</span><input id="video" type="checkbox" role="switch"></label>
+  </section>
+
+  <div class="more">
+    <button id="links" type="button">Links on this page</button>
+    <button id="grab" type="button">Whole website</button>
+  </div>
+  <p class="hint">Hold Option while clicking a link to use the browser instead.</p>
+  <script src="popup.js" type="module"></script>
+</body>
+</html>

@@ -1,0 +1,126 @@
+import Foundation
+import Observation
+
+/// What is remembered about a download between launches.
+public struct Record: Codable, Identifiable, Equatable, Sendable {
+    public enum Status: String, Codable, Sendable { case queued, running, paused, finished, failed }
+
+    public var id = UUID()
+    public var request: RequestSpec
+    /// Set for streaming video, which isn't a single file on the server.
+    public var source: MediaSource?
+    public var page: URL?
+    public var name: String
+    public var folder: URL
+    public var category: String
+    public var status = Status.paused
+    public var error: DownloadError?
+    public var total: Int64?
+    public var received: Int64 = 0
+    public var resumable: Bool?
+    public var added = Date()
+    public var finished: Date?
+    /// Seconds spent actually downloading, for the average speed.
+    public var activeSeconds: Double = 0
+    public var connections: Int?
+    /// Bytes per second. Zero means no limit of its own.
+    public var limit: Int64 = 0
+    public var part: URL
+    /// Waiting its turn, or started by the queue rather than by hand.
+    public var inQueue = false
+    /// Which queue that is.
+    public var queue = Queue.main
+    /// How often the queue has given it another chance, and when the next one may start.
+    public var tries = 0
+    public var notBefore: Date?
+    /// Stopped because the data limit was reached. Continues by itself.
+    public var waitsForData = false
+    /// Takes the place of a file that already has this name, instead of getting a number.
+    public var replaces = false
+    /// What to do when this one is done.
+    public var after = WhenDone.nothing
+    /// Tells whether the file on the server is still the one that was downloaded.
+    public var version: FileVersion?
+    /// What was used before the link was updated, until the new one has proved to be the same file.
+    public var previousRequest: RequestSpec?
+
+    public var file: URL { folder.appendingPathComponent(name) }
+
+    init(id: UUID = UUID(), request: RequestSpec, source: MediaSource? = nil, page: URL? = nil, name: String, folder: URL, category: String, part: URL) {
+        self.id = id; self.request = request; self.source = source; self.page = page
+        self.name = name; self.folder = folder; self.category = category; self.part = part
+    }
+
+    /// Only what a download cannot do without has to be there, so that a list written by another version
+    /// of the app still opens.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(id: try c.decode(UUID.self, forKey: .id), request: try c.decode(RequestSpec.self, forKey: .request),
+                  source: try? c.decodeIfPresent(MediaSource.self, forKey: .source), page: try? c.decodeIfPresent(URL.self, forKey: .page),
+                  name: try c.decode(String.self, forKey: .name), folder: try c.decode(URL.self, forKey: .folder),
+                  category: (try? c.decode(String.self, forKey: .category)) ?? Category.other.id, part: try c.decode(URL.self, forKey: .part))
+        c.read(.status, &status); c.read(.received, &received); c.read(.added, &added); c.read(.activeSeconds, &activeSeconds)
+        c.read(.limit, &limit); c.read(.inQueue, &inQueue); c.read(.queue, &queue); c.read(.tries, &tries)
+        c.read(.waitsForData, &waitsForData); c.read(.replaces, &replaces); c.read(.after, &after)
+        error = try? c.decodeIfPresent(DownloadError.self, forKey: .error)
+        total = try? c.decodeIfPresent(Int64.self, forKey: .total)
+        resumable = try? c.decodeIfPresent(Bool.self, forKey: .resumable)
+        finished = try? c.decodeIfPresent(Date.self, forKey: .finished)
+        connections = try? c.decodeIfPresent(Int.self, forKey: .connections)
+        notBefore = try? c.decodeIfPresent(Date.self, forKey: .notBefore)
+        version = try? c.decodeIfPresent(FileVersion.self, forKey: .version)
+        previousRequest = try? c.decodeIfPresent(RequestSpec.self, forKey: .previousRequest)
+    }
+}
+
+/// How a server tells one version of a file from the next.
+public struct FileVersion: Codable, Equatable, Sendable {
+    public var etag: String?
+    public var lastModified: String?
+    public var size: Int64?
+
+    /// False when there is nothing to compare, because fetching a file again for no reason is worse.
+    func differs(from now: FileVersion) -> Bool {
+        if let size, let other = now.size, size != other { return true }
+        if let lastModified, let other = now.lastModified { return lastModified != other }
+        if let etag, let other = now.etag { return etag != other }
+        return false
+    }
+}
+
+/// A download as the app shows it: its record plus what is happening right now.
+@MainActor @Observable
+public final class Download: Identifiable {
+    public nonisolated let id: UUID
+    public internal(set) var record: Record
+    public internal(set) var live = JobSnapshot()
+    /// Started in the background while the user is still being asked about it.
+    public internal(set) var isProvisional = false
+    @ObservationIgnored var job: (any DownloadJob)?
+    @ObservationIgnored let limiter = RateLimiter()
+
+    init(_ record: Record) {
+        id = record.id
+        self.record = record
+        limiter.limit = record.limit
+    }
+
+    public var status: Record.Status { record.status }
+    public var isRunning: Bool { record.status == .running }
+    public var received: Int64 { isRunning && live.phase != .connecting ? max(live.received, 0) : record.received }
+    public var total: Int64? { record.status == .finished ? record.total : live.total ?? record.total }
+    public var speed: Double { isRunning ? live.speed : 0 }
+    public var eta: TimeInterval? { isRunning ? live.eta : nil }
+    public var resumable: Bool? { live.resumable ?? record.resumable }
+    public var progress: Double? {
+        if record.status == .finished { return 1 }
+        if isRunning, let p = live.progress { return p }
+        guard let total, total > 0 else { return nil }
+        return min(1, Double(record.received) / Double(total))
+    }
+
+    public var averageSpeed: Double? {
+        guard let total = record.total, record.activeSeconds > 0.2 else { return nil }
+        return Double(total) / record.activeSeconds
+    }
+}

@@ -1,0 +1,84 @@
+// Updates the app, and installs the video helper, from a pretend GitHub. Usage: node run.mjs <Downpour.app>
+import { execFileSync, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { sleep, until } from '../e2e/browser.mjs';
+
+const dir = fs.mkdtempSync(path.join(process.env.TEST_TMP ?? os.tmpdir(), 'app-')), check = (ok, why) => { if (!ok) throw new Error(why); };
+const sh = (c, ...a) => execFileSync(c, a, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+const plist = app => path.join(app, 'Contents/Info.plist'), versionOf = app => sh('plutil', '-extract', 'CFBundleShortVersionString', 'raw', plist(app)).trim();
+const pack = (folder, zip) => { sh('ditto', '-c', '-k', '--keepParent', folder, zip); return fs.readFileSync(zip); };
+
+/** The app as a later version, signed again unless told otherwise. */
+function later(name, version, { id, sign = true } = {}) {
+  const app = path.join(dir, name, 'Downpour.app'); fs.cpSync(process.argv[2], app, { recursive: true, verbatimSymlinks: true });
+  sh('plutil', '-replace', 'CFBundleShortVersionString', '-string', version, plist(app)); if (id) sh('plutil', '-replace', 'CFBundleIdentifier', '-string', id, plist(app));
+  if (sign) sh('codesign', '--force', '--sign', '-', app);
+  return pack(app, path.join(dir, name + '.zip'));
+}
+const releases = {}; // "owner/name" → { version, files: { name: bytes }, digests? }
+const github = http.createServer((q, r) => {
+  const m = /^\/repos\/([^/]+\/[^/]+)\/releases\/latest$/.exec(q.url), base = `http://127.0.0.1:${github.address().port}`;
+  if (m) {
+    const rel = releases[m[1]]; if (!rel) { r.writeHead(404); return r.end(); }
+    return r.end(JSON.stringify({ tag_name: rel.version, body: '## New\n- Faster', html_url: base, assets: Object.entries(rel.files).map(([name, b]) => ({ name, size: b.length, browser_download_url: `${base}/${m[1]}/${name}`, digest: 'sha256:' + crypto.createHash('sha256').update(rel.promised?.[name] ?? b).digest('hex') })) }));
+  }
+  const [, owner, repo, name] = q.url.split('/'), b = releases[`${owner}/${repo}`]?.files[name]; if (!b) { r.writeHead(404); return r.end(); }
+  const g = /bytes=(\d+)-(\d*)/.exec(q.headers.range ?? ''), from = g ? +g[1] : 0, to = g?.[2] ? Math.min(+g[2], b.length - 1) : b.length - 1;
+  r.writeHead(g ? 206 : 200, { 'content-length': to - from + 1, 'accept-ranges': 'bytes', ...(g ? { 'content-range': `bytes ${from}-${to}/${b.length}` } : {}) }); r.end(b.subarray(from, to + 1));
+});
+await new Promise(r => github.listen(0, '127.0.0.1', r));
+
+let n = 0;
+/** A fresh copy of the app with a home of its own. */
+async function fresh() {
+  const d = path.join(dir, 'run' + n++), app = path.join(d, 'Downpour.app'), home = path.join(d, 'home'), trace = path.join(d, 'trace.txt'); fs.mkdirSync(home, { recursive: true });
+  fs.cpSync(process.argv[2], app, { recursive: true, verbatimSymlinks: true });
+  fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({ folder: d, showMenuBarIcon: false }));
+  const p = spawn(path.join(app, 'Contents/MacOS/Downpour'), ['--background'], { env: { ...process.env, DOWNPOUR_HOME: home, DOWNPOUR_TRACE: trace, DOWNPOUR_GITHUB: `http://127.0.0.1:${github.address().port}`, DOWNPOUR_NO_TOOLS: '1' }, stdio: 'ignore' });
+  const socket = path.join(home, 'bridge.sock'); await until('the app', () => fs.existsSync(socket));
+  const kill = () => { try { execFileSync('pkill', ['-KILL', '-f', path.join(app, 'Contents/MacOS/Downpour')]); } catch {} }; process.on('exit', kill);
+  const tell = m => new Promise((ok, no) => { const s = net.connect(socket, () => { s.write(JSON.stringify(m) + '\n'); setTimeout(() => { s.end(); ok(); }, 200); }); s.on('error', no); });
+  return { app, home, kill, tell, pid: p.pid, socket, said: what => until(what, () => fs.existsSync(trace) && fs.readFileSync(trace, 'utf8').split('\n').find(l => l.startsWith(what)), 25) };
+}
+const mine = 'useronezero/downpour', now = versionOf(process.argv[2]);
+
+const tests = {
+  async 'updates itself and starts again'() {
+    releases[mine] = { version: 'v99.0.0', files: { 'Downpour.zip': later('good', '99.0.0'), 'Downpour.dmg': Buffer.from('x') } };
+    const a = await fresh(); await a.tell({ type: 'test-update' });
+    await until('the new version', () => versionOf(a.app) === '99.0.0', 20);
+    await until('the old one to quit', () => { try { process.kill(a.pid, 0); return false; } catch { return true; } });
+    await until('the new one to start', () => { try { return +sh('pgrep', '-f', path.join(a.app, 'Contents/MacOS/Downpour')) !== a.pid; } catch { return false; } });
+    sh('codesign', '--verify', '--strict', '--deep', a.app); check(!fs.existsSync(path.join(a.home, 'Update')), 'left its work behind'); await sleep(500); a.kill();
+  },
+  async 'refuses what was changed on the way'() {
+    const good = later('swap', '99.0.0'), bad = Buffer.from(good); bad[bad.length >> 1] ^= 1; releases[mine] = { version: 'v99.0.0', files: { 'Downpour.zip': bad }, promised: { 'Downpour.zip': good } };
+    const a = await fresh(); await a.tell({ type: 'test-update' }); const l = await a.said('update'); check(l.includes('failed') && versionOf(a.app) === now, l); a.kill();
+  },
+  async 'refuses another app, a broken signature and the wrong version'() {
+    for (const [name, zip] of [['other', later('other', '99.0.0', { id: 'com.example.other' })], ['broken', later('broken', '99.0.0', { sign: false })], ['wrong', later('wrong', '98.0.0')]]) {
+      releases[mine] = { version: 'v99.0.0', files: { 'Downpour.zip': zip } };
+      const a = await fresh(); await a.tell({ type: 'test-update' }); const l = await a.said('update'); check(l.includes('failed') && versionOf(a.app) === now, `${name}: ${l}`); a.kill();
+    }
+  },
+  async 'gets the video helper, and replaces it when there is a newer one'() {
+    const tool = v => { const d = path.join(dir, 'tool' + v); fs.mkdirSync(path.join(d, '_internal'), { recursive: true }); fs.writeFileSync(path.join(d, 'yt-dlp_macos'), `#!/bin/sh\necho ${v}\n`, { mode: 0o755 }); const z = path.join(dir, v + '.zip'); execFileSync('zip', ['-q', '-r', z, '.'], { cwd: d }); return fs.readFileSync(z); };
+    const engine = Buffer.from('#!/bin/sh\n'); releases['quickjs-ng/quickjs'] = { version: 'v0.19.0', files: { 'qjs-darwin-arm64': engine, 'qjs-darwin-x86_64': engine } };
+    releases['yt-dlp/yt-dlp'] = { version: '2026.12.12', files: { 'yt-dlp_macos.zip': tool('2026.12.12') } };
+    const a = await fresh(); await a.tell({ type: 'test-tools' }); const l = await a.said('tools'); check(l === 'tools ready 2026.12.12 true', l);
+    const at = path.join(a.home, 'Tools/yt-dlp/yt-dlp_macos'); check(sh(at).trim() === '2026.12.12', 'does not run');
+    releases['yt-dlp/yt-dlp'] = { version: '2027.01.01', files: { 'yt-dlp_macos.zip': tool('2027.01.01') } };
+    await a.tell({ type: 'test-tools' }); await a.said('tools ready 2027.01.01 true'); check(sh(at).trim() === '2027.01.01', 'still the old one');
+    await a.tell({ type: 'test-tools' }); await a.said('tools ready 2027.01.01 false');
+    check(fs.readdirSync(path.join(a.home, 'Tools')).sort().join() === 'installed.json,qjs,yt-dlp', fs.readdirSync(path.join(a.home, 'Tools')).join()); a.kill();
+  },
+};
+let failed = 0;
+for (const [name, f] of Object.entries(tests)) { try { await f(); console.log(`  ok   ${name}`); } catch (e) { failed++; console.log(`  FAIL ${name}: ${e.message}`); } }
+github.closeAllConnections(); github.close(); fs.rmSync(dir, { recursive: true, force: true });
+console.log(`${Object.keys(tests).length - failed}/${Object.keys(tests).length} passed`); process.exit(failed ? 1 : 0);

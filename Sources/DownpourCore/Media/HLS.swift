@@ -1,0 +1,196 @@
+import Foundation
+
+/// An HTTP Live Streaming playlist (RFC 8216), either a list of qualities or a list of segments.
+public struct HLSPlaylist {
+    public struct Variant: Equatable {
+        public var url: URL
+        public var bandwidth: Int
+        public var width: Int?
+        public var height: Int?
+        public var frameRate: Double?
+        public var codecs: String?
+        public var audioGroup: String?
+
+        var isAudioOnly: Bool {
+            guard height == nil, let codecs, !codecs.isEmpty else { return false }
+            return codecs.split(separator: ",").allSatisfy { c in
+                ["mp4a", "ac-3", "ec-3", "opus", "flac", "alac"].contains { c.trimmingCharacters(in: .whitespaces).lowercased().hasPrefix($0) }
+            }
+        }
+    }
+
+    public struct Rendition: Equatable {
+        public var group: String
+        public var name: String
+        public var language: String?
+        public var url: URL?
+        public var isDefault: Bool
+    }
+
+    public struct Key: Hashable {
+        public var url: URL
+        public var iv: Data?
+    }
+
+    public struct Map: Hashable {
+        public var url: URL
+        public var range: Range<Int64>?
+        public var key: Key?
+    }
+
+    public struct Segment: Equatable {
+        public var url: URL
+        public var duration: Double
+        public var range: Range<Int64>?
+        public var key: Key?
+        public var map: Map?
+        public var sequence: Int
+
+        public static func == (a: Segment, b: Segment) -> Bool { a.url == b.url && a.range == b.range && a.sequence == b.sequence }
+    }
+
+    public var variants: [Variant] = []
+    public var audio: [Rendition] = []
+    public var segments: [Segment] = []
+    public var isLive = false
+    /// Encrypted with a real DRM system, not the standard's own AES-128.
+    public var isProtected = false
+
+    public var isMaster: Bool { !variants.isEmpty }
+    public var duration: Double { segments.reduce(0) { $0 + $1.duration } }
+
+    public init(_ text: String, base: URL) throws {
+        let lines = text.replacingOccurrences(of: "\r\n", with: "\n").split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+        guard lines.first?.replacingOccurrences(of: "\u{FEFF}", with: "").hasPrefix("#EXTM3U") == true else {
+            throw DownloadError.unsupported("That isn't a video playlist.")
+        }
+        func resolve(_ s: String) -> URL? { URL(string: s, relativeTo: base)?.absoluteURL }
+
+        var pendingVariant: Variant?
+        var duration = 0.0
+        var pendingRange: (length: Int64, offset: Int64?)?
+        var rangeEnd: [URL: Int64] = [:]
+        var sequence = 0
+        var key: Key?
+        var keyLineBefore = false
+        var map: Map?
+        var ended = false
+        var isVOD = false
+
+        for line in lines {
+            if !line.hasPrefix("#") {
+                guard !line.isEmpty, let url = resolve(line) else { continue }
+                if var v = pendingVariant {
+                    v.url = url
+                    variants.append(v)
+                    pendingVariant = nil
+                    continue
+                }
+                var range: Range<Int64>?
+                if let r = pendingRange {
+                    let start = r.offset ?? rangeEnd[url] ?? 0
+                    range = start..<(start + r.length)
+                    rangeEnd[url] = start + r.length
+                }
+                segments.append(Segment(url: url, duration: duration, range: range, key: key, map: map, sequence: sequence))
+                sequence += 1
+                duration = 0
+                pendingRange = nil
+                keyLineBefore = false
+                continue
+            }
+            let colon = line.firstIndex(of: ":")
+            let tag = colon.map { String(line[..<$0]) } ?? line
+            let value = colon.map { String(line[line.index(after: $0)...]) } ?? ""
+
+            switch tag {
+            case "#EXT-X-STREAM-INF":
+                let a = Self.attributes(value)
+                var v = Variant(url: base, bandwidth: Int(a["AVERAGE-BANDWIDTH"] ?? a["BANDWIDTH"] ?? "") ?? 0)
+                if let size = a["RESOLUTION"]?.lowercased().split(separator: "x"), size.count == 2 { v.width = Int(size[0]); v.height = Int(size[1]) }
+                v.frameRate = a["FRAME-RATE"].flatMap(Double.init)
+                v.codecs = a["CODECS"]
+                v.audioGroup = a["AUDIO"]
+                pendingVariant = v
+            case "#EXT-X-MEDIA":
+                let a = Self.attributes(value)
+                guard a["TYPE"] == "AUDIO" else { break }
+                audio.append(Rendition(group: a["GROUP-ID"] ?? "", name: a["NAME"] ?? "", language: a["LANGUAGE"],
+                                       url: a["URI"].flatMap(resolve), isDefault: a["DEFAULT"] == "YES"))
+            case "#EXTINF":
+                duration = Double(value.split(separator: ",", omittingEmptySubsequences: false).first.map { $0.trimmingCharacters(in: .whitespaces) } ?? "") ?? 0
+            case "#EXT-X-BYTERANGE":
+                pendingRange = Self.byteRange(value)
+            case "#EXT-X-MEDIA-SEQUENCE":
+                sequence = Int(value) ?? 0
+            case "#EXT-X-KEY", "#EXT-X-SESSION-KEY":
+                let a = Self.attributes(value)
+                let method = a["METHOD"] ?? "NONE"
+                let format = a["KEYFORMAT"] ?? "identity"
+                if method == "NONE" { key = nil; break }
+                if method == "AES-128", format == "identity", let url = a["URI"].flatMap(resolve) {
+                    if tag == "#EXT-X-KEY" { key = Key(url: url, iv: a["IV"].flatMap(Self.hex)); isProtected = false; keyLineBefore = true }
+                } else if !keyLineBefore {
+                    // Several key lines can offer the same segment to different systems. One we can use is enough.
+                    isProtected = true
+                }
+            case "#EXT-X-MAP":
+                let a = Self.attributes(value)
+                guard let url = a["URI"].flatMap(resolve) else { break }
+                let r = a["BYTERANGE"].flatMap(Self.byteRange)
+                map = Map(url: url, range: r.map { ($0.offset ?? 0)..<(($0.offset ?? 0) + $0.length) }, key: key?.iv == nil ? nil : key)
+            case "#EXT-X-PLAYLIST-TYPE":
+                isVOD = value == "VOD"
+            case "#EXT-X-ENDLIST":
+                ended = true
+            default: break
+            }
+        }
+        isLive = !segments.isEmpty && !ended && !isVOD
+        if segments.isEmpty && variants.isEmpty { throw DownloadError.unsupported("This playlist is empty.") }
+    }
+
+    private static func byteRange(_ s: String) -> (length: Int64, offset: Int64?)? {
+        let p = s.split(separator: "@")
+        guard let n = p.first.flatMap({ Int64($0) }) else { return nil }
+        return (n, p.count > 1 ? Int64(p[1]) : nil)
+    }
+
+    /// Splits `A=1,B="x,y",C=z`, respecting quotes.
+    static func attributes(_ s: String) -> [String: String] {
+        var result: [String: String] = [:]
+        var key = "", value = "", inKey = true, quoted = false
+        for ch in s + "," {
+            if inKey {
+                if ch == "=" { inKey = false } else if ch != "," { key.append(ch) }
+            } else if ch == "\"" {
+                quoted.toggle()
+            } else if ch == ",", !quoted {
+                result[key.trimmingCharacters(in: .whitespaces)] = value
+                key = ""; value = ""; inKey = true
+            } else { value.append(ch) }
+        }
+        return result
+    }
+
+    static func hex(_ s: String) -> Data? {
+        var digits = s.lowercased().hasPrefix("0x") ? String(s.dropFirst(2)) : s
+        if digits.count % 2 == 1 { digits = "0" + digits }
+        var data = Data()
+        var i = digits.startIndex
+        while i < digits.endIndex {
+            let j = digits.index(i, offsetBy: 2)
+            guard let b = UInt8(digits[i..<j], radix: 16) else { return nil }
+            data.append(b); i = j
+        }
+        guard data.count <= 16 else { return nil }
+        return Data(repeating: 0, count: 16 - data.count) + data
+    }
+
+    /// The best separate audio track for a variant, if its audio isn't already mixed in.
+    func audioTrack(for v: Variant) -> URL? {
+        guard let group = v.audioGroup else { return nil }
+        let candidates = audio.filter { $0.group == group }
+        return (candidates.first(where: \.isDefault) ?? candidates.first)?.url
+    }
+}
