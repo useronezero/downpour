@@ -337,8 +337,10 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
                     c.reason = .reconfigured
                 }
             } else { c.failure = .fileChanged }
-        case 401, 407:
-            c.failure = .authRequired(http.value(forHTTPHeaderField: "WWW-Authenticate"))
+        case 401:
+            c.failure = .authRequired(Site(http.url)?.text)
+        case 407:
+            c.failure = .unsupported("Your proxy server wants a user name and password. You can enter them in this Mac’s network settings.")
         case 400, 405, 501:
             if !validated, sendRangeHeader, saved == nil {
                 sendRangeHeader = false
@@ -346,7 +348,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             } else { c.failure = .http(http.statusCode) }
         default:
             c.failure = .http(http.statusCode)
-            c.retryAfter = http.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init)
+            c.retryAfter = http.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init)?.within(0...600)
         }
         return false
     }
@@ -370,9 +372,9 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         if validated {
             // Mirrors behind one name often disagree about ETags for identical files, so an ETag
             // alone doesn't disqualify a connection. A different date as well does.
-            if let info, info.differs(from: candidate) { c.failure = .network("A mirror has a different version of the file."); return false }
+            if let info, info.differs(from: candidate, lenient: true) { c.failure = .network("A mirror has a different version of the file."); return false }
         } else {
-            if let saved, ResourceInfo(saved).differs(from: candidate) { c.failure = .fileChanged; return false }
+            if let saved, ResourceInfo(saved).differs(from: candidate, lenient: options.ignoresDates) { c.failure = .fileChanged; return false }
             c.failure = reopen(candidate, size: expected)
             guard c.failure == nil else { return false }
         }
@@ -839,8 +841,6 @@ private final class Connection: NSObject, URLSessionDataDelegate, @unchecked Sen
     private weak var job: SegmentedDownload?
     private let jobQueue: DispatchQueue
     private var session: URLSession!
-    private let username: String?
-    private let password: String?
 
     // Guarded by the job's lock.
     var bytes: Int64 = 0
@@ -876,8 +876,6 @@ private final class Connection: NSObject, URLSessionDataDelegate, @unchecked Sen
         self.index = index
         self.job = job
         jobQueue = job.controlQueue
-        username = job.credentials.0
-        password = job.credentials.1
         super.init()
         let q = OperationQueue()
         q.maxConcurrentOperationCount = 1
@@ -989,32 +987,23 @@ private final class Connection: NSObject, URLSessionDataDelegate, @unchecked Sen
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        guard let url = request.url, let job else { return completionHandler(nil) }
-        let range = task.originalRequest?.value(forHTTPHeaderField: "Range")
-        completionHandler(job.redirected(to: url, range: range))
+        completionHandler(job?.request.redirected(request, of: task.originalRequest))
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-        let method = challenge.protectionSpace.authenticationMethod
         #if DEBUG
         // Lets the tests use a local https server with a home-made certificate.
         if let trust = challenge.protectionSpace.serverTrust, challenge.protectionSpace.host == "localhost",
            ProcessInfo.processInfo.environment["DOWNPOUR_TRUST_LOCALHOST"] != nil { return completionHandler(.useCredential, URLCredential(trust: trust)) }
         #endif
-        let passwordBased = [NSURLAuthenticationMethodHTTPBasic, NSURLAuthenticationMethodHTTPDigest, NSURLAuthenticationMethodNTLM]
-        if passwordBased.contains(method), let username, let password, challenge.previousFailureCount == 0 {
-            completionHandler(.useCredential, URLCredential(user: username, password: password, persistence: .forSession))
-        } else {
-            completionHandler(.performDefaultHandling, nil)
-        }
+        if let answer = job?.request.answer(to: challenge) { completionHandler(.useCredential, answer) } else { completionHandler(.performDefaultHandling, nil) }
     }
 }
 
 extension SegmentedDownload {
     fileprivate var controlQueue: DispatchQueue { queue }
-    fileprivate var credentials: (String?, String?) { (spec.username, spec.password) }
-    fileprivate func redirected(to url: URL, range: String?) -> URLRequest { spec.urlRequest(to: url, range: range) }
+    fileprivate var request: RequestSpec { spec }
     fileprivate func touch(_ c: Connection, ahead: Double = 0) { lock.withLock { c.lastActivity = monotonicNow() + ahead } }
 }
 
@@ -1036,7 +1025,7 @@ struct ContentRange: Equatable {
             start = Int64(bounds[0].trimmingCharacters(in: .whitespaces))
             end = Int64(bounds[1].trimmingCharacters(in: .whitespaces))
         }
-        if parts.count == 2 { total = Int64(parts[1].trimmingCharacters(in: .whitespaces)) }
+        if parts.count == 2 { total = Int64(parts[1].trimmingCharacters(in: .whitespaces)).flatMap { $0 >= 0 ? $0 : nil } }
         if start == nil && total == nil { return nil }
     }
 }
@@ -1053,8 +1042,11 @@ extension ResourceInfo {
         self.init(finalURL: s.finalURL, total: s.map.total, mime: nil, dispositionName: nil, etag: s.etag, lastModified: s.lastModified)
     }
 
-    func differs(from other: ResourceInfo) -> Bool {
-        if let a = lastModified, let b = other.lastModified { return a != b && etag != other.etag }
+    /// - Parameter lenient: a new date alone, without an ETag to confirm it, is no proof of a new file. Some
+    ///   servers always say "just now".
+    func differs(from other: ResourceInfo, lenient: Bool = false) -> Bool {
+        // Mirrors can disagree about the date and still agree about the file, or the other way round.
+        if let a = lastModified, let b = other.lastModified { return a != b && (other.etag == nil || etag == nil ? !lenient : etag != other.etag) }
         if let a = etag, let b = other.etag { return a != b }
         return false
     }

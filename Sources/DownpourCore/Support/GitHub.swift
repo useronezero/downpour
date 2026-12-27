@@ -31,7 +31,9 @@ public struct GitHubRelease: Decodable, Sendable {
         var request = URLRequest(url: server.appendingPathComponent("repos/\(repository)/releases/latest"), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("Downpour", forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await URLSession(configuration: .ephemeral).data(for: request)
+        let session = URLSession(configuration: .download(jar: nil, proxy: .current, perHost: 1))
+        defer { session.finishTasksAndInvalidate() }
+        let (data, response) = try await session.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200 else { throw DownloadError.http(status) }
         return try JSONDecoder().decode(GitHubRelease.self, from: data)
@@ -46,21 +48,25 @@ extension GitHubRelease.Asset {
         guard let digest, digest.hasPrefix("sha256:") else { throw DownloadError.unsupported("GitHub gives no checksum for \(name), so it can’t be verified.") }
         let part = file.appendingPathExtension("part"), state = file.appendingPathExtension("state")
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let job = SegmentedDownload(spec: RequestSpec(url: url), part: part, state: state)
+        var options = EngineOptions()
+        options.proxy = .current
+        let job = SegmentedDownload(spec: RequestSpec(url: url), part: part, state: state, options: options)
         let ticker = Task { while !Task.isCancelled { progress(job.snapshot().received); try? await Task.sleep(for: .milliseconds(200)) } }
         defer { ticker.cancel() }
+        let answer = Answer()
         let result: URL = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { c in
+                answer.wait(c)
                 job.onEvent = { event in
                     switch event {
                     case .ready: break
-                    case .finished(let url): c.resume(returning: url)
-                    case .failed(let error): c.resume(throwing: error)
+                    case .finished(let url): answer.give(.success(url))
+                    case .failed(let error): answer.give(.failure(error))
                     }
                 }
                 job.start()
             }
-        } onCancel: { job.stop() }
+        } onCancel: { job.stop { answer.give(.failure(CancellationError())) } }
         progress(size)
         guard try await Checksum.sha256.compute(result) == digest.dropFirst(7).lowercased() else {
             try? FileManager.default.removeItem(at: result)
@@ -68,5 +74,27 @@ extension GitHubRelease.Asset {
         }
         try? FileManager.default.removeItem(at: file)
         try FileManager.default.moveItem(at: result, to: file)
+    }
+}
+
+/// Passes on whichever result comes first: the download can finish at the very moment it is cancelled.
+private final class Answer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var waiting: CheckedContinuation<URL, Error>?
+    private var early: Result<URL, Error>?
+
+    func wait(_ c: CheckedContinuation<URL, Error>) {
+        let known = lock.withLock { () -> Result<URL, Error>? in if early == nil { waiting = c }; return early }
+        if let known { c.resume(with: known) }
+    }
+
+    func give(_ result: Result<URL, Error>) {
+        let c = lock.withLock { () -> CheckedContinuation<URL, Error>? in
+            guard early == nil else { return nil }
+            early = result
+            defer { waiting = nil }
+            return waiting
+        }
+        c?.resume(with: result)
     }
 }

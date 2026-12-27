@@ -94,8 +94,9 @@ public struct ZipIndex: Equatable, Sendable {
                 } else if kind == 0x7075, length > 5 { name = Self.text(index.data(from: body + 5, count: length - 5), isUTF8: true) }
                 extra = body + length
             }
+            // Larger than any disk, or than the archive it is in: then it isn't a size.
+            guard position >= 0, position < start - shift, packed >= 0, packed <= total, real >= 0, real <= 1 << 50 else { throw notZip }
             position += shift
-            guard position >= 0, position < start, packed >= 0, real >= 0 else { throw notZip }
             entries.append(Entry(path: name.replacingOccurrences(of: "\\", with: "/"), size: real, packedSize: packed, offset: position, end: start,
                                  method: index.u16(at + 10), crc: index.u32(at + 16), isEncrypted: flags & 1 != 0, modified: Self.date(index.u16(at + 14), index.u16(at + 12))))
             at += 46 + nameLength + extraLength + commentLength

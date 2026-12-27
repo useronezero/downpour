@@ -2,9 +2,11 @@
 
 Downpour and its browser extension collect nothing. There are no accounts, no statistics and no ads, and nobody but you can see what you download.
 
-**What the extension reads.** To hand a download to the app, the extension looks at requests as your browser makes them, and passes on what the server needs to recognise you: the address, the page it came from, your browser's name, and the cookies for that site. It also notices video on the pages you visit, so that it can offer to save it. All of this goes to the Downpour app on the same Mac, through a private channel that only your user account can open. None of it goes anywhere else.
+**What the extension reads.** To hand a download to the app, the extension looks at requests as your browser makes them, and passes on what the server needs to recognise you: the address, the page it came from, your browser's name, the cookies for that site, and any login token the page itself uses. It also notices video on the pages you visit, so that it can offer to save it. All of this goes to the Downpour app on the same Mac, through a private channel that only your user account can open. None of it goes anywhere else.
 
-**What the app keeps.** The list of your downloads, your settings and, for unfinished downloads, the cookies needed to continue them. They are in `~/Library/Application Support/Downpour`, readable only by you. The cookies are removed when a download finishes, unless its queue is set to keep files up to date. Passwords for websites are in your keychain.
+**What the app keeps.** The list of your downloads, your settings and, for unfinished downloads, the cookies and login tokens needed to continue them. They are in `~/Library/Application Support/Downpour`, readable only by you. Cookies and tokens are removed when a download finishes, unless its queue is set to keep files up to date. Passwords you enter are in your keychain, if you want them remembered at all.
+
+**What servers get to know.** A login, a token or a cookie only ever goes to the server it is for, also after a redirect. Other servers learn the name of the site you came from, as they do from a browser, but not which page.
 
 **Who the app talks to.**
 - The servers you download from.
@@ -13,4 +15,4 @@ Downpour and its browser extension collect nothing. There are no accounts, no st
 
 As with any website, those servers can see your IP address.
 
-**Removing everything.** Delete the app, the extension, and the folder `~/Library/Application Support/Downpour`.
+**Removing everything.** Delete the app, the extension in your browser, and the folder `~/Library/Application Support/Downpour`. What is left then is small: passwords you had remembered (in Keychain Access, search for "Downpour site login"), window positions (`~/Library/Preferences/io.github.useronezero.downpour.plist`), and a note for each browser saying where the app was (`io.github.useronezero.downpour.json`, in its `NativeMessagingHosts` folder).

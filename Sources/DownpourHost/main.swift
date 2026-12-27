@@ -25,17 +25,21 @@ func connectToApp() -> Int32? {
 }
 
 /// Opens the app, without bringing it in front of the browser. The app leaves a note saying where it is.
-func openApp() {
+/// Returns false if there is no app any more.
+func openApp() -> Bool {
     let note = try? String(contentsOfFile: home + "/app-path", encoding: .utf8)
-    // If it has been moved since, macOS knows where to.
-    let app = note.flatMap { FileManager.default.fileExists(atPath: $0) ? [$0] : nil } ?? ["-b", "io.github.useronezero.downpour"]
+    let isTest = ProcessInfo.processInfo.environment["DOWNPOUR_HOME"] != nil
+    // If it has been moved since, macOS knows where to. A test must not end up with another copy, though.
+    guard let app = note.flatMap({ FileManager.default.fileExists(atPath: $0) ? [$0] : nil }) ?? (isTest ? nil : ["-b", "io.github.useronezero.downpour"]) else { return false }
     let open = Process()
     open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
     // Apps opened this way don't inherit the environment, so tests pass theirs along.
     let passed = ["DOWNPOUR_HOME", "DOWNPOUR_TRACE"].flatMap { name in ProcessInfo.processInfo.environment[name].map { ["--env", "\(name)=\($0)"] } ?? [] }
     open.arguments = ["-g"] + (passed.isEmpty ? [] : ["-n"] + passed) + app + ["--args", "--background"]
-    try? open.run()
+    open.standardError = FileHandle.nullDevice
+    guard (try? open.run()) != nil else { return false }
     open.waitUntilExit()
+    return open.terminationStatus == 0
 }
 
 func readExactly(_ n: Int) -> Data? {
@@ -107,8 +111,7 @@ func listen(_ fd: Int32) {
 func reachApp(openIfNeeded: Bool) -> Int32? {
     if let fd = state.withLock({ app }) { return fd }
     var fd = connectToApp()
-    if fd == nil, openIfNeeded {
-        openApp()
+    if fd == nil, openIfNeeded, openApp() {
         for _ in 0..<100 where fd == nil { usleep(100_000); fd = connectToApp() }
     }
     guard let fd else { return nil }

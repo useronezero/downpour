@@ -30,9 +30,9 @@ public struct GrabPlan: Codable, Equatable, Sendable {
         let host = url.host?.lowercased() ?? "", home = start.host?.lowercased() ?? ""
         switch reach {
         case .folder:
-            let folder = start.path.hasSuffix("/") || start.path.isEmpty ? start.path : (start.path as NSString).deletingLastPathComponent
-            let below = folder.hasSuffix("/") || folder.isEmpty ? folder : folder + "/"
-            return host == home && (url.path + "/").hasPrefix(below)
+            let folder = start.hasDirectoryPath || start.path.isEmpty ? start.path : (start.path as NSString).deletingLastPathComponent
+            func slashed(_ s: String) -> String { s.hasSuffix("/") ? s : s + "/" }
+            return host == home && slashed(url.path).hasPrefix(slashed(folder))
         case .site: return Self.bare(host) == Self.bare(home)
         case .domain: return Self.domain(host) == Self.domain(home)
         }
@@ -51,6 +51,13 @@ public struct GrabPlan: Codable, Equatable, Sendable {
         guard parts.count > 2, !parts.allSatisfy({ $0.allSatisfy(\.isNumber) }) else { return host }
         let isDouble = parts.last!.count == 2 && ["co", "com", "org", "net", "ac", "gov", "edu"].contains(String(parts[parts.count - 2]))
         return parts.suffix(isDouble ? 3 : 2).joined(separator: ".")
+    }
+
+    /// Whether an address probably leads to another page rather than to a file. "24.04/" and "v1.2.3" only look as
+    /// if they had an extension.
+    static func isPage(_ url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        return url.hasDirectoryPath || pages.contains(ext) || ext.allSatisfy(\.isNumber)
     }
 
     /// Extensions that lead to another page rather than to a file.
@@ -101,7 +108,7 @@ public final class SiteGrabber: @unchecked Sendable {
         let jar = URLSessionConfiguration.ephemeral.httpCookieStorage
         self.spec.fill(jar)
         // Enough to be quick, but few enough not to be a nuisance to a small server.
-        session = URLSession(configuration: .download(jar: jar, proxy: proxy, perHost: 6))
+        session = URLSession(configuration: .download(jar: jar, proxy: proxy, perHost: 6), delegate: SessionGuard(self.spec), delegateQueue: nil)
     }
 
     deinit { task?.cancel(); session.invalidateAndCancel() }
@@ -152,10 +159,11 @@ public final class SiteGrabber: @unchecked Sendable {
                     add(r.stop.url, on: r.stop.from ?? plan.start, text: r.stop.text, name: file.suggestedName, size: file.total)
                 }
                 for reference in r.page?.references ?? [] {
-                    let url = reference.url, isPage = [.link, .frame].contains(reference.kind) && GrabPlan.pages.contains(url.pathExtension.lowercased())
-                    if isPage {
+                    let url = reference.url
+                    if Self.isRisky(url) { continue }
+                    if [.link, .frame].contains(reference.kind), GrabPlan.isPage(url) {
                         let depth = r.stop.depth + (reference.kind == .frame ? 0 : 1)
-                        guard depth <= plan.depth, plan.mayRead(url), !Self.isRisky(url), known.insert(url).inserted else { continue }
+                        guard depth <= plan.depth, plan.mayRead(url), known.insert(url).inserted else { continue }
                         waiting.append(Stop(url: url, from: r.address, depth: depth, text: reference.text))
                     } else if !reference.isMinor, reference.instead == nil, ![.style, .script].contains(reference.kind), files.insert(url).inserted, plan.filesFromElsewhere || plan.mayRead(url) {
                         let name = FileNaming.name(disposition: nil, url: url, mime: nil)
@@ -187,7 +195,7 @@ public final class SiteGrabber: @unchecked Sendable {
         request.timeoutInterval = 12
         request.setValue("text/html,application/xhtml+xml,*/*;q=0.8", forHTTPHeaderField: "Accept")
         request.setValue("gzip, deflate, br", forHTTPHeaderField: "Accept-Encoding")
-        if let from = stop.from { request.setValue(from.absoluteString, forHTTPHeaderField: "Referer") }
+        request.setValue(stop.from.flatMap { RequestSpec.referrer(from: $0, to: stop.url) }, forHTTPHeaderField: "Referer")
         // Someone is waiting to hear whether the first page can be reached at all.
         let attempts = stop.from == nil ? 2 : 3
         for attempt in 0..<attempts {
@@ -241,7 +249,7 @@ public final class SiteGrabber: @unchecked Sendable {
                 group.addTask { [weak self] in
                     guard let self else { return }
                     var request = spec.urlRequest(to: f.url, range: "bytes=0-0")
-                    request.setValue(f.page.absoluteString, forHTTPHeaderField: "Referer")
+                    request.setValue(RequestSpec.referrer(from: f.page, to: f.url), forHTTPHeaderField: "Referer")
                     guard let info = try? await Probe.look(request, session, 15), let size = info.total else { return }
                     lock.withLock { self.found[f.id].size = size; _ = self.changed.insert(f.id) }
                 }

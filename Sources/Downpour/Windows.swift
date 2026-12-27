@@ -80,9 +80,9 @@ final class WindowManager: NSObject, NSWindowDelegate {
     }
 
     /// Starts fetching at once and asks where to put it, so the time spent reading the question isn't wasted.
-    func showNew(for offer: DownloadCenter.Offer) {
+    func showNew(for offer: DownloadCenter.Offer, startNow: Bool = true) {
         let d = center.add(offer, provisional: true)
-        center.begin(d)
+        if startNow { center.begin(d) }
         ask(about: d)
     }
 

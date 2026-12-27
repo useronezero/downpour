@@ -2,7 +2,10 @@
 # Runs every test, several suites side by side. Needs node, and ffmpeg for the video tests. The browser tests
 # run in every browser that is installed, with throwaway profiles.
 cd "$(dirname "$0")/.."; T="$(mktemp -d)"; export TEST_TMP="$T"
-trap 'chmod -R -N "$T" 2>/dev/null; chmod -R u+rwx "$T" 2>/dev/null; rm -rf "$T"' EXIT
+# A second, small disk, for moving files between disks and filling one up.
+DISK="$T/disk"; mkdir "$DISK"
+hdiutil create -quiet -size 60m -fs HFS+ -volname "Downpour tests" "$T/disk.dmg" 2>/dev/null && hdiutil attach -quiet "$T/disk.dmg" -nobrowse -mountpoint "$DISK" 2>/dev/null && export DOWNPOUR_TEST_VOLUME="$DISK"
+trap 'hdiutil detach -quiet -force "$DISK" 2>/dev/null; chmod -R -N "$T" 2>/dev/null; chmod -R u+rwx "$T" 2>/dev/null; rm -rf "$T"' EXIT
 swift build --build-tests 2>&1 | grep -E "error:|Build complete" || exit 1
 Tests/media/make-fixtures.sh "$T/video" || exit 1
 scripts/build-app.sh debug "$T" 2>&1 | grep Built || exit 1
@@ -18,7 +21,7 @@ together() {
 export T
 together "unit tests" 'swift test --skip-build --parallel' \
   "engine, part 1" 'node Tests/engine/run.mjs 1/2' "engine, part 2" 'node Tests/engine/run.mjs 2/2' \
-  "video" 'node Tests/media/run.mjs "$T/video"' "extension rules" 'node --test Tests/extension-rules.test.mjs' "updates" 'node Tests/app/run.mjs "$T/Downpour.app"'
+  "video" 'node Tests/media/run.mjs "$T/video"' "extension rules" 'node --test Tests/extension-rules.test.mjs' "updates, part 1" 'node Tests/app/run.mjs "$T/Downpour.app" 1/2' "updates, part 2" 'node Tests/app/run.mjs "$T/Downpour.app" 2/2'
 for b in "Google Chrome" "Firefox Developer Edition"; do
   binary="/Applications/$b.app/Contents/MacOS/$([[ $b = Firefox* ]] && echo firefox || echo "$b")"
   if [ -x "$binary" ]; then export binary; together "$b" 'scripts/test-browser.sh "$T/Downpour.app" "$T/video" "$binary"'; else echo "--    $b isn't installed"; fi

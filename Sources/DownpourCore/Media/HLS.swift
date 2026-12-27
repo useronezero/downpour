@@ -88,9 +88,9 @@ public struct HLSPlaylist {
                 }
                 var range: Range<Int64>?
                 if let r = pendingRange {
-                    let start = r.offset ?? rangeEnd[url] ?? 0
-                    range = start..<(start + r.length)
-                    rangeEnd[url] = start + r.length
+                    range = DownpourCore.byteRange(r.offset ?? rangeEnd[url] ?? 0, r.length)
+                    guard let range else { throw DownloadError.unsupported("This playlist makes no sense.") }
+                    rangeEnd[url] = range.upperBound
                 }
                 segments.append(Segment(url: url, duration: duration, range: range, key: key, map: map, sequence: sequence))
                 sequence += 1
@@ -106,9 +106,9 @@ public struct HLSPlaylist {
             switch tag {
             case "#EXT-X-STREAM-INF":
                 let a = Self.attributes(value)
-                var v = Variant(url: base, bandwidth: Int(a["AVERAGE-BANDWIDTH"] ?? a["BANDWIDTH"] ?? "") ?? 0)
+                var v = Variant(url: base, bandwidth: (Int(a["AVERAGE-BANDWIDTH"] ?? a["BANDWIDTH"] ?? "") ?? 0).clamped(to: 0...10_000_000_000))
                 if let size = a["RESOLUTION"]?.lowercased().split(separator: "x"), size.count == 2 { v.width = Int(size[0]); v.height = Int(size[1]) }
-                v.frameRate = a["FRAME-RATE"].flatMap(Double.init)
+                v.frameRate = a["FRAME-RATE"].flatMap(Double.init)?.within(0...1000)
                 v.codecs = a["CODECS"]
                 v.audioGroup = a["AUDIO"]
                 pendingVariant = v
@@ -118,11 +118,11 @@ public struct HLSPlaylist {
                 audio.append(Rendition(group: a["GROUP-ID"] ?? "", name: a["NAME"] ?? "", language: a["LANGUAGE"],
                                        url: a["URI"].flatMap(resolve), isDefault: a["DEFAULT"] == "YES"))
             case "#EXTINF":
-                duration = Double(value.split(separator: ",", omittingEmptySubsequences: false).first.map { $0.trimmingCharacters(in: .whitespaces) } ?? "") ?? 0
+                duration = (Double(value.split(separator: ",", omittingEmptySubsequences: false).first.map { $0.trimmingCharacters(in: .whitespaces) } ?? "") ?? 0).within(0...86400)
             case "#EXT-X-BYTERANGE":
                 pendingRange = Self.byteRange(value)
             case "#EXT-X-MEDIA-SEQUENCE":
-                sequence = Int(value) ?? 0
+                sequence = (Int(value) ?? 0).clamped(to: 0...(1 << 60))
             case "#EXT-X-KEY", "#EXT-X-SESSION-KEY":
                 let a = Self.attributes(value)
                 let method = a["METHOD"] ?? "NONE"
@@ -138,7 +138,7 @@ public struct HLSPlaylist {
                 let a = Self.attributes(value)
                 guard let url = a["URI"].flatMap(resolve) else { break }
                 let r = a["BYTERANGE"].flatMap(Self.byteRange)
-                map = Map(url: url, range: r.map { ($0.offset ?? 0)..<(($0.offset ?? 0) + $0.length) }, key: key?.iv == nil ? nil : key)
+                map = Map(url: url, range: r.flatMap { DownpourCore.byteRange($0.offset ?? 0, $0.length) }, key: key?.iv == nil ? nil : key)
             case "#EXT-X-PLAYLIST-TYPE":
                 isVOD = value == "VOD"
             case "#EXT-X-ENDLIST":

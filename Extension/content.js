@@ -103,7 +103,8 @@
 
   let last = 0;
   addEventListener('pointermove', e => {
-    if (!enabled || e.timeStamp - last < 100 || document.fullscreenElement) return;
+    // Only the user's own mouse counts. Otherwise a page could make the button appear, to find out it exists.
+    if (!e.isTrusted || !enabled || e.timeStamp - last < 100 || document.fullscreenElement) return;
     last = e.timeStamp;
     if (host && e.composedPath().includes(host)) return;
     const v = videoAt(e.clientX, e.clientY, e.composedPath());
@@ -134,7 +135,8 @@
 
   function closeMenu() { menu?.remove(); menu = null; pill?.setAttribute('aria-expanded', 'false'); }
 
-  async function toggle() {
+  async function toggle(e) {
+    if (e && !e.isTrusted) return;
     if (menu) return closeMenu();
     clearTimeout(hideTimer);
     const mine = menu = make('div', { className: 'menu' }, make('div', { className: 'note rain' }, make('i'), make('i'), make('i'), ' Looking for video'));
@@ -154,7 +156,8 @@
       if (i) menu.append(make('div', { className: 'line' }));
       for (const c of group) {
         const row = make('button', { className: 'row' }, make('b', {}, c.label), make('span', {}, c.detail ?? ''), make('span', {}, c.size ? size(c.size) : ''));
-        row.addEventListener('click', async () => {
+        row.addEventListener('click', async e => {
+          if (!e.isTrusted) return;
           const ok = await send({ type: 'grab', ref: c.ref, title: found.title });
           if (menu !== mine) return;
           menu.replaceChildren(make('div', { className: 'note' }, ok ? 'Sent to Downpour' : 'That didn’t work. Reload this page and try again.'));

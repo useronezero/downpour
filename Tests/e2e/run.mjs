@@ -43,6 +43,7 @@ const site = http.createServer(async (req, res) => {
   switch (u.pathname) {
     case '/': return html(page(`<a id=plain href=/files/plain.zip>plain</a><a id=private href=/private/report.pkg>private</a><a id=once href=/once/ticket.zip>once</a><a id=moved href=/go>moved</a>
       <form method=post action=/export><button id=form>export</button></form><a id=blob>blob</a><a id=tab target=_blank href=/files/newtab.dmg>tab</a><a id=slow href=/slow/slow.7z>slow</a><a id=option href=/files/option.zip>option</a>
+      <a id=other href=/secret/other.zip>other</a><a id=renewed href=/renewed/big.zip>renewed</a><a id=expired href=/expired.zip>expired</a>
       <a id=closed href=/files/closed.zip>closed</a><a id=gone href=/files/gone.zip>gone</a><a id=named href="/get?id=9">named</a><a id=picture download href=/photo.png>picture</a><a id=late href=/late/late.zip>late</a>
       <script>const b=new Blob([new Uint8Array(3e6)]);const a=document.getElementById('blob');a.href=URL.createObjectURL(b);a.download='made-here.bin'</script>`), { 'set-cookie': ['session=s3cret; HttpOnly; Path=/private', 'theme=dark; Path=/'] });
     case '/private/report.pkg':
@@ -56,6 +57,18 @@ const site = http.createServer(async (req, res) => {
     case '/get': return sendFile(req, res, file('naïve résumé.zip', 1 * MB), '', { 'content-disposition': `attachment; filename="fallback.zip"; filename*=UTF-8''na%C3%AFve%20r%C3%A9sum%C3%A9.zip` });
     case '/photo.png': return sendFile(req, res, file('photo.png', 0.5 * MB), '', { 'content-type': 'image/png' });
     case '/slow/slow.7z': await sleep(3000); return sendFile(req, res, file('slow.7z', 2 * MB), 'slow.7z');
+    // A large file whose link stops working after a while, and the page's newer link to the same file.
+    case '/dying/big.zip': case '/renewed/big.zip': {
+      if (u.pathname === '/dying/big.zip' && (site.born ??= Date.now()) + 1500 < Date.now()) { res.writeHead(403); return res.end(); }
+      const c = file('big.zip', 12 * MB, 77), m = /bytes=(\d+)-(\d*)/.exec(req.headers.range ?? ''), a = m ? +m[1] : 0, b = m?.[2] ? +m[2] : c.size - 1; let p = a;
+      if (u.pathname === '/renewed/big.zip') site.renewed = (site.renewed ?? 0) + (m?.[2] || a > 0 ? b - a + 1 : 0);
+      res.writeHead(m ? 206 : 200, { 'content-type': 'application/zip', 'content-length': b - a + 1, 'accept-ranges': 'bytes', ...(m ? { 'content-range': `bytes ${a}-${b}/${c.size}` } : {}) });
+      const slow = u.pathname === '/dying/big.zip'; const go = () => { if (res.destroyed) return; if (slow && site.born + 1500 < Date.now()) return req.socket.destroy(); if (p > b) return res.end(); const n = Math.min(slow ? 8000 : 1 << 18, b - p + 1); res.write(c.slice(p, p + n)); p += n; setTimeout(go, slow ? 20 : 0); }; return go();
+    }
+    // Doesn't say how large it is.
+    case '/secret/other.zip': { const c = file('other.zip', 1 * MB, 78); res.writeHead(200, { 'content-type': 'application/zip', 'content-disposition': 'attachment; filename="other.zip"' }); return res.end(c.slice(0, c.size)); }
+    // Works once, and after that answers politely, with 200.
+    case '/expired.zip': if (used.has('expired')) { res.writeHead(200, { 'content-type': 'application/json' }); return res.end('{"error":"expired"}'); } used.add('expired'); { const c = file('expired.zip', 1 * MB, 79); res.writeHead(200, { 'content-type': 'application/zip', 'content-disposition': 'attachment; filename="expired.zip"' }); return res.end(c.slice(0, c.size)); }
     case '/late/late.zip': if (used.has('late')) return; used.add('late'); return sendFile(req, res, file('late.zip', 1 * MB), 'late.zip');
     case '/watch': return html(page(`<h2>A stream</h2><video id=v width=720 height=405 autoplay muted loop src=/video/src360.mp4></video><script>fetch('/video/ts/master.m3u8').then(()=>fetch('/video/ts/720.m3u8'))</script>`, 'Rainy day - 127'));
     case '/clip': return html(page(`<video id=v width=720 height=405 autoplay muted loop src=/video/src720.mp4></video>`));
@@ -114,9 +127,22 @@ const tests = {
   async 'a click on a download'() { await click('#plain'); await goesToDownpour('plain.zip', file('plain.zip', 30 * MB)); return `${seen.filter(s => s.path === '/files/plain.zip').length} requests`; },
   async 'a file that needs a login and the right page'() { await click('#private'); await goesToDownpour('report.pkg', file('report.pkg', 4 * MB)); },
   async 'a link that only works once stays in the browser'() { await click('#once'); await staysInBrowser('ticket.zip', file('ticket.zip', 2 * MB)); },
+  async 'a link that expires politely stays in the browser'() { await click('#expired'); await staysInBrowser('expired.zip', file('expired.zip', 1 * MB, 79)); },
+  async 'a new link from the browser continues an old download'() {
+    await tellApp({ type: 'add', url: `${base}/dying/big.zip` }); const saved = () => JSON.parse(fs.readFileSync(path.join(home, 'downloads.json'))).find(d => d.name === 'big.zip');
+    await until('the link to expire', () => saved()?.status === 'failed' && saved().received > 1e6, 25); await sleep(300); const had = saved().received;
+    await tellApp({ type: 'test-await' });
+    await click('#other'); await staysInBrowser('other.zip', file('other.zip', 1 * MB, 78)); // a different file, though nobody knows its size
+    await tellApp({ type: 'test-await' });
+    await tellApp({ type: 'add', url: `${base}/files/beside.zip` }); await landed(ours, 'beside.zip', file('beside.zip', 3 * MB)); // asked for by hand, and also something else
+    await tellApp({ type: 'test-await' });
+    await click('#renewed'); await goesToDownpour('big.zip', file('big.zip', 12 * MB, 77));
+    check(site.renewed < 12 * MB - had + 3 * MB, `fetched ${site.renewed} again, had ${had}`); return `kept ${(had / MB).toFixed(1)} of 12 MB`;
+  },
   async 'a redirect to another server'() {
     await click('#moved'); await goesToDownpour('moved.zip', file('moved.zip', 3 * MB));
-    check(seen.filter(s => s.path === '/files/moved.zip').every(s => !(s.headers.cookie ?? '').includes('session')), 'login cookie sent to the other server');
+    const there = seen.filter(s => s.path === '/files/moved.zip'); check(there.every(s => !(s.headers.cookie ?? '').includes('session')), 'login cookie sent to the other server');
+    check(there.every(s => [undefined, '', `${base}/`].includes(s.headers.referer)), 'told the other server the page: ' + there.at(-1).headers.referer);
   },
   async 'a form is not sent twice'() { await click('#form'); await staysInBrowser('export.csv.zip', file('export.csv.zip', 1 * MB)); check(seen.filter(s => s.path === '/export').length === 1, 'sent twice'); },
   async 'a file made by the page itself'() { await click('#blob'); await landed(theirs, 'made-here.bin'); },
@@ -188,6 +214,11 @@ const tests = {
     const t = Date.now(); await click('#closed'); await goesToDownpour('closed.zip', file('closed.zip', 3 * MB));
     return `after ${((Date.now() - t) / 1000).toFixed(1)}s`;
   },
+  async 'the app is gone: right-clicking still downloads'() {
+    if (isFirefox) return 'only in Chrome'; await stopApp(); fs.renameSync(app, app + '.gone');
+    const t = Date.now(); await worker.evaluate(`chrome.tabs.query({}).then(l => { const tab = l.find(t => t.url?.startsWith('${base}')); return chrome.contextMenus.onClicked.dispatch({ menuItemId: 'link', linkUrl: '${base}/files/right.zip' }, tab); })`);
+    await landed(theirs, 'right.zip', file('right.zip', 3 * MB)); fs.renameSync(app + '.gone', app); return `after ${((Date.now() - t) / 1000).toFixed(1)}s`;
+  },
   async 'the app is gone: the browser carries on'() {
     await stopApp(); fs.renameSync(path.join(app, 'Contents/MacOS/Downpour'), path.join(app, 'Contents/MacOS/gone'));
     const t = Date.now(); await click('#gone'); await staysInBrowser('gone.zip', file('gone.zip', 3 * MB));
@@ -203,10 +234,11 @@ const names = Object.keys(tests).filter((n, i) => shard ? i % +shard[2] === shar
 // The page has one pointer, so clicks go one after another. Waiting for files happens side by side.
 const running = [];
 for (const name of names) {
-  // These stop the app, so everything else has to be done with it first.
-  if (name.startsWith('the app is')) await Promise.all(running);
+  // These stop the app, or have it wait for a link, so everything else has to be done with it first.
+  const alone = /^(the app is|a new link)/.test(name);
+  if (alone) await Promise.all(running);
   running.push(tests[name]().then(note => console.log(`  ok   ${name}${note ? ' — ' + note : ''}`), e => { failed++; console.log(`  FAIL ${name}: ${e.message}`); }));
-  if (name.startsWith('the app is')) await Promise.all(running); else await sleep(450);
+  if (alone) await Promise.all(running); else await sleep(450);
 }
 await Promise.all(running);
 await browser.close(); await stopApp(); site.closeAllConnections(); site.close();

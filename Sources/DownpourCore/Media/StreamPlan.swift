@@ -49,7 +49,7 @@ public final class Fetcher: @unchecked Sendable {
         spec.fill(jar)
         let c = URLSessionConfiguration.download(jar: jar, proxy: proxy, perHost: 6)
         c.timeoutIntervalForRequest = 20
-        session = URLSession(configuration: c)
+        session = URLSession(configuration: c, delegate: SessionGuard(spec), delegateQueue: nil)
     }
 
     deinit { session.invalidateAndCancel() }
@@ -65,7 +65,7 @@ public final class Fetcher: @unchecked Sendable {
                 let (data, response) = try await session.data(for: request)
                 guard let http = response as? HTTPURLResponse else { throw DownloadError.network("Unexpected answer.") }
                 if (200..<300).contains(http.statusCode) { return (data, http) }
-                last = http.statusCode == 401 ? DownloadError.authRequired(nil) : DownloadError.http(http.statusCode)
+                last = http.statusCode == 401 ? DownloadError.authRequired(Site(http.url)?.text) : DownloadError.http(http.statusCode)
                 if DownloadError(last).isPermanent { throw last }
             } catch let e as DownloadError where e.isPermanent {
                 throw e

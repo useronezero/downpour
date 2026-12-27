@@ -23,9 +23,9 @@ $('links').disabled = $('grab').disabled = !isPage;
 $('open').onclick = () => { send({ type: 'show' }); close(); };
 $('links').onclick = async () => {
   if (await send({ type: 'links' })) close();
-  else $('links').textContent = 'No links on this page';
+  else $('links').textContent = s.online ? 'No links here' : 'App not found';
 };
-$('grab').onclick = async () => { await send({ type: 'site' }); close(); };
+$('grab').onclick = async () => { if (await send({ type: 'site' })) close(); else $('grab').textContent = 'App not found'; };
 $('capture').onchange = e => { send({ type: 'set', values: { captureOn: e.target.checked } }); $('siteRow').hidden = !isPage || !e.target.checked; };
 $('video').onchange = e => { send({ type: 'set', values: { captureVideo: e.target.checked } }); };
 $('onSite').onchange = e => { send({ type: 'skip', host: s.host, on: !e.target.checked }); };
@@ -42,7 +42,7 @@ async function look() {
   $('found').append(make('p', { className: 'title', title: found.title }, found.title));
   for (const c of found.groups.flat()) {
     const b = make('button', { type: 'button', className: 'choice' }, make('b', {}, c.label), make('span', {}, c.detail ?? ''), make('span', {}, c.size ? size(c.size) : ''));
-    b.onclick = async () => { await send({ type: 'grab', ref: c.ref, title: found.title }); close(); };
+    b.onclick = async () => { if (await send({ type: 'grab', ref: c.ref, title: found.title })) close(); else b.firstChild.textContent = 'App not found'; };
     $('found').append(b);
   }
 }

@@ -23,8 +23,10 @@ public final class DownloadCenter {
     @ObservationIgnored public var onAllDone: ((WhenDone) -> Void)?
     @ObservationIgnored public var onOpen: ((URL) -> Void)?
     @ObservationIgnored public var onSettings: ((Settings) -> Void)?
-    /// Looks up a saved password for a host.
-    @ObservationIgnored public var credentials: ((String) -> (user: String, password: String)?)?
+    /// Looks up a saved login for a server.
+    @ObservationIgnored public var credentials: ((Site) -> (user: String, password: String)?)?
+    /// How files are thrown away. The tests have a bin of their own.
+    @ObservationIgnored var trash: @Sendable (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
 
     @ObservationIgnored private let home: URL
     @ObservationIgnored private let limiter = RateLimiter()
@@ -37,6 +39,12 @@ public final class DownloadCenter {
     /// How many finished files each queue is checking for changes.
     @ObservationIgnored private var checking: [String: Int] = [:]
     @ObservationIgnored private var farewell: WhenDone?
+    /// Queues that have downloaded something since they were started.
+    @ObservationIgnored private var busyQueues = Set<String>()
+    @ObservationIgnored private var queuesToAdvance = Set<String>()
+    /// Downloads whose last job is still putting its things away, whether to go on after that, and what else
+    /// is waiting for it.
+    @ObservationIgnored private var stopping: [UUID: (goesOn: Bool, next: [@MainActor () -> Void])] = [:]
     @ObservationIgnored private var data = DataUse()
     @ObservationIgnored var retryDelay: TimeInterval = 30
     @ObservationIgnored private var lastSave = Date.distantPast
@@ -46,6 +54,7 @@ public final class DownloadCenter {
 
     public init(home: URL? = nil) {
         self.home = home ?? Self.defaultHome
+        _ = Self.moreOpenFiles
         try? FileManager.default.createDirectory(at: self.home.appendingPathComponent("State"), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let decoder = JSONDecoder()
         settings = (try? Data(contentsOf: self.home.appendingPathComponent("settings.json"))).flatMap { try? decoder.decode(Settings.self, from: $0) } ?? Settings()
@@ -58,6 +67,7 @@ public final class DownloadCenter {
             }
         }
         limiter.limit = settings.limitOn ? settings.limit : 0
+        ProxySettings.current = settings.proxy
         if let saved = (try? Data(contentsOf: self.home.appendingPathComponent("data-use.json"))).flatMap({ try? decoder.decode(DataUse.self, from: $0) }) { data = saved }
         if settings.quota.isOn, data.used >= settings.quota.bytes, data.ends(settings.quota) > Date() { dataLimitUntil = data.ends(settings.quota) }
 
@@ -69,10 +79,21 @@ public final class DownloadCenter {
                 Set(interrupted.filter(\.record.inQueue).map(\.record.queue)).forEach { startQueue($0) }
             }
         }
+        // Complete, but the app was closed before they had been put in their place.
+        DispatchQueue.main.async { [self] in downloads.filter { $0.status == .finished && $0.record.ready != nil }.forEach(settle) }
         let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.tick() } }
         RunLoop.main.add(t, forMode: .common) // keeps updating while a menu is open or a window is resized
         timer = t
     }
+
+    /// Every connection and every unfinished file counts as an open file, and macOS allows an app only 256 of
+    /// them unless it asks for more.
+    private nonisolated static let moreOpenFiles: Void = {
+        var limit = rlimit()
+        guard getrlimit(RLIMIT_NOFILE, &limit) == 0, limit.rlim_cur < 10_240 else { return }
+        limit.rlim_cur = min(10_240, limit.rlim_max)
+        setrlimit(RLIMIT_NOFILE, &limit)
+    }()
 
     public nonisolated static var defaultHome: URL {
         if let custom = ProcessInfo.processInfo.environment["DOWNPOUR_HOME"] { return URL(fileURLWithPath: custom, isDirectory: true) }
@@ -106,32 +127,24 @@ public final class DownloadCenter {
         let category = settings.category(for: name)
         let folder = offer.folder ?? settings.folder(for: category)
         let id = UUID()
-        var request = offer.request
-        if request.url.user != nil, var parts = URLComponents(url: request.url, resolvingAgainstBaseURL: false) {
-            // "https://name:password@example.com": keep that where passwords are looked after.
-            request.username = request.username ?? parts.user
-            request.password = request.password ?? parts.password
-            parts.user = nil
-            parts.password = nil
-            request.url = parts.url ?? request.url
-        }
-        var record = Record(id: id, request: request, source: offer.source, page: offer.page, name: name, folder: folder, category: category.id,
-                            part: folder.appendingPathComponent(name + ".downpour"))
-        if offer.source != nil {
-            record.part = home.appendingPathComponent("Streams/\(id.uuidString)", isDirectory: true)
-        } else {
-            record.part = FileNaming.unique(record.part.lastPathComponent, in: folder) { url in downloads.contains { $0.record.part == url } }
-        }
+        var request = offer.request, source = offer.source
+        request.separateLogin()
+        if case .site(var plan) = source { plan.start = plan.start.separated.url; source = .site(plan: plan) }
+        var record = Record(id: id, request: request, source: source, page: offer.page?.separated.url, name: name, folder: folder, category: category.id, part: folder)
+        record.part = source != nil ? home.appendingPathComponent("Streams/\(id.uuidString)", isDirectory: true) : freePart(name, in: folder)
         record.total = offer.size
-        if record.request.username == nil, let host = offer.request.url.host, let login = credentials?(host) {
-            record.request.username = login.user
-            record.request.password = login.password
-        }
         let download = Download(record)
         download.isProvisional = provisional
         downloads.append(download)
         dirty = true
         return download
+    }
+
+    /// Where an unfinished file can live without getting in the way of another one, finished or not.
+    private func freePart(_ name: String, in folder: URL) -> URL {
+        // Ignoring case, as Mac disks do.
+        let taken = Set(downloads.map { $0.record.part.path.lowercased() })
+        return FileNaming.unique(name + ".downpour", in: folder) { taken.contains($0.path.lowercased()) }
     }
 
     /// Something already in the list that came from the same address.
@@ -147,6 +160,8 @@ public final class DownloadCenter {
         d.record.name = FileNaming.sanitize(name)
         d.record.folder = folder
         d.record.category = settings.category(for: d.record.name).id
+        dirty = true
+        if d.status == .finished { return settle(d) } // it was quicker than the user
         if !sameVolume, d.record.source == nil {
             // Finishing on another disk would mean copying the whole file at the end, so move now.
             let old = d.record.part
@@ -154,17 +169,12 @@ public final class DownloadCenter {
                 try? FileManager.default.removeItem(at: old)
                 try? FileManager.default.removeItem(at: state(d))
                 d.record.received = 0
-                d.record.part = FileNaming.unique(d.record.name + ".downpour", in: folder)
+                d.record.part = freePart(d.record.name, in: folder)
                 if later { enqueue([d], to: queue) } else { begin(d) }
             }
         } else if later {
             if d.status == .running { halt(d) { [self] in enqueue([d], to: queue) } } else { enqueue([d], to: queue) }
-        } else if d.status != .finished, d.status != .running {
-            begin(d)
-        } else if d.status == .finished {
-            settle(d) // it was quicker than the user
-        }
-        dirty = true
+        } else if d.status != .running { begin(d) }
     }
 
     /// The user only wants some of the files in a ZIP. What has arrived of the archive is of no use for that.
@@ -175,14 +185,16 @@ public final class DownloadCenter {
         halt(d) { [self] in
             try? FileManager.default.removeItem(at: old)
             try? FileManager.default.removeItem(at: state(d))
-            if let whole = finishedFiles.removeValue(forKey: d.id) { try? FileManager.default.removeItem(at: whole) }
+            if let whole = d.record.ready { try? FileManager.default.removeItem(at: whole) }
+            d.record.ready = nil
+            d.record.replaces = nil
             // One file goes by its own name, several into a folder named after the archive.
             d.record.name = entries.count == 1 ? FileNaming.sanitize(entries[0].name) : (d.record.name as NSString).deletingPathExtension
             d.record.category = settings.category(for: d.record.name).id
             d.record.source = .zip(entries: entries)
             d.record.part = home.appendingPathComponent("Streams/\(d.id.uuidString)", isDirectory: true)
             d.record.folder = folder
-            d.record.total = entries.reduce(0) { $0 + $1.packedSize }
+            d.record.total = entries.reduce(0) { $0.plus($1.packedSize) }
             d.record.received = 0
             d.record.status = .paused
             d.record.version = nil
@@ -192,16 +204,29 @@ public final class DownloadCenter {
         dirty = true
     }
 
-    private static func volume(_ url: URL) -> String? {
-        var u = url
-        while !FileManager.default.fileExists(atPath: u.path), u.path != "/" { u.deleteLastPathComponent() }
-        return (try? u.resourceValues(forKeys: [.volumeUUIDStringKey]))?.volumeUUIDString
+    /// Which disk something is on, or will be on once it exists.
+    private nonisolated static func volume(_ url: URL) -> dev_t? {
+        var u = url, info = stat()
+        while stat(u.path, &info) != 0 { if u.path == "/" { return nil }; u.deleteLastPathComponent() }
+        return info.st_dev
     }
 
     // MARK: - Running
 
     public func begin(_ d: Download) {
         guard d.job == nil, d.status != .finished else { return }
+        if stopping[d.id] != nil {
+            // Two jobs must not work on the same files.
+            stopping[d.id]!.goesOn = true
+            d.record.status = .running
+            d.live.phase = .connecting
+            return
+        }
+        if let file = d.record.ready {
+            // Everything is there. Only moving it to its folder went wrong.
+            if FileManager.default.fileExists(atPath: file.path) { d.record.status = .finished; d.record.error = nil; return settle(d) }
+            d.record.ready = nil
+        }
         if dataLimitUntil != nil, !d.isProvisional {
             d.record.waitsForData = true
             d.record.status = d.record.inQueue ? .queued : .paused
@@ -211,13 +236,11 @@ public final class DownloadCenter {
         }
         d.record.waitsForData = false
         d.record.notBefore = nil
-        if d.record.request.username != nil, d.record.request.password == nil, let login = d.record.request.url.host.flatMap({ credentials?($0) }) {
-            d.record.request.username = login.user
-            d.record.request.password = login.password
-        }
+        useSavedLogin(d)
         var options = EngineOptions()
         options.connections = d.record.connections ?? settings.connections(for: d.record.request.url.host)
         options.proxy = settings.proxy
+        options.ignoresDates = d.record.ignoresDates
         let limiters = [limiter, d.limiter]
         do {
             try FileManager.default.createDirectory(at: d.record.part.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -255,6 +278,13 @@ public final class DownloadCenter {
         updateActivity()
     }
 
+    private func useSavedLogin(_ d: Download) {
+        guard d.record.request.username == nil || d.record.request.password == nil, let site = d.record.request.loginSite ?? Site(d.record.request.url), let login = credentials?(site) else { return }
+        d.record.request.username = login.user
+        d.record.request.password = login.password
+        d.record.request.loginSite = site
+    }
+
     /// Starts one that was waiting in a queue. From now on it is on its own.
     public func startNow(_ d: Download) {
         d.record.inQueue = false
@@ -270,6 +300,8 @@ public final class DownloadCenter {
                 if let total = info.total { d.record.total = total }
                 // The browser's name wins. Otherwise use the server's, now that it is known.
                 if d.isProvisional || d.record.received == 0, nameIsGuess(d) {
+                    // The user agreed to replace a file with the old name, not one with this.
+                    if info.suggestedName != d.record.name { d.record.replaces = nil }
                     d.record.name = info.suggestedName
                     let category = settings.category(for: d.record.name)
                     if d.record.folder == settings.folder(for: settings.category(id: d.record.category)) { d.record.folder = settings.folder(for: category) }
@@ -305,14 +337,13 @@ public final class DownloadCenter {
             let actual = file.pathExtension
             if !(wanted == "m4a" && actual == "mp4"), wanted.lowercased() != actual { d.record.name = stem + "." + actual }
         }
-        finishedFiles[d.id] = file
+        d.record.ready = file
         dirty = true
         updateActivity()
         if !d.isProvisional { settle(d) }
         advance(d.record.queue)
     }
 
-    @ObservationIgnored private var finishedFiles: [UUID: URL] = [:]
     /// Names promised to files that are still on their way to their folder.
     @ObservationIgnored private var destinations: [UUID: URL] = [:]
 
@@ -320,35 +351,39 @@ public final class DownloadCenter {
 
     /// Moves a complete file to where the user wants it.
     private func settle(_ d: Download) {
-        guard let file = finishedFiles.removeValue(forKey: d.id) else { return }
-        let folder = d.record.folder
-        let replaces = d.record.replaces, staysCurrent = d.record.inQueue && settings.queue(d.record.queue).keepsUpToDate
+        guard let file = d.record.ready, destinations[d.id] == nil else { return }
+        let wanted = d.record.file, folder = d.record.folder, isFolder = isFolder(file)
+        let replaces = d.record.replaces?.path.lowercased() == wanted.path.lowercased(), staysCurrent = d.record.inQueue && settings.queue(d.record.queue).keepsUpToDate
+        let taken = Set(destinations.values.map { $0.path.lowercased() })
         // Ignoring case, as Mac disks do.
-        let target = replaces ? d.record.file : FileNaming.unique(d.record.name, in: folder, isFolder: isFolder(file)) { url in destinations.values.contains { $0.path.lowercased() == url.path.lowercased() } }
-        destinations[d.id] = target
-        let source = d.record.request.url, page = d.record.page ?? d.record.request.referrer.flatMap(URL.init(string:))
+        let free = FileNaming.unique(d.record.name, in: folder, isFolder: isFolder) { taken.contains($0.path.lowercased()) }
+        destinations[d.id] = replaces ? wanted : free
+        let source = d.record.request.url, page = d.record.page ?? d.record.request.referrer.flatMap(URL.init(string:)), old = d.record.savedAs, trash = trash
         let work = d.record.source == nil ? nil : d.record.part
         // Between two disks this is a copy, which can take a while.
         DispatchQueue.global(qos: .userInitiated).async {
-            var problem: String?
+            var target = replaces ? wanted : free, problem: String?
             do {
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 if replaces, FileManager.default.fileExists(atPath: target.path) {
-                    // An outdated copy isn't missed. Anything else can be fetched back out of the Trash.
-                    if staysCurrent { try FileManager.default.removeItem(at: target) } else { try FileManager.default.trashItem(at: target, resultingItemURL: nil) }
+                    // An outdated copy that nobody has touched since isn't missed. Anything else can be fetched
+                    // back out of the Trash. Where there is no Trash, both stay.
+                    if staysCurrent, let old, SavedFile(target) == old { try FileManager.default.removeItem(at: target) }
+                    else { do { try trash(target) } catch { target = free } }
                 }
-                try FileManager.default.moveItem(at: file, to: target)
+                try Self.moveSafely(file, to: target)
                 Provenance.mark(target, source: source, page: page)
                 if let work { try? FileManager.default.removeItem(at: work) }
             } catch { problem = error.localizedDescription }
+            let saved = problem == nil ? SavedFile(target) : nil, size = problem == nil && isFolder ? Self.size(ofFolder: target) : nil
             DispatchQueue.main.async { [self] in MainActor.assumeIsolated {
                 destinations[d.id] = nil
-                if let problem {
-                    failed(d, .cannotWrite(problem))
-                    return
-                }
+                if let problem { return failed(d, .cannotWrite(problem)) }
                 d.record.name = target.lastPathComponent
-                d.record.replaces = false
+                d.record.ready = nil
+                d.record.replaces = nil
+                d.record.savedAs = saved
+                if let size { d.record.total = size; d.record.received = size }
                 if !staysCurrent {
                     // Nothing more to fetch, so don't keep the keys to the user's accounts around.
                     d.record.request.cookies = []
@@ -365,6 +400,26 @@ public final class DownloadCenter {
         }
     }
 
+    /// A move to another disk is a copy. If that is cut short, there must be no half file that looks whole.
+    nonisolated static func moveSafely(_ file: URL, to target: URL) throws {
+        let fm = FileManager.default
+        if volume(file) == volume(target.deletingLastPathComponent()) { return try fm.moveItem(at: file, to: target) }
+        let onTheWay = target.deletingLastPathComponent().appendingPathComponent("." + String(target.lastPathComponent.prefix(60)) + ".moving")
+        try? fm.removeItem(at: onTheWay)
+        do {
+            try fm.copyItem(at: file, to: onTheWay)
+            try fm.moveItem(at: onTheWay, to: target)
+        } catch { try? fm.removeItem(at: onTheWay); throw error }
+        try? fm.removeItem(at: file)
+    }
+
+    private nonisolated static func size(ofFolder folder: URL) -> Int64 {
+        var total: Int64 = 0
+        let inside = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: [.fileSizeKey])
+        while let next = inside?.nextObject() as? URL { total = total.plus(Int64((try? next.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)) }
+        return total
+    }
+
     private func failed(_ d: Download, _ reason: DownloadError) {
         var error = reason
         if let old = d.record.previousRequest {
@@ -375,6 +430,15 @@ public final class DownloadCenter {
         }
         if let s = d.job?.snapshot(), s.received > 0 || d.record.received == 0 { count(s, for: d); absorb(s, into: d) }
         d.job = nil
+        if case .authRequired(let text) = error, let site = text.flatMap({ Site(URL(string: $0)) }), site != d.record.request.loginSite ?? (d.record.request.username == nil ? nil : Site(d.record.request.url)),
+           let login = credentials?(site) {
+            // Another server than the one in the link wants to know, and the user has told us before.
+            d.record.request.username = login.user
+            d.record.request.password = login.password
+            d.record.request.loginSite = site
+            d.record.status = .paused
+            return begin(d)
+        }
         d.record.error = error
         dirty = true
         updateActivity()
@@ -389,7 +453,13 @@ public final class DownloadCenter {
             d.record.status = .failed
             onFailed?(d, error)
         }
-        advance(d.record.queue)
+        // Not right now: if every download in the queue fails at once, each would start the next from in here.
+        advanceSoon(d.record.queue)
+    }
+
+    private func advanceSoon(_ id: String) {
+        guard queuesToAdvance.insert(id).inserted else { return }
+        DispatchQueue.main.async { [self] in MainActor.assumeIsolated { queuesToAdvance.remove(id); advance(id) } }
     }
 
     private func absorb(_ s: JobSnapshot, into d: Download) {
@@ -420,21 +490,29 @@ public final class DownloadCenter {
     }
 
     private func halt(_ d: Download, leaving status: Record.Status = .paused, then next: @escaping @MainActor () -> Void) {
+        if stopping[d.id] != nil {
+            // Changed their mind before it had even stopped.
+            if stopping[d.id]!.goesOn { stopping[d.id]!.goesOn = false; d.record.status = status; dirty = true }
+            stopping[d.id]!.next.append(next)
+            return
+        }
         guard let job = d.job else { return next() }
         d.job = nil
         d.record.status = status
         dirty = true
+        stopping[d.id] = (false, [next])
         job.stop { [weak self] in
-            DispatchQueue.main.async { MainActor.assumeIsolated {
-                // Unless it was started again in the meantime.
-                if d.job == nil {
-                    self?.count(job.snapshot(), for: d)
-                    self?.absorb(job.snapshot(), into: d)
-                }
-                self?.updateActivity()
-                next()
-            } }
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.stopped(d, job) } }
         }
+    }
+
+    private func stopped(_ d: Download, _ job: any DownloadJob) {
+        let last = job.snapshot(), (goesOn, next) = stopping.removeValue(forKey: d.id) ?? (false, [])
+        count(last, for: d)
+        absorb(last, into: d)
+        updateActivity()
+        next.forEach { $0() }
+        if goesOn, d.job == nil, d.status == .running { d.record.status = .paused; begin(d) }
     }
 
     /// Throws away what has been downloaded and starts again.
@@ -443,6 +521,7 @@ public final class DownloadCenter {
             try? FileManager.default.removeItem(at: d.record.part)
             try? FileManager.default.removeItem(at: state(d))
             d.record.received = 0
+            d.record.ready = nil
             d.record.status = .paused
             d.record.finished = nil
             d.record.activeSeconds = 0
@@ -453,14 +532,14 @@ public final class DownloadCenter {
 
     public func remove(_ list: [Download], deleteFiles: Bool) {
         for d in list {
-            let wasFinished = d.status == .finished && finishedFiles[d.id] == nil
+            let wasFinished = d.status == .finished && d.record.ready == nil
             awaitingLink[d.id] = nil
             halt(d) { [self] in
                 if !wasFinished { try? FileManager.default.removeItem(at: d.record.part) }
-                if let orphan = finishedFiles.removeValue(forKey: d.id) { try? FileManager.default.removeItem(at: orphan) }
+                if let orphan = d.record.ready { try? FileManager.default.removeItem(at: orphan) }
                 try? FileManager.default.removeItem(at: state(d))
             }
-            if deleteFiles, wasFinished { try? FileManager.default.trashItem(at: d.record.file, resultingItemURL: nil) }
+            if deleteFiles, wasFinished { try? trash(d.record.file) }
         }
         let ids = Set(list.map(\.id))
         downloads.removeAll { ids.contains($0.id) }
@@ -497,23 +576,35 @@ public final class DownloadCenter {
 
     /// Puts it in another folder: the file itself if it is finished, otherwise once it is.
     public func move(_ d: Download, to folder: URL) {
-        guard folder != d.record.folder else { return }
-        if d.status == .finished, finishedFiles[d.id] == nil {
-            let target = FileNaming.unique(d.record.name, in: folder, isFolder: isFolder(d.record.file))
-            guard (try? FileManager.default.moveItem(at: d.record.file, to: target)) != nil else { return }
-            d.record.name = target.lastPathComponent
+        guard folder != d.record.folder, destinations[d.id] == nil else { return }
+        guard d.status == .finished, d.record.ready == nil else { d.record.folder = folder; dirty = true; return }
+        let file = d.record.file, target = FileNaming.unique(d.record.name, in: folder, isFolder: isFolder(file)) { url in destinations.values.contains { $0.path.lowercased() == url.path.lowercased() } }
+        destinations[d.id] = target
+        DispatchQueue.global(qos: .userInitiated).async {
+            let worked = (try? Self.moveSafely(file, to: target)) != nil, saved = SavedFile(target)
+            DispatchQueue.main.async { [self] in MainActor.assumeIsolated {
+                destinations[d.id] = nil
+                guard worked else { return }
+                d.record.name = target.lastPathComponent
+                d.record.folder = folder
+                d.record.savedAs = saved
+                dirty = true
+            } }
         }
-        d.record.folder = folder
-        dirty = true
     }
 
     public func setAfter(_ action: WhenDone, for d: Download) { d.record.after = action; dirty = true }
-    public func setReplaces(_ on: Bool, for d: Download) { d.record.replaces = on; dirty = true }
+    /// Lets it take the place of this file. Only that one: if the download ends up with another name, both stay.
+    public func setReplaces(_ file: URL?, for d: Download) { d.record.replaces = file; dirty = true }
 
-    /// Supplies the password a site asked for, and tries again.
-    public func signIn(_ d: Download, user: String, password: String) {
+    /// Goes on although the server gives the file a new date.
+    public func continueAnyway(_ d: Download) { d.record.ignoresDates = true; begin(d) }
+
+    /// Supplies the password that a server asked for, and tries again.
+    public func signIn(_ d: Download, user: String, password: String, at site: Site?) {
         d.record.request.username = user
         d.record.request.password = password
+        d.record.request.loginSite = site
         begin(d)
     }
 
@@ -531,7 +622,11 @@ public final class DownloadCenter {
         let match = downloads.first { d in
             guard awaitingLink[d.id] != nil else { return false }
             if let size = offer.size, size > 0, let total = d.record.total, d.record.source == nil { return size == total }
-            return offer.name.map(FileNaming.sanitize) == d.record.name || awaitingLink.count == 1
+            // Nobody knows the size. Then it should at least have the same name, or be from the same website.
+            let name = offer.name.map(FileNaming.sanitize) ?? FileNaming.name(disposition: nil, url: offer.request.url, mime: nil)
+            if name == d.record.name { return true }
+            let homes = [d.record.request.url, d.record.page].compactMap { $0?.host.map(GrabPlan.domain) }
+            return awaitingLink.count == 1 && homes.contains(GrabPlan.domain(offer.request.url.host ?? ""))
         }
         guard let match else { return nil }
         awaitingLink[match.id] = nil
@@ -546,7 +641,8 @@ public final class DownloadCenter {
         request.url = url
         // A new address may well mean a new login token, but the site's cookies are still good.
         request.headers = request.headers.filter { $0.key.lowercased() != "authorization" }
-        if case .hls = d.record.source { d.record.source = .hls(playlist: url, audio: nil) }
+        request.separateLogin()
+        if case .hls = d.record.source { d.record.source = .hls(playlist: request.url, audio: nil) }
         replaceLink(d, with: request)
     }
 
@@ -556,6 +652,7 @@ public final class DownloadCenter {
         halt(d) { [self] in
             d.record.previousRequest = d.record.request
             d.record.request = request
+            d.record.request.separateLogin()
             // The old redirect target is what expired.
             if let data = try? Data(contentsOf: state(d)), var saved = try? JSONDecoder().decode(SegmentedDownload.SavedState.self, from: data) {
                 saved.finalURL = request.url
@@ -586,7 +683,7 @@ public final class DownloadCenter {
 
     public func startQueue(_ id: String = Queue.main) {
         pausedQueues.remove(id)
-        runningQueues.insert(id)
+        if runningQueues.insert(id).inserted { busyQueues.remove(id) }
         for d in waiting(in: id) { d.record.notBefore = nil; d.record.tries = 0 }
         if settings.queue(id).keepsUpToDate { lookForChanges(in: id) }
         advance(id)
@@ -602,39 +699,57 @@ public final class DownloadCenter {
         let queue = settings.queue(id), now = Date()
         var running = downloads.filter { $0.isRunning && $0.record.inQueue && $0.record.queue == id }.count
         var isWaiting = checking[id, default: 0] > 0
-        for d in waiting(in: id) where d.job == nil {
+        for d in waiting(in: id) where d.job == nil && d.status == .queued {
             if let time = d.record.notBefore, time > now { isWaiting = true; continue }
             guard running < queue.maxActive else { return }
+            busyQueues.insert(id)
             begin(d)
             if d.isRunning { running += 1 }
         }
-        guard running == 0, !isWaiting else { return }
+        guard running == 0, !isWaiting, !queuesToAdvance.contains(id) else { return }
         runningQueues.remove(id)
         onQueueDone?(queue)
-        carryOn(with: queue.after, open: queue.opens.map { URL(fileURLWithPath: $0) })
+        // A queue that had nothing to do is no reason to shut the Mac down.
+        if busyQueues.remove(id) != nil { carryOn(with: queue.after, open: queue.opens.map { URL(fileURLWithPath: $0) }) }
     }
 
-    /// Asks the server about every finished file in a queue, and downloads those that are out of date.
+    /// Asks the servers about every finished file in a queue, a few at a time, and downloads those that are out
+    /// of date.
     private func lookForChanges(in id: String) {
-        let proxy = settings.proxy
-        for d in downloads where d.status == .finished && d.record.inQueue && d.record.queue == id && d.record.source == nil {
-            guard let known = d.record.version else { continue }
-            checking[id, default: 0] += 1
-            Task { [weak self] in
-                let now = try? await Probe.look(d.record.request, proxy: proxy)
-                guard let self else { return }
-                checking[id, default: 1] -= 1
-                if let now, d.status == .finished, known.differs(from: FileVersion(etag: now.etag, lastModified: now.lastModified, size: now.total)) {
-                    d.record.replaces = true
-                    d.record.received = 0
-                    d.record.total = now.total
-                    d.record.activeSeconds = 0
-                    d.record.status = .queued
-                    dirty = true
+        guard checking[id, default: 0] == 0 else { return }
+        let list = downloads.filter { d in
+            d.status == .finished && d.record.ready == nil && d.record.inQueue && d.record.queue == id && d.record.source == nil && d.record.version != nil && d.record.request.url.scheme?.hasPrefix("http") == true
+        }
+        guard !list.isEmpty else { return }
+        list.forEach(useSavedLogin)
+        checking[id] = list.count
+        let proxy = settings.proxy, jobs = list.map { ($0.id, $0.record.request) }
+        Task { [weak self] in
+            await withTaskGroup(of: (UUID, ResourceInfo?).self) { group in
+                var next = jobs.makeIterator()
+                func more() { if let (id, request) = next.next() { group.addTask { (id, try? await Probe.look(request, proxy: proxy)) } } }
+                for _ in 0..<4 { more() }
+                for await (download, info) in group {
+                    self?.compare(download, info, in: id)
+                    more()
                 }
-                advance(id)
             }
         }
+    }
+
+    private func compare(_ download: UUID, _ now: ResourceInfo?, in id: String) {
+        checking[id, default: 1] -= 1
+        if let now, let d = self[download], d.status == .finished, let known = d.record.version, known.differs(from: FileVersion(etag: now.etag, lastModified: now.lastModified, size: now.total)) {
+            d.record.replaces = d.record.file
+            d.record.part = freePart(d.record.name, in: d.record.folder)
+            d.record.received = 0
+            d.record.total = now.total
+            d.record.activeSeconds = 0
+            d.record.status = .queued
+            dirty = true
+        }
+        if checking[id] == 0 { checking[id] = nil }
+        advance(id)
     }
 
     // MARK: - Afterwards
@@ -714,8 +829,9 @@ public final class DownloadCenter {
         let now = Date()
         defer { lastScheduleCheck = now }
         for q in settings.queues {
-            if q.schedule.stops(after: lastScheduleCheck, until: now) { stopQueue(q.id) }
-            if q.schedule.starts(after: lastScheduleCheck, until: now) { startQueue(q.id) }
+            // After a long sleep, both can have been missed. The later one counts.
+            let start = q.schedule.start(after: lastScheduleCheck, until: now), stop = q.schedule.stop(after: lastScheduleCheck, until: now)
+            if let stop, stop >= start ?? .distantPast { stopQueue(q.id) } else if start != nil { startQueue(q.id) }
         }
     }
 
@@ -777,6 +893,7 @@ public final class DownloadCenter {
 
     private func settingsChanged(from old: Settings) {
         write(settings, to: "settings.json")
+        ProxySettings.current = settings.proxy
         let limit = settings.limitOn ? settings.limit : 0
         if limiter.limit != limit {
             limiter.limit = limit
@@ -811,10 +928,19 @@ public final class DownloadCenter {
         }
         group.notify(queue: .main) { MainActor.assumeIsolated {
             for d in self.downloads where d.isProvisional { try? FileManager.default.removeItem(at: d.record.part) }
-            // Still marked as running, so the next launch picks them up again.
-            self.save()
-            done()
+            // Files that are being copied to another disk get a while to arrive. The next launch would do it
+            // again, from the beginning.
+            self.whenMoved(by: Date().addingTimeInterval(30)) {
+                // Still marked as running, so the next launch picks them up again.
+                self.save()
+                done()
+            }
         } }
+    }
+
+    private func whenMoved(by deadline: Date, _ done: @escaping () -> Void) {
+        if destinations.isEmpty || Date() > deadline { return done() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { MainActor.assumeIsolated { self.whenMoved(by: deadline, done) } }
     }
 }
 

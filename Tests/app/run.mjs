@@ -1,4 +1,4 @@
-// Updates the app, and installs the video helper, from a pretend GitHub. Usage: node run.mjs <Downpour.app>
+// Updates the app, and installs the video helper, from a pretend GitHub. Usage: node run.mjs <Downpour.app> [part, such as 1/2, or part of a name]
 import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -14,9 +14,10 @@ const plist = app => path.join(app, 'Contents/Info.plist'), versionOf = app => s
 const pack = (folder, zip) => { sh('ditto', '-c', '-k', '--keepParent', folder, zip); return fs.readFileSync(zip); };
 
 /** The app as a later version, signed again unless told otherwise. */
-function later(name, version, { id, sign = true } = {}) {
+function later(name, version, { id, needs, broken, sign = true } = {}) {
   const app = path.join(dir, name, 'Downpour.app'); fs.cpSync(process.argv[2], app, { recursive: true, verbatimSymlinks: true });
   sh('plutil', '-replace', 'CFBundleShortVersionString', '-string', version, plist(app)); if (id) sh('plutil', '-replace', 'CFBundleIdentifier', '-string', id, plist(app));
+  if (needs) sh('plutil', '-replace', 'LSMinimumSystemVersion', '-string', needs, plist(app)); if (broken) fs.writeFileSync(path.join(app, 'Contents/MacOS/Downpour'), '#!/bin/sh\nexit 3\n');
   if (sign) sh('codesign', '--force', '--sign', '-', app);
   return pack(app, path.join(dir, name + '.zip'));
 }
@@ -60,11 +61,25 @@ const tests = {
     const good = later('swap', '99.0.0'), bad = Buffer.from(good); bad[bad.length >> 1] ^= 1; releases[mine] = { version: 'v99.0.0', files: { 'Downpour.zip': bad }, promised: { 'Downpour.zip': good } };
     const a = await fresh(); await a.tell({ type: 'test-update' }); const l = await a.said('update'); check(l.includes('failed') && versionOf(a.app) === now, l); a.kill();
   },
-  async 'refuses another app, a broken signature and the wrong version'() {
-    for (const [name, zip] of [['other', later('other', '99.0.0', { id: 'com.example.other' })], ['broken', later('broken', '99.0.0', { sign: false })], ['wrong', later('wrong', '98.0.0')]]) {
+  async 'refuses what is not for this Mac, or not Downpour'() {
+    for (const [name, zip] of [['newer', later('newer', '99.0.0', { needs: '99.0' })], ['stops', later('stops', '99.0.0', { broken: true })], ['other', later('other', '99.0.0', { id: 'com.example.other' })], ['broken', later('broken', '99.0.0', { sign: false })], ['wrong', later('wrong', '98.0.0')]]) {
       releases[mine] = { version: 'v99.0.0', files: { 'Downpour.zip': zip } };
-      const a = await fresh(); await a.tell({ type: 'test-update' }); const l = await a.said('update'); check(l.includes('failed') && versionOf(a.app) === now, `${name}: ${l}`); a.kill();
+      const a = await fresh(); await a.tell({ type: 'test-update' }); const l = await a.said('update'); check(l.includes('failed') && versionOf(a.app) === now, `${name}: ${l}`); if (name === 'newer') check(l.includes('needs macOS 99'), l); a.kill();
     }
+  },
+  // Not from a real disk image: macOS stops an unknown app there until somebody at the keyboard agrees.
+  async 'moves to the Applications folder'() {
+    const d = path.join(dir, 'moving'), home = path.join(d, 'home'), goal = path.join(d, 'Applications'), from = path.join(d, 'image/Downpour.app');
+    fs.mkdirSync(home, { recursive: true }); fs.mkdirSync(path.join(goal, 'Downpour.app/old'), { recursive: true });
+    fs.cpSync(process.argv[2], from, { recursive: true, verbatimSymlinks: true }); sh('xattr', '-w', 'com.apple.quarantine', '0083;00000000;Safari;', path.join(from, 'Contents/Resources/AppIcon.icns'));
+    fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({ folder: d, showMenuBarIcon: false }));
+    const moved = path.join(goal, 'Downpour.app/Contents/MacOS/Downpour'), p = spawn(path.join(from, 'Contents/MacOS/Downpour'), ['--background'], { env: { ...process.env, DOWNPOUR_HOME: home, DOWNPOUR_TRACE: path.join(d, 'trace'), DOWNPOUR_MOVE_TO: goal }, stdio: 'ignore' });
+    try {
+      await until('the copy to run', () => fs.existsSync(moved) && fs.existsSync(path.join(home, 'app-path')) && sh('pgrep', '-f', moved).trim(), 30);
+      check(p.exitCode !== null, 'the first one is still open'); check(fs.readdirSync(goal).join() === 'Downpour.app' && !fs.existsSync(path.join(goal, 'Downpour.app/old')), 'mixed with the older app: ' + fs.readdirSync(goal));
+      check(!sh('xattr', '-r', path.join(goal, 'Downpour.app')).includes('quarantine'), 'still marked as downloaded'); sh('codesign', '--verify', '--strict', '--deep', path.join(goal, 'Downpour.app'));
+      check(fs.readFileSync(path.join(home, 'app-path'), 'utf8') === path.join(goal, 'Downpour.app'), 'the browser would look for it in the old place');
+    } finally { try { sh('pkill', '-KILL', '-f', moved); } catch {} p.kill('SIGKILL'); }
   },
   async 'gets the video helper, and replaces it when there is a newer one'() {
     const tool = v => { const d = path.join(dir, 'tool' + v); fs.mkdirSync(path.join(d, '_internal'), { recursive: true }); fs.writeFileSync(path.join(d, 'yt-dlp_macos'), `#!/bin/sh\necho ${v}\n`, { mode: 0o755 }); const z = path.join(dir, v + '.zip'); execFileSync('zip', ['-q', '-r', z, '.'], { cwd: d }); return fs.readFileSync(z); };
@@ -78,7 +93,7 @@ const tests = {
     check(fs.readdirSync(path.join(a.home, 'Tools')).sort().join() === 'installed.json,qjs,yt-dlp', fs.readdirSync(path.join(a.home, 'Tools')).join()); a.kill();
   },
 };
-let failed = 0;
-for (const [name, f] of Object.entries(tests)) { try { await f(); console.log(`  ok   ${name}`); } catch (e) { failed++; console.log(`  FAIL ${name}: ${e.message}`); } }
+let failed = 0; const only = (process.argv[3] ?? '').toLowerCase(), part = /^(\d+)\/(\d+)$/.exec(only);
+for (const [name, f] of Object.entries(tests).filter(([n], i) => part ? i % +part[2] === part[1] - 1 : n.toLowerCase().includes(only))) { try { await f(); console.log(`  ok   ${name}`); } catch (e) { failed++; console.log(`  FAIL ${name}: ${e.message}`); } }
 github.closeAllConnections(); github.close(); fs.rmSync(dir, { recursive: true, force: true });
-console.log(`${Object.keys(tests).length - failed}/${Object.keys(tests).length} passed`); process.exit(failed ? 1 : 0);
+console.log(failed ? `${failed} failed` : 'all passed'); process.exit(failed ? 1 : 0);

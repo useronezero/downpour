@@ -17,14 +17,15 @@ public enum Checksum: String, CaseIterable, Sendable {
 
     /// - Parameter progress: called now and then with the share that has been read.
     public func compute(_ file: URL, progress: (@Sendable (Double) -> Void)? = nil) async throws -> String {
-        try await Task.detached(priority: .userInitiated) { [self] in
+        let work = Task.detached(priority: .userInitiated) { [self] in
             switch self {
             case .md5: try Self.hash(file, Insecure.MD5(), progress)
             case .sha1: try Self.hash(file, Insecure.SHA1(), progress)
             case .sha256: try Self.hash(file, SHA256(), progress)
             case .sha512: try Self.hash(file, SHA512(), progress)
             }
-        }.value
+        }
+        return try await withTaskCancellationHandler { try await work.value } onCancel: { work.cancel() }
     }
 
     private static func hash<H: HashFunction>(_ file: URL, _ start: H, _ progress: (@Sendable (Double) -> Void)?) throws -> String {

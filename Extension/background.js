@@ -68,6 +68,8 @@ function ask(message, seconds) {
   });
 }
 function tell(message) { try { connect()?.postMessage(message); } catch {} }
+/** The same, for things the user is waiting for: true once the app has it, which it opens for if need be. */
+const deliver = async message => (await ask({ open: true, ...message }, 14))?.taken === true;
 
 /** The app keeps the extension's files up to date on disk. Load them if they are newer. */
 async function updateSelf(version) {
@@ -104,21 +106,31 @@ for (const event of [chrome.webRequest.onCompleted, chrome.webRequest.onErrorOcc
 
 const isPrivate = h => /^(cookie|user-agent|referer|host|content-length|content-type|range|accept-encoding|if-|sec-|connection)/i.test(h);
 
-/** Everything the app needs to ask for a file as this browser would. */
-async function asBrowser(urls, seen, { referrer, incognito, store } = {}) {
+/**
+ * Everything the app needs to ask for a file as this browser would. When the browser has already made that request
+ * itself, `seen` says how, and the app does exactly the same. Otherwise the app is told the page, and works out
+ * what a browser would say about it to that server.
+ */
+async function asBrowser(urls, seen, { page, incognito, store, tabId } = {}) {
   const headers = {};
   for (const [k, v] of Object.entries(seen?.headers ?? {})) if (!isPrivate(k)) headers[k] = v;
   const header = name => Object.entries(seen?.headers ?? {}).find(([k]) => k.toLowerCase() === name)?.[1];
-  return { headers, cookies: await cookiesFor(urls, store ?? (isFirefox ? incognito ? 'firefox-private' : 'firefox-default' : incognito ? '1' : '0')), referrer: header('referer') ?? referrer ?? '', userAgent: header('user-agent') ?? navigator.userAgent };
+  const exact = Object.keys(seen?.headers ?? {}).length > 0;
+  return {
+    headers, exact, referrer: (exact ? header('referer') : page) ?? '', userAgent: header('user-agent') ?? navigator.userAgent,
+    cookies: await cookiesFor(urls, store ?? (isFirefox ? incognito ? 'firefox-private' : 'firefox-default' : incognito ? '1' : '0'), tabId),
+  };
 }
 
-async function cookiesFor(urls, storeId) {
+async function cookiesFor(urls, storeId, tabId) {
   const found = new Map();
-  await Promise.all([...new Set(urls)].filter(isWeb).map(async url => {
-    const query = { url, storeId, ...(isFirefox ? { firstPartyDomain: null } : {}) };
-    const list = await chrome.cookies.getAll({ ...query, partitionKey: {} }).catch(() => chrome.cookies.getAll(query)).catch(() => []);
-    for (const c of list) found.set(`${c.domain}|${c.path}|${c.name}`, { name: c.name, value: c.value, domain: c.domain, path: c.path, secure: c.secure, hostOnly: c.hostOnly });
-  }));
+  const add = list => { for (const c of list) found.set(`${c.domain}|${c.path}|${c.name}`, { name: c.name, value: c.value, domain: c.domain, path: c.path, secure: c.secure, hostOnly: c.hostOnly }); };
+  // Browsers keep a separate set of cookies for a site inside other sites. Only the set for this tab's site is of
+  // use here, and the ordinary ones win.
+  const part = tabId >= 0 ? await Promise.resolve(chrome.cookies.getPartitionKey?.({ tabId, frameId: 0 })).then(r => r?.partitionKey, () => null) : null;
+  const all = [...new Set(urls)].filter(isWeb).map(url => ({ url, storeId, ...(isFirefox ? { firstPartyDomain: null } : {}) }));
+  if (part?.topLevelSite) for (const list of await Promise.all(all.map(q => chrome.cookies.getAll({ ...q, partitionKey: { topLevelSite: part.topLevelSite } }).catch(() => [])))) add(list);
+  for (const list of await Promise.all(all.map(q => chrome.cookies.getAll(q).catch(() => [])))) add(list);
   return [...found.values()];
 }
 
@@ -163,7 +175,7 @@ async function takeOver(item) {
   if (!shouldTake(item, seen, page.url, settings)) return false;
   const answer = await ask({
     type: 'download', open: true, url, name: item.filename.split(/[\\/]/).pop(), mime: item.mime, page: page.url, title: page.title,
-    size: Math.max(item.totalBytes ?? 0, item.fileSize ?? 0), ...await asBrowser([url, item.url], seen, { referrer: item.referrer, incognito: item.incognito }),
+    size: Math.max(item.totalBytes ?? 0, item.fileSize ?? 0), ...await asBrowser([url, item.url], seen, { page: item.referrer, incognito: item.incognito, tabId: seen?.tabId }),
   }, 14);
   return answer?.taken === true;
 }
@@ -181,7 +193,7 @@ if (isFirefox) chrome.webRequest.onHeadersReceived.addListener(async d => {
   if (!shouldTake({ url: d.url, filename: nameOf(header('content-disposition'), d.url), totalBytes: size }, seen, source, settings)) return {};
   const answer = await ask({
     type: 'download', open: true, url: d.url, mime, page: source, title: page.title, size,
-    ...await asBrowser([d.url], seen, { referrer: source, incognito: d.incognito, store: d.cookieStoreId }),
+    ...await asBrowser([d.url], seen, { page: source, incognito: d.incognito, store: d.cookieStoreId, tabId: d.tabId }),
   }, 14).catch(() => null);
   if (answer?.taken !== true) return {};
   // A link that opened a tab of its own would leave it behind, empty.
@@ -192,9 +204,8 @@ if (isFirefox) chrome.webRequest.onHeadersReceived.addListener(async d => {
 /** Asked for by hand. Falls back to the browser if the app can't be reached. */
 async function add(url, tab, name) {
   const page = tab ? { url: tab.url, title: tab.title } : await pageOf(-1);
-  const message = { type: 'add', open: true, url, name, page: page.url, ...await asBrowser([url], null, { referrer: page.url, incognito: tab?.incognito }) };
-  if (connect()) tell(message);
-  else chrome.downloads.download({ url });
+  const message = { type: 'add', url, name, page: page.url, ...await asBrowser([url], null, { page: page.url, incognito: tab?.incognito, tabId: tab?.id }) };
+  if (!await deliver(message) && isWeb(url)) await chrome.downloads.download({ url });
 }
 
 // ---------------------------------------------------------------- Finding video
@@ -245,7 +256,7 @@ async function offers(tab, source) {
   if (isWeb(source) && !list.some(i => i.key === source.split('#')[0])) list.unshift({ kind: 'file', url: source, key: source, ext: extensionOf(new URL(source).pathname) || 'mp4', headers: {} });
   const title = cleanTitle(tab.title, tab.url);
   const inspect = async (kind, item) => {
-    const extra = await asBrowser([item.url, tab.url], { headers: item.headers ?? {} }, { referrer: tab.url, incognito: tab.incognito });
+    const extra = await asBrowser([item.url, tab.url], { headers: item.headers ?? {} }, { page: tab.url, incognito: tab.incognito, tabId: tab.id });
     const offer = await ask({ type: 'inspect', open: true, kind, url: item.url, ...extra }, kind === 'page' ? 45 : 20);
     return offer && { ...offer, extra };
   };
@@ -262,7 +273,7 @@ async function offers(tab, source) {
   const groups = streams.filter(s => s.choices.length && !(s.choices.length === 1 && inside.has(s.choices[0].source?.hls?.playlist))).map(group);
   for (const f of list.filter(i => i.kind === 'file').slice(0, 8)) {
     const choice = { id: f.url, label: f.ext.toUpperCase() + ' file', size: f.size, ext: f.ext, url: f.url };
-    groups.push(group({ choices: [choice], extra: await asBrowser([f.url, tab.url], { headers: f.headers ?? {} }, { referrer: tab.url, incognito: tab.incognito }) }));
+    groups.push(group({ choices: [choice], extra: await asBrowser([f.url, tab.url], { headers: f.headers ?? {} }, { page: tab.url, incognito: tab.incognito, tabId: tab.id }) }));
   }
   if (groups.length) return { title, groups };
 
@@ -288,11 +299,9 @@ function group({ choices, extra }) {
     return { ref, label: choice.label, detail: choice.detail, size: choice.size };
   });
 }
-function grab(ref, title, tab) {
+async function grab(ref, title, tab) {
   const s = shown.get(ref);
-  if (!s) return false;
-  tell({ type: 'grab', open: true, url: s.choice.url, choice: s.choice, title, page: tab.url, ...s.extra });
-  return true;
+  return !!s && deliver({ type: 'grab', url: s.choice.url, choice: s.choice, title, page: tab.url, ...s.extra });
 }
 
 // ---------------------------------------------------------------- Links on a page
@@ -313,13 +322,12 @@ async function chooseLinks(tab, selectedOnly) {
   if (!links.size) return false;
   const one = [...links.values()];
   const perHost = new Map(one.map(l => [hostOf(l.url), l.url]));
-  tell({ type: 'links', open: true, links: one.slice(0, 5000), page: tab.url, title: tab.title, ...await asBrowser([...perHost.values()].slice(0, 40), null, { referrer: tab.url, incognito: tab.incognito }) });
-  return true;
+  return deliver({ type: 'links', links: one.slice(0, 5000), page: tab.url, title: tab.title, ...await asBrowser([...perHost.values()].slice(0, 40), null, { page: tab.url, incognito: tab.incognito, tabId: tab.id }) });
 }
 
 /** Opens the app's window for searching a whole website, signed in as this browser is. */
 async function grabSite(tab) {
-  tell({ type: 'site', open: true, url: tab.url, page: tab.url, ...await asBrowser([tab.url], null, { referrer: tab.url, incognito: tab.incognito }) });
+  return deliver({ type: 'site', url: tab.url, page: tab.url, ...await asBrowser([tab.url], null, { page: tab.url, incognito: tab.incognito, tabId: tab.id }) });
 }
 
 // ---------------------------------------------------------------- Right-click menu
@@ -360,7 +368,7 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
         return true;
       case 'offers': return offers(tab, m.source);
       case 'grab': return grab(m.ref, m.title, tab);
-      case 'tools': tell({ type: 'tools', open: true }); return true;
+      case 'tools': return deliver({ type: 'tools' });
     }
     if (!isPopup) return null;
     switch (m.type) {
@@ -378,7 +386,7 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
       }
       case 'show': tell({ type: 'show', open: true }); return true;
       case 'links': return chooseLinks(tab, false);
-      case 'site': await grabSite(tab); return true;
+      case 'site': return grabSite(tab);
     }
   };
   answer().then(reply, () => reply(null));

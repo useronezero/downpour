@@ -161,6 +161,7 @@ struct DownloadCard: View {
     }
 
     private var amount: String {
+        if stage == .asking, d.status == .paused { return "Nothing has been fetched yet" }
         if stage == .asking { return d.status == .finished ? "Already downloaded while you decide" : d.received > 0 ? "Already fetching, \(Words.size(d.received)) so far" : Words.status(d) }
         guard let total = d.total else { return Words.size(d.received) }
         return "\(Words.size(d.received)) of \(d.live.totalIsExact ? "" : "about ")\(Words.size(total))"
@@ -194,8 +195,18 @@ struct DownloadCard: View {
 
     @ViewBuilder private var trouble: some View {
         if stage == .asking, let twin = center.twin(of: d) { known(twin) }
-        if case .authRequired? = d.record.error {
-            Panel { SignInFields(host: d.record.request.url.host ?? "") { center.signIn(d, user: $0, password: $1) } }
+        if case .authRequired(let text)? = d.record.error {
+            // After a redirect, that isn't necessarily the server in the link.
+            let site = text.flatMap { Site(URL(string: $0)) } ?? Site(d.record.request.url)
+            Panel { SignInFields(site: site) { center.signIn(d, user: $0, password: $1, at: site) } }
+        } else if d.record.error == .fileChanged {
+            Panel {
+                Label(DownloadError.fileChanged.message, systemImage: "exclamationmark.triangle.fill").foregroundStyle(d.tint).fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 6) {
+                    Text("If only its date is new, you can go on.").foregroundStyle(.secondary)
+                    Button("Continue anyway") { center.continueAnyway(d) }.buttonStyle(.plain).foregroundStyle(Palette.water).fontWeight(.medium)
+                }
+            }
         } else if stage == .running, state.isUpdatingLink || d.record.error?.needsFreshLink == true {
             Panel {
                 if let error = d.record.error, !center.isAwaitingLink(d) {
@@ -241,7 +252,8 @@ struct DownloadCard: View {
             if picking == nil, FileManager.default.fileExists(atPath: folder.appendingPathComponent(FileNaming.sanitize(name)).path) {
                 HStack(spacing: 6) {
                     Text("There is already a file with this name.").foregroundStyle(.secondary)
-                    Picker("If it exists", selection: Binding { d.record.replaces } set: { center.setReplaces($0, for: d) }) {
+                    let file = folder.appendingPathComponent(FileNaming.sanitize(name))
+                    Picker("If it exists", selection: Binding { d.record.replaces == file } set: { center.setReplaces($0 ? file : nil, for: d) }) {
                         Text("Keep both").tag(false)
                         Text("Replace it").tag(true)
                     }
@@ -390,19 +402,19 @@ struct UpdateLinkFields: View {
 }
 
 struct SignInFields: View {
-    let host: String
+    let site: Site?
     let submit: (String, String) -> Void
     @State private var user = ""
     @State private var password = ""
     @State private var remember = true
 
     var body: some View {
-        Text("\(host) needs a user name and password.")
+        Text("\(site?.name ?? "The server") needs a user name and password." + (site?.scheme == "http" || site?.scheme == "ftp" ? " They are sent without encryption." : "")).fixedSize(horizontal: false, vertical: true)
         HStack {
             TextField("User name", text: $user)
             SecureField("Password", text: $password)
             Button("Sign in") {
-                if remember { Logins.save(host: host, user: user, password: password) }
+                if remember, let site { Logins.save(site, user: user, password: password) }
                 submit(user, password)
             }
             .disabled(user.isEmpty)

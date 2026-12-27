@@ -25,8 +25,11 @@ main() {
     osascript -e 'tell application id "io.github.useronezero.downpour" to quit' >/dev/null 2>&1 || true
     for _ in $(seq 1 40); do pgrep -xq Downpour || break; sleep 0.25; done
   fi
+  # First next to the old one. If there isn't enough room, nothing has been lost.
+  rm -rf "$target/.Downpour.new.app"
+  ditto "$work/new/Downpour.app" "$target/.Downpour.new.app" || { rm -rf "$target/.Downpour.new.app"; echo "There isn't enough room in $target."; exit 1; }
   rm -rf "$target/Downpour.app"
-  ditto "$work/new/Downpour.app" "$target/Downpour.app"
+  mv "$target/.Downpour.new.app" "$target/Downpour.app"
   open "$target/Downpour.app"
   echo "Installed in $target. Downpour shows you how to connect your browser."
 }

@@ -43,6 +43,8 @@ public struct RequestSpec: Codable, Equatable, Sendable {
     public var cookies: [BrowserCookie]
     public var username: String?
     public var password: String?
+    /// Whom the user name and password are for. Nil means the server in `url`.
+    public var loginSite: Site?
 
     public init(url: URL, referrer: String? = nil, userAgent: String? = nil, headers: [String: String] = [:],
                 cookies: [BrowserCookie] = [], username: String? = nil, password: String? = nil) {
@@ -58,30 +60,60 @@ public struct RequestSpec: Codable, Equatable, Sendable {
     /// Headers that belong to one connection or that the engine sets itself.
     private static let managed: Set<String> = [
         "accept-encoding", "connection", "content-length", "cookie", "host", "if-match", "if-modified-since",
-        "if-none-match", "if-range", "if-unmodified-since", "keep-alive", "proxy-connection", "range", "te",
-        "transfer-encoding", "upgrade", "upgrade-insecure-requests", "sec-fetch-dest", "sec-fetch-mode",
+        "if-none-match", "if-range", "if-unmodified-since", "keep-alive", "proxy-authorization", "proxy-connection", "range",
+        "referer", "te", "transfer-encoding", "upgrade", "upgrade-insecure-requests", "sec-fetch-dest", "sec-fetch-mode",
         "sec-fetch-site", "sec-fetch-user", "purpose", "priority",
     ]
-    /// Headers that must not follow a redirect to a different host.
-    private static let secrets: Set<String> = ["authorization", "proxy-authorization", "x-csrf-token", "x-xsrf-token"]
+    /// The only ones that may also go to another server. Any other could be a key to the first one.
+    private static let harmless: Set<String> = ["accept", "accept-language", "dnt", "sec-gpc"]
 
-    /// - Parameter target: where to send it, when that is not `url` (after a redirect).
+    /// - Parameter target: where to send it, when that is not `url` (after a redirect, say).
     func urlRequest(to target: URL? = nil, range: String? = nil) -> URLRequest {
-        let target = target ?? url
+        let target = target ?? url, isHome = Site(target) == Site(url)
         var r = URLRequest(url: target, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 3600)
-        let sameHost = target.host?.lowercased() == url.host?.lowercased()
         r.setValue("*/*", forHTTPHeaderField: "Accept")
         for (name, value) in headers {
             let key = name.lowercased()
-            if Self.managed.contains(key) || (!sameHost && Self.secrets.contains(key)) { continue }
+            if Self.managed.contains(key) || !isHome && !Self.harmless.contains(key) { continue }
             r.setValue(value, forHTTPHeaderField: name)
         }
         r.setValue(userAgent ?? Self.defaultUserAgent, forHTTPHeaderField: "User-Agent")
-        if let referrer, !referrer.isEmpty { r.setValue(referrer, forHTTPHeaderField: "Referer") }
+        // What the browser said to this server is right as it is. Others get to know less.
+        r.setValue(isHome ? referrer : referrer.flatMap(URL.init(string:)).flatMap { Self.referrer(from: $0, to: target) }, forHTTPHeaderField: "Referer")
         // Compressed transfers cannot be split into byte ranges.
         r.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         if let range { r.setValue(range, forHTTPHeaderField: "Range") }
         return r
+    }
+
+    /// Which page a request came from, as browsers tell it unless the page wants something else: the whole
+    /// address within a site, only the name to other sites, and nothing at all from a secure page to an insecure
+    /// server. Addresses can contain secrets.
+    public static func referrer(from page: URL, to target: URL) -> String? {
+        guard let from = Site(page), let to = Site(target) else { return nil }
+        if from != to { return from.scheme == "https" && to.scheme != "https" ? nil : from.text + "/" }
+        guard var parts = URLComponents(url: page.separated.url, resolvingAgainstBaseURL: true) else { return nil }
+        parts.fragment = nil
+        return parts.string
+    }
+
+    /// The request after a redirect. It keeps what was asked for, but not what was meant for the first server only.
+    func redirected(_ next: URLRequest, of original: URLRequest?) -> URLRequest? {
+        guard let target = next.url, ["http", "https"].contains(target.scheme?.lowercased() ?? "") else { return nil }
+        var r = urlRequest(to: target, range: original?.value(forHTTPHeaderField: "Range"))
+        for name in ["Accept", "Accept-Encoding"] { if let value = original?.value(forHTTPHeaderField: name) { r.setValue(value, forHTTPHeaderField: name) } }
+        if let page = original?.value(forHTTPHeaderField: "Referer").flatMap(URL.init(string:)) { r.setValue(Self.referrer(from: page, to: target), forHTTPHeaderField: "Referer") }
+        r.timeoutInterval = original?.timeoutInterval ?? r.timeoutInterval
+        return r
+    }
+
+    /// The user's login, if it is meant for whoever is asking.
+    func answer(to challenge: URLAuthenticationChallenge) -> URLCredential? {
+        let space = challenge.protectionSpace
+        let kinds = [NSURLAuthenticationMethodHTTPBasic, NSURLAuthenticationMethodHTTPDigest, NSURLAuthenticationMethodNTLM]
+        guard kinds.contains(space.authenticationMethod), !space.isProxy(), challenge.previousFailureCount == 0, let username, let password,
+              Site(space) == loginSite ?? Site(url) else { return nil }
+        return URLCredential(user: username, password: password, persistence: .forSession)
     }
 
     /// The same visitor asking for something else. A login for one server is of no concern to another.
@@ -89,9 +121,17 @@ public struct RequestSpec: Codable, Equatable, Sendable {
     public func aimed(at other: URL, from page: URL? = nil) -> RequestSpec {
         var r = self
         r.url = other
-        if other.host?.lowercased() != url.host?.lowercased() { r.headers = [:]; r.username = nil; r.password = nil }
-        if let page { r.referrer = page.absoluteString }
+        if Site(other) != Site(url) { r.headers = [:]; r.username = nil; r.password = nil; r.loginSite = nil }
+        r.referrer = page.flatMap { Self.referrer(from: $0, to: other) }
         return r
+    }
+
+    /// Takes "name:password@" out of the address, where it would end up in lists and logs.
+    mutating func separateLogin() {
+        let (clean, user, secret) = url.separated
+        guard clean != url else { return }
+        url = clean
+        if let user { username = user; password = secret; loginSite = nil }
     }
 
     /// Cookies go in a jar rather than a header, so each is only ever sent to the site it belongs to.
@@ -105,6 +145,7 @@ public struct RequestSpec: Codable, Equatable, Sendable {
 public enum DownloadError: Error, Equatable, Codable, Sendable {
     case http(Int)
     case linkExpired(Int)
+    /// With the server that wants to know, written like "https://example.com".
     case authRequired(String?)
     case fileChanged
     case cannotResume

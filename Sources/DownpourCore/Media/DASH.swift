@@ -44,7 +44,7 @@ public struct DASHManifest {
         // Extra periods are nearly always adverts, so take the main feature.
         let main = lengths.indices.max { lengths[$0] < lengths[$1] }!
         let period = periods[main]
-        duration = lengths[main]
+        duration = lengths[main].within(0...Self.longest)
         let periodBase = Self.base(period, root)
 
         for set in period.all("AdaptationSet") {
@@ -58,7 +58,7 @@ public struct DASHManifest {
                 guard kind != .other else { continue }
                 var item = Representation(
                     id: r.value("id") ?? "\(representations.count)", kind: kind, mime: mime, codecs: codecs,
-                    bandwidth: Int(r.value("bandwidth") ?? "") ?? 0, width: inherited("width").flatMap(Int.init),
+                    bandwidth: (Int(r.value("bandwidth") ?? "") ?? 0).clamped(to: 0...10_000_000_000), width: inherited("width").flatMap(Int.init),
                     height: inherited("height").flatMap(Int.init), frameRate: inherited("frameRate").flatMap(Self.fraction),
                     language: set.value("lang"),
                     isProtected: !set.all("ContentProtection").isEmpty || !r.all("ContentProtection").isEmpty, parts: [])
@@ -93,8 +93,11 @@ public struct DASHManifest {
     private static func template(_ levels: [XMLElement], item: Representation, base: URL, duration: Double) -> [StreamPlan.Part] {
         let templates = levels.compactMap { $0.all("SegmentTemplate").first }
         func attribute(_ name: String) -> String? { templates.reversed().lazy.compactMap { $0.value(name) }.first }
-        let timescale = Double(attribute("timescale") ?? "") ?? 1
-        let first = Int(attribute("startNumber") ?? "") ?? 1
+        let timescale = (Double(attribute("timescale") ?? "") ?? 1).within(1...1e12)
+        let first = (Int(attribute("startNumber") ?? "") ?? 1).clamped(to: 0...(1 << 60))
+        /// Times are added up, so they have to stay well away from the largest number there is.
+        func time(_ s: String?) -> Int64? { s.flatMap { Int64($0) }?.clamped(to: 0...(1 << 60)) }
+        let most = 200_000
         guard let media = attribute("media") else { return [] }
 
         func expand(_ pattern: String, number: Int, time: Int64) -> URL? {
@@ -104,7 +107,7 @@ public struct DASHManifest {
                 guard let b = rest[rest.index(after: a)...].firstIndex(of: "$") else { break }
                 let token = String(rest[rest.index(after: a)..<b])
                 let pieces = token.split(separator: "%", maxSplits: 1)
-                let width = pieces.count > 1 ? Int(pieces[1].dropLast().drop { $0 == "0" }) ?? 0 : 0
+                let width = pieces.count > 1 ? (Int(pieces[1].dropLast().drop { $0 == "0" }) ?? 0).clamped(to: 0...20) : 0
                 func pad(_ n: Int64) -> String { let s = String(n); return String(repeating: "0", count: max(0, width - s.count)) + s }
                 switch pieces.first.map(String.init) ?? "" {
                 case "": out += "$"
@@ -123,25 +126,25 @@ public struct DASHManifest {
         if let start = attribute("initialization"), let url = expand(start, number: 0, time: 0) { parts.append(.init(url: url)) }
 
         if let timeline = templates.reversed().compactMap({ $0.all("SegmentTimeline").first }).first {
-            var time: Int64 = 0, number = first
+            var now: Int64 = 0, number = first
             let entries = timeline.all("S")
-            let end = Int64((duration * timescale).rounded(.up)) + (Int64(attribute("presentationTimeOffset") ?? "") ?? 0)
+            let end = (Int64(checked: (duration * timescale).rounded(.up)) ?? 0).plus(time(attribute("presentationTimeOffset")) ?? 0)
             for (i, s) in entries.enumerated() {
-                if let t = s.value("t").flatMap(Int64.init) { time = t }
-                guard let d = s.value("d").flatMap(Int64.init), d > 0 else { continue }
+                if let t = time(s.value("t")) { now = t }
+                guard let d = time(s.value("d")), d > 0 else { continue }
                 var repeats = Int(s.value("r") ?? "") ?? 0
                 if repeats < 0 { // "until the next entry"
-                    let until = i + 1 < entries.count ? entries[i + 1].value("t").flatMap(Int64.init) ?? end : end
-                    repeats = max(0, Int((until - time + d - 1) / d) - 1)
+                    let until = i + 1 < entries.count ? time(entries[i + 1].value("t")) ?? end : end
+                    repeats = max(0, Int(until.plus(-now) / d + (until.plus(-now) % d > 0 ? 1 : 0)) - 1)
                 }
-                for _ in 0...min(repeats, 200_000) {
-                    if let url = expand(media, number: number, time: time) { parts.append(.init(url: url, duration: Double(d) / timescale)) }
-                    time += d; number += 1
+                for _ in 0...min(repeats, most) where parts.count < most {
+                    if let url = expand(media, number: number, time: now) { parts.append(.init(url: url, duration: Double(d) / timescale)) }
+                    now = now.plus(d); number += 1
                 }
             }
-        } else if let d = attribute("duration").flatMap(Double.init), d > 0 {
+        } else if let d = attribute("duration").flatMap(Double.init)?.within(0...1e12), d > 0 {
             let length = d / timescale
-            let count = min(200_000, Int((duration / length).rounded(.up)))
+            let count = Int((duration / length).rounded(.up).within(0...Double(most)))
             for i in 0..<count {
                 if let url = expand(media, number: first + i, time: Int64(Double(i) * d)) { parts.append(.init(url: url, duration: length)) }
             }
@@ -151,15 +154,15 @@ public struct DASHManifest {
 
     private static func list(_ list: XMLElement, base: URL) -> [StreamPlan.Part] {
         func range(_ s: String?) -> Range<Int64>? {
-            guard let p = s?.split(separator: "-"), p.count == 2, let a = Int64(p[0]), let b = Int64(p[1]), b >= a else { return nil }
-            return a..<(b + 1)
+            guard let p = s?.split(separator: "-"), p.count == 2, let a = Int64(p[0]), let b = Int64(p[1]), b >= a, b < 1 << 60 else { return nil }
+            return byteRange(a, b - a + 1)
         }
         var parts: [StreamPlan.Part] = []
         if let i = list.all("Initialization").first {
             let url = i.value("sourceURL").flatMap { URL(string: $0, relativeTo: base)?.absoluteURL } ?? base
             parts.append(.init(url: url, range: range(i.value("range"))))
         }
-        let length = (Double(list.value("duration") ?? "") ?? 0) / (Double(list.value("timescale") ?? "") ?? 1)
+        let length = ((Double(list.value("duration") ?? "") ?? 0) / (Double(list.value("timescale") ?? "") ?? 1)).within(0...longest)
         for s in list.all("SegmentURL") {
             let url = s.value("media").flatMap { URL(string: $0, relativeTo: base)?.absoluteURL } ?? base
             parts.append(.init(url: url, range: range(s.value("mediaRange")), duration: length))
@@ -176,8 +179,11 @@ public struct DASHManifest {
 
     private static func fraction(_ s: String) -> Double? {
         let p = s.split(separator: "/").compactMap { Double($0) }
-        return p.count == 2 && p[1] > 0 ? p[0] / p[1] : p.first
+        return (p.count == 2 && p[1] > 0 ? p[0] / p[1] : p.first)?.within(0...1000)
     }
+
+    /// No video lasts longer than a year.
+    private static let longest = 366.0 * 86400
 
     /// "PT1H2M3.5S" → 3723.5
     static func seconds(_ s: String?) -> Double? {
@@ -196,7 +202,7 @@ public struct DASHManifest {
             default: break
             }
         }
-        return total
+        return total.within(0...longest)
     }
 }
 

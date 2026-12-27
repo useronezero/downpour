@@ -220,30 +220,34 @@ private struct LoginsSection: View {
     var body: some View {
         Section {
             if logins.isEmpty { Text("None saved").foregroundStyle(.secondary) }
-            ForEach(logins, id: \.host) { l in
-                LabeledContent(l.host) {
-                    HStack { Text(l.user).foregroundStyle(.secondary); Button("Remove") { Logins.remove(host: l.host); logins = Logins.all() } }
+            ForEach(logins, id: \.site) { l in
+                LabeledContent(l.site.name) {
+                    HStack { Text(l.user).foregroundStyle(.secondary); Button("Remove") { Logins.remove(l.site); logins = Logins.all() } }
                 }
             }
         } header: { Text("Saved logins") } footer: { Text("Downpour asks for a password when a site needs one, and keeps it in your keychain.").modifier(Footnote()) }
     }
 }
 
-/// Site passwords, kept in the user's keychain.
+/// Site passwords, kept in the user's keychain. Each is for one server: the same name on another port, or without
+/// encryption, is a different one.
 enum Logins {
     private static let label = "Downpour site login"
-    private static func query(_ host: String) -> [CFString: Any] { [kSecClass: kSecClassInternetPassword, kSecAttrServer: host, kSecAttrLabel: label] }
+    private static func query(_ site: Site) -> [CFString: Any] {
+        let kinds: [String: CFString] = ["https": kSecAttrProtocolHTTPS, "http": kSecAttrProtocolHTTP, "ftp": kSecAttrProtocolFTP, "ftps": kSecAttrProtocolFTPS]
+        return [kSecClass: kSecClassInternetPassword, kSecAttrLabel: label, kSecAttrServer: site.host, kSecAttrPort: site.port, kSecAttrProtocol: kinds[site.scheme] ?? kSecAttrProtocolHTTPS]
+    }
 
-    static func save(host: String, user: String, password: String) {
-        remove(host: host)
-        var q = query(host)
+    static func save(_ site: Site, user: String, password: String) {
+        remove(site)
+        var q = query(site)
         q[kSecAttrAccount] = user
         q[kSecValueData] = Data(password.utf8)
         SecItemAdd(q as CFDictionary, nil)
     }
 
-    static func find(host: String) -> (user: String, password: String)? {
-        var q = query(host)
+    static func find(_ site: Site) -> (user: String, password: String)? {
+        var q = query(site)
         q[kSecReturnAttributes] = true
         q[kSecReturnData] = true
         var result: CFTypeRef?
@@ -252,14 +256,19 @@ enum Logins {
         return (user, String(decoding: data, as: UTF8.self))
     }
 
-    static func all() -> [(host: String, user: String)] {
+    static func all() -> [(site: Site, user: String)] {
         let q: [CFString: Any] = [kSecClass: kSecClassInternetPassword, kSecAttrLabel: label, kSecReturnAttributes: true, kSecMatchLimit: kSecMatchLimitAll]
         var result: CFTypeRef?
         guard SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess, let list = result as? [[CFString: Any]] else { return [] }
-        return list.compactMap { r in (r[kSecAttrServer] as? String).map { ($0, r[kSecAttrAccount] as? String ?? "") } }.sorted { $0.host < $1.host }
+        let kinds = [kSecAttrProtocolHTTPS as String: "https", kSecAttrProtocolHTTP as String: "http", kSecAttrProtocolFTP as String: "ftp", kSecAttrProtocolFTPS as String: "ftps"]
+        return list.compactMap { r in
+            guard let host = r[kSecAttrServer] as? String, let kind = (r[kSecAttrProtocol] as? String).flatMap({ kinds[$0] }) else { return nil }
+            let port = r[kSecAttrPort] as? Int ?? 0
+            return Site(URL(string: "\(kind)://\(host.contains(":") ? "[\(host)]" : host)" + (port > 0 ? ":\(port)" : ""))).map { ($0, r[kSecAttrAccount] as? String ?? "") }
+        }.sorted { $0.site.name < $1.site.name }
     }
 
-    static func remove(host: String) { SecItemDelete(query(host) as CFDictionary) }
+    static func remove(_ site: Site) { SecItemDelete(query(site) as CFDictionary) }
 }
 
 struct Footnote: ViewModifier {

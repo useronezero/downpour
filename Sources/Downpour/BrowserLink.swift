@@ -160,8 +160,10 @@ final class BrowserLink {
     @ObservationIgnored private let marker = DownloadCenter.defaultHome.appendingPathComponent("browser-connected")
 
     /// The browser keeps its own copy of a download going until we confirm that ours works.
-    private struct Question { var client: SocketServer.Client; var id: Any; var mime: String?; var size: Int64? }
+    private struct Question { var client: SocketServer.Client; var id: Any; var mime: String?; var size: Int64?; var isFreshLink = false }
     @ObservationIgnored private var questions: [UUID: Question] = [:]
+    /// What to do with a link that was tried for an old download, if it doesn't lead to the same file.
+    @ObservationIgnored private var otherwise: [UUID: () -> Void] = [:]
 
     init(center: DownloadCenter, windows: WindowManager) { self.center = center; self.windows = windows }
 
@@ -195,16 +197,22 @@ final class BrowserLink {
             FileManager.default.createFile(atPath: marker.path, contents: nil)
             client.send(settingsMessage("welcome"))
         case "show": windows.showMain()
-        case "download": takeOver(m, client)
+        case "download": return takeOver(m, client)
         case "add":
             // Chosen from the right-click menu, so problems are shown rather than handed back.
             if let request = request(m) {
-                if let d = center.claimFreshLink(.init(request: request)) { return windows.showProgress(d) }
-                let d = center.add(.init(request: request, name: m["name"] as? String, page: page(m)), provisional: true)
-                center.begin(d)
-                present(d)
+                let offer = DownloadCenter.Offer(request: request, name: m["name"] as? String, page: page(m)), fetch = { [self] in
+                    let d = center.add(offer, provisional: true)
+                    center.begin(d)
+                    present(d)
+                }
+                if let d = center.claimFreshLink(offer) {
+                    // If it turns out to be something else, that something is what the user wanted.
+                    otherwise[d.id] = fetch
+                    windows.showProgress(d)
+                } else { fetch() }
             }
-        case "inspect": inspect(m, client)
+        case "inspect": return inspect(m, client)
         case "tools": windows.showVideoTools()
         #if DEBUG
         // Lets the tests press these buttons.
@@ -212,6 +220,7 @@ final class BrowserLink {
             let updater = windows.updater
             updater.check()
             Task { while updater.state == .looking { try? await Task.sleep(for: .milliseconds(50)) }; updater.install(); while updater.state != .ready, !updater.isFailed { try? await Task.sleep(for: .milliseconds(50)) }; Trace.note("update \(updater.state)") }
+        case "test-await": center.downloads.filter { $0.record.error?.needsFreshLink == true }.forEach(center.awaitLink)
         case "test-tools":
             let tools = windows.tools
             Task { let new = await tools.update(force: true); Trace.note("tools \(tools.state) \(tools.version ?? "-") \(new)") }
@@ -228,6 +237,8 @@ final class BrowserLink {
             center.settings = s
         default: break
         }
+        // Tells the browser that the message has arrived. Without this, it does things itself.
+        if let id = m["id"] { client.send(["type": "answer", "id": id, "taken": true]) }
     }
 
     private func request(_ m: [String: Any], url: String? = nil) -> RequestSpec? {
@@ -236,7 +247,10 @@ final class BrowserLink {
             guard let name = c["name"] as? String, let value = c["value"] as? String, let domain = c["domain"] as? String else { return nil }
             return BrowserCookie(name: name, value: value, domain: domain, path: c["path"] as? String ?? "/", secure: c["secure"] as? Bool ?? false, hostOnly: c["hostOnly"] as? Bool ?? true)
         }
-        return RequestSpec(url: url, referrer: m["referrer"] as? String, userAgent: m["userAgent"] as? String, headers: m["headers"] as? [String: String] ?? [:], cookies: cookies)
+        // What the browser has sent itself is right as it is. The page something was chosen from is not meant for
+        // every server in full.
+        let from = m["referrer"] as? String, referrer = m["exact"] as? Bool == true ? from : from.flatMap(URL.init(string:)).flatMap { RequestSpec.referrer(from: $0, to: url) }
+        return RequestSpec(url: url, referrer: referrer, userAgent: m["userAgent"] as? String, headers: m["headers"] as? [String: String] ?? [:], cookies: cookies)
     }
 
     private func page(_ m: [String: Any]) -> URL? { (m["page"] as? String).flatMap(URL.init(string:)).flatMap { ["http", "https"].contains($0.scheme ?? "") ? $0 : nil } }
@@ -247,40 +261,43 @@ final class BrowserLink {
     private func takeOver(_ m: [String: Any], _ client: SocketServer.Client) {
         guard let id = m["id"], let request = request(m) else { return client.send(["type": "answer", "id": m["id"] ?? NSNull(), "taken": false]) }
         let offer = DownloadCenter.Offer(request: request, name: m["name"] as? String, size: number(m["size"]), page: page(m))
-        if let d = center.claimFreshLink(offer) {
-            client.send(["type": "answer", "id": id, "taken": true])
-            return windows.showProgress(d)
-        }
-        let d = center.add(offer, provisional: true)
-        questions[d.id] = Question(client: client, id: id, mime: m["mime"] as? String, size: offer.size)
-        center.begin(d)
+        let fresh = center.claimFreshLink(offer), d = fresh ?? center.add(offer, provisional: true)
+        questions[d.id] = Question(client: client, id: id, mime: m["mime"] as? String, size: offer.size, isFreshLink: fresh != nil)
+        if fresh != nil { windows.showProgress(d) } else { center.begin(d) }
         // The browser won't wait for ever before asking its own questions.
         DispatchQueue.main.asyncAfter(deadline: .now() + 11) { [weak self] in MainActor.assumeIsolated { self?.decline(d, "The server didn't answer in time.") } }
     }
 
     /// The engine reached the server. Is it really the file the browser was about to save?
     func ready(_ d: Download, _ info: ResourceInfo) {
+        otherwise[d.id] = nil
         guard let q = questions[d.id] else { return }
         if let expected = q.size, let total = info.total, expected != total { return decline(d, "The server sent something else.") }
-        // Links that work once, or only with a login we don't have, usually lead to a web page.
-        let isPage = info.mime?.lowercased().hasPrefix("text/html") == true, wantedPage = q.mime?.lowercased().hasPrefix("text/html") == true
-        if isPage, !wantedPage { return decline(d, "The server sent a web page instead of the file.") }
+        // Links that work once, or only with a login we don't have, usually lead to a web page or a message.
+        if Self.isMessage(info.mime), !Self.isMessage(q.mime) { return decline(d, "The server sent a message instead of the file.") }
         questions[d.id] = nil
         q.client.send(["type": "answer", "id": q.id, "taken": true])
-        present(d)
+        if !q.isFreshLink { present(d) }
+    }
+
+    private static func isMessage(_ mime: String?) -> Bool {
+        guard let mime = mime?.split(separator: ";").first?.trimmingCharacters(in: .whitespaces).lowercased() else { return false }
+        return ["text/html", "application/xhtml+xml", "application/json", "application/problem+json", "application/xml", "text/xml", "text/plain"].contains(mime)
     }
 
     /// Returns true if the browser is still looking after this download, so nobody needs to be told.
     func failed(_ d: Download) -> Bool {
-        guard questions[d.id] != nil else { return false }
+        if let fetch = otherwise.removeValue(forKey: d.id), d.record.error == .differentFile { fetch() }
+        guard let q = questions[d.id] else { return false }
         decline(d, d.record.error?.message ?? "")
-        return true
+        return !q.isFreshLink
     }
 
     private func decline(_ d: Download, _ why: String) {
         guard let q = questions.removeValue(forKey: d.id) else { return }
         q.client.send(["type": "answer", "id": q.id, "taken": false, "why": why])
-        center.remove([d], deleteFiles: false)
+        // One that was waiting for a new link keeps what it has.
+        if !q.isFreshLink { center.remove([d], deleteFiles: false) }
     }
 
     private func present(_ d: Download) {
@@ -315,7 +332,7 @@ final class BrowserLink {
     private func chooseLinks(_ m: [String: Any]) {
         guard let list = m["links"] as? [[String: Any]] else { return }
         let items = list.compactMap { l -> LinkItem? in
-            guard let url = l["url"] as? String, var r = request(m, url: url) else { return nil }
+            guard let url = l["url"] as? String, var r = request(m, url: url) else { return nil } // with the right referrer for each
             // Only keep the cookies this link could need.
             let host = "." + (r.url.host ?? "").lowercased()
             r.cookies = r.cookies.filter { host.hasSuffix("." + $0.domain.lowercased().trimmingPrefix(".")) }

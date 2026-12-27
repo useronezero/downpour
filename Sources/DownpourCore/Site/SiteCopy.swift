@@ -12,6 +12,8 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
     private let limiters: [RateLimiter]
     private let session: URLSession
     private static let mostItems = 20_000
+    /// Bytes. Nothing that belongs to a page is larger, but a radio station never ends.
+    private static let largest: Int64 = 200 << 20
 
     enum Kind: String, Codable { case page, style, other }
     struct Item: Codable {
@@ -23,6 +25,8 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
         var path: String?
         var size: Int64 = 0
         var isDone = false
+        /// It didn't work, but might later.
+        var tries: Int?
     }
 
     private let lock = NSLock()
@@ -31,7 +35,8 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
     private var places: [URL: Int] = [:]
     /// Lowercase, because Mac disks don't tell "A" from "a".
     private var taken = Set<String>()
-    private var next = 0
+    /// What is still to be fetched, in this order.
+    private var waiting: [Int] = []
     private var active = 0
     private var connections: Int
     private var phase = JobPhase.idle
@@ -45,7 +50,7 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
         connections = min(8, options.connections)
         let jar = URLSessionConfiguration.ephemeral.httpCookieStorage
         spec.fill(jar)
-        session = URLSession(configuration: .download(jar: jar, proxy: options.proxy, perHost: 6))
+        session = URLSession(configuration: .download(jar: jar, proxy: options.proxy, perHost: 6), delegate: SessionGuard(spec), delegateQueue: nil)
     }
 
     deinit { session.invalidateAndCancel() }
@@ -114,6 +119,8 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
     // MARK: - Fetching
 
     private var folder: URL { work.appendingPathComponent("site", isDirectory: true) }
+    /// Pages and style sheets as they came, so that their links can be worked out again after an interruption.
+    private var originals: URL { work.appendingPathComponent("originals", isDirectory: true) }
     private var note: URL { work.appendingPathComponent("site.json") }
 
     private func run() async throws -> URL {
@@ -124,7 +131,7 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
             places = Dictionary(items.enumerated().map { ($1.url, $0) }, uniquingKeysWith: { a, _ in a })
             taken = Set(items.compactMap { $0.path?.lowercased() })
             received = items.reduce(0) { $0 + $1.size }
-            next = 0
+            waiting = items.indices.filter { !items[$0].isDone }
         }
 
         try await withThrowingTaskGroup(of: Void.self) { group in
@@ -132,6 +139,7 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
             try await group.waitForAll()
         }
 
+        save()
         lock.withLock { phase = .processing("Linking pages") }
         guard let first = lock.withLock({ items[0].path }) else { throw DownloadError.unsupported("The first page couldn’t be saved.") }
         try link()
@@ -148,10 +156,10 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
             try Task.checkCancellation()
             // Nil means wait: another worker may still find something new.
             let job: Int?? = lock.withLock {
-                guard worker < connections else { return active == 0 && next >= items.count ? .some(nil) : nil }
-                while next < items.count, items[next].isDone { next += 1 }
-                if next < items.count { next += 1; active += 1; return .some(next - 1) }
-                return active == 0 ? .some(nil) : nil
+                if waiting.isEmpty { return active == 0 ? .some(nil) : nil }
+                guard worker < connections else { return nil }
+                active += 1
+                return .some(waiting.removeFirst())
             }
             guard let job else { try await Task.sleep(for: .milliseconds(100)); continue }
             guard let index = job else { return }
@@ -162,7 +170,12 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
                 if index == 0 { throw error }
                 if case .diskFull = DownloadError(error) { throw error }
                 if case .cannotWrite = DownloadError(error) { throw error }
-                lock.withLock { items[index].isDone = true }
+                lock.withLock {
+                    let tries = (items[index].tries ?? 0) + 1
+                    items[index].tries = tries
+                    // Once more when everything else is done. After that, its links lead to the web.
+                    if DownloadError(error).isPermanent || tries > 1 { items[index].isDone = true } else { waiting.append(index) }
+                }
             }
             if index % 50 == 49 { save() }
         }
@@ -178,19 +191,36 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
         var request = spec.urlRequest(to: item.url)
         request.timeoutInterval = 30
         request.setValue("gzip, deflate, br", forHTTPHeaderField: "Accept-Encoding")
-        if let from = item.from { request.setValue(from.absoluteString, forHTTPHeaderField: "Referer") }
+        request.setValue(item.from.flatMap { RequestSpec.referrer(from: $0, to: item.url) }, forHTTPHeaderField: "Referer")
 
         var attempt = 0
         while true {
+            let watch = Watch(spec)
+            let timer = Task {
+                let began = monotonicNow()
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(1))
+                    watch.look(after: monotonicNow() - began, most: Self.largest)
+                }
+            }
+            defer { timer.cancel() }
             do {
-                let (file, response) = try await session.download(for: request)
+                let (file, response) = try await session.download(for: request, delegate: watch)
                 defer { try? FileManager.default.removeItem(at: file) }
                 guard let http = response as? HTTPURLResponse else { throw DownloadError.network("Unexpected answer.") }
                 guard (200..<300).contains(http.statusCode) else { throw DownloadError.http(http.statusCode) }
-                try keep(file, http, index)
+                var pause = try keep(file, http, index)
+                while pause > 0 { try await Task.sleep(for: .seconds(min(pause, 1))); pause -= 1 }
                 return
             } catch {
                 try Task.checkCancellation()
+                if watch.hasGivenUp { throw DownloadError.unsupported("Too large for a page.") }
+                if !Reachability.shared.isOnline {
+                    lock.withLock { phase = .offline }
+                    while !Reachability.shared.isOnline { try await Task.sleep(for: .milliseconds(500)) }
+                    lock.withLock { phase = .downloading }
+                    continue
+                }
                 let e = DownloadError(error)
                 attempt += 1
                 if e.isPermanent || attempt >= 4 { throw e }
@@ -199,16 +229,35 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
         }
     }
 
-    private func keep(_ file: URL, _ http: HTTPURLResponse, _ index: Int) throws {
+    /// Ends requests that would never end by themselves.
+    private final class Watch: SessionGuard, @unchecked Sendable {
+        private let lock = NSLock()
+        private var task: URLSessionTask?
+        private var gaveUp = false
+        var hasGivenUp: Bool { lock.withLock { gaveUp } }
+
+        func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) { lock.withLock { self.task = task } }
+
+        func look(after seconds: Double, most: Int64) {
+            guard let task = lock.withLock({ self.task }) else { return }
+            let isEndless = task.countOfBytesExpectedToReceive < 0 && seconds > 90
+            guard isEndless || task.countOfBytesReceived > most || task.countOfBytesExpectedToReceive > most else { return }
+            lock.withLock { gaveUp = true }
+            task.cancel()
+        }
+    }
+
+    /// Returns how many seconds to wait, to stay within a speed limit.
+    private func keep(_ file: URL, _ http: HTTPURLResponse, _ index: Int) throws -> Double {
         let item = lock.withLock { items[index] }
         let type = http.value(forHTTPHeaderField: "Content-Type"), address = http.url ?? item.url
         let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int64) ?? 0
         let isPage = item.kind == .page && type?.lowercased().contains("html") != false
         let path = claimPath(address, type: isPage ? "text/html" : type, isStyle: item.kind == .style)
-        let target = folder.appendingPathComponent(path)
+        let isText = isPage || item.kind == .style, target = (isText ? originals : folder).appendingPathComponent(path)
         do {
             try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if isPage || item.kind == .style {
+            if isText {
                 // Kept as UTF-8, so that positions found now are still right when the links are changed.
                 let text = PageScan.text(of: try Data(contentsOf: file), contentType: type)
                 try text.write(to: target, atomically: true, encoding: .utf8)
@@ -221,6 +270,7 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
 
         let isFirst: Bool = lock.withLock {
             items[index].path = path
+            items[index].kind = isPage ? .page : isText ? .style : .other
             items[index].size = size
             items[index].isDone = true
             // Links are relative to where the server sent us, not to where we asked.
@@ -230,29 +280,29 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
             return phase == .connecting
         }
         if isFirst { onEvent?(.ready(ResourceInfo(finalURL: address, total: nil, mime: nil, dispositionName: nil, etag: nil, lastModified: nil))) }
-        let wait = limiters.map { $0.charge(Int(size)) }.max() ?? 0
-        if wait > 0 { Thread.sleep(forTimeInterval: min(wait, 5)) }
+        return limiters.map { $0.charge(Int(size)) }.max() ?? 0
     }
 
     private static let readable: Set<String> = Set(Category.defaults.filter { ["pictures", "documents"].contains($0.id) }.flatMap(\.extensions))
 
     private func discover(_ references: [PageScan.Reference], from page: URL, depth: Int) {
         lock.withLock {
-            for r in references where r.instead == nil && places[r.url] == nil && items.count < Self.mostItems {
+            for r in references where r.instead == nil && places[r.url] == nil && items.count < Self.mostItems && !SiteGrabber.isRisky(r.url) {
                 let ext = r.url.pathExtension.lowercased()
                 var item = Item(url: r.url, kind: .other, depth: depth, from: page)
                 switch r.kind {
                 case .link, .frame:
-                    if GrabPlan.pages.contains(ext) {
+                    if GrabPlan.isPage(r.url) {
                         item.kind = .page
                         item.depth = depth + (r.kind == .frame ? 0 : 1)
-                        guard item.depth <= plan.depth, plan.mayRead(r.url), !SiteGrabber.isRisky(r.url), items.lazy.filter({ $0.kind == .page }).count < plan.mostPages else { continue }
+                        guard item.depth <= plan.depth, plan.mayRead(r.url), items.lazy.filter({ $0.kind == .page }).count < plan.mostPages else { continue }
                     } else { guard Self.readable.contains(ext), plan.mayRead(r.url) else { continue } }
                 case .style: item.kind = .style
                 case .picture, .media, .script: break
                 case .other: continue
                 }
                 places[r.url] = items.count
+                waiting.append(items.count)
                 items.append(item)
             }
         }
@@ -289,15 +339,15 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
         for item in items where item.isDone && item.kind != .other {
             try Task.checkCancellation()
             guard let path = item.path, let address = item.from else { continue }
-            let file = folder.appendingPathComponent(path)
-            guard let text = try? String(contentsOf: file, encoding: .utf8) else { continue }
+            guard let text = try? String(contentsOf: originals.appendingPathComponent(path), encoding: .utf8) else { continue }
             let isPage = item.kind == .page
             let page = isPage ? PageScan.html(text, at: address) : PageScan.Page(references: PageScan.css(text, at: address))
 
             var changes = page.obstacles.map { ($0, "") }
             for r in page.references where !r.place.isEmpty {
-                if let i = places[r.instead ?? r.url], let target = items[i].path { changes.append((r.place, Self.relative(target, from: path))) }
-                else { changes.append((r.place, r.url.absoluteString.replacingOccurrences(of: isPage ? "&" : "\0", with: "&amp;"))) }
+                let fragment = r.fragment.map { "#" + $0 } ?? ""
+                let new = places[r.instead ?? r.url].flatMap { items[$0].path }.map { Self.relative($0, from: path) + fragment } ?? r.url.absoluteString + fragment
+                changes.append((r.place, isPage ? new.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "\"", with: "&quot;").replacingOccurrences(of: "'", with: "&#39;") : new))
             }
             let bytes = Array(text.utf8)
             var out: [UInt8] = [], at = 0
@@ -310,6 +360,8 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
             // The original may have named another character set, but the copy is UTF-8. The first one counts.
             var data = Data(out)
             if isPage { data = Data([0xEF, 0xBB, 0xBF]) + data }
+            let file = folder.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
             try data.write(to: file, options: .atomic)
         }
     }

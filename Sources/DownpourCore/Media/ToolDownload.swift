@@ -11,6 +11,7 @@ public final class ToolDownload: DownloadJob, @unchecked Sendable {
     private let work: URL
     private let estimate: Int64?
     private let limiters: [RateLimiter]
+    private let proxy: ProxySettings?
 
     private let lock = NSLock()
     private var connections: Int
@@ -25,6 +26,7 @@ public final class ToolDownload: DownloadJob, @unchecked Sendable {
         self.page = page; self.format = format; self.sort = sort; self.ext = ext
         self.work = work; self.estimate = estimate; self.limiters = limiters
         connections = options.connections
+        proxy = options.proxy
     }
 
     public func start() {
@@ -90,6 +92,7 @@ public final class ToolDownload: DownloadJob, @unchecked Sendable {
         if ext == "mp4", ffmpeg != nil { arguments += ["--merge-output-format", "mp4/mkv"] }
         if let ffmpeg { arguments += ["--ffmpeg-location", ffmpeg.deletingLastPathComponent().path] }
         arguments += Self.engine(for: tool)
+        if let proxy { arguments += ["--proxy", proxy.address] }
         if let limit = limiters.map(\.limit).filter({ $0 > 0 }).min() { arguments += ["-r", "\(limit)"] }
         arguments += ["--", page.absoluteString]
 
@@ -119,7 +122,7 @@ public final class ToolDownload: DownloadJob, @unchecked Sendable {
 
     private func progress(_ line: String) {
         let f = line.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
-        func number(_ i: Int) -> Int64? { f.count > i ? Double(f[i]).map { Int64($0) } : nil }
+        func number(_ i: Int) -> Int64? { f.count > i ? Double(f[i]).flatMap { Int64(checked: max(0, $0)) } : nil }
         if f.first == "PP" { lock.withLock { state.phase = .processing("Joining video"); state.fraction = 1; state.speed = 0 }; return }
         guard f.first == "DP", f.count >= 6 else { return }
         var announce = false
@@ -127,11 +130,11 @@ public final class ToolDownload: DownloadJob, @unchecked Sendable {
             announce = state.phase == .connecting
             state.phase = .downloading
             let now = number(2) ?? 0, whole = number(3) ?? number(4) ?? 0
-            state.received = earlier + now
-            state.total = max(estimate ?? 0, earlier + max(whole, now))
+            state.received = earlier.plus(now)
+            state.total = max(estimate ?? 0, earlier.plus(max(whole, now)))
             state.speed = Double(number(5) ?? 0)
             state.spans = [Stretch(start: 0, filled: state.progress ?? 0, end: 1, active: true)]
-            if f[1] == "finished" { earlier += max(whole, now) }
+            if f[1] == "finished" { earlier = earlier.plus(max(whole, now)) }
         }
         if announce { onEvent?(.ready(ResourceInfo(finalURL: page, total: nil, mime: ext == "m4a" ? "audio/mp4" : "video/mp4", dispositionName: nil, etag: nil, lastModified: nil))) }
     }

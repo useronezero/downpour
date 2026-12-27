@@ -15,6 +15,8 @@ enum PageScan {
         var isMinor = false
         /// The best version of this picture, when the page offers it in several sizes.
         var instead: URL?
+        /// The part of the page that a link leads to.
+        var fragment: String?
     }
 
     struct Page: Sendable {
@@ -56,8 +58,11 @@ enum PageScan {
 
             func value(_ name: String) -> String? { attributes[name].map { decode(b[$0]) } }
             @discardableResult func add(_ name: String, _ kind: Kind, isMinor: Bool = false) -> URL? {
-                guard let place = attributes[name], let url = resolve(decode(b[place]), base) else { return nil }
-                page.references.append(Reference(url: url, kind: kind, text: value("title") ?? value("alt") ?? value("aria-label"), place: place, isMinor: isMinor))
+                guard let place = attributes[name] else { return nil }
+                let written = decode(b[place])
+                guard let url = resolve(written, base) else { return nil }
+                page.references.append(Reference(url: url, kind: kind, text: value("title") ?? value("alt") ?? value("aria-label"), place: place, isMinor: isMinor,
+                                                 fragment: written.firstIndex(of: "#").map { String(written[written.index(after: $0)...]) }))
                 return url
             }
             /// Returns the largest.
@@ -180,14 +185,31 @@ enum PageScan {
         return result
     }
 
-    /// Addresses of files that a script only mentions, as many galleries and players do.
+    /// Addresses of files that a script only mentions, as many galleries and players do. Read by hand and once
+    /// through: a regular expression for this takes for ever on some addresses.
     private static func mentions(_ b: [UInt8], in place: Range<Int>) -> [Reference] {
-        guard place.count < 2_000_000, let regex = try? NSRegularExpression(pattern: #"https?:\\?/\\?/[^\s"'<>\\]+(?:\\?/[^\s"'<>\\]+)*\.([a-z0-9]{2,5})(?=["'\\?&])"#, options: .caseInsensitive) else { return [] }
-        let text = String(decoding: b[place], as: UTF8.self)
-        return regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).prefix(500).compactMap { m in
-            guard let r = Range(m.range, in: text), let url = URL(string: text[r].replacingOccurrences(of: "\\/", with: "/")), !["js", "css", "json", "html", "htm", "php"].contains(url.pathExtension.lowercased()) else { return nil }
-            return Reference(url: url, kind: .other, place: place.lowerBound..<place.lowerBound)
+        var result: [Reference] = [], i = place.lowerBound
+        while i < place.upperBound, result.count < 500 {
+            guard starts(b, i, "http") else { i += 1; continue }
+            var text: [UInt8] = [], j = i
+            scan: while j < place.upperBound, text.count < 2000 {
+                switch b[j] {
+                case UInt8(ascii: "\""), UInt8(ascii: "'"), UInt8(ascii: "`"), UInt8(ascii: "<"), UInt8(ascii: ">"): break scan
+                case UInt8(ascii: "\\"): // "https:\/\/example.com\/a.mp4?x=1\u0026y=2"
+                    if j + 1 < place.upperBound, b[j + 1] == UInt8(ascii: "/") { text.append(b[j + 1]); j += 2 }
+                    else if starts(b, j + 1, "u0026") { text.append(UInt8(ascii: "&")); j += 6 }
+                    else { break scan }
+                case let c where isSpace(c): break scan
+                case let c: text.append(c); j += 1
+                }
+            }
+            i = max(j, i + 4)
+            guard let url = resolve(String(decoding: text, as: UTF8.self), URL(string: "https://example.com")!), String(decoding: text.prefix(8), as: UTF8.self).contains("://") else { continue }
+            let ext = url.pathExtension.lowercased()
+            guard (2...5).contains(ext.count), ext.allSatisfy({ $0.isLetter || $0.isNumber }), !["js", "css", "json", "html", "htm", "php"].contains(ext) else { continue }
+            result.append(Reference(url: url, kind: .other, place: place.lowerBound..<place.lowerBound))
         }
+        return result
     }
 
     // MARK: Style sheets
@@ -215,9 +237,8 @@ enum PageScan {
                 }
                 if let place = argument(b, j, area.upperBound) { add(place, .style); i = place.upperBound + 1; continue }
             }
-            if let place = argument(b, i, area.upperBound) {
-                add(place, .picture)
-                i = place.upperBound + 1
+            if starts(b, i, "url(") {
+                if let place = argument(b, i, area.upperBound) { add(place, .picture); i = place.upperBound + 1 } else { i += 4 }
                 continue
             }
             i += 1
@@ -225,17 +246,26 @@ enum PageScan {
         return result
     }
 
-    /// What is between the brackets of "url(…)", without quotes.
-    private static func argument(_ b: [UInt8], _ i: Int, _ limit: Int) -> Range<Int>? {
+    /// What is between the brackets of "url(…)", without quotes. Pictures written out in full are longer than any
+    /// address, and are skipped.
+    private static func argument(_ b: [UInt8], _ i: Int, _ end: Int) -> Range<Int>? {
         guard starts(b, i, "url(") else { return nil }
+        let limit = min(end, i + 4096)
         var start = i + 4
         while start < limit, isSpace(b[start]) { start += 1 }
         guard start < limit else { return nil }
+        // In a "style" attribute, the quotes themselves can be written as "&quot;".
+        for quote in ["&quot;", "&#34;", "&#39;", "&apos;"] as [StaticString] where starts(b, start, quote) {
+            start += quote.utf8CodeUnitCount
+            var close = start
+            while close < limit, !starts(b, close, quote), b[close] != UInt8(ascii: ")") { close += 1 }
+            return close < limit ? start..<close : nil
+        }
         let quote = b[start], isQuoted = quote == UInt8(ascii: "\"") || quote == UInt8(ascii: "'")
         if isQuoted { start += 1 }
-        var end = start
-        while end < limit, b[end] != (isQuoted ? quote : UInt8(ascii: ")")) { end += 1 }
-        return end < limit ? start..<end : nil
+        var close = start
+        while close < limit, b[close] != (isQuoted ? quote : UInt8(ascii: ")")) { close += 1 }
+        return close < limit ? start..<close : nil
     }
 
     // MARK: Text

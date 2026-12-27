@@ -144,27 +144,40 @@ enum Installer {
 
     /// Returns true if the app is on its way to the Applications folder and will start again from there.
     static func offerToMove() -> Bool {
-        guard here.pathExtension == "app", !isTest else { return false }
+        var practice: String?
+        #if DEBUG
+        practice = ProcessInfo.processInfo.environment["DOWNPOUR_MOVE_TO"] // for the tests: go there without asking
+        #endif
+        guard here.pathExtension == "app", !isTest || practice != nil else { return false }
         let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first?.path ?? "/nowhere"
-        guard isInTemporaryPlace || here.path.hasPrefix(downloads + "/") else { return false }
+        guard isInTemporaryPlace || here.path.hasPrefix(downloads + "/") || practice != nil else { return false }
 
         let system = URL(fileURLWithPath: "/Applications"), own = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")
-        let folder = FileManager.default.isWritableFile(atPath: system.path) ? system : own, target = folder.appendingPathComponent("Downpour.app")
+        let folder = practice.map { URL(fileURLWithPath: $0) } ?? (FileManager.default.isWritableFile(atPath: system.path) ? system : own), target = folder.appendingPathComponent("Downpour.app")
+        guard here.resolvingSymlinksInPath().path != target.resolvingSymlinksInPath().path else { return false } // it is there already
         let a = NSAlert()
         a.messageText = "Move Downpour to your Applications folder?"
         a.informativeText = "Your browser can only find it there. Downpour then opens from its new place."
         a.addButton(withTitle: "Move and open")
         a.addButton(withTitle: "Quit")
-        NSApp.activate()
-        guard a.runModal() == .alertFirstButtonReturn else { exit(0) }
+        if practice == nil {
+            NSApp.activate()
+            guard a.runModal() == .alertFirstButtonReturn else { exit(0) }
+        }
         // An older copy that is still open would carry on, and send the new one away again.
-        let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "").filter { $0 != .current }
+        let others = practice != nil ? [] : NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "").filter { $0 != .current }
         others.forEach { $0.terminate() }
         for _ in 0..<60 where others.contains(where: { !$0.isTerminated }) { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            if FileManager.default.fileExists(atPath: target.path) { try FileManager.default.trashItem(at: target, resultingItemURL: nil) }
-            try FileManager.default.copyItem(at: here, to: target)
+            // First next to the old one. If there isn't enough room, nothing has been lost.
+            let fresh = folder.appendingPathComponent(".Downpour.new.app")
+            try? FileManager.default.removeItem(at: fresh)
+            do { try FileManager.default.copyItem(at: here, to: fresh) } catch { try? FileManager.default.removeItem(at: fresh); throw error }
+            if FileManager.default.fileExists(atPath: target.path) {
+                if practice != nil { try FileManager.default.removeItem(at: target) } else { try FileManager.default.trashItem(at: target, resultingItemURL: nil) }
+            }
+            try FileManager.default.moveItem(at: fresh, to: target)
             // The user has just approved this app. Without this, macOS would keep running a hidden copy.
             let clean = Process()
             clean.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
@@ -202,6 +215,24 @@ enum Installer {
         var rule: SecRequirement?
         if let team = team(of: here) { SecRequirementCreateWithString("anchor apple generic and certificate leaf[subject.OU] = \"\(team)\"" as CFString, [], &rule) }
         guard SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate), rule) == errSecSuccess else { throw wrong }
+
+        // It may be meant for newer Macs than this one.
+        let needs = (bundle.infoDictionary?["LSMinimumSystemVersion"] as? String ?? "0").split(separator: ".").map { Int($0) ?? 0 } + [0, 0, 0]
+        guard ProcessInfo.processInfo.isOperatingSystemAtLeast(.init(majorVersion: needs[0], minorVersion: needs[1], patchVersion: needs[2])) else {
+            throw DownloadError.unsupported("Downpour \(version) needs macOS \(needs[0])\(needs[1] > 0 ? ".\(needs[1])" : "") or newer. You can keep using this version.")
+        }
+        // The best proof that it runs here is that it does.
+        let trial = Process()
+        trial.executableURL = bundle.executableURL
+        trial.arguments = [Main.trial]
+        trial.standardOutput = FileHandle.nullDevice
+        trial.standardError = FileHandle.nullDevice
+        try trial.run()
+        for _ in 0..<200 where trial.isRunning { usleep(50_000) }
+        guard !trial.isRunning, trial.terminationStatus == 0 else {
+            trial.terminate()
+            throw DownloadError.unsupported("Downpour \(version) doesn’t run on this Mac. You can keep using this version.")
+        }
     }
 
     private static func team(of app: URL) -> String? {

@@ -63,7 +63,7 @@ public enum MediaInspector {
         var choices: [MediaChoice] = []
         for v in bestPerHeight(list.variants.filter { !$0.isAudioOnly }) {
             choices.append(MediaChoice(id: v.url.absoluteString, label: label(height: v.height, width: v.width, fps: v.frameRate) ?? "Video", detail: clock(sample.duration),
-                                       size: v.bandwidth > 0 ? Int64(Double(v.bandwidth) / 8 * sample.duration) : nil, ext: "mp4",
+                                       size: v.bandwidth > 0 ? Int64(checked: Double(v.bandwidth) / 8 * sample.duration) : nil, ext: "mp4",
                                        source: .hls(playlist: v.url, audio: list.audioTrack(for: v)), url: base))
         }
         let sound = list.audio.first { $0.isDefault && $0.url != nil }?.url ?? list.audio.first { $0.url != nil }?.url ?? list.variants.first(where: \.isAudioOnly)?.url
@@ -101,11 +101,11 @@ public enum MediaInspector {
         var choices = best.values.sorted { ($0.height ?? 0, $0.bandwidth) > ($1.height ?? 0, $1.bandwidth) }.map { v -> MediaChoice in
             let audio = mpd.bestAudio(for: v)
             return MediaChoice(id: v.id, label: label(height: v.height, width: v.width, fps: v.frameRate) ?? "Video", detail: clock(mpd.duration),
-                               size: Int64(Double(v.bandwidth + (audio?.bandwidth ?? 0)) / 8 * mpd.duration), ext: "mp4",
+                               size: Int64(checked: Double(v.bandwidth + (audio?.bandwidth ?? 0)) / 8 * mpd.duration), ext: "mp4",
                                source: .dash(manifest: base, video: v.id, audio: audio?.id), url: base)
         }
         if let audio = mpd.bestAudio(for: nil), !audio.isProtected {
-            choices.append(MediaChoice(id: "audio-" + audio.id, label: "Audio only", detail: clock(mpd.duration), size: Int64(Double(audio.bandwidth) / 8 * mpd.duration),
+            choices.append(MediaChoice(id: "audio-" + audio.id, label: "Audio only", detail: clock(mpd.duration), size: Int64(checked: Double(audio.bandwidth) / 8 * mpd.duration),
                                        ext: "m4a", source: .dash(manifest: base, video: nil, audio: audio.id), url: base))
         }
         return MediaOffer(choices: choices)
@@ -127,7 +127,8 @@ public enum MediaInspector {
 
     private static func inspectPage(_ page: URL, _ tool: URL) async -> MediaOffer {
         do {
-            let result = try await Tool.run(tool, ["--ignore-config", "-J", "--no-playlist", "--playlist-items", "1", "--no-warnings", "--socket-timeout", "15"] + ToolDownload.engine(for: tool) + ["--", page.absoluteString])
+            let result = try await Tool.run(tool, ["--ignore-config", "-J", "--no-playlist", "--playlist-items", "1", "--no-warnings", "--socket-timeout", "15"] + ToolDownload.engine(for: tool)
+                                            + (ProxySettings.current.map { ["--proxy", $0.address] } ?? []) + ["--", page.absoluteString])
             guard result.status == 0, var info = try? JSONSerialization.jsonObject(with: result.output) as? [String: Any] else {
                 return MediaOffer(choices: [], problem: ToolDownload.explain(result.errors))
             }
@@ -154,14 +155,14 @@ public enum MediaInspector {
         let sound = formats.filter { has($0, "acodec") && !has($0, "vcodec") }.compactMap { number($0, "filesize", "filesize_approx") }.max() ?? 0
         var sizes: [Int: (size: Double?, fps: Double?)] = [:]
         for f in formats where mayHavePicture(f) {
-            guard let h = number(f, "height").map({ Int($0) }), h >= 100 else { continue }
+            guard let h = number(f, "height").map({ Int($0.within(0...20_000)) }), h >= 100 else { continue }
             let size = number(f, "filesize", "filesize_approx").map { $0 + (has(f, "acodec") ? 0 : sound) }
             // This matches the preference passed to yt-dlp below, so the size shown is about right.
             let isH264 = (f["vcodec"] as? String)?.hasPrefix("avc1") == true
             if sizes[h] == nil || isH264 { sizes[h] = (size ?? sizes[h]?.size, number(f, "fps")) }
         }
         var choices = sizes.keys.sorted(by: >).prefix(8).map { h -> MediaChoice in
-            MediaChoice(id: "p\(h)", label: label(height: h, width: nil, fps: sizes[h]?.fps) ?? "\(h)p", detail: duration.flatMap(clock), size: sizes[h]?.size.map { Int64($0) }, ext: "mp4",
+            MediaChoice(id: "p\(h)", label: label(height: h, width: nil, fps: sizes[h]?.fps) ?? "\(h)p", detail: duration.flatMap(clock), size: sizes[h]?.size.flatMap { Int64(checked: $0) }, ext: "mp4",
                         source: .tool(page: page, format: canConvert ? "bv*[height<=\(h)]+ba/b[height<=\(h)]/b" : "bv[ext=mp4][height<=\(h)]+ba[ext=m4a]/b[ext=mp4][height<=\(h)]/b[ext=mp4]",
                                       sort: "res:\(h),vcodec:h264,acodec:aac", ext: "mp4"), url: page)
         }
@@ -170,7 +171,7 @@ public enum MediaInspector {
                                        source: .tool(page: page, format: canConvert ? "bv*+ba/b" : "bv[ext=mp4]+ba[ext=m4a]/b[ext=mp4]", sort: nil, ext: "mp4"), url: page))
         }
         if formats.contains(where: { has($0, "acodec") }) {
-            choices.append(MediaChoice(id: "m4a", label: "Audio only", detail: duration.flatMap(clock), size: sound > 0 ? Int64(sound) : nil, ext: "m4a",
+            choices.append(MediaChoice(id: "m4a", label: "Audio only", detail: duration.flatMap(clock), size: sound > 0 ? Int64(checked: sound) : nil, ext: "m4a",
                                        source: .tool(page: page, format: "ba[ext=m4a]/ba/b", sort: nil, ext: "m4a"), url: page))
         }
         return MediaOffer(title: title, choices: choices, problem: choices.isEmpty ? "No downloadable video was found on this page." : nil)
@@ -183,11 +184,12 @@ public enum MediaInspector {
         // Name portrait and very wide videos after the standard they belong to.
         if let w = width { h = w < h ? w : h; if w >= 1900 && w <= 1930 && h < 1080 { h = 1080 } else if w >= 1270 && w <= 1290 && h < 720 { h = 720 } }
         let name = h >= 4320 ? "8K" : h >= 2160 ? "4K" : "\(h)p"
-        return (fps ?? 0) > 40 ? name + "\(Int((fps ?? 0).rounded()))" : name
+        let rate = (fps ?? 0).within(0...1000)
+        return rate > 40 ? name + "\(Int(rate.rounded()))" : name
     }
 
     static func clock(_ seconds: Double) -> String? {
-        guard seconds >= 1 else { return nil }
+        guard seconds >= 1, seconds < 1e8 else { return nil }
         let s = Int(seconds.rounded())
         return s >= 3600 ? String(format: "%d:%02d:%02d", s / 3600, s / 60 % 60, s % 60) : String(format: "%d:%02d", s / 60, s % 60)
     }

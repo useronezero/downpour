@@ -13,7 +13,7 @@ struct ZipContents: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(index.entries.count == 1 ? "1 file inside" : "\(index.entries.count) files inside").fontWeight(.medium)
-                Text(Words.size(index.entries.reduce(0) { $0 + $1.size })).foregroundStyle(.secondary)
+                Text(Words.size(index.entries.reduce(0) { $0.plus($1.size) })).foregroundStyle(.secondary)
                 Spacer()
                 if index.entries.count > 8 { TextField("Filter", text: $search).textFieldStyle(.roundedBorder).frame(width: 130) }
                 Button(shown.allSatisfy { picked.contains($0.id) || !$0.canBePicked } ? "None" : "All") {

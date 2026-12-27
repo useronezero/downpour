@@ -47,22 +47,23 @@ public struct Schedule: Codable, Equatable, Hashable, Sendable {
         every = try? c.decodeIfPresent(Int.self, forKey: .every)
     }
 
-    /// Whether a run should begin at some point after `last` and no later than `now`.
-    func starts(after last: Date, until now: Date, calendar: Calendar = .current) -> Bool {
-        guard isOn, days.contains(calendar.component(.weekday, from: now)), let first = Self.time(start, on: now, calendar) else { return false }
-        if last < first, first <= now { return true }
-        guard let every, every > 0, now > first else { return false }
-        let end = stop.flatMap { $0 > start ? Self.time($0, on: now, calendar) : nil } ?? .distantFuture
-        guard now < end else { return false }
-        let run = first.addingTimeInterval((now.timeIntervalSince(first) / Double(every * 60)).rounded(.down) * Double(every * 60))
-        return last < run
+    /// When the latest run was due to begin, if that was after `last` and no later than `now`.
+    func start(after last: Date, until now: Date, calendar: Calendar = .current) -> Date? {
+        guard isOn, days.contains(calendar.component(.weekday, from: now)), let first = Self.time(start, on: now, calendar), first <= now else { return nil }
+        if let every, every > 0 {
+            let end = stop.flatMap { $0 > start ? Self.time($0, on: now, calendar) : nil } ?? .distantFuture, step = Double(every * 60)
+            let run = first.addingTimeInterval((min(now, end.addingTimeInterval(-1)).timeIntervalSince(first) / step).rounded(.down) * step)
+            return last < run ? run : nil
+        }
+        return last < first ? first : nil
     }
 
-    func stops(after last: Date, until now: Date, calendar: Calendar = .current) -> Bool {
-        guard isOn, let stop, let t = Self.time(stop, on: now, calendar), last < t, t <= now else { return false }
+    /// The same for when it was due to stop.
+    func stop(after last: Date, until now: Date, calendar: Calendar = .current) -> Date? {
+        guard isOn, let stop, let t = Self.time(stop, on: now, calendar), last < t, t <= now else { return nil }
         // A stop time that comes before the start time belongs to the run that began the day before.
         let began = stop > start ? now : calendar.date(byAdding: .day, value: -1, to: now) ?? now
-        return days.contains(calendar.component(.weekday, from: began))
+        return days.contains(calendar.component(.weekday, from: began)) ? t : nil
     }
 
     private static func time(_ minutes: Int, on day: Date, _ calendar: Calendar) -> Date? {

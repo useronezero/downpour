@@ -9,12 +9,18 @@ final class PageServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "pages")
     private let replies: [String: Reply]
     private let lock = NSLock()
-    private var log: [String] = []
+    private let login: String?
+    private var log: [String] = [], keys: [String] = [], pages: [String: String] = [:]
     var requests: [String] { lock.withLock { log } }
+    /// The user names and passwords that were sent here.
+    var logins: [String] { lock.withLock { keys } }
+    /// What each request said about the page it came from.
+    var referrers: [String: String] { lock.withLock { pages } }
     var base: URL { URL(string: "http://127.0.0.1:\(listener.port!.rawValue)")! }
 
-    init(_ replies: [String: Reply]) throws {
+    init(_ replies: [String: Reply], login: String? = nil) throws {
         self.replies = replies
+        self.login = login
         listener = try NWListener(using: .tcp, on: .any)
         let ready = DispatchSemaphore(value: 0)
         listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
@@ -30,8 +36,11 @@ final class PageServer: @unchecked Sendable {
             let all = soFar + data
             guard let stop = all.range(of: Data("\r\n\r\n".utf8)) else { return end ? c.cancel() : self.read(c, all) }
             let head = String(decoding: all[..<stop.lowerBound], as: UTF8.self), path = String(head.split(separator: " ")[1])
-            self.lock.withLock { self.log.append(path) }
-            let r = self.replies[path] ?? Reply(body: Data("gone".utf8), status: 404)
+            func header(_ name: String) -> String? { head.split(separator: "\r\n").first { $0.lowercased().hasPrefix(name + ":") }.map { $0.dropFirst(name.count + 1).trimmingCharacters(in: .whitespaces) } }
+            let key = header("authorization").flatMap { Data(base64Encoded: String($0.dropFirst(6))) }.map { String(decoding: $0, as: UTF8.self) }
+            self.lock.withLock { self.log.append(path); if let key { self.keys.append(key) }; self.pages[path] = header("referer") ?? "" }
+            var r = self.replies[path] ?? Reply(body: Data("gone".utf8), status: 404)
+            if let login = self.login, key != login { r = Reply(body: Data("who are you".utf8), headers: ["WWW-Authenticate": "Basic realm=\"x\""], status: 401) }
             var body = r.body, extra = "", status = r.status
             if status == 200, let m = head.range(of: #"bytes=\d+-\d*"#, options: .regularExpression) {
                 let p = head[m].dropFirst(6).split(separator: "-", omittingEmptySubsequences: false)
@@ -88,6 +97,11 @@ final class SiteTests: XCTestCase {
         func may(_ s: String) -> Bool { plan.mayRead(URL(string: s)!) }
         plan.reach = .folder
         XCTAssertTrue(may("https://www.example.co.uk/photos/2026/may/") && !may("https://www.example.co.uk/photos/") && !may("https://www.example.co.uk/photos/20267/"))
+        plan.start = URL(string: "https://www.example.co.uk/photos/2026/")!
+        XCTAssertTrue(may("https://www.example.co.uk/photos/2026/may.html") && !may("https://www.example.co.uk/photos/other.html"))
+        func page(_ s: String) -> Bool { GrabPlan.isPage(URL(string: "https://x.com/" + s)!) }
+        XCTAssertTrue(page("24.04/") && page("releases/v1.2.3") && page("a.html") && page("about") && page("x.7z/"))
+        XCTAssertFalse(page("a.7z") || page("song.mp3") || page("disk.iso"))
         plan.reach = .site
         XCTAssertTrue(may("https://example.co.uk/x") && !may("https://files.example.co.uk/x") && !may("https://other.co.uk/"))
         plan.reach = .domain
@@ -169,6 +183,39 @@ final class SiteTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: host.appendingPathComponent("s/main.css"), encoding: .utf8), "@import 'more.css'; body{background:url(../bg.png)}")
         XCTAssertTrue(try String(contentsOf: root.appendingPathComponent("index.html"), encoding: .utf8).contains("127.0.0.1/index.html"))
         XCTAssertFalse(site.requests.contains("/s.png") || site.requests.contains("/t.gif"), "fetched smaller versions too")
+
+        // Interrupted while the links were being changed, and started again: they must come out the same.
+        let asked = site.requests.count, second = SiteCopy(spec: RequestSpec(url: start), plan: GrabPlan(start: start), work: work, options: .init(), limiters: [])
+        let twice = expectation(description: "again")
+        second.onEvent = { if case .finished = $0 { twice.fulfill() } }
+        second.start()
+        await fulfillment(of: [twice], timeout: 20)
+        XCTAssertEqual(try String(contentsOf: host.appendingPathComponent("index.html"), encoding: .utf8), home)
+        XCTAssertEqual(site.requests.count, asked, "nothing had to be fetched again")
+    }
+
+    func testNastyPagesDoNotTakeForEver() {
+        let token = String(repeating: "aGVsbG8/d29ybGQ/", count: 400)
+        let nasty = ["<script>x=\"https://cdn.example/\(token)\"</script>", "<style>" + String(repeating: "url(", count: 200_000), "<script>" + String(repeating: "http", count: 200_000) + "</script>",
+                     "<div style=\"" + String(repeating: "url(&quot;", count: 60_000) + "\">", String(repeating: "<", count: 500_000), "<a " + String(repeating: "x=", count: 200_000)]
+        for page in nasty {
+            let began = Date()
+            _ = PageScan.html(page, at: here)
+            XCTAssertLessThan(Date().timeIntervalSince(began), 12, String(page.prefix(30))) // a fraction of that when optimised
+        }
+        let quoted = PageScan.html("<p style=\"background:url(&quot;a b.png&quot;)\"><a href='x.html#part'>", at: here)
+        XCTAssertEqual(quoted.references.map(\.url.absoluteString), ["https://example.com/gallery/a%20b.png", "https://example.com/gallery/x.html"])
+        XCTAssertEqual(quoted.references.last?.fragment, "part")
+    }
+
+    func testRiskyLinksAreLeftAlone() async throws {
+        let site = try PageServer(["/": html("<a href=/delete/photo.jpg>Delete</a><a href=/photo.jpg>Photo</a><a href='http://localhost:1/away.zip'>Away</a>"), "/photo.jpg": file(900, "image/jpeg")])
+        let (_, found) = try await grab(GrabPlan(start: URL(string: site.base.absoluteString + "/?token=secret")!))
+        _ = found
+        let (_, all) = try await grab(GrabPlan(start: site.base.appendingPathComponent("/")))
+        XCTAssertEqual(all.map(\.name), ["photo.jpg", "away.zip"])
+        XCTAssertFalse(site.requests.contains("/delete/photo.jpg"))
+        XCTAssertEqual(site.referrers["/photo.jpg"], site.base.absoluteString + "/")
     }
 
     func testRelativePaths() {

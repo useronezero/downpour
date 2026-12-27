@@ -6,7 +6,7 @@ enum Probe {
     static func look(_ spec: RequestSpec, proxy: ProxySettings? = nil, timeout: TimeInterval = 20) async throws -> ResourceInfo {
         let jar = URLSessionConfiguration.ephemeral.httpCookieStorage
         spec.fill(jar)
-        let session = URLSession(configuration: .download(jar: jar, proxy: proxy, perHost: 1), delegate: PasswordDelegate(spec), delegateQueue: nil)
+        let session = URLSession(configuration: .download(jar: jar, proxy: proxy, perHost: 1), delegate: SessionGuard(spec), delegateQueue: nil)
         defer { session.invalidateAndCancel() }
         return try await look(spec.urlRequest(range: "bytes=0-0"), session, timeout)
     }
@@ -26,19 +26,9 @@ enum Probe {
         case 206: info.total = range?.total
         case 416: info.total = range?.total // an empty file
         case 200..<300: info.total = http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init)
-        case 401: throw DownloadError.authRequired(nil)
+        case 401: throw DownloadError.authRequired(Site(http.url)?.text)
         default: throw DownloadError.http(http.statusCode)
         }
         return info
-    }
-
-    private final class PasswordDelegate: NSObject, URLSessionTaskDelegate, Sendable {
-        private let user: String?, password: String?
-        init(_ spec: RequestSpec) { user = spec.username; password = spec.password }
-
-        func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge) async -> (URLSession.AuthChallengeDisposition, URLCredential?) {
-            guard challenge.protectionSpace.serverTrust == nil, challenge.previousFailureCount == 0, let user, let password else { return (.performDefaultHandling, nil) }
-            return (.useCredential, URLCredential(user: user, password: password, persistence: .forSession))
-        }
     }
 }

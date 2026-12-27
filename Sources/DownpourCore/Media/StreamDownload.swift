@@ -128,13 +128,14 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
         lock.withLock { phase = .processing("Unpacking") }
         let folder = work.appendingPathComponent("files", isDirectory: true)
         try? FileManager.default.removeItem(at: folder)
+        var taken = Set<String>(), files: [URL] = []
         for (t, track) in plan.tracks.enumerated() {
             guard !lock.withLock({ pieces[t].contains(.missing) }) else { throw DownloadError.http(404) }
             let stretch = try join(t, track)
-            try Unzip.unpack(track.entries, from: stretch, base: track.entries[0].offset, into: folder)
+            files += try Unzip.unpack(track.entries, from: stretch, base: track.entries[0].offset, into: folder, taken: &taken)
             try? FileManager.default.removeItem(at: stretch)
         }
-        return entries.count == 1 ? Unzip.safePath(entries[0].path, below: folder) : folder
+        return entries.count == 1 ? files[0] : folder
     }
 
     /// Finds out which pieces an earlier run left behind.
@@ -165,7 +166,7 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
     private func fetchAll(_ plan: StreamPlan, keys: KeyCache) async throws {
         let jar = URLSessionConfiguration.ephemeral.httpCookieStorage
         spec.fill(jar)
-        let crew = (0..<maxWorkers).map { Worker(index: $0, configuration: .download(jar: jar, proxy: proxy, perHost: 1), limiters: limiters) }
+        let crew = (0..<maxWorkers).map { Worker(spec, index: $0, configuration: .download(jar: jar, proxy: proxy, perHost: 1), limiters: limiters) }
         lock.withLock { workers.forEach { $0.close() }; workers = crew }
         try await withThrowingTaskGroup(of: Void.self) { group in
             for worker in crew { group.addTask { try await self.keepFetching(worker, plan, keys) } }
@@ -309,7 +310,7 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
 }
 
 /// Fetches one piece at a time into a file, over its own connection.
-private final class Worker: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+private final class Worker: SessionGuard, URLSessionDataDelegate, @unchecked Sendable {
     let index: Int
     private let limiters: [RateLimiter]
     private var session: URLSession!
@@ -327,10 +328,10 @@ private final class Worker: NSObject, URLSessionDataDelegate, @unchecked Sendabl
     private(set) var bytes: Int64 = 0
     var meter = SpeedMeter()
 
-    init(index: Int, configuration: URLSessionConfiguration, limiters: [RateLimiter]) {
+    init(_ spec: RequestSpec, index: Int, configuration: URLSessionConfiguration, limiters: [RateLimiter]) {
         self.index = index
         self.limiters = limiters
-        super.init()
+        super.init(spec)
         let q = OperationQueue()
         q.maxConcurrentOperationCount = 1
         session = URLSession(configuration: configuration, delegate: self, delegateQueue: q)

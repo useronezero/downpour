@@ -12,7 +12,7 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
     private let options: EngineOptions
     private let limiters: [RateLimiter]
     /// FTP servers rarely allow more, and the rest would only be refused.
-    private static let most = 8
+    private static let limit = 8
 
     private let lock = NSLock()
     // Guarded by `lock`.
@@ -20,7 +20,12 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
     private var file: PartFile?
     private var streamed: Int64 = 0
     private var workers: [Worker] = []
+    /// How many connections to use: as set, and as the server has put up with so far.
+    private var most: Int
     private var wanted: Int
+    private var growAt = 0.0
+    /// How often the file had to be begun from its first byte, on servers that can't do otherwise.
+    private var starts = 0
     private var isRunning = false
     private var phase = JobPhase.idle
     private var modified: String?
@@ -35,7 +40,8 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
 
     public init(spec: RequestSpec, part: URL, state: URL, options: EngineOptions, limiters: [RateLimiter]) {
         self.spec = spec; self.part = part; self.state = state; self.options = options; self.limiters = limiters
-        wanted = min(Self.most, options.connections)
+        most = min(Self.limit, options.connections)
+        wanted = most
     }
 
     // MARK: - Control
@@ -55,7 +61,7 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
         if isIdle { completion?() }
     }
 
-    public func setConnections(_ count: Int) { lock.withLock { wanted = max(1, min(Self.most, count)) } }
+    public func setConnections(_ count: Int) { lock.withLock { most = max(1, min(Self.limit, count)); wanted = most } }
     public func limitChanged() {}
     public func reconnect() { lock.withLock { workers.forEach { $0.isCancelled = true } } }
 
@@ -92,7 +98,9 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
                 workers.forEach { $0.meter.sample($0.bytes, at: now) }
                 if !isRunning { return .stop }
                 if map?.isComplete == true, workers.isEmpty { return .done }
-                if let lastProblem, workers.isEmpty, lastProblem.isPermanent || failures > 8 { return .fail(lastProblem) }
+                if let lastProblem, workers.isEmpty, lastProblem.isPermanent || failures > 8 || starts > 5 { return .fail(lastProblem) }
+                // One too many may have been a passing problem. Try again now and then.
+                if wanted < most, now > growAt { wanted += 1; growAt = now + 10 }
                 if map?.isComplete != true, workers.count < (map == nil || !canResume ? 1 : wanted), failures == 0 || workers.isEmpty { return .more }
                 return .wait
             }
@@ -145,6 +153,10 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
             if look.code == 0 || error(for: look).isPermanent { break }
             Thread.sleep(forTimeInterval: 0.5 * pow(2, Double(attempt)))
         }
+        let saved = (try? Data(contentsOf: state)).flatMap { try? JSONDecoder().decode(SegmentedDownload.SavedState.self, from: $0) }
+        let onDisk = (try? FileManager.default.attributesOfItem(atPath: part.path)[.size] as? Int64) ?? -1
+        let continues = saved.map { $0.map.received > 0 && onDisk == $0.map.total } ?? false
+        if look.code == FTP_NO_SUCH_FILE, continues { return .failure(.linkExpired(404)) }
         if look.code == FTP_NO_SUCH_FILE {
             // It may only mean that the server doesn't answer such questions. Ask for the file itself.
             do { let opened = try PartFile(url: part, size: nil, startOver: true); lock.withLock { file = opened; isBlind = true } } catch { return .failure(DownloadError(error)) }
@@ -153,10 +165,8 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
         guard look.code == 0 else { return lock.withLock { isRunning } ? .failure(error(for: look)) : .success(()) }
         let date = look.modified > 0 ? "\(look.modified)" : nil, size = look.size >= 0 ? look.size : nil
 
-        let saved = (try? Data(contentsOf: state)).flatMap { try? JSONDecoder().decode(SegmentedDownload.SavedState.self, from: $0) }
-        let onDisk = (try? FileManager.default.attributesOfItem(atPath: part.path)[.size] as? Int64) ?? -1
         do {
-            if let saved, saved.map.received > 0, onDisk == saved.map.total {
+            if continues, let saved {
                 guard size == saved.map.total, saved.lastModified == nil || date == nil || saved.lastModified == date else { return .failure(.fileChanged) }
                 let opened = try PartFile(url: part, size: size, startOver: false)
                 lock.withLock { map = saved.map; file = opened }
@@ -171,7 +181,7 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
     }
 
     private func save() {
-        let (current, target, date) = lock.withLock { lastSave = monotonicNow(); return (map, file, modified) }
+        let (current, target, date) = lock.withLock { lastSave = monotonicNow(); return (canResume ? map : nil, file, modified) }
         guard let current, current.received > 0 else { return }
         target?.barrier()
         if let data = try? JSONEncoder().encode(SegmentedDownload.SavedState(map: current, etag: nil, lastModified: date, finalURL: spec.url)) { try? data.write(to: state, options: .atomic) }
@@ -200,7 +210,15 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
             enum Job { case range(Int64, Int64), whole, nothing }
             let next: Job = lock.withLock {
                 guard isRunning, !w.isCancelled, workers.count <= max(1, wanted) else { return .nothing }
-                guard map != nil else { return .whole }
+                guard map != nil, canResume else {
+                    if map?.isComplete == true { return .nothing }
+                    // In one go, and from the beginning every time: what an earlier try has left can't be added to.
+                    starts += 1
+                    streamed = 0
+                    map = map.map { SegmentMap(total: $0.total) }
+                    _ = map?.claim(by: w.id, minSplit: 1) { _ in nil }
+                    return .whole
+                }
                 map!.release(w.id)
                 let speeds = Dictionary(uniqueKeysWithValues: workers.map { ($0.id, $0.meter.rate) })
                 guard let claim = map!.claim(by: w.id, minSplit: 1 << 20, speedOf: { speeds[$0].flatMap { $0 > 0 ? $0 : nil } }) else { return .nothing }
@@ -211,7 +229,6 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
             case .nothing: return
             case .whole:
                 w.position = 0
-                lock.withLock { streamed = 0 }
                 result = fetch(from: 0, count: -1, onlyLook: false, w)
             case .range(let from, let count):
                 w.position = from
@@ -230,12 +247,10 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
             if isOver { return }
             lock.withLock {
                 // As long as others are getting through, this only means one connection too many.
-                if workers.count > 1 { wanted = max(1, workers.count - 1); return }
+                if workers.count > 1 { wanted = max(1, workers.count - 1); growAt = monotonicNow() + 10; return }
                 if result.code == FTP_NO_RESUME, canResume {
                     // Then all of it has to come in one go.
                     canResume = false
-                    let total = map?.total
-                    map = total.map { SegmentMap(total: $0) }
                     return
                 }
                 lastProblem = w.problem ?? error(for: result)
@@ -247,7 +262,7 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
 
     private func fetch(from: Int64, count: Int64, onlyLook: Bool, _ w: Worker) -> ftp_result {
         let user = spec.username, password = spec.password
-        let proxy = options.proxy.map { "\($0.kind == .http ? "http" : "socks5h")://\($0.host):\($0.port)" }
+        let proxy = options.proxy?.address
         return withExtendedLifetime(w) {
             spec.url.absoluteString.withCString { url in with(user) { user in with(password) { password in with(proxy) { proxy in
                 // A server that can't start in the middle is asked for everything from the beginning.

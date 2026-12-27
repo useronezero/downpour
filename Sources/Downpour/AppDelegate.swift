@@ -106,8 +106,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 target = inner
             }
             guard Links.schemes.contains(target.scheme?.lowercased() ?? "") else { continue }
-            // Any web page can open such a link, so always ask, whatever the settings say.
-            windows.showNew(for: .init(request: RequestSpec(url: target)))
+            // Any web page can open such a link. So always ask, whatever the settings say, and do nothing before
+            // there is an answer.
+            windows.showNew(for: .init(request: RequestSpec(url: target)), startNow: false)
         }
     }
 

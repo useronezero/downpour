@@ -46,7 +46,11 @@ ftp_result ftp_fetch(const ftp_request *r) {
     if (r->skip_size) curl_easy_setopt(c, CURLOPT_IGNORE_CONTENT_LENGTH, 1L);
     if (r->user) curl_easy_setopt(c, CURLOPT_USERNAME, r->user);
     if (r->password) curl_easy_setopt(c, CURLOPT_PASSWORD, r->password);
-    if (r->proxy) curl_easy_setopt(c, CURLOPT_PROXY, r->proxy);
+    if (r->proxy) {
+        curl_easy_setopt(c, CURLOPT_PROXY, r->proxy);
+        // Otherwise a web proxy would be asked to fetch the file itself, and an error page of its would be saved.
+        curl_easy_setopt(c, CURLOPT_HTTPPROXYTUNNEL, 1L);
+    }
     curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, ignore);
     curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, progress);

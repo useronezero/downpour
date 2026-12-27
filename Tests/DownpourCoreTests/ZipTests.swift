@@ -62,15 +62,57 @@ final class ZipTests: XCTestCase {
             var bad = whole
             bad[i] ^= 0xFF
             try bad.write(to: junk)
-            if let index = try? await ZipIndex.read(junk) { try? Unzip.unpack(index.entries, from: junk, base: 0, into: folder.appendingPathComponent("out-\(i)")) }
+            if let index = try? await ZipIndex.read(junk) { var taken = Set<String>(); _ = try? Unzip.unpack(index.entries, from: junk, base: 0, into: folder.appendingPathComponent("out-\(i)"), taken: &taken) }
         }
+    }
+
+    /// An archive whose index claims these numbers, using the fields meant for very large files.
+    private func lying(offset: UInt64, size: UInt64, packed: UInt64) -> Data {
+        func le<T: FixedWidthInteger>(_ n: T) -> Data { withUnsafeBytes(of: n.littleEndian) { Data($0) } }
+        let name = Data("a.txt".utf8), extra = le(UInt16(1)) + le(UInt16(24)) + le(size) + le(packed) + le(offset)
+        var entry = le(UInt32(0x0201_4B50)) + Data(count: 6) + le(UInt16(8)) + Data(count: 4) + le(UInt32(0)) + le(UInt32.max) + le(UInt32.max)
+        entry += le(UInt16(name.count)) + le(UInt16(extra.count)) + Data(count: 10) + le(UInt32.max) + name + extra
+        let front = Data(count: 100) // so that every position is shifted
+        return front + entry + le(UInt32(0x0605_4B50)) + Data(count: 4) + le(UInt16(1)) + le(UInt16(1)) + le(UInt32(entry.count)) + le(UInt32(0)) + le(UInt16(0))
+    }
+
+    func testLyingArchives() async throws {
+        let file = folder.appendingPathComponent("lies.zip")
+        let odd: [UInt64] = [0, 1, 99, 1 << 40, 1 << 62, UInt64(Int64.max), UInt64(Int64.max) - 50, 1 << 63, .max]
+        for a in odd { for b in odd {
+            try lying(offset: a, size: b, packed: a).write(to: file)
+            if let index = try? await ZipIndex.read(file) { XCTAssertTrue(index.entries.allSatisfy { $0.size <= 1 << 50 && $0.packedSize < 1000 && $0.offset < 1000 }) }
+            try lying(offset: b, size: 5, packed: b).write(to: file)
+            _ = try? await ZipIndex.read(file)
+        } }
+    }
+
+    func testNamesThatMeetOnAMac() throws {
+        let entries = ["a/Read.txt", "a/READ.txt", "a/.hidden", "a/hidden"].enumerated().map { n, path in ZipIndex.Entry(path: path, size: 1, packedSize: 1, offset: Int64(n * 100), end: Int64(n * 100 + 100), method: 0, crc: 0, isEncrypted: false) }
+        var stretch = Data(count: 400)
+        var sums: [ZipIndex.Entry] = []
+        for (n, e) in entries.enumerated() {
+            stretch.replaceSubrange(n * 100..<n * 100 + 4, with: [0x50, 0x4B, 3, 4])
+            stretch[n * 100 + 30] = UInt8(65 + n)
+            var crc = CRC32(), e = e
+            crc.add(Data([UInt8(65 + n)]))
+            e.crc = crc.value
+            sums.append(e)
+        }
+        let file = folder.appendingPathComponent("stretch"), out = folder.appendingPathComponent("meet")
+        try stretch.write(to: file)
+        var taken = Set<String>()
+        let places = try Unzip.unpack(sums, from: file, base: 0, into: out, taken: &taken)
+        XCTAssertEqual(places.map(\.lastPathComponent), ["Read.txt", "READ (1).txt", ".hidden", "hidden"])
+        XCTAssertEqual(try places.map { try String(contentsOf: $0, encoding: .utf8) }, ["A", "B", "C", "D"])
     }
 
     func testUnpackingIsChecked() async throws {
         let files = try archive()
         let zip = folder.appendingPathComponent("all.zip"), out = folder.appendingPathComponent("out")
         let index = try await ZipIndex.read(zip)
-        try Unzip.unpack(index.entries, from: zip, base: 0, into: out)
+        var taken = Set<String>()
+        try Unzip.unpack(index.entries, from: zip, base: 0, into: out, taken: &taken)
         for e in index.entries { XCTAssertEqual(try Data(contentsOf: out.appendingPathComponent(e.path)), files[e.path.precomposedStringWithCanonicalMapping]) }
 
         var damaged = try Data(contentsOf: zip)
@@ -78,7 +120,7 @@ final class ZipTests: XCTestCase {
         damaged[Int(big.offset) + 5000] ^= 1
         let bad = folder.appendingPathComponent("bad.zip")
         try damaged.write(to: bad)
-        XCTAssertThrowsError(try Unzip.unpack([big], from: bad, base: 0, into: out))
+        XCTAssertThrowsError(try Unzip.unpack([big], from: bad, base: 0, into: out, taken: &taken))
     }
 
     func testFilesCannotEscapeTheirFolder() {

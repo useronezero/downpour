@@ -157,25 +157,33 @@ final class ParsingTests: XCTestCase {
         func at(_ day: Int, _ h: Int, _ m: Int = 0) -> Date { calendar.date(from: DateComponents(year: 2026, month: 3, day: day, hour: h, minute: m))! } // 1 March 2026 is a Sunday
         var s = Schedule()
         s.start = 120; s.stop = 420
-        XCTAssertFalse(s.starts(after: at(2, 1, 59), until: at(2, 2), calendar: calendar), "switched off")
+        func starts(_ last: Date, _ now: Date) -> Bool { s.start(after: last, until: now, calendar: calendar) != nil }
+        func stops(_ last: Date, _ now: Date) -> Bool { s.stop(after: last, until: now, calendar: calendar) != nil }
+        XCTAssertFalse(starts(at(2, 1, 59), at(2, 2)), "switched off")
         s.isOn = true
-        XCTAssertTrue(s.starts(after: at(2, 1, 59), until: at(2, 2), calendar: calendar))
-        XCTAssertFalse(s.starts(after: at(2, 2), until: at(2, 2, 1), calendar: calendar), "only once")
-        XCTAssertTrue(s.starts(after: at(1, 23), until: at(2, 5), calendar: calendar), "the Mac was asleep at two")
-        XCTAssertTrue(s.stops(after: at(2, 6, 59), until: at(2, 7), calendar: calendar))
+        XCTAssertTrue(starts(at(2, 1, 59), at(2, 2)))
+        XCTAssertFalse(starts(at(2, 2), at(2, 2, 1)), "only once")
+        XCTAssertTrue(starts(at(1, 23), at(2, 5)), "the Mac was asleep at two")
+        XCTAssertTrue(stops(at(2, 6, 59), at(2, 7)))
         s.days = [2] // Mondays
-        XCTAssertFalse(s.starts(after: at(3, 1, 59), until: at(3, 2), calendar: calendar))
+        XCTAssertFalse(starts(at(3, 1, 59), at(3, 2)))
 
         // From Monday evening until Tuesday morning.
         s.start = 23 * 60; s.stop = 6 * 60
-        XCTAssertTrue(s.starts(after: at(2, 22, 59), until: at(2, 23), calendar: calendar))
-        XCTAssertTrue(s.stops(after: at(3, 5, 59), until: at(3, 6), calendar: calendar))
-        XCTAssertFalse(s.stops(after: at(2, 5, 59), until: at(2, 6), calendar: calendar), "that run would have begun on Sunday")
+        XCTAssertTrue(starts(at(2, 22, 59), at(2, 23)))
+        XCTAssertTrue(stops(at(3, 5, 59), at(3, 6)))
+        XCTAssertFalse(stops(at(2, 5, 59), at(2, 6)), "that run would have begun on Sunday")
 
         // Every two hours between 8 and 14.
         s.start = 8 * 60; s.stop = 14 * 60; s.every = 120
-        let runs = (0..<24 * 60).filter { s.starts(after: at(2, 0).addingTimeInterval(Double($0 - 1) * 60), until: at(2, 0).addingTimeInterval(Double($0) * 60), calendar: calendar) }
+        let runs = (0..<24 * 60).filter { starts(at(2, 0).addingTimeInterval(Double($0 - 1) * 60), at(2, 0).addingTimeInterval(Double($0) * 60)) }
         XCTAssertEqual(runs, [480, 600, 720])
+
+        // Asleep the whole time: the run is over, so it must not begin at nine.
+        s.every = nil; s.start = 120; s.stop = 420
+        let start = s.start(after: at(1, 23), until: at(2, 9), calendar: calendar), stop = s.stop(after: at(1, 23), until: at(2, 9), calendar: calendar)
+        XCTAssertEqual(start, at(2, 2))
+        XCTAssertEqual(stop, at(2, 7))
     }
 
     func testSiteRules() {
@@ -238,5 +246,87 @@ final class ParsingTests: XCTestCase {
             XCTAssertEqual(found?.value, sum)
         }
         XCTAssertNil(Checksum.find(in: "no sums here, deadbeef"))
+    }
+
+    func testHostilePlaylists() async {
+        let base = URL(string: "https://example.com/v/list.m3u8")!
+        let numbers = ["-1", "0", "1", "1e300", "-1e300", "inf", "nan", "9223372036854775807", "-9223372036854775808", "99999999999999999999", "0x10", ""]
+        for n in numbers {
+            for line in ["#EXTINF:\(n),", "#EXT-X-BYTERANGE:\(n)", "#EXT-X-BYTERANGE:\(n)@10", "#EXT-X-BYTERANGE:10@\(n)", "#EXT-X-MEDIA-SEQUENCE:\(n)", "#EXT-X-MAP:URI=\"i.mp4\",BYTERANGE=\"\(n)@\(n)\""] {
+                guard let list = try? HLSPlaylist("#EXTM3U\n#EXT-X-TARGETDURATION:9\n\(line)\na.ts\n#EXTINF:4,\nb.ts\n#EXT-X-ENDLIST", base: base) else { continue }
+                _ = MediaInspector.clock(list.duration)
+                XCTAssertTrue(list.segments.allSatisfy { $0.sequence >= 0 && $0.duration.isFinite && $0.duration >= 0 }, line)
+            }
+            if let master = try? HLSPlaylist("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=\(n),RESOLUTION=\(n)x\(n),FRAME-RATE=\(n)\nv.m3u8", base: base), let v = master.variants.first {
+                _ = MediaInspector.label(height: v.height, width: v.width, fps: v.frameRate)
+            }
+            for (duration, attributes, timeline) in [("PT\(n)S", "timescale=\"1\" duration=\"2\"", ""), ("PT9H", "timescale=\"\(n)\" duration=\"2\"", ""), ("PT9H", "timescale=\"1\" duration=\"\(n)\"", ""), ("PT9H", "startNumber=\"\(n)\" duration=\"2\"", ""),
+                                                     ("PT9H", "presentationTimeOffset=\"\(n)\"", "<SegmentTimeline><S t=\"\(n)\" d=\"5\" r=\"-1\"/></SegmentTimeline>"), ("PT9H", "", "<SegmentTimeline><S d=\"\(n)\" r=\"\(n)\"/><S d=\"\(n)\" r=\"3\"/></SegmentTimeline>")] {
+                let mpd = """
+                <MPD mediaPresentationDuration="\(duration)"><Period><AdaptationSet mimeType="video/mp4"><SegmentTemplate media="$Number%0\(n)d$-$Time$.m4s" initialization="i.mp4" \(attributes)>\(timeline)</SegmentTemplate>
+                <Representation id="1" bandwidth="\(n)" width="\(n)" height="\(n)" frameRate="\(n)/\(n)"/></AdaptationSet></Period></MPD>
+                """
+                if let d = try? DASHManifest(Data(mpd.utf8), base: base) {
+                    XCTAssertTrue(d.duration.isFinite && d.duration >= 0)
+                    XCTAssertLessThanOrEqual(d.representations.first?.parts.count ?? 0, 200_002)
+                }
+            }
+        }
+        let info: [String: Any] = ["duration": 1e300, "formats": [["vcodec": "avc1", "acodec": "none", "ext": "mp4", "height": 1e300, "filesize": 1e300, "fps": 1e300], ["vcodec": "none", "acodec": "aac", "ext": "m4a", "filesize": 1e300]]]
+        _ = MediaInspector.offer(info, page: base)
+    }
+
+    func testReferrers() {
+        func from(_ page: String, _ target: String) -> String? { RequestSpec.referrer(from: URL(string: page)!, to: URL(string: target)!) }
+        XCTAssertEqual(from("https://a.com/reset?token=1#x", "https://a.com/f.zip"), "https://a.com/reset?token=1")
+        XCTAssertEqual(from("https://a.com/reset?token=1", "https://b.com/f.zip"), "https://a.com/")
+        XCTAssertEqual(from("https://a.com:8443/x", "https://a.com/f.zip"), "https://a.com:8443/")
+        XCTAssertNil(from("https://a.com/reset?token=1", "http://a.com/f.zip"), "nothing over an insecure line")
+        XCTAssertEqual(from("http://u:p@a.com/x", "http://a.com/f.zip"), "http://a.com/x")
+
+        let spec = RequestSpec(url: URL(string: "https://a.com/f.zip")!, referrer: "https://a.com/page?token=1", headers: ["X-Api-Key": "k", "Authorization": "Bearer x", "Accept-Language": "de"])
+        let home = spec.urlRequest(), away = spec.urlRequest(to: URL(string: "https://cdn.net/f.zip")!), port = spec.urlRequest(to: URL(string: "https://a.com:444/f.zip")!)
+        XCTAssertEqual(home.value(forHTTPHeaderField: "X-Api-Key"), "k")
+        XCTAssertEqual(home.value(forHTTPHeaderField: "Referer"), "https://a.com/page?token=1")
+        for r in [away, port] {
+            XCTAssertNil(r.value(forHTTPHeaderField: "X-Api-Key"))
+            XCTAssertNil(r.value(forHTTPHeaderField: "Authorization"))
+            XCTAssertEqual(r.value(forHTTPHeaderField: "Accept-Language"), "de")
+            XCTAssertEqual(r.value(forHTTPHeaderField: "Referer"), "https://a.com/")
+        }
+    }
+
+    func testChangedFilesAreNoticed() {
+        func info(_ date: String?, _ etag: String?) -> ResourceInfo { ResourceInfo(finalURL: URL(string: "https://a.com/f")!, total: 1, etag: etag, lastModified: date) }
+        XCTAssertTrue(info("Mon", nil).differs(from: info("Tue", nil)))
+        XCTAssertFalse(info("Mon", nil).differs(from: info("Tue", nil), lenient: true))
+        XCTAssertFalse(info("Mon", "1").differs(from: info("Tue", "1")))
+        XCTAssertTrue(info("Mon", "1").differs(from: info("Tue", "2")))
+        XCTAssertFalse(info("Mon", "1").differs(from: info("Mon", "2")), "mirrors")
+        XCTAssertTrue(info(nil, "1").differs(from: info(nil, "2")))
+        XCTAssertFalse(info(nil, nil).differs(from: info("Mon", "1")))
+        XCTAssertNil(ContentRange("bytes 0-5/-5")?.total)
+    }
+
+    func testOddLinksInLists() {
+        XCTAssertEqual(Links.find(in: "(see https://a.com/x.zip), and https://a.com/Don't%20Stop.mp3. Or https://en.example/Foo_(bar)!").map(\.absoluteString), ["https://a.com/x.zip", "https://a.com/Don't%20Stop.mp3", "https://en.example/Foo_(bar)"])
+        XCTAssertEqual(Links.offers(in: Data("https://a.com/Don't%20Stop.mp3\n".utf8)).count, 1)
+        XCTAssertEqual(Links.offers(in: Data("<html><a href='https://a.com/x?a=1&amp;b=2'>x</a><a href=/local.zip>y</a></html>".utf8)).map(\.request.url.absoluteString), ["https://a.com/x?a=1&b=2"])
+        XCTAssertNil(Links.offers(in: Data("<\nhttps://a.com/1.zip\nreferer: file:///System/Applications/Utilities/Terminal.app\n>\n".utf8))[0].page)
+        XCTAssertEqual(Links.expand("https://x.com/" + String(repeating: "[1-1]", count: 50_000)).count, 0)
+    }
+
+    func testCancellingADownloadFromGitHub() async throws {
+        let server = try MiniServer(size: 4_000_000)
+        server.speed = 50_000
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString), digest = "sha256:" + String(repeating: "0", count: 64), url = server.url
+        let task = Task { try await GitHubRelease.Asset(name: "x", size: 4_000_000, url: url, digest: digest).fetch(to: file) { _ in } }
+        try await Task.sleep(for: .milliseconds(500))
+        let began = Date()
+        task.cancel()
+        let result = await task.result
+        XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is CancellationError, "\($0)") }
+        XCTAssertLessThan(Date().timeIntervalSince(began), 3)
+        for e in ["part", "state"] { try? FileManager.default.removeItem(at: file.appendingPathExtension(e)) }
     }
 }

@@ -35,8 +35,14 @@ public struct Record: Codable, Identifiable, Equatable, Sendable {
     public var notBefore: Date?
     /// Stopped because the data limit was reached. Continues by itself.
     public var waitsForData = false
-    /// Takes the place of a file that already has this name, instead of getting a number.
-    public var replaces = false
+    /// The file that the user agreed to replace. If this download ends up with another name, it replaces nothing.
+    public var replaces: URL?
+    /// Complete, but still in its temporary place, because it couldn't be moved yet.
+    public var ready: URL?
+    /// How the finished file looked when it was put in its place, to notice if someone has changed it since.
+    public var savedAs: SavedFile?
+    /// The user knows that the file is still the same, whatever date the server gives it.
+    public var ignoresDates = false
     /// What to do when this one is done.
     public var after = WhenDone.nothing
     /// Tells whether the file on the server is still the one that was downloaded.
@@ -61,7 +67,7 @@ public struct Record: Codable, Identifiable, Equatable, Sendable {
                   category: (try? c.decode(String.self, forKey: .category)) ?? Category.other.id, part: try c.decode(URL.self, forKey: .part))
         c.read(.status, &status); c.read(.received, &received); c.read(.added, &added); c.read(.activeSeconds, &activeSeconds)
         c.read(.limit, &limit); c.read(.inQueue, &inQueue); c.read(.queue, &queue); c.read(.tries, &tries)
-        c.read(.waitsForData, &waitsForData); c.read(.replaces, &replaces); c.read(.after, &after)
+        c.read(.waitsForData, &waitsForData); c.read(.after, &after); c.read(.ignoresDates, &ignoresDates)
         error = try? c.decodeIfPresent(DownloadError.self, forKey: .error)
         total = try? c.decodeIfPresent(Int64.self, forKey: .total)
         resumable = try? c.decodeIfPresent(Bool.self, forKey: .resumable)
@@ -69,7 +75,22 @@ public struct Record: Codable, Identifiable, Equatable, Sendable {
         connections = try? c.decodeIfPresent(Int.self, forKey: .connections)
         notBefore = try? c.decodeIfPresent(Date.self, forKey: .notBefore)
         version = try? c.decodeIfPresent(FileVersion.self, forKey: .version)
+        replaces = try? c.decodeIfPresent(URL.self, forKey: .replaces)
+        ready = try? c.decodeIfPresent(URL.self, forKey: .ready)
+        savedAs = try? c.decodeIfPresent(SavedFile.self, forKey: .savedAs)
         previousRequest = try? c.decodeIfPresent(RequestSpec.self, forKey: .previousRequest)
+    }
+}
+
+/// Size and date of a file on this Mac.
+public struct SavedFile: Codable, Equatable, Sendable {
+    var size: Int64
+    var modified: Date
+
+    init?(_ file: URL) {
+        guard let a = try? FileManager.default.attributesOfItem(atPath: file.path), let size = a[.size] as? Int64, let modified = a[.modificationDate] as? Date else { return nil }
+        self.size = size
+        self.modified = modified
     }
 }
 

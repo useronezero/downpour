@@ -90,6 +90,8 @@ public struct EngineOptions: Sendable {
     /// Seconds to wait for the first answer. Some servers build the file on demand.
     public var firstAnswerTimeout: Double = 60
     public var proxy: ProxySettings?
+    /// Continue even if the server now gives the file another date.
+    public var ignoresDates = false
 
     public init() {}
 }
@@ -101,6 +103,17 @@ public struct ProxySettings: Codable, Equatable, Sendable {
     public var port: Int
 
     public init(kind: Kind, host: String, port: Int) { self.kind = kind; self.host = host; self.port = port }
+
+    /// The one in the settings, for requests that don't belong to a download.
+    static var current: ProxySettings? {
+        get { lock.withLock { stored } }
+        set { lock.withLock { stored = newValue } }
+    }
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var stored: ProxySettings?
+
+    /// As command-line tools want it. "socks5h" leaves looking up names to the proxy, so they don't leak.
+    var address: String { "\(kind == .http ? "http" : "socks5h")://\(host):\(port)" }
 
     var dictionary: [AnyHashable: Any] {
         switch kind {

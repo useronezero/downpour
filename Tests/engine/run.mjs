@@ -152,9 +152,9 @@ const tests = {
   async 'cookies do not leak to another host'() {
     const other = await serve({ size: 3 * MB });
     const s = await serve({ redirect: other.url.replace('127.0.0.1', 'localhost'), size: 1 });
-    const r = await run('leak', [s.url + '/start', '--cookie', 'session=x@127.0.0.1', '--header', 'Authorization=Bearer t']);
+    const r = await run('leak', [s.url + '/start', '--cookie', 'session=x@127.0.0.1', '--header', 'Authorization=Bearer t', '--header', 'X-Api-Key=k', '--user', 'bob:secret']);
     same(r, other.sha());
-    check(other.stats.headers.every(h => !h.authorization && !(h.cookie ?? '').includes('session')), 'leaked: ' + JSON.stringify(other.stats.headers[0]));
+    check(other.stats.headers.every(h => !h.authorization && !h['x-api-key'] && !(h.cookie ?? '').includes('session')), 'leaked: ' + JSON.stringify(other.stats.headers[0]));
   },
   async 'password: right, then missing'() {
     const s = await serve({ size: 3 * MB, auth: 'basic' });
@@ -261,6 +261,17 @@ const tests = {
   async 'FTP: cannot start in the middle'() { const s = await serveFTP({ size: 5 * MB, noRest: true }); same(await run('ftprest', [s.url + '/f.bin']), s.sha()); },
   async 'FTP: does not know the size'() { const s = await serveFTP({ size: 5 * MB, noSize: true }); same(await run('ftpsize', [s.url + '/f.bin']), s.sha()); },
   async 'FTP: connections keep dropping'() { const s = await serveFTP({ size: 12 * MB, drop: 0.5 }); same(await run('ftpdrop', [s.url + '/f.bin']), s.sha()); return `${s.stats.logins} logins`; },
+  async 'FTP: must start again, and keeps being cut off'() {
+    const s = await serveFTP({ size: 3 * MB, noRest: true, drop: 0.5 }); const r = await run('ftprestdrop', [s.url + '/f.bin']);
+    if (r.result === 'finished') same(r, s.sha()); else check(r.result.includes('network'), r.result);
+    const t = await serveFTP({ size: 3 * MB, noSize: true, drop: 1 }); const u = await run('ftpforever', [t.url + '/f.bin']);
+    check(u.result.includes('network') && t.stats.ranges.length <= 7, `${u.result}, ${t.stats.ranges.length} tries`); return `${s.stats.ranges.length} tries, then ${t.stats.ranges.length}`;
+  },
+  async 'FTP: gone while paused'() {
+    const s = await serveFTP({ size: 16 * MB, perConn: 1 * MB }); const a = await run('ftpgone2', [s.url + '/f.bin', '--stop-after', String(4 * MB)]); check(a.result === 'stopped', a.result);
+    s.options.noSize = true; const b = await run('ftpgone2', [s.url + '/f.bin']); check(b.result.includes('linkExpired(404)'), b.result);
+    s.options.noSize = false; same(await run('ftpgone2', [s.url + '/f.bin']), s.sha());
+  },
   async 'FTP: password, and a missing file'() {
     const s = await serveFTP({ size: 2 * MB, login: 'bob:se cret' });
     same(await run('ftpauth', [s.url + '/f.bin', '--user', 'bob:se cret']), s.sha());

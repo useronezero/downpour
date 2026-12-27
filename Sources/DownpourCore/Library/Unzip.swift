@@ -6,7 +6,11 @@ enum Unzip {
     /// - Parameters:
     ///   - stretch: a piece of the archive that starts at position `base` in it.
     ///   - folder: the files go below here, in their own folders.
-    static func unpack(_ entries: [ZipIndex.Entry], from stretch: URL, base: Int64, into folder: URL) throws {
+    ///   - taken: names that are in use. Mac disks don't tell "a.txt" from "A.txt", but ZIP files do.
+    /// - Returns: where each file ended up.
+    @discardableResult
+    static func unpack(_ entries: [ZipIndex.Entry], from stretch: URL, base: Int64, into folder: URL, taken: inout Set<String>) throws -> [URL] {
+        var result: [URL] = []
         let data = try Data(contentsOf: stretch, options: .mappedIfSafe)
         for e in entries {
             try Task.checkCancellation()
@@ -18,7 +22,10 @@ enum Unzip {
             let start = at + 30 + Int(header.u16(26)) + Int(header.u16(28))
             guard start <= data.count, Int64(data.count - start) >= e.packedSize else { throw damaged }
 
-            let target = safePath(e.path, below: folder)
+            let place = safePath(e.path, below: folder)
+            let target = FileNaming.unique(place.lastPathComponent, in: place.deletingLastPathComponent()) { taken.contains($0.path.lowercased()) }
+            taken.insert(target.path.lowercased())
+            result.append(target)
             try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
             guard FileManager.default.createFile(atPath: target.path, contents: nil) else { throw DownloadError.cannotWrite("the folder isn’t writable") }
             let output = try FileHandle(forWritingTo: target)
@@ -38,6 +45,7 @@ enum Unzip {
             guard size == e.size, crc.value == e.crc else { throw damaged }
             if let date = e.modified { try? FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: target.path) }
         }
+        return result
     }
 
     private static func inflate(_ packed: Data, _ damaged: DownloadError, _ write: (Data) throws -> Void) throws {
@@ -57,7 +65,10 @@ enum Unzip {
 
     /// Archives can name files "../../something" to write outside the folder they were unpacked in.
     static func safePath(_ path: String, below folder: URL) -> URL {
-        let parts = path.split(separator: "/").map(String.init).filter { $0 != "." && $0 != ".." }.map(FileNaming.sanitize)
+        let parts = path.split(separator: "/").map(String.init).filter { $0 != "." && $0 != ".." }.map { part in
+            // Inside a folder of its own, a file like ".gitignore" can keep its name.
+            (part.hasPrefix(".") ? "." : "") + FileNaming.sanitize(part)
+        }
         return parts.reduce(folder) { $0.appendingPathComponent($1) }
     }
 }

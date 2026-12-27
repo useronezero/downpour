@@ -8,13 +8,22 @@ public enum Links {
     public static func find(in text: String) -> [URL] {
         var seen = Set<URL>()
         return text.split(whereSeparator: { $0.isWhitespace || $0 == "\"" || $0 == "<" || $0 == ">" })
-            .flatMap { expand(String($0)) }
+            .flatMap { expand(trimmed($0)) }
             .filter { schemes.contains($0.scheme?.lowercased() ?? "") && $0.host != nil && seen.insert($0).inserted }
+    }
+
+    /// Without the full stop or bracket of the sentence around it.
+    private static func trimmed(_ word: Substring) -> String {
+        var word = word
+        while let last = word.last, ".,;:!?'".contains(last) || last == ")" && !word.contains("(") { word.removeLast() }
+        while word.first == "(" || word.first == "'" { word.removeFirst() }
+        return String(word)
     }
 
     /// "photo[01-20].jpg" → twenty addresses. Also understands "[a-f]". Anything else is returned as it is.
     /// - Parameter room: refuses to make more than this, so that a few brackets can't fill the memory.
-    public static func expand(_ pattern: String, room: Int = 10_000) -> [URL] {
+    public static func expand(_ pattern: String, room: Int = 10_000, patterns: Int = 4) -> [URL] {
+        guard patterns > 0 else { return [] }
         guard let match = pattern.range(of: #"\[(\d+-\d+|[a-z]-[a-z]|[A-Z]-[A-Z])\]"#, options: .regularExpression) else {
             return URL(string: pattern).map { [$0] } ?? []
         }
@@ -29,7 +38,7 @@ public enum Links {
         }
         guard !values.isEmpty, values.count <= room else { return [] }
         // A second pattern in the same address is expanded too.
-        return values.flatMap { expand(pattern.replacingCharacters(in: match, with: $0), room: room / values.count) }
+        return values.flatMap { expand(pattern.replacingCharacters(in: match, with: $0), room: room / values.count, patterns: patterns - 1) }
     }
 
     // MARK: Lists
@@ -40,8 +49,10 @@ public enum Links {
         let text = text(of: data)
         let blocks = exported(text)
         if !blocks.isEmpty { return blocks }
-        // A web page has its addresses in attributes, with "&" written as "&amp;".
-        return find(in: text.replacingOccurrences(of: "&amp;", with: "&").replacingOccurrences(of: "'", with: "\"")).map { .init(request: RequestSpec(url: $0)) }
+        guard text.range(of: #"<(a|img|html|body)[\s>]"#, options: [.regularExpression, .caseInsensitive]) != nil else { return find(in: text).map { .init(request: RequestSpec(url: $0)) } }
+        // A saved web page. Addresses that only make sense on the original site can't be used.
+        var seen = Set<URL>()
+        return PageScan.html(text, at: URL(string: "https://nowhere.invalid/")!).references.map(\.url).filter { $0.host != "nowhere.invalid" && seen.insert($0).inserted }.map { .init(request: RequestSpec(url: $0)) }
     }
 
     /// Each download is an address between a line with "<" and one with ">", followed by what the browser
@@ -61,7 +72,10 @@ public enum Links {
             guard let colon = line.firstIndex(of: ":") else { continue }
             let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
             switch line[..<colon].lowercased() {
-            case "referer": current!.request.referrer = value; current!.page = URL(string: value)
+            case "referer":
+                current!.request.referrer = value
+                // This can be opened from the list, so it has to be a web page and nothing else.
+                current!.page = URL(string: value).flatMap { ["http", "https"].contains($0.scheme?.lowercased() ?? "") ? $0 : nil }
             case "user-agent": current!.request.userAgent = value
             case "cookie", "cookies":
                 let host = current!.request.url.host ?? ""

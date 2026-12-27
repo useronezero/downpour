@@ -53,5 +53,5 @@ export function serveFTP(o) {
       }
     };
   });
-  return new Promise(r => server.listen(0, '127.0.0.1', () => r({ url: `ftp://127.0.0.1:${server.address().port}`, stats, sha: () => content.sha(), close: () => server.close() })));
+  return new Promise(r => server.listen(0, '127.0.0.1', () => r({ url: `ftp://127.0.0.1:${server.address().port}`, stats, options: o, sha: () => content.sha(), close: () => server.close() })));
 }
