@@ -89,7 +89,7 @@ const tellApp = m => new Promise((resolve, reject) => { const s = net.connect(pa
 process.on('exit', () => { try { execFileSync('pkill', ['-KILL', '-f', path.join(app, 'Contents/MacOS/Downpour')]); } catch {} });
 await startApp();
 const isFirefox = /firefox/i.test(binary);
-const browser = await (isFirefox ? firefox : chromium).launch({ binary, profile: path.join(dir, 'profile'), env: { DOWNPOUR_HOME: home }, host: path.join(app, 'Contents/MacOS/downpour-host'), downloads: theirs });
+const browser = await (isFirefox ? firefox : chromium).launch({ binary, profile: path.join(dir, 'profile'), env: { DOWNPOUR_HOME: home }, host: path.join(home, 'downpour-host'), downloads: theirs });
 const id = await browser.load(path.resolve(import.meta.dirname, '../../Extension'));
 const worker = await browser.worker();
 await until('the browser to connect', () => fs.existsSync(path.join(home, 'browser-connected')));
@@ -164,6 +164,13 @@ const tests = {
     await sleep(700); await popup.evaluate(`document.getElementById('links').click()`);
     await until('the window', () => /window Downloads on “Test page”/.test(fs.readFileSync(trace, 'utf8')));
   },
+  async 'a whole website, from the popup'() {
+    const p = await browser.page(base + '/');
+    const tab = await worker.evaluate(`chrome.tabs.query({}).then(l => l.find(t => t.url === '${base}/').id)`);
+    const popup = await browser.page(`chrome-extension://${id}/popup.html?tab=${tab}`);
+    await sleep(700); await popup.evaluate(`document.getElementById('grab').click()`);
+    await until('the window', () => /window Grab a website/.test(fs.readFileSync(trace, 'utf8'))); await p.close();
+  },
   async 'switching off in the popup reaches the app and back'() {
     const saved = () => JSON.parse(fs.readFileSync(path.join(home, 'settings.json')));
     const popup = await browser.page(`chrome-extension://${id}/popup.html`); await sleep(700);
@@ -189,7 +196,7 @@ const tests = {
 };
 
 // These look inside the extension, which only works in Chrome.
-if (isFirefox) for (const n of ['popup lists what a page has', 'links on a page open the chooser', 'switching off in the popup reaches the app and back']) delete tests[n];
+if (isFirefox) for (const n of ['popup lists what a page has', 'links on a page open the chooser', 'a whole website, from the popup', 'switching off in the popup reaches the app and back']) delete tests[n];
 
 let failed = 0; const shard = /^(\d+)\/(\d+)$/.exec(filter);
 const names = Object.keys(tests).filter((n, i) => shard ? i % +shard[2] === shard[1] - 1 : n.toLowerCase().includes(filter.toLowerCase()));

@@ -9,10 +9,36 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  test:
+  tests:
     runs-on: xcode-27
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - run: command -v ffmpeg >/dev/null || brew install --quiet ffmpeg
       - run: scripts/test.sh
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: scripts/release.sh dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Downpour
+          path: dist/Downpour.zip
+          retention-days: 7
+  # The same build has to work on older Macs, which couldn't have made it.
+  older-macs:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: Downpour
+      - run: ditto -x -k Downpour.zip . && node Tests/app/smoke.mjs Downpour.app

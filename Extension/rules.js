@@ -76,6 +76,9 @@ export const needsTool = url => onHost(hostOf(url), [
   'dailymotion.com', 'bilibili.com', 'soundcloud.com', 'twitch.tv', 'linkedin.com', 'pinterest.com', 'tumblr.com', 'ok.ru', 'vk.com',
 ]);
 
+/** The Chrome Web Store doesn't accept extensions that download from its owner's video site. */
+export const storeForbids = url => onHost(hostOf(url), ['youtube.com', 'youtu.be']);
+
 export function cleanTitle(title, url) {
   let t = (title ?? '').replace(/^\(\d+\)\s*/, '').replace(/\s+/g, ' ').trim();
   const site = hostOf(url).replace(/^www\./, '').split('.')[0];

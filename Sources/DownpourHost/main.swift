@@ -24,16 +24,16 @@ func connectToApp() -> Int32? {
     return nil
 }
 
-/// Opens the app this helper lives inside, without bringing it in front of the browser.
+/// Opens the app, without bringing it in front of the browser. The app leaves a note saying where it is.
 func openApp() {
-    var url = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
-    while url.pathExtension != "app", url.path != "/" { url.deleteLastPathComponent() }
-    guard url.pathExtension == "app" else { return }
+    let note = try? String(contentsOfFile: home + "/app-path", encoding: .utf8)
+    // If it has been moved since, macOS knows where to.
+    let app = note.flatMap { FileManager.default.fileExists(atPath: $0) ? [$0] : nil } ?? ["-b", "io.github.useronezero.downpour"]
     let open = Process()
     open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
     // Apps opened this way don't inherit the environment, so tests pass theirs along.
     let passed = ["DOWNPOUR_HOME", "DOWNPOUR_TRACE"].flatMap { name in ProcessInfo.processInfo.environment[name].map { ["--env", "\(name)=\($0)"] } ?? [] }
-    open.arguments = ["-g"] + (passed.isEmpty ? [] : ["-n"] + passed) + [url.path, "--args", "--background"]
+    open.arguments = ["-g"] + (passed.isEmpty ? [] : ["-n"] + passed) + app + ["--args", "--background"]
     try? open.run()
     open.waitUntilExit()
 }

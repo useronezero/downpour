@@ -70,6 +70,7 @@ enum Browsers {
     static func register() -> Set<String> {
         guard Bundle.main.bundleURL.pathExtension == "app" else { return [] }
         unpackExtension()
+        placeHelper()
         // Tests run with their own home folder and must not touch the user's browsers.
         guard ProcessInfo.processInfo.environment["DOWNPOUR_HOME"] == nil else { return [] }
         installed = find()
@@ -96,7 +97,7 @@ enum Browsers {
     static func writeManifest(to folder: URL, for family: Family) throws {
         var manifest: [String: Any] = [
             "name": hostName, "description": "Passes downloads to Downpour", "type": "stdio",
-            "path": Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/downpour-host").path,
+            "path": helper.path,
         ]
         switch family {
         case .chromium: manifest["allowed_origins"] = extensionIDs.map { "chrome-extension://\($0)/" }
@@ -107,6 +108,19 @@ enum Browsers {
         if (try? Data(contentsOf: file)) == data { return }
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try data.write(to: file, options: .atomic)
+    }
+
+    /// The helper that browsers start. This copy stays in place when the app is moved or replaced. Being
+    /// written anew, it also lacks the mark of a downloaded file, about which macOS would ask once more, at a
+    /// moment when nobody expects it.
+    static var helper: URL { DownloadCenter.defaultHome.appendingPathComponent("downpour-host") }
+
+    private static func placeHelper() {
+        let app = Bundle.main.bundleURL
+        try? app.path.write(to: DownloadCenter.defaultHome.appendingPathComponent("app-path"), atomically: true, encoding: .utf8)
+        guard let data = try? Data(contentsOf: app.appendingPathComponent("Contents/MacOS/downpour-host")) else { return }
+        if (try? Data(contentsOf: helper)) != data { try? data.write(to: helper, options: .atomic) }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
     }
 
     static var bundledVersion: String? { Bundle.main.url(forResource: "Extension", withExtension: nil).flatMap(version) }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { classify, cleanTitle, defaults, looksLikePieces, nameOf, needsTool, shouldTake, willBeSaved } from '../Extension/rules.js';
+import { classify, cleanTitle, defaults, looksLikePieces, nameOf, needsTool, shouldTake, storeForbids, willBeSaved } from '../Extension/rules.js';
 
 const item = o => ({ url: 'https://dl.example.com/a.zip', filename: 'a.zip', totalBytes: 5e6, ...o });
 const get = { method: 'GET' };
@@ -56,4 +56,5 @@ test('names', () => {
   assert.equal(cleanTitle('Part 1 - The beginning', 'https://example.com'), 'Part 1 - The beginning');
   assert.equal(cleanTitle('', 'https://example.com/x'), 'example.com');
   assert(needsTool('https://m.youtube.com/watch?v=1') && !needsTool('https://notyoutube.com/'));
+  assert(storeForbids('https://m.youtube.com/watch?v=1') && storeForbids('https://youtu.be/x') && !storeForbids('https://vimeo.com/1'));
 });

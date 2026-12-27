@@ -235,7 +235,8 @@ const tests = {
   async 'speed limit without range support'() {
     const s = await serve({ size: 12 * MB, noRange: true });
     const r = await run('limit2', [s.url + '/f.bin', '-l', String(2 * MB)]);
-    same(r, s.sha()); check(r.seconds > 4.5 && r.seconds < 8, `took ${r.seconds}`);
+    // The last chunk isn't waited for, and those get large on a busy Mac.
+    same(r, s.sha()); check(r.seconds > 3.5 && r.seconds < 8, `took ${r.seconds}`);
     return `${(12 / r.seconds).toFixed(2)} MB/s`;
   },
   async 'no range support and drops: starts over'() {

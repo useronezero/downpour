@@ -9,9 +9,11 @@
 
   addEventListener('click', e => { if (e.altKey && e.isTrusted) send({ type: 'bypass', url: e.composedPath().find(n => n.localName === 'a')?.href }); }, true);
 
-  let enabled = true;
-  chrome.storage.local.get('settings').then(s => { enabled = s.settings?.captureVideo ?? true; });
-  chrome.storage.onChanged.addListener(c => { if (c.settings) { enabled = c.settings.newValue?.captureVideo ?? true; if (!enabled) hide(); } });
+  // See storeForbids in rules.js, which this file can't import.
+  const isAllowed = !(chrome.runtime.getManifest().update_url && /(^|\.)(youtube\.com|youtu\.be)$/.test(location.hostname));
+  let enabled = isAllowed;
+  chrome.storage.local.get('settings').then(s => { enabled = isAllowed && (s.settings?.captureVideo ?? true); });
+  chrome.storage.onChanged.addListener(c => { if (c.settings) { enabled = isAllowed && (c.settings.newValue?.captureVideo ?? true); if (!enabled) hide(); } });
 
   // ------------------------------------------------------------ Looks
 

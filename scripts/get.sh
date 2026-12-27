@@ -8,7 +8,9 @@ main() {
   local files="https://github.com/useronezero/downpour/releases/latest/download" target=/Applications work
   [ "$(uname)" = Darwin ] || { echo "Downpour only runs on a Mac."; exit 1; }
   [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 14 ] || { echo "Downpour needs macOS 14 or newer."; exit 1; }
-  work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
+  work="$(mktemp -d)"
+  # shellcheck disable=SC2064  # filled in now, because the name is gone by the time it runs
+  trap "rm -rf '$work'" EXIT
 
   echo "Downloading Downpour"
   curl -fL --progress-bar "$files/Downpour.zip" -o "$work/Downpour.zip"

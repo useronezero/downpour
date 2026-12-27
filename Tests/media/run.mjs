@@ -91,6 +91,26 @@ const tests = {
     return good(out('res.mp4'));
   },
 };
+/** Stands in for yt-dlp: describes a video, then "downloads" the formats it is asked for. */
+function pretendTool(home) {
+  const formats = [{ format_id: '401', ext: 'webm', vcodec: 'vp9', acodec: 'none', height: 2160 }, { format_id: '137', ext: 'mp4', vcodec: 'avc1.64', acodec: 'none', height: 720, filesize: 9e6 }, { format_id: '140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a.40.2', filesize: 4e5 }];
+  const at = path.join(home, 'Tools/yt-dlp'); fs.mkdirSync(at, { recursive: true }); fs.writeFileSync(path.join(home, 'Tools/qjs'), '', { mode: 0o755 });
+  fs.writeFileSync(path.join(at, 'yt-dlp_macos'), `#!/bin/bash
+echo "$@" >> "${home}/calls"
+case "$*" in *" -J "*) echo '${JSON.stringify({ title: 'Rain', duration: 24, formats })}'; exit;; esac
+while [ $# -gt 0 ]; do [ "$1" = -o ] && O="$2"; [ "$1" = -f ] && F="$2"; shift; done
+put() { cp "$1" "$(echo "$O" | sed -e "s/%(format_id)s/$2/" -e "s/%(ext)s/$3/")"; echo "DP|finished|100|100|NA|50"; }
+case "$F" in *,*) put "${root}/picture.mp4" 137 mp4; put "${root}/sound.m4a" 140 m4a;; ba*) put "${root}/sound.m4a" 140 m4a;; *) put "${root}/src720.mp4" 22 mp4;; esac
+`, { mode: 0o755 });
+}
+tests['a page, through yt-dlp and without ffmpeg'] = async () => {
+  const home = out('tool-home'); pretendTool(home); const env = { ...noTools, DOWNPOUR_HOME: home }, page = 'https://video.example/watch?v=1';
+  const list = await cliRun([page, '--page', '--inspect'], env); check(/^720p[^\n]*\nAudio only/.test(list) && !list.includes('4K'), 'only offers what can be joined: ' + list);
+  const r = await cliRun([page, '--page', '--pick', '720p', '-o', out('page.mp4')], env); check(r.includes('"finished"'), r);
+  const calls = fs.readFileSync(path.join(home, 'calls'), 'utf8'); check(calls.split('\n').filter(Boolean).every(l => l.includes('--js-runtimes quickjs:') && l.endsWith('-- ' + page)), calls);
+  return good(out('page.mp4'));
+};
+
 let failed = 0;
 await Promise.all(Object.entries(tests).map(async ([name, f]) => {
   try { const note = await f(); console.log(`  ok   ${name}${note ? ' — ' + note : ''}`); } catch (e) { failed++; console.log(`  FAIL ${name}: ${e.message.slice(0, 400)}`); }

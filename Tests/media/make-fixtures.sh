@@ -8,6 +8,8 @@ ENC=(-c:v libx264 -preset ultrafast -bf 2 -g 60 -pix_fmt yuv420p -c:a aac -b:a 1
 ff "${SRC[@]}" "${ENC[@]}" -b:v 4M src720.mp4 &
 ff "${SRC[@]}" -vf scale=640:360 "${ENC[@]}" -b:v 1M src360.mp4 &
 wait
+ff -i src720.mp4 -map 0:v -c copy picture.mp4 # as YouTube has them: picture and sound apart
+ff -i src720.mp4 -map 0:a -c copy sound.m4a
 HLS=(-f hls -hls_time 2 -hls_playlist_type vod)
 
 ( cd ts # classic transport stream, two qualities

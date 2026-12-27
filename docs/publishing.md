@@ -25,10 +25,24 @@ The app updates itself to a version signed this way like to any other. After tha
 Listed there, the extension could be added with one click instead of through Developer mode.
 
 1. Register as a developer (there is a one-time fee) at the [developer dashboard](https://chrome.google.com/webstore/devconsole).
-2. Upload `Downpour-extension-Chrome.zip` from a release, after removing the `key` line from its `manifest.json`.
+2. Run `scripts/make-extension.sh store dist/store.zip` and upload the result. A copy from the store leaves YouTube alone, because the store doesn't allow anything else.
 3. The store gives the extension a new ID. Add it to `extensionIDs` in `Sources/Downpour/BrowserLink.swift`, and publish a new version of the app. Until then, the app doesn't answer that extension.
 
-The store doesn't allow extensions that download from YouTube, so the button has to be left out there first. `PRIVACY.md` serves as the privacy policy that the store asks for.
+The form asks for these:
+
+- **Single purpose:** Hands downloads and videos from the browser to the Downpour app on the same Mac.
+- **Privacy policy:** the address of [PRIVACY.md](../PRIVACY.md)
+- **Data use:** none is collected, sold, or used for anything else
+
+| Permission | Why |
+| --- | --- |
+| `downloads` | To notice a download, and to cancel the browser's copy once the app has taken it over |
+| `nativeMessaging` | To reach the app |
+| `webRequest`, access to all websites | A file has to be requested the way the browser did it, and downloads can start on any site. Also to find the video on a page |
+| `cookies` | Files behind a login need the cookies of the site they are on |
+| `scripting` | To list the links on a page when the user asks for that |
+| `contextMenus` | "Download with Downpour" |
+| `storage` | To remember the settings |
 
 ## Firefox
 

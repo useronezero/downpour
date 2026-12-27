@@ -1,9 +1,11 @@
-import { classify, cleanTitle, defaults, extensionOf, hostOf, isWeb, looksLikePieces, nameOf, needsTool, shouldTake, willBeSaved } from './rules.js';
+import { classify, cleanTitle, defaults, extensionOf, hostOf, isWeb, looksLikePieces, nameOf, needsTool, shouldTake, storeForbids, willBeSaved } from './rules.js';
 
 // Firefox calls it "browser", and has the same functions there.
 const chrome = globalThis.browser ?? globalThis.chrome;
 const action = chrome.action ?? chrome.browserAction;
 const isFirefox = !chrome.downloads.onDeterminingFilename;
+/** Only a copy that was installed from the store has this. */
+const isFromStore = !isFirefox && !!chrome.runtime.getManifest().update_url;
 
 const HOST = 'io.github.useronezero.downpour';
 const WEB = ['http://*/*', 'https://*/*'];
@@ -238,6 +240,7 @@ chrome.tabs.onUpdated.addListener((tabId, change) => {
 
 /** What can be downloaded on a tab, as a menu of qualities. */
 async function offers(tab, source) {
+  if (isFromStore && storeForbids(tab.url)) return { title: '', groups: [], problem: 'The Chrome Web Store doesn’t allow this extension to save videos from this site.' };
   const list = [...media.get(tab.id) ?? []].reverse();
   if (isWeb(source) && !list.some(i => i.key === source.split('#')[0])) list.unshift({ kind: 'file', url: source, key: source, ext: extensionOf(new URL(source).pathname) || 'mp4', headers: {} });
   const title = cleanTitle(tab.title, tab.url);

@@ -119,7 +119,8 @@ final class ParsingTests: XCTestCase {
     func testLinks() {
         XCTAssertEqual(Links.expand("http://x/a[08-11].jpg").map(\.lastPathComponent), ["a08.jpg", "a09.jpg", "a10.jpg", "a11.jpg"])
         XCTAssertEqual(Links.expand("http://x/[a-c][1-2]").count, 6)
-        XCTAssertEqual(Links.find(in: "see https://a.b/c.zip and\n<https://d.e/f>, ftp://no https://a.b/c.zip").count, 2)
+        XCTAssertEqual(Links.find(in: "see https://a.b/c.zip and\n<https://d.e/f>, mailto:a@b.c file:///etc/passwd https://a.b/c.zip").count, 2)
+        XCTAssertEqual(Links.find(in: "ftp://files.example.com/pub/a.iso").first?.host, "files.example.com")
     }
 
     func testToolErrorsAreReadable() {
