@@ -156,13 +156,14 @@ public enum FileNaming {
     }
 
     /// "movie.mp4" → "movie (1).mp4" if the first is taken. `isTaken` lets callers count unfinished downloads too.
-    public static func unique(_ name: String, in directory: URL, isTaken: (URL) -> Bool = { _ in false }) -> URL {
+    /// - Parameter isFolder: "example.com" is then a name without an extension.
+    public static func unique(_ name: String, in directory: URL, isFolder: Bool = false, isTaken: (URL) -> Bool = { _ in false }) -> URL {
         func free(_ url: URL) -> Bool { !FileManager.default.fileExists(atPath: url.path) && !isTaken(url) }
         let first = directory.appendingPathComponent(name)
         if free(first) { return first }
-        var stem = (name as NSString).deletingPathExtension
-        var ext = (name as NSString).pathExtension
-        if (stem as NSString).pathExtension.lowercased() == "tar" { ext = "tar." + ext; stem = (stem as NSString).deletingPathExtension }
+        var stem = isFolder ? name : (name as NSString).deletingPathExtension
+        var ext = isFolder ? "" : (name as NSString).pathExtension
+        if !isFolder, (stem as NSString).pathExtension.lowercased() == "tar" { ext = "tar." + ext; stem = (stem as NSString).deletingPathExtension }
         for n in 1... {
             let candidate = directory.appendingPathComponent(ext.isEmpty ? "\(stem) (\(n))" : "\(stem) (\(n)).\(ext)")
             if free(candidate) { return candidate }

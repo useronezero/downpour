@@ -37,6 +37,27 @@ guard let raw = args.first, let url = URL(string: raw) else { print("usage: down
 
 let spec = RequestSpec(url: url, headers: headers, cookies: cookies, username: user?.first, password: user?.last)
 
+// "--grab <links deep>" lists the files that a website links to. "--types zip,pdf" looks for those only.
+if let depth = option("--grab").flatMap(Int.init) {
+    var plan = GrabPlan(start: url)
+    plan.depth = depth
+    plan.types = Set(option("--types")?.split(separator: ",").map(String.init) ?? [])
+    let grabber = SiteGrabber(plan: plan), begun = Date()
+    var files: [Int: SiteGrabber.Found] = [:]
+    grabber.start()
+    while true {
+        let (progress, news) = grabber.news()
+        news.forEach { files[$0.id] = $0 }
+        if progress.isDone {
+            files.values.sorted { $0.id < $1.id }.forEach { print("\($0.name) | \($0.size ?? -1) | \($0.text ?? "-") | \($0.url)") }
+            print("\(progress.pagesRead) pages, \(files.count) files, title: \(progress.title ?? "-")" + (progress.problem.map { ", problem: \($0)" } ?? ""))
+            exit(0)
+        }
+        if timeline { FileHandle.standardError.write(Data(String(format: "%5.1fs %d of %d pages, %d files, %d sizes\n", Date().timeIntervalSince(begun), progress.pagesRead, progress.pagesKnown, files.count, files.values.filter { $0.size != nil }.count).utf8)) }
+        try? await Task.sleep(for: .milliseconds(timeline ? 2000 : 100))
+    }
+}
+
 // "--inspect" lists the qualities of a stream; "--pick <label>" downloads one of them.
 let inspecting = flag("--inspect"), pick = option("--pick"), viaTool = flag("--page")
 var job: any DownloadJob = url.scheme?.hasPrefix("ftp") == true ? FTPDownload(spec: spec, part: output.appendingPathExtension("part"), state: output.appendingPathExtension("state"), options: options, limiters: [RateLimiter(bytesPerSecond: limit)]) : SegmentedDownload(spec: spec, part: output.appendingPathExtension("part"), state: output.appendingPathExtension("state"),

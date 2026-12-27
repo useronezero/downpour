@@ -16,8 +16,10 @@ enum Probe {
         request.timeoutInterval = timeout
         let (body, response) = try await session.bytes(for: request)
         guard let http = response as? HTTPURLResponse else { throw DownloadError.network("Unexpected answer.") }
-        // Some servers send the whole file anyway. Don't take it.
-        if http.statusCode != 206 { body.task.cancel() }
+        if http.statusCode == 206, http.value(forHTTPHeaderField: "Content-Length") == "1" {
+            // Taking the byte leaves the connection free for the next question.
+            for try await _ in body { break }
+        } else { body.task.cancel() } // some servers send the whole file anyway
         var info = ResourceInfo(http)
         let range = ContentRange(http.value(forHTTPHeaderField: "Content-Range"))
         switch http.statusCode {

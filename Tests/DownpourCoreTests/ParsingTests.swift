@@ -51,6 +51,8 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(FileNaming.unique("a.tar.gz", in: dir).lastPathComponent, "a (1).tar.gz")
         XCTAssertEqual(FileNaming.unique("b.txt", in: dir).lastPathComponent, "b (2).txt")
         XCTAssertEqual(FileNaming.unique("c.txt", in: dir).lastPathComponent, "c.txt")
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent("example.com"), withIntermediateDirectories: true)
+        XCTAssertEqual(FileNaming.unique("example.com", in: dir, isFolder: true).lastPathComponent, "example.com (1)")
     }
 
     func testContentRange() {

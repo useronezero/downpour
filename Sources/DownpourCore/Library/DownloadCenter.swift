@@ -316,13 +316,15 @@ public final class DownloadCenter {
     /// Names promised to files that are still on their way to their folder.
     @ObservationIgnored private var destinations: [UUID: URL] = [:]
 
+    private func isFolder(_ url: URL) -> Bool { (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+
     /// Moves a complete file to where the user wants it.
     private func settle(_ d: Download) {
         guard let file = finishedFiles.removeValue(forKey: d.id) else { return }
         let folder = d.record.folder
         let replaces = d.record.replaces, staysCurrent = d.record.inQueue && settings.queue(d.record.queue).keepsUpToDate
         // Ignoring case, as Mac disks do.
-        let target = replaces ? d.record.file : FileNaming.unique(d.record.name, in: folder) { url in destinations.values.contains { $0.path.lowercased() == url.path.lowercased() } }
+        let target = replaces ? d.record.file : FileNaming.unique(d.record.name, in: folder, isFolder: isFolder(file)) { url in destinations.values.contains { $0.path.lowercased() == url.path.lowercased() } }
         destinations[d.id] = target
         let source = d.record.request.url, page = d.record.page ?? d.record.request.referrer.flatMap(URL.init(string:))
         let work = d.record.source == nil ? nil : d.record.part
@@ -497,7 +499,7 @@ public final class DownloadCenter {
     public func move(_ d: Download, to folder: URL) {
         guard folder != d.record.folder else { return }
         if d.status == .finished, finishedFiles[d.id] == nil {
-            let target = FileNaming.unique(d.record.name, in: folder)
+            let target = FileNaming.unique(d.record.name, in: folder, isFolder: isFolder(d.record.file))
             guard (try? FileManager.default.moveItem(at: d.record.file, to: target)) != nil else { return }
             d.record.name = target.lastPathComponent
         }

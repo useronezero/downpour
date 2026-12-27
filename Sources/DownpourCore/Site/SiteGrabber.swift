@@ -184,11 +184,13 @@ public final class SiteGrabber: @unchecked Sendable {
 
     private func read(_ stop: Stop) async -> Read? {
         var request = spec.urlRequest(to: stop.url)
-        request.timeoutInterval = 20
+        request.timeoutInterval = 12
         request.setValue("text/html,application/xhtml+xml,*/*;q=0.8", forHTTPHeaderField: "Accept")
         request.setValue("gzip, deflate, br", forHTTPHeaderField: "Accept-Encoding")
         if let from = stop.from { request.setValue(from.absoluteString, forHTTPHeaderField: "Referer") }
-        for attempt in 0..<3 {
+        // Someone is waiting to hear whether the first page can be reached at all.
+        let attempts = stop.from == nil ? 2 : 3
+        for attempt in 0..<attempts {
             if attempt > 0 { try? await Task.sleep(for: .seconds(Double(attempt))) }
             if Task.isCancelled { return nil }
             do {
@@ -197,7 +199,7 @@ public final class SiteGrabber: @unchecked Sendable {
                 let address = http.url ?? stop.url
                 guard (200..<300).contains(http.statusCode) else {
                     body.task.cancel()
-                    if http.statusCode >= 500 || http.statusCode == 429, attempt < 2 { continue }
+                    if http.statusCode >= 500 || http.statusCode == 429, attempt < attempts - 1 { continue }
                     return Read(stop: stop, address: address, problem: .http(http.statusCode))
                 }
                 let type = http.value(forHTTPHeaderField: "Content-Type")
@@ -215,7 +217,7 @@ public final class SiteGrabber: @unchecked Sendable {
                 return Read(stop: stop, page: PageScan.html(PageScan.text(of: data, contentType: type), at: address), address: address)
             } catch {
                 if Task.isCancelled { return nil }
-                if attempt == 2 { return Read(stop: stop, address: stop.url, problem: DownloadError(error)) }
+                if attempt == attempts - 1 { return Read(stop: stop, address: stop.url, problem: DownloadError(error)) }
             }
         }
         return nil
