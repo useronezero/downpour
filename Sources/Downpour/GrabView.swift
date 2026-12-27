@@ -157,7 +157,7 @@ struct GrabView: View {
 
     private func look() {
         guard let plan else { return }
-        model.start(plan, spec: spec.map { var s = $0; s.url = plan.start; return s }, proxy: center.settings.proxy)
+        model.start(plan, spec: spec?.aimed(at: plan.start), proxy: center.settings.proxy)
     }
 
     // MARK: Files
@@ -262,9 +262,7 @@ struct GrabView: View {
 
     private func take(startNow: Bool) {
         let list = picked.map { r -> Download in
-            var request = spec ?? RequestSpec(url: r.found.url)
-            request.url = r.found.url
-            request.referrer = r.found.page.absoluteString
+            let request = (spec ?? RequestSpec(url: r.found.url)).aimed(at: r.found.url, from: r.found.page)
             var target = folder
             if keepsFolders, let base = target { target = r.found.url.deletingLastPathComponent().path.split(separator: "/").reduce(base) { $0.appendingPathComponent(FileNaming.sanitize(String($1)), isDirectory: true) } }
             return center.add(.init(request: request, name: r.found.name, size: r.found.size, page: r.found.page, folder: target))
@@ -278,8 +276,7 @@ struct GrabView: View {
     private func saveSite() {
         guard var plan else { return }
         plan.types = []
-        var request = spec ?? RequestSpec(url: plan.start)
-        request.url = plan.start
+        let request = (spec ?? RequestSpec(url: plan.start)).aimed(at: plan.start)
         let d = center.add(.init(request: request, name: plan.start.host ?? "Website", source: .site(plan: plan), page: plan.start))
         close()
         center.begin(d)

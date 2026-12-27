@@ -207,6 +207,17 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(Links.offers(in: Links.export([record], forIDM: true)).first?.request.referrer, "https://example.com/page?a=1")
     }
 
+    func testLoginsStayWithTheirServer() {
+        let spec = RequestSpec(url: URL(string: "https://example.com/a")!, headers: ["Authorization": "Bearer x", "X-Site": "1"], cookies: [.init(name: "s", value: "1", domain: "example.com")], username: "u", password: "p")
+        let near = spec.aimed(at: URL(string: "https://EXAMPLE.com/b.zip")!, from: URL(string: "https://example.com/page")!)
+        XCTAssertEqual(near.headers.count, 2)
+        XCTAssertEqual(near.password, "p")
+        XCTAssertEqual(near.referrer, "https://example.com/page")
+        let far = spec.aimed(at: URL(string: "https://cdn.other.net/b.zip")!)
+        XCTAssertTrue(far.headers.isEmpty && far.username == nil && far.password == nil)
+        XCTAssertEqual(far.cookies.count, 1, "the jar decides who sees it")
+    }
+
     func testPatternsCannotExplode() {
         XCTAssertEqual(Links.expand("https://x.com/[1-3]-[a-b].jpg").count, 6)
         XCTAssertEqual(Links.expand("https://x.com/[1-9999]/[1-9999]/[1-9999].jpg").count, 0)

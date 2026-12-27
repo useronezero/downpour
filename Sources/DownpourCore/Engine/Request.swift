@@ -84,6 +84,16 @@ public struct RequestSpec: Codable, Equatable, Sendable {
         return r
     }
 
+    /// The same visitor asking for something else. A login for one server is of no concern to another.
+    /// Cookies can stay, because each knows where it belongs.
+    public func aimed(at other: URL, from page: URL? = nil) -> RequestSpec {
+        var r = self
+        r.url = other
+        if other.host?.lowercased() != url.host?.lowercased() { r.headers = [:]; r.username = nil; r.password = nil }
+        if let page { r.referrer = page.absoluteString }
+        return r
+    }
+
     /// Cookies go in a jar rather than a header, so each is only ever sent to the site it belongs to.
     func fill(_ jar: HTTPCookieStorage?) {
         guard let jar else { return }
