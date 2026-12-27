@@ -167,7 +167,7 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
 
         do {
             if continues, let saved {
-                guard size == saved.map.total, saved.lastModified == nil || date == nil || saved.lastModified == date else { return .failure(.fileChanged) }
+                guard size == saved.map.total, saved.lastModified == nil || date == nil || saved.lastModified == date || options.ignoresDates else { return .failure(.fileChanged) }
                 let opened = try PartFile(url: part, size: size, startOver: false)
                 lock.withLock { map = saved.map; file = opened }
             } else {

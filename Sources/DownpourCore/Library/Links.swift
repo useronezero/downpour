@@ -23,10 +23,10 @@ public enum Links {
     /// "photo[01-20].jpg" → twenty addresses. Also understands "[a-f]". Anything else is returned as it is.
     /// - Parameter room: refuses to make more than this, so that a few brackets can't fill the memory.
     public static func expand(_ pattern: String, room: Int = 10_000, patterns: Int = 4) -> [URL] {
-        guard patterns > 0 else { return [] }
         guard let match = pattern.range(of: #"\[(\d+-\d+|[a-z]-[a-z]|[A-Z]-[A-Z])\]"#, options: .regularExpression) else {
             return URL(string: pattern).map { [$0] } ?? []
         }
+        guard patterns > 0 else { return [] }
         let bounds = pattern[match].dropFirst().dropLast().split(separator: "-").map(String.init)
         var values: [String] = []
         if let a = Int(bounds[0]), let b = Int(bounds[1]) {

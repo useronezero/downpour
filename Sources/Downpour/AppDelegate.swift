@@ -5,7 +5,7 @@ import SwiftUI
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    let center = DownloadCenter()
+    let center = DownloadCenter(startsWorking: false)
     let tools = VideoTools()
     let updater = Updater()
     lazy var windows = WindowManager(center: center, tools: tools, updater: updater)
@@ -21,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             exit(0)
         }
         windows.browser = browser
+        center.startWorking()
         NSApp.mainMenu = MainMenu.make(target: self)
         NSApp.servicesProvider = self
         center.credentials = Logins.find

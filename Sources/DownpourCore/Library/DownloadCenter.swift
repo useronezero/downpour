@@ -52,7 +52,9 @@ public final class DownloadCenter {
     /// Downloads waiting for the browser to hand over a new link to the same file.
     @ObservationIgnored private var awaitingLink: [UUID: Date] = [:]
 
-    public init(home: URL? = nil) {
+    /// - Parameter startsWorking: false to only show what there is, until `startWorking` is called. Two copies of
+    ///   the app must not work on the same files.
+    public init(home: URL? = nil, startsWorking: Bool = true) {
         self.home = home ?? Self.defaultHome
         _ = Self.moreOpenFiles
         try? FileManager.default.createDirectory(at: self.home.appendingPathComponent("State"), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -71,19 +73,26 @@ public final class DownloadCenter {
         if let saved = (try? Data(contentsOf: self.home.appendingPathComponent("data-use.json"))).flatMap({ try? decoder.decode(DataUse.self, from: $0) }) { data = saved }
         if settings.quota.isOn, data.used >= settings.quota.bytes, data.ends(settings.quota) > Date() { dataLimitUntil = data.ends(settings.quota) }
 
-        let interrupted = downloads.filter { $0.status == .running || $0.record.waitsForData }
+        interrupted = downloads.filter { $0.status == .running || $0.record.waitsForData }
         interrupted.forEach { $0.record.status = $0.record.inQueue ? .queued : .paused }
-        if settings.resumeAtLaunch, !interrupted.isEmpty {
-            DispatchQueue.main.async { [self] in
-                interrupted.filter { !$0.record.inQueue }.forEach(begin)
-                Set(interrupted.filter(\.record.inQueue).map(\.record.queue)).forEach { startQueue($0) }
-            }
-        }
-        // Complete, but the app was closed before they had been put in their place.
-        DispatchQueue.main.async { [self] in downloads.filter { $0.status == .finished && $0.record.ready != nil }.forEach(settle) }
+        if startsWorking { DispatchQueue.main.async { MainActor.assumeIsolated { self.startWorking() } } }
+    }
+
+    @ObservationIgnored private var interrupted: [Download] = []
+
+    /// Takes up what was going on when the app was last closed.
+    public func startWorking() {
+        guard timer == nil else { return }
         let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.tick() } }
         RunLoop.main.add(t, forMode: .common) // keeps updating while a menu is open or a window is resized
         timer = t
+        // Complete, but the app was closed before they had been put in their place.
+        downloads.filter { $0.status == .finished && $0.record.ready != nil }.forEach(settle)
+        let list = interrupted
+        interrupted = []
+        guard settings.resumeAtLaunch else { return }
+        list.filter { !$0.record.inQueue }.forEach(begin)
+        Set(list.filter(\.record.inQueue).map(\.record.queue)).forEach { startQueue($0) }
     }
 
     /// Every connection and every unfinished file counts as an open file, and macOS allows an app only 256 of
@@ -123,6 +132,24 @@ public final class DownloadCenter {
     /// - Parameter provisional: start fetching, but keep it out of the list until `confirm`.
     @discardableResult
     public func add(_ offer: Offer, provisional: Bool = false) -> Download {
+        var taken = parts
+        let d = make(offer, &taken)
+        d.isProvisional = provisional
+        downloads.append(d)
+        dirty = true
+        return d
+    }
+
+    /// Many at once, which is a lot quicker than one by one.
+    public func add(_ offers: [Offer]) -> [Download] {
+        var taken = parts
+        let list = offers.map { make($0, &taken) }
+        downloads += list
+        dirty = true
+        return list
+    }
+
+    private func make(_ offer: Offer, _ taken: inout Set<String>) -> Download {
         let name = offer.name.map(FileNaming.sanitize) ?? FileNaming.name(disposition: nil, url: offer.request.url, mime: nil)
         let category = settings.category(for: name)
         let folder = offer.folder ?? settings.folder(for: category)
@@ -131,19 +158,18 @@ public final class DownloadCenter {
         request.separateLogin()
         if case .site(var plan) = source { plan.start = plan.start.separated.url; source = .site(plan: plan) }
         var record = Record(id: id, request: request, source: source, page: offer.page?.separated.url, name: name, folder: folder, category: category.id, part: folder)
-        record.part = source != nil ? home.appendingPathComponent("Streams/\(id.uuidString)", isDirectory: true) : freePart(name, in: folder)
+        record.part = source != nil ? home.appendingPathComponent("Streams/\(id.uuidString)", isDirectory: true) : freePart(name, in: folder, taken)
+        taken.insert(record.part.path.lowercased())
         record.total = offer.size
-        let download = Download(record)
-        download.isProvisional = provisional
-        downloads.append(download)
-        dirty = true
-        return download
+        return Download(record)
     }
 
+    /// Where unfinished files are, ignoring case, as Mac disks do.
+    private var parts: Set<String> { Set(downloads.map { $0.record.part.path.lowercased() }) }
+
     /// Where an unfinished file can live without getting in the way of another one, finished or not.
-    private func freePart(_ name: String, in folder: URL) -> URL {
-        // Ignoring case, as Mac disks do.
-        let taken = Set(downloads.map { $0.record.part.path.lowercased() })
+    private func freePart(_ name: String, in folder: URL, _ taken: Set<String>? = nil) -> URL {
+        let taken = taken ?? parts
         return FileNaming.unique(name + ".downpour", in: folder) { taken.contains($0.path.lowercased()) }
     }
 
@@ -214,7 +240,8 @@ public final class DownloadCenter {
     // MARK: - Running
 
     public func begin(_ d: Download) {
-        guard d.job == nil, d.status != .finished else { return }
+        // One that has been removed can still have something waiting to be done with it.
+        guard d.job == nil, d.status != .finished, downloads.contains(where: { $0 === d }) else { return }
         if let file = d.record.ready {
             // Everything is there. Only moving it to its folder went wrong.
             if FileManager.default.fileExists(atPath: file.path) { d.record.status = .finished; d.record.error = nil; return settle(d) }
@@ -362,7 +389,7 @@ public final class DownloadCenter {
         let free = FileNaming.unique(d.record.name, in: folder, isFolder: isFolder) { taken.contains($0.path.lowercased()) }
         destinations[d.id] = replaces ? wanted : free
         let source = d.record.request.url, page = d.record.page ?? d.record.request.referrer.flatMap(URL.init(string:)), old = d.record.savedAs, trash = trash
-        let work = d.record.source == nil ? nil : d.record.part
+        let work = d.record.source == nil ? nil : d.record.part, id = d.id
         // Between two disks this is a copy, which can take a while.
         DispatchQueue.global(qos: .userInitiated).async {
             var target = replaces ? wanted : free, problem: String?
@@ -374,7 +401,7 @@ public final class DownloadCenter {
                     if staysCurrent, let old, SavedFile(target) == old { try FileManager.default.removeItem(at: target) }
                     else { do { try trash(target) } catch { target = free } }
                 }
-                try Self.moveSafely(file, to: target)
+                try Self.moveSafely(file, to: target, id: id)
                 Provenance.mark(target, source: source, page: page)
                 if let work { try? FileManager.default.removeItem(at: work) }
             } catch { problem = error.localizedDescription }
@@ -404,10 +431,11 @@ public final class DownloadCenter {
     }
 
     /// A move to another disk is a copy. If that is cut short, there must be no half file that looks whole.
-    nonisolated static func moveSafely(_ file: URL, to target: URL) throws {
+    /// - Parameter id: gives the copy a name of its own while it is under way. Several can be.
+    nonisolated static func moveSafely(_ file: URL, to target: URL, id: UUID) throws {
         let fm = FileManager.default
         if volume(file) == volume(target.deletingLastPathComponent()) { return try fm.moveItem(at: file, to: target) }
-        let onTheWay = target.deletingLastPathComponent().appendingPathComponent("." + String(target.lastPathComponent.prefix(60)) + ".moving")
+        let onTheWay = target.deletingLastPathComponent().appendingPathComponent(".\(id.uuidString).moving")
         try? fm.removeItem(at: onTheWay)
         do {
             try fm.copyItem(at: file, to: onTheWay)
@@ -480,7 +508,7 @@ public final class DownloadCenter {
     public func pauseAll() {
         pausedQueues = runningQueues
         runningQueues = []
-        for d in downloads where d.job != nil && !d.isProvisional { halt(d, leaving: d.record.inQueue ? .queued : .paused) {} }
+        for d in downloads where d.isRunning && !d.isProvisional { halt(d, leaving: d.record.inQueue ? .queued : .paused) {} }
     }
 
     private func halt(_ d: Download, leaving status: Record.Status = .paused, then next: @escaping @MainActor () -> Void) {
@@ -574,8 +602,9 @@ public final class DownloadCenter {
         guard d.status == .finished, d.record.ready == nil else { d.record.folder = folder; dirty = true; return }
         let file = d.record.file, target = FileNaming.unique(d.record.name, in: folder, isFolder: isFolder(file)) { url in destinations.values.contains { $0.path.lowercased() == url.path.lowercased() } }
         destinations[d.id] = target
+        let id = d.id
         DispatchQueue.global(qos: .userInitiated).async {
-            let worked = (try? Self.moveSafely(file, to: target)) != nil, saved = SavedFile(target)
+            let worked = (try? Self.moveSafely(file, to: target, id: id)) != nil, saved = SavedFile(target)
             DispatchQueue.main.async { [self] in MainActor.assumeIsolated {
                 destinations[d.id] = nil
                 guard worked else { return }
@@ -635,7 +664,11 @@ public final class DownloadCenter {
         request.headers = request.headers.filter { $0.key.lowercased() != "authorization" }
         request.separateLogin()
         // Tokens for the old server are none of a new one's business.
-        if Site(request.url) != Site(d.record.request.url) { request = d.record.request.aimed(at: request.url, from: d.record.page) }
+        if Site(request.url) != Site(d.record.request.url) {
+            let login = request.login
+            request = d.record.request.aimed(at: request.url, from: d.record.page)
+            if let login { request.use(login) } // written in the new link itself
+        }
         if case .hls = d.record.source { d.record.source = .hls(playlist: request.url, audio: nil) }
         replaceLink(d, with: request)
     }
@@ -906,7 +939,9 @@ public final class DownloadCenter {
 
     /// Saves everything and stops cleanly. Calls back when it is safe to quit.
     public func shutDown(_ done: @escaping () -> Void) {
-        timer?.invalidate()
+        // One that never started working has nothing to save, and must not write down that everything is paused.
+        guard let timer else { return done() }
+        timer.invalidate()
         let group = DispatchGroup()
         for d in downloads {
             guard let job = d.job else { continue }

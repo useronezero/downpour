@@ -39,7 +39,9 @@ public struct GrabPlan: Codable, Equatable, Sendable {
     }
 
     func wants(_ name: String) -> Bool {
-        let ext = (name as NSString).pathExtension.lowercased()
+        var ext = (name as NSString).pathExtension.lowercased()
+        // The parts of a large archive: "film.7z.001".
+        if !ext.isEmpty, ext.allSatisfy(\.isNumber) { ext = ((name as NSString).deletingPathExtension as NSString).pathExtension.lowercased() }
         return types.isEmpty ? !ext.isEmpty && !Self.pages.contains(ext) && !Self.parts.contains(ext) : types.contains(ext)
     }
 
@@ -159,11 +161,11 @@ public final class SiteGrabber: @unchecked Sendable {
                     add(r.stop.url, on: r.stop.from ?? plan.start, text: r.stop.text, name: file.suggestedName, size: file.total)
                 }
                 for reference in r.page?.references ?? [] {
-                    let url = reference.url
-                    if Self.isRisky(url) { continue }
-                    if [.link, .frame].contains(reference.kind), GrabPlan.isPage(url) {
-                        let depth = r.stop.depth + (reference.kind == .frame ? 0 : 1)
-                        guard depth <= plan.depth, plan.mayRead(url), known.insert(url).inserted else { continue }
+                    let url = reference.url, isLink = [.link, .frame].contains(reference.kind)
+                    let depth = r.stop.depth + (reference.kind == .link ? 1 : 0), mayVisit = depth <= plan.depth && plan.mayRead(url)
+                    // "film.7z.001" can be either. Where there is no going there to find out, it is taken for a file.
+                    if isLink, GrabPlan.isPage(url), mayVisit || url.hasDirectoryPath || GrabPlan.pages.contains(url.pathExtension.lowercased()) {
+                        guard mayVisit, !Self.isRisky(url), known.insert(url).inserted else { continue }
                         waiting.append(Stop(url: url, from: r.address, depth: depth, text: reference.text))
                     } else if !reference.isMinor, reference.instead == nil, ![.style, .script].contains(reference.kind), files.insert(url).inserted, plan.filesFromElsewhere || plan.mayRead(url) {
                         let name = FileNaming.name(disposition: nil, url: url, mime: nil)
@@ -231,7 +233,8 @@ public final class SiteGrabber: @unchecked Sendable {
         return nil
     }
 
-    /// With the user's cookies, following a link like these could do something they would regret.
+    /// With the user's cookies, following a link like these could do something they would regret. Only meant for
+    /// links: what a page shows by itself, the browser has fetched already, whatever it is called.
     static func isRisky(_ url: URL) -> Bool {
         let text = (url.path + "?" + (url.query ?? "")).lowercased()
         return text.range(of: #"(log|sign)[-_]?(out|off)|unsubscribe|(^|[/?&=_-])(delete|remove|destroy|cancel|unfollow|block|add-to-cart|addtocart|buy|checkout)([/?&=_-]|$)"#, options: .regularExpression) != nil
@@ -241,7 +244,8 @@ public final class SiteGrabber: @unchecked Sendable {
 
     /// Asks for the sizes, a few at a time, once all pages have been read.
     private func measure() async {
-        let list = lock.withLock { found.filter { $0.size == nil }.prefix(2000) }
+        // One with "delete" in its address is listed, but not asked about.
+        let list = lock.withLock { found.filter { $0.size == nil && !Self.isRisky($0.url) }.prefix(2000) }
         await withTaskGroup(of: Void.self) { group in
             for (n, f) in list.enumerated() {
                 if n >= 8 { await group.next() }

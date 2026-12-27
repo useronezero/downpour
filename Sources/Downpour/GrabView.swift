@@ -261,12 +261,12 @@ struct GrabView: View {
     }
 
     private func take(startNow: Bool) {
-        let list = picked.map { r -> Download in
+        let list = center.add(picked.map { r -> DownloadCenter.Offer in
             let request = (spec ?? RequestSpec(url: r.found.url)).aimed(at: r.found.url, from: r.found.page)
             var target = folder
             if keepsFolders, let base = target { target = r.found.url.deletingLastPathComponent().path.split(separator: "/").reduce(base) { $0.appendingPathComponent(FileNaming.sanitize(String($1)), isDirectory: true) } }
-            return center.add(.init(request: request, name: r.found.name, size: r.found.size, page: r.found.page, folder: target))
-        }
+            return .init(request: request, name: r.found.name, size: r.found.size, page: r.found.page, folder: target)
+        })
         close()
         center.enqueue(list)
         if startNow { center.startQueue() }

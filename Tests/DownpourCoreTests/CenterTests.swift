@@ -517,6 +517,54 @@ final class CenterTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: d.record.file), server.body)
     }
 
+    func testLastWordsWhileSomethingIsStopping() async throws {
+        let server = try MiniServer(size: 5_000_000)
+        server.speed = 60_000
+        let c = center(), folder = URL(fileURLWithPath: c.settings.folder).appendingPathComponent("Compressed")
+        let d = c.add(.init(request: RequestSpec(url: server.url)))
+        c.begin(d)
+        try await wait { d.received > 100_000 }
+        c.pause(d); c.begin(d); c.pauseAll()
+        try await Task.sleep(for: .milliseconds(400))
+        XCTAssertFalse(d.isRunning, "“Pause all” means all")
+
+        c.begin(d)
+        try await wait { d.live.phase == .downloading }
+        c.startOver(d)
+        c.remove([d], deleteFiles: false)
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertTrue(c.downloads.isEmpty)
+        XCTAssertFalse(d.isRunning, "still downloading, where nobody can see it")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), [])
+    }
+
+    func testAddingThousands() async throws {
+        let c = center(), began = Date()
+        let list = c.add((0..<4000).map { .init(request: RequestSpec(url: URL(string: "https://example.com/\($0)/file-\($0 % 2000).zip")!)) })
+        XCTAssertLessThan(Date().timeIntervalSince(began), 6)
+        XCTAssertEqual(Set(list.map(\.record.part.path)).count, 4000)
+        XCTAssertEqual(c.downloads.count, 4000)
+    }
+
+    func testASecondCopyKeepsItsHandsOff() async throws {
+        let server = try MiniServer(size: 3_000_000)
+        server.speed = 60_000
+        let c = center(), d = c.add(.init(request: RequestSpec(url: server.url)))
+        c.begin(d)
+        try await wait { d.received > 200_000 }
+        c.save()
+        let second = DownloadCenter(home: home.appendingPathComponent("support"), startsWorking: false)
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(second.downloads.count, 1)
+        XCTAssertNil(second.downloads[0].job)
+        let quit = expectation(description: "quit")
+        second.shutDown { quit.fulfill() }
+        await fulfillment(of: [quit], timeout: 3)
+        let list = try String(contentsOf: home.appendingPathComponent("support/downloads.json"), encoding: .utf8)
+        XCTAssertTrue(list.contains("\"status\":\"running\""), "the next start would no longer continue it")
+        c.pause(d)
+    }
+
     func testAQueueThatCannotSaveAnything() async throws {
         let server = try MiniServer(size: 1000)
         let c = center(), blocked = home.appendingPathComponent("Blocked")
@@ -602,6 +650,11 @@ final class CenterTests: XCTestCase {
         XCTAssertNil(d.record.request.login)
         XCTAssertNil(d.record.request.referrer)
         c.pause(d)
+        try await wait { d.live.phase == .stopped || d.status == .failed || d.status == .paused }
+        c.updateLink(d, to: URL(string: "http://carol:new@127.0.0.1:10/f.zip")!)
+        try await wait { d.record.request.login?.user == "carol" }
+        XCTAssertEqual(d.record.request.url.absoluteString, "http://127.0.0.1:10/f.zip")
+        c.pause(d)
     }
 
     func testPasswordsAreNotWrittenDown() async throws {
@@ -675,6 +728,16 @@ final class CenterTests: XCTestCase {
         try await wait { quick.record.ready == nil }
         XCTAssertEqual(try Data(contentsOf: volume.appendingPathComponent("quick.zip")), server.body)
         XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: path).contains { $0.hasSuffix(".moving") })
+        // Two at the same moment, with long names that only differ at the end.
+        let title = "Introduction to Quantum Mechanics for Complete Beginners, Lecture ", other = try MiniServer(size: 6_000_000)
+        let pair = [(server, "01.mp4"), (other, "02.mp4")].map { s, n in c.add(.init(request: RequestSpec(url: s.url), name: title + n), provisional: true) }
+        pair.forEach(c.begin)
+        try await wait { pair.allSatisfy { $0.status == .finished } }
+        for (d, n) in zip(pair, ["01.mp4", "02.mp4"]) { c.confirm(d, name: title + n, folder: volume, later: false) }
+        try await wait { pair.allSatisfy { $0.record.ready == nil } }
+        XCTAssertEqual(try Data(contentsOf: pair[0].record.file).count, server.body.count)
+        XCTAssertEqual(try Data(contentsOf: pair[1].record.file).count, other.body.count)
+        for d in pair { try FileManager.default.removeItem(at: d.record.file) }
         for n in ["moved.zip", "quick.zip"] { try FileManager.default.removeItem(at: volume.appendingPathComponent(n)) }
 
         c.settings.sortByCategory = false

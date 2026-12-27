@@ -141,7 +141,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
         window(key, title: title ?? "Choose downloads", size: NSSize(width: 720, height: 480)) {
             LinksView(links: links, center: self.center) { chosen, startNow in
                 self.close(key)
-                let added = chosen.map { self.center.add($0.offer) }
+                let added = self.center.add(chosen.map(\.offer))
                 self.center.enqueue(added)
                 if startNow { self.center.startQueue() }
                 self.showMain()

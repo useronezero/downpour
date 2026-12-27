@@ -156,8 +156,8 @@ final class SiteTests: XCTestCase {
 
     func testSavingASiteToReadOffline() async throws {
         let site = try PageServer([
-            "/": html("<!doctype html><html><head><base href='/'><title>Home</title><link rel=stylesheet href=s/main.css integrity=\"sha384-x\" crossorigin=anonymous></head><body><a href=about?x=1&amp;y=2>About</a> <a href=https://elsewhere.example/>Out</a> <a href=/missing.html>Missing</a><img src=t.gif srcset='s.png 1x, b.png 2x'><script src=app.js crossorigin></script>"),
-            "/about?x=1&y=2": html("<a href='/'>Home</a><img src='s/../b.png'>Größe"),
+            "/": html("<!doctype html><html><head><base href='/'><title>Home</title><link rel=stylesheet href=block-library/style.css><link rel=stylesheet href=s/main.css integrity=\"sha384-x\" crossorigin=anonymous></head><body><a href=about?x=1&amp;y=2>About</a> <a href=https://elsewhere.example/>Out</a> <a href=/missing.html>Missing</a><img src=t.gif srcset='s.png 1x, b.png 2x'><script src=app.js crossorigin></script>"),
+            "/block-library/style.css": .init(type: "text/css", body: Data("i{}".utf8)), "/about?x=1&y=2": html("<a href='/'>Home</a><img src='s/../b.png'>Größe"),
             "/s/main.css": .init(type: "text/css", body: Data("@import 'more.css'; body{background:url(../bg.png)}".utf8)), "/s/more.css": .init(type: "text/css", body: Data("p{color:red}".utf8)),
             "/b.png": file(2000, "image/png"), "/bg.png": file(300, "image/png"), "/app.js": .init(type: "text/javascript", body: Data("1".utf8)),
         ])
@@ -182,6 +182,7 @@ final class SiteTests: XCTestCase {
         XCTAssertTrue(other.contains("<a href='index.html'>") && other.contains("Größe"), other)
         XCTAssertEqual(try String(contentsOf: host.appendingPathComponent("s/main.css"), encoding: .utf8), "@import 'more.css'; body{background:url(../bg.png)}")
         XCTAssertTrue(try String(contentsOf: root.appendingPathComponent("index.html"), encoding: .utf8).contains("127.0.0.1/index.html"))
+        XCTAssertTrue(site.requests.contains("/block-library/style.css"), "a harmless style sheet with an unlucky name")
         XCTAssertFalse(site.requests.contains("/s.png") || site.requests.contains("/t.gif"), "fetched smaller versions too")
 
         // Interrupted while the links were being changed, and started again: they must come out the same.
@@ -209,11 +210,17 @@ final class SiteTests: XCTestCase {
     }
 
     func testRiskyLinksAreLeftAlone() async throws {
-        let site = try PageServer(["/": html("<a href=/delete/photo.jpg>Delete</a><a href=/photo.jpg>Photo</a><a href='http://localhost:1/away.zip'>Away</a>"), "/photo.jpg": file(900, "image/jpeg")])
+        let site = try PageServer(["/": html("<a href=/delete/photo.jpg>Delete</a><a href=/photo.jpg>Photo</a><a href='http://localhost:1/away.zip'>Away</a><a href=film.7z.001>Part</a><a href=/v1.2.3>Version</a><img src=/buy-now.png>"), "/photo.jpg": file(900, "image/jpeg")])
         let (_, found) = try await grab(GrabPlan(start: URL(string: site.base.absoluteString + "/?token=secret")!))
         _ = found
         let (_, all) = try await grab(GrabPlan(start: site.base.appendingPathComponent("/")))
-        XCTAssertEqual(all.map(\.name), ["photo.jpg", "away.zip"])
+        XCTAssertEqual(all.map(\.name).sorted(), ["away.zip", "buy-now.png", "photo.jpg", "photo.jpg"].sorted(), "listed, but not touched")
+        XCTAssertNil(all.first { $0.url.path == "/delete/photo.jpg" }?.size)
+        var shallow = GrabPlan(start: site.base.appendingPathComponent("/"))
+        shallow.depth = 0
+        shallow.types = ["7z"]
+        let (_, parts) = try await grab(shallow)
+        XCTAssertEqual(parts.map(\.name), ["film.7z.001"])
         XCTAssertFalse(site.requests.contains("/delete/photo.jpg"))
         XCTAssertEqual(site.referrers["/photo.jpg"], site.base.absoluteString + "/")
     }

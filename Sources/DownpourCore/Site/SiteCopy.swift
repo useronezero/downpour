@@ -287,7 +287,8 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
 
     private func discover(_ references: [PageScan.Reference], from page: URL, depth: Int) {
         lock.withLock {
-            for r in references where r.instead == nil && places[r.url] == nil && items.count < Self.mostItems && !SiteGrabber.isRisky(r.url) {
+            for r in references where r.instead == nil && places[r.url] == nil && items.count < Self.mostItems {
+                if [.link, .frame].contains(r.kind), SiteGrabber.isRisky(r.url) { continue }
                 let ext = r.url.pathExtension.lowercased()
                 var item = Item(url: r.url, kind: .other, depth: depth, from: page)
                 switch r.kind {

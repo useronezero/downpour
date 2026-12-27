@@ -234,6 +234,7 @@ final class ParsingTests: XCTestCase {
 
     func testPatternsCannotExplode() {
         XCTAssertEqual(Links.expand("https://x.com/[1-3]-[a-b].jpg").count, 6)
+        XCTAssertEqual(Links.expand("https://x.com/[1-2][1-2][1-2][1-2].jpg").count, 16)
         XCTAssertEqual(Links.expand("https://x.com/[1-9999]/[1-9999]/[1-9999].jpg").count, 0)
         XCTAssertEqual(Links.expand("https://x.com/[0-9223372036854775807].jpg").count, 0)
     }
