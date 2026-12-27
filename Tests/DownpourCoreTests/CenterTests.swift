@@ -564,19 +564,52 @@ final class CenterTests: XCTestCase {
         try await wait { d.status == .finished && d.record.ready == nil }
         XCTAssertFalse(front.logins.contains { $0.contains("bob") }, "and that one is none of the first server's business")
 
-        // Known from an earlier time: no need to ask.
+        // Even a saved login isn't used on an address that only a redirect has led to. Whoever sent us there
+        // could have picked one that does something.
         c.credentials = { $0.host == "localhost" ? ("bob", "secret") : nil }
-        let again = c.add(.init(request: RequestSpec(url: front.base.appendingPathComponent("go"))))
+        let known = vault.logins.count, again = c.add(.init(request: RequestSpec(url: front.base.appendingPathComponent("go"))))
         c.begin(again)
-        try await wait { again.status == .finished }
+        try await wait { again.status == .failed }
+        XCTAssertEqual(vault.logins.count, known)
+        // For the server in the link itself, it is.
+        let direct = c.add(.init(request: RequestSpec(url: URL(string: there + "/a.zip")!)))
+        c.begin(direct)
+        try await wait { direct.status == .finished }
+    }
+
+    func testTwoServersThatBothWantALogin() async throws {
+        let vault = try PageServer(["/a.zip": .init(type: "application/zip", body: Data(repeating: 3, count: 5000))], login: "bob:secret")
+        let there = vault.base.absoluteString.replacingOccurrences(of: "127.0.0.1", with: "localhost")
+        let front = try PageServer(["/go": .init(body: Data(), headers: ["Location": there + "/a.zip"], status: 302)], login: "alice:first")
+        let c = center(), d = c.add(.init(request: RequestSpec(url: front.base.appendingPathComponent("go"))))
+        c.begin(d)
+        try await wait { d.status == .failed }
+        XCTAssertEqual(d.record.error, .authRequired(front.base.absoluteString))
+        c.signIn(d, user: "alice", password: "first", at: Site(front.base))
+        try await wait { d.status == .failed }
+        XCTAssertEqual(d.record.error, .authRequired(there))
+        c.signIn(d, user: "bob", password: "secret", at: Site(URL(string: there)))
+        try await wait { d.status == .finished }
+        XCTAssertTrue(front.logins.allSatisfy { $0 == "alice:first" } && vault.logins.allSatisfy { $0 == "bob:secret" })
+        XCTAssertLessThan(front.requests.count + vault.requests.count, 30)
+    }
+
+    func testANewLinkOnAnotherServerGetsNoTokens() async throws {
+        let c = center(), old = URL(string: "https://alice:pw@old.example/f.zip")!
+        let d = c.add(.init(request: RequestSpec(url: old, headers: ["X-Auth-Token": "t", "Accept-Language": "de"]), page: URL(string: "https://old.example/page?id=3")))
+        c.updateLink(d, to: URL(string: "http://127.0.0.1:9/f.zip")!)
+        XCTAssertEqual(d.record.request.headers, ["Accept-Language": "de"])
+        XCTAssertNil(d.record.request.login)
+        XCTAssertNil(d.record.request.referrer)
+        c.pause(d)
     }
 
     func testPasswordsAreNotWrittenDown() async throws {
         let c = center()
         let d = c.add(.init(request: RequestSpec(url: URL(string: "ftp://bob:se%20cret@127.0.0.1:9/a.zip")!)))
         XCTAssertEqual(d.record.request.url.absoluteString, "ftp://127.0.0.1:9/a.zip")
-        XCTAssertEqual(d.record.request.username, "bob")
-        XCTAssertEqual(d.record.request.password, "se cret")
+        XCTAssertEqual(d.record.request.login?.user, "bob")
+        XCTAssertEqual(d.record.request.login?.password, "se cret")
         c.save()
         let text = try String(contentsOf: home.appendingPathComponent("support/downloads.json"), encoding: .utf8)
         XCTAssertFalse(text.contains("cret"), text)
@@ -585,7 +618,7 @@ final class CenterTests: XCTestCase {
         let again = DownloadCenter(home: home.appendingPathComponent("support"))
         again.credentials = { $0 == Site(URL(string: "ftp://127.0.0.1:9")) ? ("bob", "se cret") : nil }
         again.begin(again[d.id]!)
-        XCTAssertEqual(again[d.id]!.record.request.password, "se cret")
+        XCTAssertEqual(again[d.id]!.record.request.login?.password, "se cret")
         again.pause(again[d.id]!)
     }
 

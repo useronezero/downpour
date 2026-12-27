@@ -261,7 +261,7 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
     }
 
     private func fetch(from: Int64, count: Int64, onlyLook: Bool, _ w: Worker) -> ftp_result {
-        let user = spec.username, password = spec.password
+        let user = spec.login?.user, password = spec.login?.password
         let proxy = options.proxy?.address
         return withExtendedLifetime(w) {
             spec.url.absoluteString.withCString { url in with(user) { user in with(password) { password in with(proxy) { proxy in

@@ -215,13 +215,6 @@ public final class DownloadCenter {
 
     public func begin(_ d: Download) {
         guard d.job == nil, d.status != .finished else { return }
-        if stopping[d.id] != nil {
-            // Two jobs must not work on the same files.
-            stopping[d.id]!.goesOn = true
-            d.record.status = .running
-            d.live.phase = .connecting
-            return
-        }
         if let file = d.record.ready {
             // Everything is there. Only moving it to its folder went wrong.
             if FileManager.default.fileExists(atPath: file.path) { d.record.status = .finished; d.record.error = nil; return settle(d) }
@@ -232,6 +225,13 @@ public final class DownloadCenter {
             d.record.status = d.record.inQueue ? .queued : .paused
             d.record.error = nil
             dirty = true
+            return
+        }
+        if stopping[d.id] != nil {
+            // Two jobs must not work on the same files.
+            stopping[d.id]!.goesOn = true
+            d.record.status = .running
+            d.live.phase = .connecting
             return
         }
         d.record.waitsForData = false
@@ -278,11 +278,13 @@ public final class DownloadCenter {
         updateActivity()
     }
 
+    /// Fills in what the user has told us before: for the server in the link, and for others that they have signed
+    /// in to for this very download. A server that a redirect leads to doesn't get to use a login by itself.
     private func useSavedLogin(_ d: Download) {
-        guard d.record.request.username == nil || d.record.request.password == nil, let site = d.record.request.loginSite ?? Site(d.record.request.url), let login = credentials?(site) else { return }
-        d.record.request.username = login.user
-        d.record.request.password = login.password
-        d.record.request.loginSite = site
+        if d.record.request.login?.password == nil, let site = Site(d.record.request.url), let saved = credentials?(site) { d.record.request.use(Login(site: site, user: saved.user, password: saved.password)) }
+        for login in d.record.request.logins where login.password == nil {
+            if let saved = credentials?(login.site), saved.user == login.user { d.record.request.use(Login(site: login.site, user: saved.user, password: saved.password)) }
+        }
     }
 
     /// Starts one that was waiting in a queue. From now on it is on its own.
@@ -389,7 +391,7 @@ public final class DownloadCenter {
                     // Nothing more to fetch, so don't keep the keys to the user's accounts around.
                     d.record.request.cookies = []
                     d.record.request.headers = [:]
-                    d.record.request.password = nil
+                    d.record.request.logins = []
                 }
                 dirty = true
                 onFinished?(d)
@@ -431,15 +433,6 @@ public final class DownloadCenter {
         }
         if let s = d.job?.snapshot(), s.received > 0 || d.record.received == 0 { count(s, for: d); absorb(s, into: d) }
         d.job = nil
-        if case .authRequired(let text) = error, let site = text.flatMap({ Site(URL(string: $0)) }), site != d.record.request.loginSite ?? (d.record.request.username == nil ? nil : Site(d.record.request.url)),
-           let login = credentials?(site) {
-            // Another server than the one in the link wants to know, and the user has told us before.
-            d.record.request.username = login.user
-            d.record.request.password = login.password
-            d.record.request.loginSite = site
-            d.record.status = .paused
-            return begin(d)
-        }
         d.record.error = error
         dirty = true
         updateActivity()
@@ -603,9 +596,7 @@ public final class DownloadCenter {
 
     /// Supplies the password that a server asked for, and tries again.
     public func signIn(_ d: Download, user: String, password: String, at site: Site?) {
-        d.record.request.username = user
-        d.record.request.password = password
-        d.record.request.loginSite = site
+        if let site = site ?? Site(d.record.request.url) { d.record.request.use(Login(site: site, user: user, password: password)) }
         begin(d)
     }
 
@@ -643,6 +634,8 @@ public final class DownloadCenter {
         // A new address may well mean a new login token, but the site's cookies are still good.
         request.headers = request.headers.filter { $0.key.lowercased() != "authorization" }
         request.separateLogin()
+        // Tokens for the old server are none of a new one's business.
+        if Site(request.url) != Site(d.record.request.url) { request = d.record.request.aimed(at: request.url, from: d.record.page) }
         if case .hls = d.record.source { d.record.source = .hls(playlist: request.url, audio: nil) }
         replaceLink(d, with: request)
     }
@@ -874,13 +867,7 @@ public final class DownloadCenter {
     public func save() {
         dirty = false
         lastSave = Date()
-        // Passwords belong in the keychain, not in a file.
-        write(downloads.filter { !$0.isProvisional }.map { d in
-            var r = d.record
-            r.request.password = nil
-            r.previousRequest?.password = nil
-            return r
-        }, to: "downloads.json")
+        write(downloads.filter { !$0.isProvisional }.map(\.record), to: "downloads.json")
         if settings.quota.isOn { write(data, to: "data-use.json") }
     }
 

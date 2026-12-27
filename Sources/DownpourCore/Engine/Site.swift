@@ -29,6 +29,17 @@ public struct Site: Hashable, Codable, Sendable {
     public var name: String { port == Self.ports[scheme] ? bracketed : "\(bracketed):\(port)" }
 }
 
+/// A name and password for one server.
+public struct Login: Codable, Equatable, Sendable {
+    public var site: Site
+    public var user: String
+    /// Never written to a file. After a restart it comes from the keychain, or the user is asked again.
+    public var password: String?
+    private enum CodingKeys: String, CodingKey { case site, user }
+
+    public init(site: Site, user: String, password: String?) { self.site = site; self.user = user; self.password = password }
+}
+
 extension URL {
     /// The same address without "name:password@", and what was there.
     var separated: (url: URL, user: String?, password: String?) {

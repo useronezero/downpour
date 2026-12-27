@@ -224,10 +224,11 @@ final class ParsingTests: XCTestCase {
         let spec = RequestSpec(url: URL(string: "https://example.com/a")!, headers: ["Authorization": "Bearer x", "X-Site": "1"], cookies: [.init(name: "s", value: "1", domain: "example.com")], username: "u", password: "p")
         let near = spec.aimed(at: URL(string: "https://EXAMPLE.com/b.zip")!, from: URL(string: "https://example.com/page")!)
         XCTAssertEqual(near.headers.count, 2)
-        XCTAssertEqual(near.password, "p")
+        XCTAssertEqual(near.login?.password, "p")
         XCTAssertEqual(near.referrer, "https://example.com/page")
         let far = spec.aimed(at: URL(string: "https://cdn.other.net/b.zip")!)
-        XCTAssertTrue(far.headers.isEmpty && far.username == nil && far.password == nil)
+        XCTAssertTrue(far.headers.isEmpty && far.login == nil)
+        XCTAssertEqual(far.aimed(at: spec.url).login?.user, "u", "back at the first server it is right again")
         XCTAssertEqual(far.cookies.count, 1, "the jar decides who sees it")
     }
 
@@ -290,6 +291,14 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(from("http://u:p@a.com/x", "http://a.com/f.zip"), "http://a.com/x")
 
         let spec = RequestSpec(url: URL(string: "https://a.com/f.zip")!, referrer: "https://a.com/page?token=1", headers: ["X-Api-Key": "k", "Authorization": "Bearer x", "Accept-Language": "de"])
+        for empty in [nil, ""] as [String?] {
+            var direct = spec
+            direct.referrer = empty
+            XCTAssertNil(direct.urlRequest().allHTTPHeaderFields?["Referer"], "an empty one is not the same as none")
+        }
+        let player = RequestSpec(url: URL(string: "https://a.com/list.m3u8")!, headers: ["Origin": "https://site.com"])
+        XCTAssertEqual(player.urlRequest(to: URL(string: "https://cdn.net/1.ts")!).value(forHTTPHeaderField: "Origin"), "https://site.com")
+        XCTAssertNil(player.urlRequest(to: URL(string: "http://cdn.net/1.ts")!).value(forHTTPHeaderField: "Origin"))
         let home = spec.urlRequest(), away = spec.urlRequest(to: URL(string: "https://cdn.net/f.zip")!), port = spec.urlRequest(to: URL(string: "https://a.com:444/f.zip")!)
         XCTAssertEqual(home.value(forHTTPHeaderField: "X-Api-Key"), "k")
         XCTAssertEqual(home.value(forHTTPHeaderField: "Referer"), "https://a.com/page?token=1")

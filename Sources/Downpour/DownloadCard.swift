@@ -432,6 +432,7 @@ struct SignInFields: View {
             .disabled(user.isEmpty)
         }
         .textFieldStyle(.roundedBorder)
+        .onAppear { if let site, let saved = Logins.find(site) { user = saved.user; password = saved.password } }
         Toggle("Remember in my keychain", isOn: $remember)
     }
 }
