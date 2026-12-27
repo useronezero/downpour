@@ -295,6 +295,7 @@ public final class DownloadCenter {
         switch event {
         case .ready(let info):
             d.record.previousRequest = nil
+            d.mime = info.mime
             if d.record.source == nil {
                 d.record.version = FileVersion(etag: info.etag, lastModified: info.lastModified, size: info.total)
                 if let total = info.total { d.record.total = total }

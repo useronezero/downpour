@@ -215,6 +215,11 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(Links.offers(in: Links.export([record], forIDM: true)).first?.request.referrer, "https://example.com/page?a=1")
     }
 
+    func testPagesWithVideos() {
+        for s in ["https://www.youtube.com/watch?v=1", "https://youtu.be/abc", "https://vimeo.com/123", "https://x.com/a/status/1"] { XCTAssertTrue(MediaInspector.isVideoPage(URL(string: s)!), s) }
+        for s in ["https://www.youtube.com/", "https://notyoutube.com/watch", "https://files.example.com/a.zip", "https://www.reddit.com/a/file.zip"] { XCTAssertFalse(MediaInspector.isVideoPage(URL(string: s)!), s) }
+    }
+
     func testLoginsStayWithTheirServer() {
         let spec = RequestSpec(url: URL(string: "https://example.com/a")!, headers: ["Authorization": "Bearer x", "X-Site": "1"], cookies: [.init(name: "s", value: "1", domain: "example.com")], username: "u", password: "p")
         let near = spec.aimed(at: URL(string: "https://EXAMPLE.com/b.zip")!, from: URL(string: "https://example.com/page")!)

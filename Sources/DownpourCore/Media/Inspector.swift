@@ -113,6 +113,16 @@ public enum MediaInspector {
 
     // MARK: Sites that need yt-dlp
 
+    /// Sites whose addresses lead to a page with a video, and hardly ever to a file. The extension has the same
+    /// list, in rules.js.
+    private static let sites = ["youtube.com", "youtu.be", "vimeo.com", "x.com", "twitter.com", "instagram.com", "facebook.com", "tiktok.com", "reddit.com", "dailymotion.com", "bilibili.com",
+                                "soundcloud.com", "twitch.tv", "linkedin.com", "pinterest.com", "tumblr.com", "ok.ru", "vk.com"]
+
+    public static func isVideoPage(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased(), sites.contains(where: { host == $0 || host.hasSuffix("." + $0) }) else { return false }
+        return GrabPlan.isPage(url) && url.path.count > 1
+    }
+
     /// Asks yt-dlp, if it is installed, what a page has to offer.
     /// - Parameter refresh: gets a newer yt-dlp, and says whether there was one.
     public static func inspectPage(_ page: URL, refresh: (@Sendable () async -> Bool)? = nil) async -> MediaOffer {

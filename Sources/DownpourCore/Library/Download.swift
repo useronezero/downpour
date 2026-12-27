@@ -115,6 +115,8 @@ public final class Download: Identifiable {
     public nonisolated let id: UUID
     public internal(set) var record: Record
     public internal(set) var live = JobSnapshot()
+    /// What the server says it is.
+    public internal(set) var mime: String?
     /// Started in the background while the user is still being asked about it.
     public internal(set) var isProvisional = false
     @ObservationIgnored var job: (any DownloadJob)?

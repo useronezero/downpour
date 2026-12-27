@@ -81,9 +81,15 @@ final class WindowManager: NSObject, NSWindowDelegate {
 
     /// Starts fetching at once and asks where to put it, so the time spent reading the question isn't wasted.
     func showNew(for offer: DownloadCenter.Offer, startNow: Bool = true) {
+        if offer.source == nil, offer.name == nil, MediaInspector.isVideoPage(offer.request.url), open["video-\(offer.request.url)"] == nil { return showVideo(on: offer.request.url, startNow: startNow) }
         let d = center.add(offer, provisional: true)
         if startNow { center.begin(d) }
         ask(about: d)
+    }
+
+    func showVideo(on page: URL, startNow: Bool = true) {
+        let key = "video-\(page)"
+        panel(key, title: "Video") { VideoPageView(page: page, startsAtOnce: startNow, center: self.center, windows: self) { self.close(key) } }
     }
 
     func ask(about d: Download) { showCard(d, floating: true) }

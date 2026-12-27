@@ -194,7 +194,8 @@ struct DownloadCard: View {
     // MARK: Problems and their fixes
 
     @ViewBuilder private var trouble: some View {
-        if stage == .asking, let twin = center.twin(of: d) { known(twin) }
+        if stage == .asking, d.record.source == nil, d.mime?.lowercased().hasPrefix("text/html") == true { webPage }
+        else if stage == .asking, let twin = center.twin(of: d) { known(twin) }
         if case .authRequired(let text)? = d.record.error {
             // After a redirect, that isn't necessarily the server in the link.
             let site = text.flatMap { Site(URL(string: $0)) } ?? Site(d.record.request.url)
@@ -216,6 +217,17 @@ struct DownloadCard: View {
             }
         } else if let problem = Words.problem(d) {
             Panel { Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(d.tint).fixedSize(horizontal: false, vertical: true) }
+        }
+    }
+
+    /// The address of a page, where the user probably wants something that is on it.
+    private var webPage: some View {
+        Panel {
+            Text("This address leads to a web page. Are you looking for something on it?").fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button("Find a video") { windows.closeCard(d); windows.showVideo(on: d.record.request.url) }
+                Button("Find files") { windows.closeCard(d); windows.showGrab(start: d.record.request.url.absoluteString) }
+            }
         }
     }
 

@@ -29,7 +29,7 @@ After that, Downpour tells you when there is a new version, and installs it when
 | Chrome, Brave, Edge, Arc, Vivaldi, Opera and others built on Chrome | Open `chrome://extensions`, turn on **Developer mode**, and drag the folder that Downpour shows you onto the page |
 | Firefox Developer Edition and Nightly | Set `xpinstall.signatures.required` to `false` in `about:config`, then drag **Downpour for Firefox** onto a window |
 | Firefox | Not yet. It only accepts extensions that Mozilla has signed |
-| Safari | It gives extensions no access to downloads. Drag links onto the Downpour window or its drop target instead (**Window > Drop target**), or have Downpour offer to download links you copy (**Settings > General**) |
+| Safari | It gives extensions no access to downloads. Drag links onto the Downpour window or its drop target (**Window > Drop target**), paste them with **+**, or have Downpour offer to download links you copy (**Settings > General**) |
 
 If another download manager's extension is on, turn it off. Otherwise both grab the same downloads.
 
@@ -49,7 +49,7 @@ If another download manager's extension is on, turn it off. Otherwise both grab 
 
 **Your browser**
 - Click a download, and it lands in Downpour. If Downpour can't get it, the browser simply carries on.
-- Point at a video, click **Download** and pick a quality. For YouTube and many other sites, Downpour offers to fetch [yt-dlp](https://github.com/yt-dlp/yt-dlp), the free helper this needs.
+- Point at a video, click **Download** and pick a quality. Or paste the address of the page into Downpour, which works with any browser. For YouTube and many other sites, Downpour offers to fetch [yt-dlp](https://github.com/yt-dlp/yt-dlp), the free helper this needs.
 - Hold Option while clicking to use the browser instead.
 
 **Many files at once**

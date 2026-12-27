@@ -200,7 +200,8 @@ final class BrowserLink {
         case "download": return takeOver(m, client)
         case "add":
             // Chosen from the right-click menu, so problems are shown rather than handed back.
-            if let request = request(m) {
+            if let request = request(m), MediaInspector.isVideoPage(request.url) { windows.showVideo(on: request.url) }
+            else if let request = request(m) {
                 let offer = DownloadCenter.Offer(request: request, name: m["name"] as? String, page: page(m)), fetch = { [self] in
                     let d = center.add(offer, provisional: true)
                     center.begin(d)
