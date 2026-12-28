@@ -442,6 +442,36 @@ final class FinderTests: XCTestCase {
         XCTAssertFalse(engine.asked.contains { $0.host == "www.googletagmanager.com" })
     }
 
+    /// Twenty videos on a site that the engine knows, each in a player.
+    private static let lessons = (10...29).map { "abcdefghi\($0)" }
+    private func watch(_ body: String, _ reader: @escaping @Sendable (URL) throws -> [String: Any]) async throws -> ([Found], [URL]) {
+        let site = try PageServer(["/": html("<title>Lessons</title>" + body)]), engine = Engine { page, _ in try reader(page) }
+        return (try await finish(finder(site.base.appendingPathComponent("/")) { p, _, o in try await engine.read(p, o) }, 60).left, engine.asked)
+    }
+    private static func onYouTube(_ page: URL) throws -> [String: Any] {
+        guard page.host == "www.youtube.com" else { throw Engine.nothing }
+        return film(page.lastPathComponent, "Video " + page.lastPathComponent, heights: [720], at: "https://www.youtube.com/watch?v=" + page.lastPathComponent).merging(["extractor_key": "Youtube"]) { $1 }
+    }
+
+    /// One video over and over again is one question. The other places are for the other players.
+    func testTheSamePlayerManyTimes() async throws {
+        let same = (1...14).map { "<iframe src='https://www.youtube.com/embed/dQw4w9WgXcQ?start=\($0)'></iframe>" }.joined(), others = (1...20).map { "<iframe src='https://player\($0).example.org/embed/\($0)'></iframe>" }.joined()
+        let (left, asked) = try await watch(same + others, Self.onYouTube)
+        XCTAssertEqual([1, 11, 1], [asked.filter { $0.host == "www.youtube.com" }.count, asked.filter { $0.host?.hasPrefix("player") == true }.count, left.count])
+    }
+
+    /// There is an end to the questions, but not to what is listed.
+    func testMorePlayersThanQuestions() async throws {
+        let (left, asked) = try await watch(Self.lessons.map { "<iframe src='https://www.youtube.com/embed/\($0)'></iframe>" }.joined(), Self.onYouTube)
+        XCTAssertEqual(left.compactMap { $0.choices.isEmpty ? nil : ContentFinder.video(at: $0.url) }.sorted(), Self.lessons.map { "youtube:" + $0 }, "\(asked.count) questions")
+    }
+
+    /// The engine can't say anything right now. That doesn't make the players go away.
+    func testPlayersWhileTheEngineIsBusy() async throws {
+        let (left, _) = try await watch(Self.lessons.map { "<iframe src='https://www.youtube.com/embed/\($0)'></iframe>" }.joined()) { page in throw page.host == "www.youtube.com" ? EngineRoom.Problem(text: "HTTP Error 503", isTemporary: true) : Engine.nothing }
+        XCTAssertEqual(left.compactMap { $0.choices.isEmpty ? nil : ContentFinder.video(at: $0.url) }.sorted(), Self.lessons.map { "youtube:" + $0 })
+    }
+
     /// The order in which a link and a player with the same video turn up is a matter of luck. It must not matter.
     func testALinkBeforeItsPlayer() async throws {
         let link = URL(string: "https://youtu.be/dQw4w9WgXcQ")!, site = try PageServer(["/late.html": html("<iframe src='https://www.youtube.com/embed/dQw4w9WgXcQ'></iframe>"), "/": html("<title>Page</title><iframe src=/late.html></iframe>" + (1...20).map { "<iframe src='https://player\($0).example.org/embed/\($0)'></iframe>" }.joined())])
@@ -707,6 +737,8 @@ final class FinderTests: XCTestCase {
         let site = try PageServer(["/": html("<title>Files</title>" + (harmful.map { "<a href='\($0)'>Download</a>" } + precious.map { "<a href='\($0.key)'>\($0.value)</a>" }).joined() + "<a href='/dl/8f3a9c21/ebook.epub'>Your book</a><script>fetch('/api/video/9/vote');fetch('/api/user/1');fetch('/api/video/42/config');fetch('/api/settings')</script>"),
                                    "/api/video/42/config": text("{\"file\":\"/hidden.mp4\"}", "application/json"), "/hidden.mp4": file("video/mp4")])
         let leads = ["/session/extend", "/poll?wait=30", "/ajax/removeItem?id=3", "/graphql?op=Like&id=5", "/x/8812/list"].map { Lead(url: URL(string: site.base.absoluteString + $0)!, way: .request) }
+            // Only written in a script. The page may ask for these when somebody presses a button.
+            + ["/api/user/2", "/account/orders/7", "/api/video/9/vote"].map { Lead(url: URL(string: site.base.absoluteString + $0)!, way: .mention) }
         let (_, left, _) = try await finish(finder(site.base.appendingPathComponent("/"), leads))
         XCTAssertEqual(Set(site.requests), ["/", "/api/video/42/config", "/hidden.mp4", "/x/8812/list"])
         XCTAssertEqual(site.requests.count, Set(site.requests).count, "asked twice")

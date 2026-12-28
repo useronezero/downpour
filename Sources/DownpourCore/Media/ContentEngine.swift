@@ -13,14 +13,25 @@ extension ContentSearch {
                 }
             }
         }
-        let id = ContentFinder.video(at: q.address), isWanted = lock.withLock { () -> Bool in
-            if q.isMain { return true }
-            guard spend("questions", Most.questions) else { return false }
-            return q.find != nil || id.map { videos.insert($0).inserted } ?? true
+        // The address of a player often says which video it has. That can be in the list without an answer, just like a link to it.
+        let id = q.isMain || q.find != nil ? nil : ContentFinder.video(at: q.address), player = Tip(url: q.address, way: .media, page: q.page, isForeign: q.isForeign)
+        var isKnown = false
+        let mayAsk = lock.withLock { () -> Bool in
+            // It is in the list already, or being asked about. That mustn't use up one of the questions.
+            if let id, videos.contains(id) { isKnown = true; return false }
+            guard q.isMain || spend("questions", Most.questions) else { return false }
+            if let id { videos.insert(id) }
+            return true
         }
-        guard isWanted else { return }
-        /// It hasn't got anywhere, so links to the video count again.
-        func giveBack() { if q.find == nil, !q.isMain, let id { lock.withLock { videos.remove(id); if let link = spares.removeValue(forKey: id) { put(.offer([link]), .sorting) } } } }
+        guard mayAsk else { return id == nil || isKnown ? () : offer(player) }
+        /// It hasn't got anywhere, so links to the video count again. The player does too, if that wasn't because of the video.
+        func giveBack(_ isThere: Bool = false) {
+            guard let id else { return }
+            lock.withLock {
+                videos.remove(id)
+                if let tip = spares.removeValue(forKey: id) ?? (isThere ? player : nil) { put(.offer([tip]), .sorting) }
+            }
+        }
         guard await border.mayPass(q.address), !Task.isCancelled else { return giveBack() }
         // The endless list that YouTube makes up around a video isn't on the page.
         let isMix = q.address.query?.contains("list=RD") == true
@@ -38,8 +49,8 @@ extension ContentSearch {
                     if let find = q.find, isFinal { finds.lose(find) }
                     if !problem.isUnknownPage { if q.isMain, isAtVideoSite { progress.note = progress.note ?? problem.text } else { remark(problem.text) } }
                 }
-                return isFinal ? () : giveBack()
-            } catch { return giveBack() }
+                return isFinal ? () : giveBack(problem.isTemporary)
+            } catch { return giveBack(!Task.isCancelled) }
         }
     }
 
