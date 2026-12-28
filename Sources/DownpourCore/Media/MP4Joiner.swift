@@ -76,7 +76,7 @@ enum MP4Joiner {
                 guard let start = spans.map(\.lowerBound).min(), let stop = spans.map(\.upperBound).max() else { continue }
                 let move = n == 0 ? 0 : end - start
                 group.forEach { $0.move(n, by: move) }
-                end = stop + move
+                end = min(stop + move, 1 << 60)
             }
         }
         tracks.forEach { $0.arrange() }
@@ -337,7 +337,7 @@ enum MP4Joiner {
                     if let silence, late > scale / 50, late / step < Self.most / 2 - samples.count {
                         for _ in 0..<(late + step / 2) / step { samples.append(Sample(at: -old[i].at, time: clock, size: UInt32(silence.count), shift: 0, kind: old[i].kind, isKey: true)); clock += step; late -= step }
                     } else if late > scale / 20, breaks.count < 10_000 {
-                        breaks.append((clock, shared(late)))
+                        breaks.append((clock, min(shared(late), 1 << 48)))
                         late = 0
                     }
                 }
@@ -438,7 +438,8 @@ enum MP4Joiner {
                     guard count <= 1000 else { throw DownloadError.damaged }
                     for at in (0..<count).map({ 8 + $0 * (2 * w + 4) }) {
                         let from = try file.number(elst, at + w, w)
-                        edits.append((convert(Int64(clamping: try file.number(elst, at, w)), from: unit, to: second), isLong ? Int64(bitPattern: from) : Int64(Int32(bitPattern: UInt32(from)))))
+                        // Nothing is longer than a million years, so that the sum of all of them stays a number.
+                        edits.append((min(convert(Int64(clamping: try file.number(elst, at, w)), from: unit, to: second), 1 << 48), isLong ? min(Int64(bitPattern: from), 1 << 60) : Int64(Int32(bitPattern: UInt32(from)))))
                     }
                 } else if !isPicture, let udta = parts.first(where: { $0.type == "udta" }), udta.contents.count < 1 << 20 {
                     // Apple's own encoder tells in a remark how much silence there is in front of the sound.
@@ -505,7 +506,7 @@ enum MP4Joiner {
                     let given = try file.number(trun, 0), take = reader(trun, given, 8), count = try file.number(trun, 4)
                     if let offset = try take(0x01, 4) { at = base.addingReportingOverflow(Int(Int32(bitPattern: UInt32(offset)))).partialValue }
                     var first = try take(0x04, 4)
-                    if !isOurs, given & 0x200 == 0 { at = at.addingReportingOverflow(Int(count) * Int(size)).partialValue; continue }
+                    if !isOurs, given & 0x200 == 0 { at = at.addingReportingOverflow(Int(count).multipliedReportingOverflow(by: Int(size)).partialValue).partialValue; continue }
                     for _ in 0..<count {
                         let length = try take(0x100, 4) ?? length, size = try take(0x200, 4) ?? size, flags = try take(0x400, 4) ?? first ?? flags, shift = try take(0x800, 4) ?? 0
                         // It can't be the first to be decoded, or it depends on others.
@@ -539,9 +540,10 @@ enum MP4Joiner {
     }
 
     /// Between two ways of counting time. Nothing real is as long as the limit, which keeps the numbers from overflowing.
+    /// What was later stays later, or becomes the same.
     static func convert(_ t: Int64, from a: Int64, to b: Int64) -> Int64 {
         if t < 0 { return t == .min ? -(1 << 60) : -convert(-t, from: a, to: b) }
-        return a == b ? min(t, 1 << 60) : min(t / a, (1 << 60) / b) * b + (t % a * b + a / 2) / a
+        return a == b ? min(t, 1 << 60) : t / a < (1 << 60) / b ? t / a * b + (t % a * b + a / 2) / a : 1 << 60
     }
 
     // MARK: - Writing
