@@ -26,6 +26,8 @@ enum PageScan {
         var height: Int?
         /// How large the picture itself is, if the page says that.
         var full: Size?
+        /// The same picture in another format or size, in a group from which browsers take one. A better one is there as well.
+        var isAlternative = false
         /// A still from this video, or the small picture that stands for this link.
         var picture: URL?
     }
@@ -50,14 +52,18 @@ enum PageScan {
 
     // MARK: Pages
 
-    static func html(_ text: String, at address: URL) -> Page { html(text, at: address, depth: 0) }
+    /// - Parameter most: of addresses. A copy of a page needs all of them.
+    static func html(_ text: String, at address: URL, most: Int = .max) -> Page { html(text, at: address, most, depth: 0) }
 
-    private static func html(_ text: String, at address: URL, depth: Int) -> Page {
+    private static func html(_ text: String, at address: URL, _ most: Int, depth: Int) -> Page {
         let b = Array(text.utf8)
         var page = Page(), base = address
         var i = 0
-        /// The link whose text is being read, and that text.
+        /// The link whose text is being read, and that text. The page can be full of them, so those to other kinds of server
+        /// are told apart by a number below zero.
         var openLink: Int?, words: [UInt8] = []
+        /// Where a group of alternatives begins.
+        var group: Int?
         /// The still of the player whose sources are being read.
         var still: URL?
 
@@ -69,7 +75,11 @@ enum PageScan {
             }
             if starts(b, i, "<!--") { i = find(b, "-->", from: i + 4).map { $0 + 3 } ?? b.count; continue }
             if i + 1 < b.count, b[i + 1] == UInt8(ascii: "/") {
-                if starts(b, i, "</a"), i + 3 >= b.count || !isLetter(b[i + 3]), let open = openLink { page.references[open].text = tidy(words); openLink = nil }
+                if starts(b, i, "</a"), i + 3 >= b.count || !isLetter(b[i + 3]), let open = openLink {
+                    if open < 0 { page.extras[-1 - open].text = tidy(words) } else { page.references[open].text = tidy(words) }
+                    openLink = nil
+                }
+                if starts(b, i, "</picture"), let first = group { group = nil; choose(&page, from: first) }
                 if starts(b, i, "</video") || starts(b, i, "</audio") { still = nil }
                 i = (find(b, ">", from: i) ?? b.count - 1) + 1
                 continue
@@ -86,7 +96,7 @@ enum PageScan {
             func value(_ name: String) -> String? { attributes[name].map { decode(b[$0]) } }
             func pixels(_ name: String) -> Int? { value(name).flatMap { $0.contains("%") ? nil : Int($0.prefix { $0.isNumber }) } }
             @discardableResult func add(_ name: String, _ kind: Kind, isMinor: Bool = false) -> URL? {
-                guard let place = attributes[name] else { return nil }
+                guard page.references.count < most, let place = attributes[name] else { return nil }
                 let written = decode(b[place])
                 guard let url = resolve(written, base) else { return nil }
                 page.references.append(Reference(url: url, kind: kind, text: value("title") ?? value("alt") ?? value("aria-label"), place: place, isMinor: isMinor,
@@ -94,8 +104,8 @@ enum PageScan {
                                                  type: value("type"), width: pixels("width"), height: pixels("height"), picture: kind == .media ? still : nil))
                 return url
             }
-            func extra(_ written: String?, _ kind: Kind) {
-                guard let written, let url = resolve(written, base) else { return }
+            func extra(_ written: String?, _ kind: Kind, _ schemes: Set<String> = Border.web) {
+                guard page.extras.count < most, let written, let url = resolve(written, base, schemes) else { return }
                 page.extras.append(Reference(url: url, kind: kind, text: value("title"), place: 0..<0, type: value("type"), width: pixels("width"), height: pixels("height")))
             }
             /// Returns the largest.
@@ -103,7 +113,7 @@ enum PageScan {
                 guard let place = attributes[name] else { return nil }
                 var best: (url: URL, size: Double)?
                 for o in srcset(b, place) {
-                    guard let url = resolve(decode(b[o.place]), base) else { continue }
+                    guard page.references.count < most, let url = resolve(decode(b[o.place]), base) else { continue }
                     // Such a list has the widths. The height follows from the shape in which the page shows it.
                     let shape = o.isWidth && o.size < 100_000 ? pixels("width").flatMap { w in pixels("height").flatMap { h in w > 0 && w < 100_000 && h < 100_000 ? Double(h) / Double(w) : nil } } : nil
                     page.references.append(Reference(url: url, kind: .picture, text: value("alt"), place: o.place, full: shape.map { Size(width: Int(o.size), height: Int((o.size * $0).rounded())) }))
@@ -122,8 +132,10 @@ enum PageScan {
                 if let href = value("href"), let url = URL(string: href, relativeTo: address)?.absoluteURL { base = url }
                 if let place = attributes["href"] { page.obstacles.append(place) }
             case "a", "area":
-                add("href", .link)
-                if tag == "a", page.references.count > before { openLink = before; words = [] }
+                let extras = page.extras.count
+                if add("href", .link) == nil { extra(value("href"), .link, ["ftp", "ftps"]) }
+                if tag == "a", page.references.count > before { openLink = before; words = [] } else if tag == "a", page.extras.count > extras { openLink = -1 - extras; words = [] }
+            case "picture": group = before
             case "img":
                 // Where there are several sizes, the plain address is the smallest, or an empty stand-in.
                 var best: URL?
@@ -133,7 +145,7 @@ enum PageScan {
                 // MediaWiki notes how large the original is.
                 if plain != nil, let w = pixels("data-file-width"), let h = pixels("data-file-height") { page.references[page.references.count - 1].full = Size(width: w, height: h) }
                 prefer(best)
-                if let open = openLink, page.references[open].picture == nil { page.references[open].picture = best ?? plain }
+                if let open = openLink, open >= 0, page.references[open].picture == nil { page.references[open].picture = best ?? plain }
             case "source": add("src", .media); prefer(addSet("srcset"))
             case "video": still = value("poster").flatMap { resolve($0, base) }; add("src", .media); add("poster", .picture)
             case "audio", "embed", "track": add("src", .media)
@@ -142,7 +154,7 @@ enum PageScan {
                 add("src", .frame)
                 for name in ["data-src", "data-lazy-src", "data-litespeed-src"] { extra(value(name), .frame) }
                 // A page inside an attribute. One such page inside another is as far as this goes.
-                if let inner = value("srcdoc"), depth < 2 { let inside = html(inner, at: base, depth: depth + 1); page.extras += inside.references + inside.extras }
+                if let inner = value("srcdoc"), depth < 2 { let inside = html(inner, at: base, most, depth: depth + 1); page.extras += inside.references + inside.extras }
             case "include-fragment", "turbo-frame": extra(value("src"), .frame) // GitHub has its release files in these
             case "param": if ["movie", "src", "url", "file", "filename"].contains(value("name")?.lowercased() ?? "") { extra(value("value"), .media) }
             case "input": if value("type")?.lowercased() == "image" { add("src", .picture) }
@@ -183,6 +195,13 @@ enum PageScan {
         return page
     }
 
+    /// Of the pictures in a group, only the largest counts. If that says nothing, it is the last, which every browser can show.
+    private static func choose(_ page: inout Page, from first: Int) {
+        let group = page.references.indices.dropFirst(first).filter { page.references[$0].kind == .picture && page.references[$0].instead == nil }
+        guard let best = group.max(by: { (page.references[$0].full?.width ?? 0, $0) < (page.references[$1].full?.width ?? 0, $1) }) else { return }
+        for i in group where i != best { page.references[i].isAlternative = true }
+    }
+
     private static func attributes(_ b: [UInt8], from start: Int) -> ([String: Range<Int>], [Range<Int>], Int) {
         var result: [String: Range<Int>] = [:], obstacles: [Range<Int>] = [], i = start
         while i < b.count, b[i] != UInt8(ascii: ">") {
@@ -194,7 +213,12 @@ enum PageScan {
             var j = i
             while j < b.count, isSpace(b[j]) { j += 1 }
             let isObstacle = name == "integrity" || name == "crossorigin"
-            guard j < b.count, b[j] == UInt8(ascii: "=") else { if isObstacle { obstacles.append(nameStart..<i) }; continue }
+            guard j < b.count, b[j] == UInt8(ascii: "=") else {
+                if isObstacle { obstacles.append(nameStart..<i) }
+                // Of those without a value, only this one says something.
+                if name == "download" { result[name] = i..<i }
+                continue
+            }
             i = j + 1
             while i < b.count, isSpace(b[i]) { i += 1 }
             guard i < b.count else { break }
@@ -283,10 +307,12 @@ enum PageScan {
         var room = 4 << 20
 
         func add(_ written: String, isWhole: Bool) {
+            guard result.count < most, written.utf8.count <= 2100 else { return }
             // A sentence or a list goes on after the address.
-            var text = written.replacingOccurrences(of: "&amp;", with: "&")[...]
-            while let last = text.last, ".,;:!?*]”’»…".contains(last) || last == ")" && text.filter({ $0 == ")" }).count > text.filter({ $0 == "(" }).count { text.removeLast() }
-            guard result.count < most, text.utf8.count <= 2000, let url = resolve(String(text), base), known.insert(url.absoluteString).inserted else { return }
+            var text = written.replacingOccurrences(of: "&amp;", with: "&")[...], open = 0
+            for c in text { if c == "(" { open += 1 } else if c == ")" { open -= 1 } }
+            while let last = text.last, ".,;:!?*]”’»…".contains(last) || last == ")" && open < 0 { if last == ")" { open += 1 }; text.removeLast() }
+            guard text.utf8.count <= 2000, let url = resolve(String(text), base), known.insert(url.absoluteString).inserted else { return }
             result.append(Mention(url: url, text: String(text), isWhole: isWhole))
         }
 
@@ -330,7 +356,9 @@ enum PageScan {
                 guard r.count > 3 else { return false }
                 let isRooted = b[r.lowerBound] == UInt8(ascii: "/"), text = string(r)
                 let namesServer = text.hasPrefix("//") && text.dropFirst(2).prefix { $0 != "/" }.contains(".")
-                guard isRooted || isQuoted, isClearlyFile(text, isRooted: isRooted) || namesServer && isQuoted else { return false }
+                /// "/api/video/42/config" has the address of the video in it.
+                func isAboutMedia() -> Bool { isRooted && isQuoted && r.count < 300 && resolve(text, base).map(ContentFinder.mayListMedia) == true }
+                guard isRooted || isQuoted, isClearlyFile(text, isRooted: isRooted) || namesServer && isQuoted || isAboutMedia() else { return false }
                 add(text, isWhole: namesServer)
                 return true
             }
@@ -355,12 +383,14 @@ enum PageScan {
                     else if isPlain, !isBase64(c) { isPlain = false }
                     continue
                 }
-                if hasDot || hasColon {
+                if hasDot || hasColon || isQuote(c) && c == opening && i > start && b[start] == UInt8(ascii: "/") {
                     if i - start > 3 { word(b, start..<i, isQuoted: isQuote(c) && c == opening, isCutShort: c == 32 && isQuote(opening), depth) }
                 } else if isPlain, i - start >= 24, depth < 3, let unpacked = base64(b, start..<i), unpacked.count <= room {
                     room -= unpacked.count
                     look(unpacked, depth + 1)
                 }
+                // This can take a second, and nobody may be waiting for it any more.
+                if i & 1023 == 0, Task.isCancelled { return }
                 if result.count >= most { return }
                 start = i + 1; opening = c; hasDot = false; hasColon = false; isPlain = true
             }
@@ -593,9 +623,9 @@ enum PageScan {
         return text[r].split(whereSeparator: { "=\"' ".contains($0) }).last.map(String.init)
     }
 
-    static func resolve(_ text: String, _ base: URL) -> URL? {
+    static func resolve(_ text: String, _ base: URL, _ schemes: Set<String> = Border.web) -> URL? {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !text.hasPrefix("#"), let url = URL(string: text, relativeTo: base)?.absoluteURL, ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else { return nil }
+        guard !text.isEmpty, !text.hasPrefix("#"), let url = URL(string: text, relativeTo: base)?.absoluteURL, schemes.contains(url.scheme?.lowercased() ?? ""), url.host != nil else { return nil }
         guard url.fragment != nil, var parts = URLComponents(url: url, resolvingAgainstBaseURL: true) else { return url }
         parts.fragment = nil
         return parts.url

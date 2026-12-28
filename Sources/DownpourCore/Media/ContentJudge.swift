@@ -18,27 +18,50 @@ extension ContentFinder {
         return Dictionary(list.flatMap { kind, words in words.split(separator: " ").map { (String($0), kind) } }) { first, _ in first }
     }()
 
-    static func kind(of url: URL) -> Kind? { kinds[url.pathExtension.lowercased()] }
+    static func kind(of url: URL) -> Kind? { kind(named: url.lastPathComponent) }
 
-    struct Verdict: Equatable { var kind: Kind; var name: String }
+    /// Also knows the parts of a large archive: "film.7z.001", "film.r00", "film.z01".
+    static func kind(named name: String) -> Kind? {
+        let name = name as NSString, ext = name.pathExtension.lowercased()
+        if let kind = kinds[ext] { return kind }
+        let digits = ["r", "z"].contains(ext.prefix(1)) ? ext.dropFirst() : ext[...]
+        guard (2...3).contains(digits.count), digits.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+        return digits.count < ext.count ? .archive : kinds[(name.deletingPathExtension as NSString).pathExtension.lowercased()].map { _ in .archive }
+    }
+
+    struct Verdict: Equatable {
+        var kind: Kind
+        var name: String
+        /// The name comes from a title, so others can have the same.
+        var hasTitle = false
+    }
 
     /// What a file is and what to call it, going by its address and by what a page, a browser or a server says about it.
     /// Nil if nothing in all that sounds like a file.
     /// - Parameters:
     ///   - wanted: the name that the page asks for.
-    ///   - title: used for videos and music whose own name says nothing, like "720.mp4".
-    static func judge(_ url: URL, type: String? = nil, disposition: String? = nil, wanted: String? = nil, title: String? = nil) -> Verdict? {
+    ///   - title: used for files whose own name says nothing, like "720.mp4".
+    ///   - isOffered: the page has a link to it. Then it is a file whatever is in it, unless the server shows a page.
+    static func judge(_ url: URL, type: String? = nil, disposition: String? = nil, wanted: String? = nil, title: String? = nil, isOffered: Bool = false) -> Verdict? {
         let mime = bare(type)
         // "get.php?file=report.pdf"
         let given = [disposition, wanted, kind(of: url) == nil ? fileName(in: url.query) : nil].lazy.compactMap { $0 }.first { !$0.isEmpty }
-        var name = FileNaming.name(disposition: given, url: url, mime: isVague(mime) ? nil : mime)
+        // "film.7z.001" is all there is to that name. A type would only add another "7z".
+        let plain = FileNaming.name(disposition: given, url: url, mime: nil)
+        if kind(named: plain) == .archive, kinds[(plain as NSString).pathExtension.lowercased()] == nil { return isPage(mime) || isMessage(mime) ? nil : Verdict(kind: .archive, name: plain) }
+        var name = isVague(mime) ? plain : FileNaming.name(disposition: given, url: url, mime: mime)
         // The end of a site's name isn't a type: "https://something.ai/".
         let isNamed = given != nil || !isVague(mime) || !["", "/"].contains(url.lastPathComponent)
         let ext = isNamed ? (name as NSString).pathExtension.lowercased() : "", said = kinds[ext], told = kind(ofType: mime)
 
-        // A page or a message, unless the server insists that this is a file.
-        if isPage(mime) || isMessage(mime) && said.map({ $0 != .document && $0 != .other && ext != "svg" }) != false { return disposition == nil ? nil : Verdict(kind: said ?? .document, name: name) }
-        guard var kind = told ?? said else { return disposition != nil || isBinary(mime) ? Verdict(kind: .other, name: name) : nil }
+        /// "data.json" is one, while an answer in that format to "/download/7" says what went wrong.
+        let isMeant = isOffered && (!ext.isEmpty && !GrabPlan.pages.contains(ext) && !ext.allSatisfy(\.isNumber) && url.pathExtension.lowercased() == ext || wanted.map { !($0 as NSString).pathExtension.isEmpty } == true)
+        // A page or a message, unless the server or the page insists that this is a file.
+        if isPage(mime) { return disposition != nil || isOffered && ["html", "htm"].contains(ext) && wanted != nil ? Verdict(kind: said ?? .document, name: name) : nil }
+        if isMessage(mime), said.map({ $0 != .document && $0 != .other && ext != "svg" }) ?? true { return disposition != nil || said == nil && isMeant ? Verdict(kind: said ?? .document, name: name) : nil }
+        let isUnknown = told == nil && said == nil
+        guard !isUnknown || disposition != nil || isBinary(mime) || isMeant && !mime.isEmpty else { return nil }
+        var kind = told ?? said ?? (mime.hasPrefix("text/") ? .document : .other)
 
         if let told, let right = FileNaming.preferredExtension(mime).map({ $0 == "jpeg" ? "jpg" : $0 }) {
             func rename() { name = (said == nil ? name : (name as NSString).deletingPathExtension) + "." + right }
@@ -53,9 +76,10 @@ extension ContentFinder {
             default: if ext != right { rename() }
             }
         }
-        if given == nil, let title, [.video, .audio].contains(kind) {
-            let stem = (name as NSString).deletingPathExtension
-            if let rest = remains(of: stem) { name = file(title + (rest.isEmpty ? "" : " " + rest), (name as NSString).pathExtension) }
+        if given == nil, let title, let rest = remains(of: (name as NSString).deletingPathExtension) {
+            // The number in "720.mp4" is worth keeping. The one in "/download/8123" is only good for the site.
+            let isMedia = kind == .video || kind == .audio
+            if isMedia || isOffered { return Verdict(kind: kind, name: file(title + (rest.isEmpty || !isMedia ? "" : " " + rest), (name as NSString).pathExtension), hasTitle: true) }
         }
         return Verdict(kind: kind, name: name)
     }
@@ -88,7 +112,7 @@ extension ContentFinder {
         for part in query.split(separator: "&") {
             guard let value = part.split(separator: "=", maxSplits: 1).last, let text = String(value).removingPercentEncoding?.replacingOccurrences(of: "+", with: " ") else { continue }
             let name = (text.split(whereSeparator: { "/\\?;\"=".contains($0) }).last.map(String.init) ?? "").trimmingCharacters(in: .whitespaces)
-            if kinds[(name as NSString).pathExtension.lowercased()] != nil, name.count > 4 { return name }
+            if kind(named: name) != nil, name.count > 4 { return name }
         }
         return nil
     }
@@ -111,11 +135,17 @@ extension ContentFinder {
         url.pathComponents.suffix(3).reversed().lazy.map { ($0 as NSString).deletingPathExtension }.first { $0.count > 3 && $0.count < 80 && remains(of: $0) == nil && $0.filter(\.isLetter).count > $0.count / 2 }
     }
     private static func words(_ s: String) -> Set<String> { Set(s.split(separator: " ").map(String.init)) }
-    private static let dull = words("video videos movie clip audio sound track file files media stream master playlist index manifest main source src default original orig output out final download downloads get view play player content asset untitled unknown test hls dash mp4 mp3 m4a webm web mobile desktop high low medium hd sd hq lq fhd uhd 4k full h264 x264 hevc avc aac vp9 av1")
+    private static let dull = words("video videos movie clip audio sound track file files document attachment attachments export media stream master playlist index manifest main source src default original orig output out final download downloads downloader get getfile view play player content asset untitled unknown test hls dash mp4 mp3 m4a webm web mobile desktop high low medium hd sd hq lq fhd uhd 4k full h264 x264 hevc avc aac vp9 av1")
 
     /// What buttons say. It isn't the name of anything.
     static func isPhrase(_ text: String) -> Bool { text.lowercased().split(whereSeparator: { !$0.isLetter }).allSatisfy { phrases.contains(String($0)) || dull.contains(String($0)) } }
     private static let phrases = words("click here to this the a now link links free watch listen read more open show see pdf doc zip kb mb gb size of for in and or your our as save save as click tap version direct mirror herunterladen hier télécharger ici descargar aquí scarica baixar скачать download")
+
+    /// "Photos (ZIP, 3 MB)" → "Photos"
+    static func withoutRemarks(_ text: String) -> String {
+        guard let last = text.last, last == ")" || last == "]", let open = text.lastIndex(of: last == ")" ? "(" : "["), open > text.startIndex, isPhrase(String(text[open...])) else { return text }
+        return text[..<open].trimmingCharacters(in: .whitespaces)
+    }
 
     /// "1080p60" → 1080
     static func height(_ label: String) -> Int? { label.hasPrefix("4K") ? 2160 : label.hasPrefix("8K") ? 4320 : label.contains("p") ? Int(label.prefix { $0.isNumber }) : nil }
@@ -137,8 +167,8 @@ extension ContentFinder {
     // MARK: Contents
 
     static let playlist = "application/vnd.apple.mpegurl", manifest = "application/dash+xml"
-    /// A stretch of a stream, which is of no use by itself.
-    static let piece = "piece"
+    /// A stretch of a stream, which is of no use by itself. The other can be one too, but also a whole recording.
+    static let piece = "piece", transport = "video/mp2t"
 
     /// What the beginning of a file says it is. "text/plain" is anything that can be read. Nil if there is no telling.
     static func contents(_ start: Data) -> String? {
@@ -149,7 +179,8 @@ extension ContentFinder {
             for (brand, type) in [("M4A", "audio/mp4"), ("M4B", "audio/mp4"), ("qt", "video/quicktime"), ("hei", "image/heic"), ("mif1", "image/heic"), ("avif", "image/avif")] where has(brand, at: 8) { return type }
             return "video/mp4"
         }
-        if ["styp", "moof", "sidx"].contains(where: { has($0, at: 4) }) || b.count > 376 && b[0] == 0x47 && b[188] == 0x47 && b[376] == 0x47 { return piece }
+        if ["styp", "moof", "sidx"].contains(where: { has($0, at: 4) }) { return piece }
+        if b.count > 376, b[0] == 0x47, b[188] == 0x47, b[376] == 0x47 { return transport }
         if ["moov", "mdat", "wide"].contains(where: { has($0, at: 4) }) { return "video/quicktime" }
         if b.starts(with: [0x1A, 0x45, 0xDF, 0xA3]) { return String(decoding: b.prefix(64), as: UTF8.self).contains("webm") ? "video/webm" : "video/x-matroska" }
         if has("RIFF") { return has("WAVE", at: 8) ? "audio/wav" : has("AVI ", at: 8) ? "video/x-msvideo" : has("WEBP", at: 8) ? "image/webp" : nil }
@@ -161,7 +192,8 @@ extension ContentFinder {
 
         let text = String(decoding: b, as: UTF8.self).drop { $0.isWhitespace || $0 == "\u{FEFF}" }
         if text.hasPrefix("#EXTM3U") { return playlist }
-        if text.prefix(2000).contains("<MPD") { return manifest }
+        // The second is Vimeo's own.
+        if text.prefix(2000).contains("<MPD") || text.hasPrefix("{") && text.contains("\"clip_id\"") { return manifest }
         let first = text.prefix(300).lowercased()
         if ["<!doctype html", "<html", "<head>", "<body"].contains(where: first.contains) { return "text/html" }
         return b.contains { $0 < 9 || $0 > 13 && $0 < 32 && $0 != 27 } ? nil : "text/plain"
@@ -177,17 +209,34 @@ extension ContentFinder {
         if host.hasPrefix("www.") { host.removeFirst(4) }
         if host.hasSuffix("wikimedia.org") || host.hasSuffix("wikipedia.org"), let name = wikiFile(url) { return "wikimedia/" + name }
         if let port = parts.port, port != 80, port != 443 { host += ":\(port)" }
-        // Without a file's name, a signature may be all that tells two of them apart. With a number that is unique in the
-        // world, nothing after the name matters.
-        let isNamed = kind(of: url) != nil || isPlaylist(url)
-        if isNamed, parts.path.split(separator: "/").contains(where: { $0.utf8.count == 36 && UUID(uuidString: String($0)) != nil }) { return host + parts.path }
-        parts.queryItems = parts.queryItems?.filter { item in
-            let name = item.name.lowercased()
-            return !(name.hasPrefix("utm_") || marks.contains(name) || isNamed && (signatures.contains(name) || name.hasPrefix("x-amz-") || name.hasPrefix("x-goog-")))
-        }.sorted { ($0.name, $0.value ?? "") < ($1.name, $1.value ?? "") }
+        // Without a file's name, a signature may be all that tells two of them apart.
+        let items = parts.queryItems ?? [], extra = kind(of: url) != nil || isPlaylist(url) ? signature(in: items) : []
+        // Podcasts are fetched by way of those who count listeners, who all add something of their own.
+        if kind(of: url) == .audio, parts.path.split(separator: "/").contains(where: { $0.utf8.count == 36 && UUID(uuidString: String($0)) != nil }) { return host + parts.path }
+        parts.queryItems = parts.queryItems.map { _ in items.filter { !extra.contains($0.name) && !$0.name.lowercased().hasPrefix("utm_") && !marks.contains($0.name.lowercased()) }.sorted { ($0.name, $0.value ?? "") < ($1.name, $1.value ?? "") } }
         let query = parts.percentEncodedQuery ?? ""
         return host + (parts.path.isEmpty ? "/" : parts.path) + (query.isEmpty ? "" : "?" + query)
     }
+
+    /// The parameters that only say who may fetch a file, and until when. They are new on every visit. "v=2" and "token=x" by
+    /// themselves can also be what tells two files apart, so they only count as part of a whole signature.
+    static func signature(in items: [URLQueryItem]) -> Set<String> {
+        let names = Dictionary(items.map { ($0.name.lowercased(), $0) }) { first, _ in first }
+        func has(_ list: String...) -> Bool { list.allSatisfy { names[$0] != nil } }
+        var found: Set<String> = []
+        func take(_ list: String) { for name in words(list) { if let item = names[name] { found.insert(item.name) } } }
+        for start in ["x-amz-", "x-goog-"] where names[start + "signature"] != nil { found.formUnion(names.filter { $0.key.hasPrefix(start) }.map(\.value.name)) }
+        if has("signature", "expires") || has("signature", "policy") { take("signature expires policy key-pair-id awsaccesskeyid googleaccessid ossaccesskeyid") }
+        if has("sig", "se") { take("sig se sp sv sr st spr sip ske skoid sktid skt sks skv si") }
+        take("hdnea hdnts hdntl __gda__")
+        // A date and a secret.
+        func value(_ name: String) -> String { names[name]?.value ?? "" }
+        let end = ["expires", "expire", "expiry", "exp", "e", "ttl", "validto", "deadline", "wstime", "txtime", "t"].first { value($0).utf8.count >= 8 && value($0).utf8.count <= 13 && value($0).allSatisfy(\.isHexDigit) && value($0).contains(where: \.isNumber) }
+        let secret = ["token", "hash", "hmac", "md5", "sig", "sign", "signature", "st", "h", "s", "auth", "key", "wssecret", "txsecret", "verify"].first { value($0).utf8.count >= 12 }
+        if let end, let secret { take(end + " " + secret) }
+        return found
+    }
+
     /// Wikipedia and its sisters have the same file in many places: ".../commons/a/ab/Cat.jpg", ".../Special:Redirect/file/Cat.jpg".
     private static func wikiFile(_ url: URL) -> String? {
         let steps = url.path.split(separator: "/").map(String.init)
@@ -195,7 +244,14 @@ extension ContentFinder {
         return steps.count == 5 && steps[0] == "wikipedia" && steps[3].hasPrefix(steps[2]) || steps.dropLast().last == "file" ? name.replacingOccurrences(of: " ", with: "_") : nil
     }
     private static let marks = words("fbclid gclid dclid msclkid yclid igshid mc_cid mc_eid _ga _gl ref_src ref_url")
-    private static let signatures = words("signature sig sign expires expire exp policy key-pair-id awsaccesskeyid googleaccessid token auth auth_key hash hmac hdnea hdnts hdntl md5 st e ttl validfrom validto verify wssecret wstime txsecret txtime se sp sv sr ske skoid sktid skt sks skv _ t ts v ver version cb rnd nocache")
+
+    /// The end of an address, from the number that only this video has. That stays the same on another server, or behind
+    /// another signature: "/s=81f0/8f3a9c21/1.ts" → "8f3a9c21/1.ts". Without one, it takes all of it, and the website.
+    static func trail(_ url: URL) -> String {
+        let steps = url.path.split(separator: "/").map(String.init)
+        guard let i = steps.dropLast().lastIndex(where: { $0.utf8.count >= 8 && $0.contains(where: \.isNumber) }) else { return GrabPlan.domain(url.host?.lowercased() ?? "") + url.path }
+        return steps[i...].joined(separator: "/")
+    }
 
     static func isPlaylist(_ url: URL) -> Bool { ["m3u8", "mpd"].contains(url.pathExtension.lowercased()) }
 
@@ -283,16 +339,54 @@ extension ContentFinder {
         return ["jquery", "bootstrap", "polyfill", "react", "angular", "vue", "vendor", "lodash", "modernizr", "analytics", "gtag", "gtm", "recaptcha", "fontawesome", "webpack", "runtime", "framework", "sentry", "gsap", "swiper", "slick", "popper", "mathjax", "wp-emoji", "comment-reply", "cookie"].contains { name.hasPrefix($0) }
     }
 
-    /// An address without a file's name that sounds as if there was a file, or a list of files, behind it.
-    static func soundsLike(_ url: URL, _ words: Set<String>) -> Bool {
-        (url.path + " " + (url.query ?? "")).lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).contains { words.contains(String($0)) }
-    }
-    static let downloads = words("download downloads downloader dl attachment attachments getfile file files export blob raw pdf mp3 mp4 zip epub")
+    private static func spoken(_ text: String) -> Set<String> { Set(SiteGrabber.words(in: String(text.prefix(3000)))) }
+    private static func steps(_ url: URL) -> [String] { url.path.split(separator: "/").map(String.init) }
+    /// "8123", "8f3a9c": a number that the site has for something.
+    private static func isNumber(_ step: String) -> Bool { step.contains(where: \.isNumber) && (step.allSatisfy(\.isNumber) || step.utf8.count >= 6 && !step.contains(".") && step.filter(\.isNumber).count * 4 > step.count) }
+
     /// The way to a file, possibly with a page in between.
     static func saysDownload(_ url: URL, _ text: String?) -> Bool {
-        soundsLike(url, ["download", "downloads", "dl"]) || text.map { t in ["download", "herunterladen", "télécharger", "descargar", "scarica", "baixar", "скачать", "下载", "下載", "ダウンロード", "다운로드", "indir", "pobierz"].contains { t.lowercased().contains($0) } } == true
+        !spoken(url.path + " " + (url.query ?? "")).isDisjoint(with: ["download", "downloads", "dl"]) || text.map { t in ["download", "herunterladen", "télécharger", "descargar", "scarica", "baixar", "скачать", "下载", "下載", "ダウンロード", "다운로드", "indir", "pobierz"].contains { t.lowercased().contains($0) } } == true
     }
-    static let lists = words("api config playlist playlists manifest player video videos media audio stream streams source sources track tracks episode episodes embed hls dash m3u8 mpd")
+
+    /// Whether there could be a file behind a link that doesn't name one.
+    static func mayBeFile(_ url: URL, _ text: String?) -> Bool {
+        let words = spoken(url.path + " " + (url.query ?? ""))
+        if saysDownload(url, text) || !words.isDisjoint(with: ["downloader", "attachment", "attachments", "getfile", "export", "blob", "raw", "pdf", "mp3", "mp4", "zip", "epub"]) { return true }
+        // "/files/12", but not "/files/settings".
+        return !words.isDisjoint(with: ["file", "files"]) && (steps(url).last.map(isNumber) ?? false || url.query?.contains(where: \.isNumber) == true)
+    }
+
+    /// Whether data about a video or a list of videos could be behind an address that is only written in a script:
+    /// "/api/video/42", "/player/config?id=42", "/media/42/playlist".
+    static func mayListMedia(_ url: URL) -> Bool {
+        let steps = steps(url), media: Set<String> = ["playlist", "playlists", "manifest", "player", "video", "videos", "media", "audio", "stream", "streams", "source", "sources", "track", "tracks", "episode", "episodes", "embed", "hls", "dash", "m3u8", "mpd", "vod"]
+        guard let last = steps.last, !spoken(url.path + " " + (url.query ?? "")).isDisjoint(with: media) else { return false }
+        return isNumber(last) || !spoken(last).isDisjoint(with: media.union(["config", "info", "data", "details", "meta", "metadata", "json", "options", "settings", "urls", "url", "list", "all"]))
+    }
+
+    /// Whether looking could already be too much: the link may only work once, or fetching from it may cost something.
+    static func isPrecious(_ url: URL, _ text: String?) -> Bool {
+        let host = url.host?.lowercased() ?? "", path = url.path.lowercased(), items = URLComponents(url: url, resolvingAgainstBaseURL: true)?.queryItems ?? []
+        if let text, !spoken(text).isDisjoint(with: ["credit", "credits", "coin", "coins", "points", "premium", "costs", "buy", "purchase"]) || text.contains(where: { "€$£".contains($0) }) { return true }
+        if host.hasSuffix("google.com") || host.hasSuffix("googleusercontent.com") || host.hasSuffix("dropbox.com") { return false }
+        if items.contains(where: { ["confirm", "pay", "price", "credits"].contains($0.name.lowercased()) }) || steps(url).contains(where: { $0.lowercased() == "premium" }) { return true }
+        // What is there for everybody, or for some time, can be asked about.
+        if ["cdn", "static", "assets", "media", "images", "img", "storage", "uploads", "s3"].contains(where: { host.hasPrefix($0) }) || ["amazonaws.com", "cloudfront.net", "githubusercontent.com", "akamaized.net", "fastly.net", "website-files.com", "shopify.com"].contains(where: { host.hasSuffix($0) }) { return false }
+        if ["/wp-content/", "/uploads/", "/assets/", "/static/", "/releases/download/"].contains(where: path.contains) { return false }
+        let signature = signature(in: items), secrets = steps(url).dropLast(kind(of: url) == nil ? 0 : 1) + items.filter { !signature.contains($0.name) }.compactMap(\.value)
+        let isDoor = !spoken(url.path + " " + items.map(\.name).joined(separator: " ")).isDisjoint(with: ["download", "downloads", "dl", "get", "token", "ticket", "order", "orders", "link", "access", "secure", "protected", "claim", "once", "temp", "tmp", "key", "code", "d", "t"])
+        return secrets.contains { isRandom($0, isDoor ? 6 : 16) }
+    }
+
+    /// A long number that nobody could guess, such as "8f3a9c" or "dQw4w9WgXcQ".
+    private static func isRandom(_ text: String, _ least: Int) -> Bool {
+        let solid = text.filter { $0 != "-" && $0 != "_" }, digits = solid.filter(\.isNumber).count
+        guard solid.utf8.count >= least, solid.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }), digits > 0, digits < solid.count else { return false }
+        if solid.allSatisfy(\.isHexDigit) { return true }
+        // Capitals in the middle of words, and digits in between.
+        return solid.utf8.count >= max(10, least) && solid.contains(where: \.isUppercase) && solid.contains(where: \.isLowercase)
+    }
 
     // MARK: Pictures
 
@@ -314,21 +408,30 @@ extension ContentFinder {
         guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: true) else { return Version(same: url.absoluteString) }
         var result = Version(same: ""), width: Int?, factor = 1
 
-        /// Takes the size out of a name or a folder, and notes it.
-        func strip(_ text: String) -> String {
+        /// Takes the size out of a name or a folder, and notes it. "print-20x30" is a size as well, but of something else, and
+        /// "s01" and "w12" are numbers. Whatever is left of the name must still be a name.
+        func strip(_ text: String, isFolder: Bool) -> String {
             var text = text
+            func take(_ pattern: String, _ body: (Substring) -> Bool) {
+                guard let r = text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) else { return }
+                let rest = text.replacingCharacters(in: r, with: "")
+                if isFolder || rest.contains(where: { $0.isLetter || $0.isNumber }), body(text[r]) { text = rest }
+            }
+            func number(_ s: Substring) -> Int? { Int(s.drop { !$0.isNumber }.prefix { $0.isNumber }) }
             // "\d" would also find the digits of other scripts, which `Int` can't read.
-            if let r = text.range(of: #"(?<![0-9a-z])[0-9]{2,5}x[0-9]{2,5}(?![0-9a-z])"#, options: [.regularExpression, .caseInsensitive]), case let size = text[r].lowercased().split(separator: "x").compactMap({ Int($0) }), size.count == 2 {
+            take(#"(?<![0-9a-z])[1-9][0-9]{1,4}x[1-9][0-9]{1,4}(?![0-9a-z])"#) { found in
+                let size = found.lowercased().split(separator: "x").compactMap { Int($0) }
+                guard size.count == 2, size.min()! >= 100 || size[0] == size[1] else { return false }
                 (result.width, result.height) = (size[0], size[1])
                 width = size.max()
-                text.removeSubrange(r)
+                return true
             }
-            if let r = text.range(of: #"^\d{2,5}px-|(?<=[-_])(w\d{2,5}|\d{2,5}w|s\d{2,5}-c\d+)$|^[swh]\d{2,5}(-[a-z0-9-]+)?$"#, options: .regularExpression) { width = Int(text[r].drop { !$0.isNumber }.prefix { $0.isNumber }); text.removeSubrange(r) }
-            if let r = text.range(of: #"@[1-4]x$"#, options: .regularExpression) { factor = Int(text[r].dropFirst().prefix(1)) ?? 1; text.removeSubrange(r) }
-            if let r = text.range(of: #"(?<=[-_]|^)(thumbs?|thumbnails?|tn|small|sm|medium|med|md|previews?|large|lg|xl|big|full|scaled|orig|originals?)$"#, options: [.regularExpression, .caseInsensitive]) {
-                let word = text[r].lowercased()
+            take(#"^[1-9][0-9]{1,4}px-|(?<=[-_])(w[1-9][0-9]{2,4}|[1-9][0-9]{2,4}w|s[1-9][0-9]{1,4}-c[0-9]+)$"# + (isFolder ? "|^[swh][1-9][0-9]{2,4}(-[a-z0-9-]+)?$|^s[1-9][0-9]-c$" : "")) { width = number($0) ?? width; return true }
+            take(#"@[1-4]x$"#) { factor = number($0) ?? 1; return true }
+            take(#"(?<=[-_])(thumbs?|thumbnails?|tn|small|sm|medium|med|md|previews?|large|lg|xl|big|full|scaled|orig|originals?)$"# + (isFolder ? "|^(thumbs?|thumbnails?|small|medium|previews?|large|big|full|originals?)$" : "")) { word in
+                let word = word.lowercased()
                 result.rank = word.hasPrefix("t") ? 100 : word.hasPrefix("s") && word != "scaled" ? 200 : word.hasPrefix("m") || word.hasPrefix("p") ? 500 : word.hasPrefix("o") || word == "full" ? 100_000 : 1000
-                text.removeSubrange(r)
+                return true
             }
             return text.trimmingCharacters(in: CharacterSet(charactersIn: "-_"))
         }
@@ -336,22 +439,42 @@ extension ContentFinder {
         guard let last = steps.popLast() else { return Version(same: key(url)) }
         // "c_fill,w_300,h_200" and "width=300,quality=75" are orders to a program that makes the sizes.
         steps = steps.filter { step in
-            guard step.range(of: #"^([a-z]{1,3}_[\w.:-]+)(,[a-z]{1,3}_[\w.:-]+)+$|^(w|h|width|height)[=_:]\d+(,.*)?$"#, options: .regularExpression) != nil else { return true }
+            guard step.range(of: #"^([a-z]{1,3}_[\w.:-]+)(,[a-z]{1,3}_[\w.:-]+)+$|^(w|h|width|height)[=_:]\d+(,.*)?$"#, options: .regularExpression) != nil else {
+                // "rs:fit:700:0"
+                guard step.range(of: #"^(rs|resize|size|s|w|h|q|quality|g|gravity|fit|crop|dpr|f|format|max)(:[a-z0-9.]+)+$"#, options: .regularExpression) != nil else { return true }
+                width = step.split(separator: ":").compactMap { Int($0) }.filter { $0 >= 100 }.max() ?? width
+                return false
+            }
             width = step.split(separator: ",").first { $0.hasPrefix("w") }.flatMap { Int($0.drop { !$0.isNumber }) }
             return false
-        }.map(strip)
-        let stem = strip((last as NSString).deletingPathExtension)
+        }.map { strip($0, isFolder: true) }
+        let stem = strip((last as NSString).deletingPathExtension, isFolder: false)
+        let isNamed = kind(of: url) == .picture
         parts.queryItems = parts.queryItems?.filter { item in
-            let name = item.name.lowercased()
-            if name == "s", let size = item.value.flatMap({ Int($0) }) { width = size; return false } // elsewhere it is a signature
-            if ["w", "width", "imwidth", "wid", "maxwidth", "max-width", "mw", "rw", "sw"].contains(name) { width = item.value.flatMap { Int($0) } ?? width; return false }
-            return !["h", "height", "imheight", "hei", "maxheight", "mh", "rh", "sh", "size", "resize", "fit", "crop", "quality", "q", "qlt", "dpr", "auto", "fm", "scale", "downsize", "ixlib", "ixid", "cs", "strip", "sharp", "impolicy", "rect", "ar", "blur", "c", "f", "fmt"].contains(name)
+            let name = item.name.lowercased(), value = item.value?.lowercased() ?? ""
+            // With a program instead of a picture, one letter can mean anything: "image.php?c=12".
+            guard isOrder(name, value), isNamed || !["c", "s", "f", "q"].contains(name) else { return true }
+            if ["w", "width", "imwidth", "wid", "maxwidth", "max-width", "mw", "rw", "sw", "s"].contains(name) { width = Int(value) ?? width }
+            return false
         }
         if let width { result.rank = width.multipliedReportingOverflow(by: factor).partialValue } else if factor > 1, result.rank == 10_000 { result.rank += factor }
         if factor > 1 { result.width = result.width.map { $0 * factor }; result.height = result.height.map { $0 * factor } }
         parts.path = "/" + (steps.filter { !$0.isEmpty } + [stem]).joined(separator: "/")
         result.same = key(parts.url ?? url)
         return result
+    }
+
+    /// Whether a parameter only says how large or in which format a picture is wanted: "w=300", "fm=webp", but not "f=cat.jpg".
+    private static func isOrder(_ name: String, _ value: String) -> Bool {
+        let isSize = !value.isEmpty && value.utf8.count <= 5 && value.allSatisfy { $0.isASCII && $0.isNumber }
+        switch name {
+        case "w", "width", "imwidth", "wid", "maxwidth", "max-width", "mw", "rw", "sw", "s", "h", "height", "imheight", "hei", "maxheight", "mh", "rh", "sh", "quality", "q", "qlt", "blur": return isSize
+        case "c": return isSize && value.utf8.count <= 3
+        case "f", "fm", "fmt", "format": return ["webp", "avif", "jpg", "jpeg", "pjpg", "png", "auto", "jxl"].contains(value)
+        case "size", "resize", "downsize", "rect", "crop", "fit", "scale", "dpr", "ar": return value.utf8.count <= 30 && !value.contains("/") && (kinds[(value as NSString).pathExtension] == nil)
+        case "auto", "ixlib", "ixid", "cs", "strip", "sharp", "impolicy": return true
+        default: return false
+        }
     }
 
     private static func original(of url: URL) -> URL? {

@@ -235,10 +235,53 @@ public final class SiteGrabber: @unchecked Sendable {
 
     /// With the user's cookies, following a link like these could do something they would regret. Only meant for
     /// links: what a page shows by itself, the browser has fetched already, whatever it is called.
-    static func isRisky(_ url: URL) -> Bool {
-        let text = (url.path + "?" + (url.query ?? "")).lowercased()
-        return text.range(of: #"(log|sign)[-_]?(out|off)|unsubscribe|(^|[/?&=_-])(delete|remove|destroy|cancel|unfollow|block|add-to-cart|addtocart|buy|checkout)([/?&=_-]|$)"#, options: .regularExpression) != nil
+    /// - Parameter inDoubt: nothing speaks for asking either, so "/files/clear" is enough to leave it. Usually, it could also
+    ///   be a page about that.
+    static func isRisky(_ url: URL, inDoubt: Bool = false) -> Bool {
+        let steps = url.path.split(separator: "/").map(String.init)
+        for (i, step) in steps.enumerated() {
+            let ext = (step as NSString).pathExtension.lowercased(), isProgram = !ext.isEmpty && (GrabPlan.pages.contains(ext) || programs.contains(ext)), isLast = i == steps.count - 1
+            // "delete.pdf" is a file that is called that.
+            if isLast, !ext.isEmpty, !isProgram, !ext.allSatisfy(\.isNumber) { continue }
+            let name = isProgram ? (step as NSString).deletingPathExtension : step, words = words(in: name)
+            guard let first = words.first else { continue }
+            // "how-to-delete-old-photos" is about it, while "delete-photo" does it.
+            if isGrave(words.count <= 3 ? words : Array(words.prefix(2))) { return true }
+            // The milder ones have to be all there is to it: "/video/12/vote", "/like/12", "markAllRead", but not "like-a-stone".
+            func hasNumber(_ i: Int) -> Bool { steps.indices.contains(i) && steps[i].contains(where: \.isNumber) }
+            guard isLast || i == steps.count - 2 && hasNumber(i + 1), words.count == 1 || !name.contains("-") && !name.contains(" ") else { continue }
+            if isProgram && words.contains(where: ambiguous.contains) || mild.contains(first) && (inDoubt || isProgram || words.count > 1 || hasNumber(i - 1) || hasNumber(i + 1) || url.query != nil) { return true }
+        }
+        for item in URLComponents(url: url, resolvingAgainstBaseURL: true)?.queryItems?.prefix(100) ?? [] {
+            let name = words(in: item.name), value = words(in: String((item.value ?? "").prefix(100)))
+            if isGrave(name) || name.count == 1 && ["vote", "approve", "accept", "reject", "pay", "add", "qty", "quantity"].contains(name[0]) { return true }
+            if let last = name.last, ["action", "act", "do", "op", "operation", "cmd", "command", "task", "method", "func", "function"].contains(last), isGrave(value) || value.contains(where: { mild.contains($0) || ambiguous.contains($0) }) { return true }
+        }
+        return false
     }
+
+    /// "removeFromShare", "remove_from_share" → "remove", "from", "share"
+    static func words(in name: String) -> [String] {
+        var words: [String] = [], word = "", wasSmall = false
+        for c in name.prefix(300) {
+            if !c.isLetter && !c.isNumber || c.isUppercase && wasSmall { if !word.isEmpty { words.append(word.lowercased()) }; word = "" }
+            if c.isLetter || c.isNumber { word.append(c) }
+            wasSmall = c.isLowercase || c.isNumber
+        }
+        return word.isEmpty ? words : words + [word.lowercased()]
+    }
+
+    private static func isGrave(_ words: [String]) -> Bool {
+        words.contains(where: grave.contains) || zip(words, words.dropFirst()).contains { ["log", "sign"].contains($0) && ["out", "off"].contains($1) || $0 == "add" && ["to", "cart", "basket"].contains($1) }
+    }
+    private static func list(_ s: String) -> Set<String> { Set(s.split(separator: " ").map(String.init)) }
+    private static let programs = list("pl py rb cgi ashx axd fcgi dll")
+    /// Takes something away, ends something or costs money.
+    private static let grave = list("delete deleteall remove removeall destroy cancel unfollow unsubscribe unlike unfriend unlink unpublish logout logoff signout signoff deactivate block unblock uninstall buy buynow checkout addtocart")
+    /// Changes something.
+    private static let mild = list("trash erase wipe purge terminate revoke ban kick restart reboot shutdown purchase like dislike vote upvote downvote follow star unstar pin unpin favorite favourite unfavorite bookmark flag mark clear empty reset restore rename move update edit set confirm accept approve reject decline deny send resend submit publish pay subscribe join leave enable disable activate redeem claim invite merge lock unlock grant extend renew refresh toggle hide unhide mute unmute snooze dismiss finish heartbeat ping poll")
+    /// As the name of a program, these do something. Otherwise they are as likely to be a place: "/share/12", "/order/12".
+    private static let ambiguous = list("order share save post report comment reply rate register run start stop copy new create add insert book reserve")
 
     // MARK: - Sizes
 

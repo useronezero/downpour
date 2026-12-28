@@ -312,9 +312,11 @@ final class BrowserLink {
 
     private func inspect(_ m: [String: Any], _ client: SocketServer.Client) {
         guard let id = m["id"], let request = request(m) else { return }
-        let isPage = m["kind"] as? String == "page", proxy = center.settings.proxy, engine = windows.engine
+        let isPage = m["kind"] as? String == "page", proxy = center.settings.proxy, engine = windows.engine, noYouTube = m["noYouTube"] as? Bool == true
+        // Pages can name anything as a playlist, so this has to know which one did.
+        let page = page(m) ?? request.referrer.flatMap(URL.init(string:))
         Task {
-            let offer = isPage ? await MediaInspector.inspectPage(request.url, as: request) { await engine.renew() } : await MediaInspector.inspect(request, proxy: proxy)
+            let offer = isPage ? await MediaInspector.inspectPage(request.url, as: request, leavesOutYouTube: noYouTube, proxy: proxy) { await engine.renew() } : await MediaInspector.inspect(request, on: page, proxy: proxy, leavesOutYouTube: noYouTube)
             let choices = (try? JSONEncoder().encode(offer.choices)).flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? []
             client.send(["type": "offer", "id": id, "title": offer.title ?? NSNull(), "choices": choices, "problem": offer.problem ?? NSNull(), "note": offer.note ?? NSNull(), "addresses": offer.addresses ?? NSNull()])
         }

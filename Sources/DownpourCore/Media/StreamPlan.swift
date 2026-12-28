@@ -65,24 +65,30 @@ struct StreamPlan: Equatable {
 /// Small requests: playlists, manifests and keys.
 public final class Fetcher: @unchecked Sendable {
     let spec: RequestSpec
+    private let border: Border?
     private let session: URLSession
     /// No playlist is anywhere near as long.
     private static let most = 32 << 20
 
-    public init(_ spec: RequestSpec, proxy: ProxySettings? = nil) {
+    public convenience init(_ spec: RequestSpec, proxy: ProxySettings? = nil) { self.init(spec, proxy: proxy, border: nil) }
+
+    /// - Parameter border: for what a page has named, rather than the user.
+    init(_ spec: RequestSpec, proxy: ProxySettings? = nil, border: Border?) {
         self.spec = spec
+        self.border = border
         let jar = URLSessionConfiguration.ephemeral.httpCookieStorage
         spec.fill(jar)
         let c = URLSessionConfiguration.download(jar: jar, proxy: proxy, perHost: 6)
         c.timeoutIntervalForRequest = 20
         // For servers that send a byte now and then.
         c.timeoutIntervalForResource = 600
-        session = URLSession(configuration: c, delegate: SessionGuard(spec), delegateQueue: nil)
+        session = URLSession(configuration: c, delegate: border.map { Guide(spec, $0) } ?? SessionGuard(spec), delegateQueue: nil)
     }
 
     deinit { session.invalidateAndCancel() }
 
     func get(_ url: URL) async throws -> (Data, HTTPURLResponse) {
+        if let border, await !border.mayPass(url) { throw DownloadError.unsupported("This leads into your own network, and the page is somewhere else.") }
         var request = spec.urlRequest(to: url)
         request.timeoutInterval = 20
         request.setValue("gzip, deflate, br", forHTTPHeaderField: "Accept-Encoding")
@@ -95,6 +101,8 @@ public final class Fetcher: @unchecked Sendable {
                 if (200..<300).contains(http.statusCode) { return (try await read(body, upTo: Self.most + 1, orThrow: true), http) }
                 last = http.statusCode == 401 && http.value(forHTTPHeaderField: "WWW-Authenticate") != nil ? DownloadError.authRequired(Site(http.url)?.text) : DownloadError.http(http.statusCode)
                 if DownloadError(last).isPermanent { throw last }
+                // A redirect that wasn't followed leads somewhere it mustn't.
+                if (300..<400).contains(http.statusCode) { throw DownloadError.unsupported("This leads to a place where the page has no business.") }
             } catch let e as DownloadError where e.isPermanent {
                 throw e
             } catch {
