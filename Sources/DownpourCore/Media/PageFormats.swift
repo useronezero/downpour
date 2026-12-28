@@ -44,9 +44,10 @@ struct PageFormat {
     /// Whether QuickTime and the rest of macOS can show it. Other players show everything.
     var playsOnMac: Bool {
         guard hasPicture else { return ["m4a", "mp4", "mp3", "aac", "wav", "aif", "aiff", "flac", "caf"].contains(ext) }
-        guard let codec = picture?.lowercased() else { return !isWebM && ext != "flv" }
-        if codec.hasPrefix("av01") || codec == "av1" { return Self.hasAV1 && !isWebM }
-        return !isWebM && !["vp8", "vp9", "vp08", "vp09", "theora", "flv", "h263"].contains { codec.hasPrefix($0) }
+        guard ["mp4", "m4v", "mov", "3gp"].contains(ext) else { return false }
+        guard let codec = picture?.lowercased() else { return true }
+        if codec.hasPrefix("av01") || codec == "av1" { return Self.hasAV1 }
+        return !["vp8", "vp9", "vp08", "vp09"].contains { codec.hasPrefix($0) }
     }
     /// Newer Macs have it built into the chip.
     private static let hasAV1 = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)

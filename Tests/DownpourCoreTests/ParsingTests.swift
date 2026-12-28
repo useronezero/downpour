@@ -161,6 +161,9 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(offer.choices.map(\.ext), ["webm", "webm", "mp4", "mp4", "m4a"])
         XCTAssertEqual(offer.choices.map(\.size), [9090, 5090, 3100, 500, 100])
         XCTAssertEqual(offer.note, "4K60 and 1440p60 need a player such as IINA or VLC.")
+        // Sites that don't say what is in their files: MP4 rather than what only other players can show.
+        let plain = MediaInspector.offer(["formats": [["format_id": "0", "ext": "mp4"], ["format_id": "1", "ext": "webm"], ["format_id": "2", "ext": "ogv"]]], page: URL(string: "https://x.com/")!)
+        XCTAssertEqual(plain.choices.map(\.ext), ["mp4"])
         // Protected, or only pictures.
         XCTAssertEqual(MediaInspector.offer(["formats": [["format_id": "1", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 720, "has_drm": true]]], page: URL(string: "https://x.com/")!).problem, DownloadError.protected.message)
     }
