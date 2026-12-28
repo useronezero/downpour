@@ -8,10 +8,21 @@ enum Muxer {
     /// Returns the finished file, whose extension says what it turned out to be.
     static func mux(_ given: [Input], in work: URL) async throws -> URL {
         // Sites aren't always right about what they send.
-        let inputs = given.map { Input(url: $0.url, container: container(of: $0.url) ?? $0.container, isVideo: $0.isVideo) }
+        let inputs = given.map { Input(url: $0.url, container: container(of: $0.url) ?? $0.container, isVideo: $0.isVideo) }, files = inputs.map(\.url), kinds = Set(inputs.map(\.container))
+        // A file that is complete can have more in it than a picture and a sound, such as other languages.
+        if inputs.count == 1, kinds == ["mp4"] && MP4Joiner.isComplete(files[0]) || kinds == ["webm"] && WebMJoiner.isComplete(files[0]) { return try keep(inputs[0], in: work) }
+
+        var problem: DownloadError?
+        do {
+            if kinds == ["mp4"] { return try MP4Joiner.join(files, in: work) }
+            if kinds == ["webm"] { return try WebMJoiner.join(files, in: work) }
+        } catch let e as DownloadError {
+            // Others may still make something of it. When there is no room, or it is protected, they can't do better.
+            switch e { case .damaged, .unsupported: problem = e; default: throw e }
+        }
+
         let mp4 = work.appendingPathComponent("output.mp4")
         try? FileManager.default.removeItem(at: mp4)
-
         if let ffmpeg = Tool.find("ffmpeg") {
             if try await run(ffmpeg, inputs, to: mp4, extra: ["-movflags", "+faststart", "-f", "mp4"]) { return mp4 }
             // VP9, Opus and a few others don't belong in MP4 on every version of ffmpeg.
@@ -19,22 +30,22 @@ enum Muxer {
             if try await run(ffmpeg, inputs, to: mkv, extra: ["-f", "matroska"]) { return mkv }
         }
 
-        if inputs.allSatisfy({ $0.container == "mp4" }), try await passthrough(inputs, to: mp4) { return mp4 }
-        if inputs.allSatisfy({ ["ts", "aac"].contains($0.container) }) {
+        if kinds == ["mp4"], problem != .damaged, try await passthrough(inputs, to: mp4) { return mp4 }
+        if kinds.isSubset(of: ["ts", "aac"]) {
             do {
-                try await TSRemuxer.remux(inputs.map(\.url), to: mp4)
+                try await TSRemuxer.remux(files, to: mp4)
                 return mp4
             } catch { try? FileManager.default.removeItem(at: mp4) }
         }
+        guard inputs.count == 1 else { throw problem ?? .unsupported("The sound and picture of this video don’t fit together. Try another quality.") }
+        return try keep(inputs[0], in: work)
+    }
 
-        if inputs.allSatisfy({ $0.container == "webm" }) { return try WebMJoiner.join(inputs.map(\.url), in: work) }
-
-        guard inputs.count == 1 else {
-            throw DownloadError.unsupported("The sound and picture of this video don’t fit together. Try another quality.")
-        }
-        let plain = work.appendingPathComponent("output." + inputs[0].container)
+    /// Nothing to join, so it stays as it is.
+    private static func keep(_ input: Input, in work: URL) throws -> URL {
+        let plain = work.appendingPathComponent("output." + input.container)
         try? FileManager.default.removeItem(at: plain)
-        try FileManager.default.moveItem(at: inputs[0].url, to: plain)
+        try FileManager.default.moveItem(at: input.url, to: plain)
         return plain
     }
 
@@ -65,18 +76,20 @@ enum Muxer {
         return false
     }
 
-    /// Apple's own frameworks can join MP4 tracks without any extra software.
+    /// Apple's own frameworks can join MP4 tracks too. They know formats that Downpour doesn't, but they aren't as exact.
     private static func passthrough(_ inputs: [Input], to output: URL) async throws -> Bool {
         let composition = AVMutableComposition()
         for input in inputs {
-            let asset = AVURLAsset(url: input.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+            let asset = AVURLAsset(url: input.url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true]), before = composition.tracks.count
             let types: [AVMediaType] = inputs.count == 1 ? [.video, .audio] : [input.isVideo ? .video : .audio]
             for type in types {
                 guard let track = try? await asset.loadTracks(withMediaType: type).first,
                       let range = try? await track.load(.timeRange),
                       let target = composition.addMutableTrack(withMediaType: type, preferredTrackID: kCMPersistentTrackID_Invalid) else { continue }
-                try? target.insertTimeRange(range, of: track, at: .zero)
+                try target.insertTimeRange(range, of: track, at: .zero)
             }
+            // Better none at all than a video without its sound.
+            guard composition.tracks.count > before else { return false }
         }
         guard !composition.tracks.isEmpty,
               let export = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough) else { return false }

@@ -57,16 +57,36 @@ final class JoinInput {
         try read(range) { d.append(contentsOf: $0) }
         return d
     }
+
+    /// Finds the picture and the sound: both in the same file, or each in one of two, whichever comes first.
+    /// - Parameter open: gives nil when a file doesn't have what is looked for.
+    static func pick<T>(_ inputs: [URL], _ open: (URL, _ isPicture: Bool) throws -> T?) throws -> [T] {
+        var found: [T] = [], left = inputs
+        for isPicture in [true, false] {
+            for i in left.indices {
+                guard let track = try open(left[i], isPicture) else { continue }
+                found.append(track)
+                if inputs.count > 1 { left.remove(at: i) }
+                break
+            }
+        }
+        guard !found.isEmpty, found.count >= inputs.count else { throw DownloadError.unsupported("The sound and picture of this video don’t fit together. Try another quality.") }
+        return found
+    }
 }
 
 /// The joined video. It is written from front to back in large pieces, and earlier parts can be filled in later.
 final class JoinOutput {
     private let file: PartFile
+    private var isFinished = false
     /// What isn't in the file yet.
     private var waiting: [UInt8] = [], written = 0
 
     /// - Parameter size: about how large it will be. The space is reserved, so that a full disk shows at the start.
     init(_ url: URL, size: Int) throws { file = try PartFile(url: url, size: Int64(size), startOver: true) }
+
+    /// Half a video would only take up room.
+    deinit { if !isFinished { unlink(file.url.path) } }
 
     var count: Int { written + waiting.count }
 
@@ -87,6 +107,7 @@ final class JoinOutput {
     func finish() throws {
         try flush()
         file.truncate(to: Int64(written))
+        isFinished = true
     }
 
     private func flush() throws {

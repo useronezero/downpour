@@ -19,17 +19,7 @@ enum WebMJoiner {
     /// - Parameter inputs: one file with everything, or one with the picture and one with the sound.
     /// - Returns: the new file, in the folder `work`.
     static func join(_ inputs: [URL], in work: URL) throws -> URL {
-        var tracks: [Track] = [], left = inputs
-        for isPicture in [true, false] {
-            for i in left.indices {
-                guard let track = try Track(left[i], isPicture: isPicture) else { continue }
-                tracks.append(track)
-                if inputs.count > 1 { left.remove(at: i) }
-                break
-            }
-        }
-        guard !tracks.isEmpty, tracks.count >= inputs.count else { throw DownloadError.unsupported("The sound and picture of this video don’t fit together. Try another quality.") }
-
+        let tracks = try JoinInput.pick(inputs) { try Track($0, isPicture: $1) }
         let isWebM = tracks.allSatisfy(\.isWebM), result = work.appendingPathComponent(isWebM ? "output.webm" : "output.mkv")
         let out = try JoinOutput(result, size: 1 << 16 + (inputs.count == 1 ? tracks[0].file.count : tracks.reduce(0) { $0 + $1.file.count }))
         // Times are counted in ticks. The finer ones of the two files can tell the times of both.
@@ -88,6 +78,25 @@ enum WebMJoiner {
         try out.fill(withUnsafeBytes(of: (Double(end) / Double(tick)).bitPattern.bigEndian) { Data($0) }, at: start + tracksAt - 8)
         try out.finish()
         return result
+    }
+
+    /// Whether players can find their way in it: it says how long it is, and it has an index.
+    static func isComplete(_ url: URL) -> Bool {
+        guard let file = try? JoinInput(url) else { return false }
+        var at = 0, start = 0, hasLength = false, hasIndex = false
+        for _ in 0..<100 {
+            guard let b = try? file.box(at, file.count), b.id != ID.cluster else { break }
+            at = b.id == ID.segment ? b.contents.lowerBound : b.contents.upperBound
+            if b.id == ID.segment { start = at; if b.isCut { return false } }
+            if b.id == ID.info { hasLength = (try? file.boxes(b.contents))?.contains { $0.id == ID.duration } == true }
+            if b.id == ID.cues { hasIndex = true }
+            // The index can also be at the end. Then something at the front says where.
+            for s in b.id == ID.seekHead ? (try? file.boxes(b.contents)) ?? [] : [] where s.id == ID.seek {
+                guard let parts = try? file.boxes(s.contents), let id = parts.first(where: { $0.id == ID.seekID }), let place = parts.first(where: { $0.id == ID.seekPosition }) else { continue }
+                if (try? file.value(id.contents)) == UInt64(ID.cues), let place = try? file.value(place.contents), place < file.count, (try? file.box(start + Int(place), file.count))?.id == ID.cues { hasIndex = true }
+            }
+        }
+        return hasLength && hasIndex
     }
 
     // MARK: - Reading

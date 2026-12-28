@@ -1,0 +1,467 @@
+import XCTest
+@testable import DownpourCore
+
+final class MP4Tests: XCTestCase {
+    private var folder: URL!
+    override func setUpWithError() throws {
+        folder = FileManager.default.temporaryDirectory.appendingPathComponent("mp4-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    }
+    override func tearDown() { try? FileManager.default.removeItem(at: folder) }
+
+    // MARK: - What has to work
+
+    func testJoinsPictureAndSound() throws {
+        let picture = Reel.picture(), sound = Reel.sound()
+        for (a, x) in [("ordinary", picture.ordinary), ("in pieces", picture.inPieces)] { for (b, y) in [("ordinary", sound.ordinary), ("in pieces", sound.inPieces)] {
+            let film = try joined(x, y)
+            XCTAssertEqual(film.tracks.count, 2)
+            try check(film.tracks[0], picture, "picture \(a), sound \(b)")
+            try check(film.tracks[1], sound, "picture \(a), sound \(b)")
+            XCTAssertEqual(film.seconds, 12, accuracy: 0.03)
+        } }
+        // It doesn't matter which comes first, or whether both are in one file.
+        try check(joined(sound.inPieces, picture.ordinary).tracks[0], picture)
+        try check(joined(sound.inPieces).tracks[0], sound)
+        try check(joined(picture.inPieces).tracks[0], picture)
+        let both = try joined(Reel.both(picture, sound))
+        try check(both.tracks[0], picture); try check(both.tracks[1], sound)
+        // Sound and picture lie close together, so that it plays while it is being copied.
+        let film = try joined(picture.inPieces, sound.inPieces), order = film.order
+        XCTAssertGreaterThan(order.count, 40)
+        XCTAssertTrue(zip(order, order.dropFirst()).allSatisfy { $0 != $1 }, "\(order)")
+        XCTAssertEqual(film.boxes, ["ftyp", "moov", "mdat"], "the tables come first")
+    }
+
+    func testManyWaysToMakeAFile() throws {
+        let shapes: [(String, (inout Reel) -> Void)] = [
+            ("numbers of eight bytes", { $0.isLong = true }), ("tables at the end", { $0.tablesLast = true }), ("a chunk for each", { $0.perPiece = 1 }), ("one large chunk", { $0.perPiece = 1000 }), ("only what differs", { $0.isTerse = true }),
+            ("defaults in the header", { $0.isTerse = true; $0.usualInHeader = true }), ("counted from the start of the file", { $0.usesOldPlaces = true }), ("other boxes in between", { $0.isPadded = true }), ("some other track first", { $0.id = 7; $0.hasOther = true }), ("without times", { $0.hasTimes = false }),
+        ]
+        for (name, shape) in shapes {
+            var picture = Reel.picture(), sound = Reel.sound()
+            shape(&picture); shape(&sound)
+            for (x, y) in [(picture.ordinary, sound.ordinary), (picture.inPieces, sound.inPieces)] {
+                let film = try joined(x, y)
+                try check(film.tracks[0], picture, name); try check(film.tracks[1], sound, name)
+            }
+        }
+    }
+
+    func testSoundAndPictureStayInStep() throws {
+        // Pictures that are decoded in another order than they are shown, as H.264 does it.
+        var picture = Reel.picture(), sound = Reel.sound()
+        for i in picture.moments.indices { picture.moments[i].shift = [2, 5, 1, 0][i % 4] * 512 }
+        let plain = try joined(picture.inPieces, sound.inPieces)
+        try check(plain.tracks[0], picture)
+        XCTAssertEqual(try XCTUnwrap(plain.tracks[0].shown.min()), 2.0 / 30, accuracy: 0.0001)
+        // The usual way to make up for that, and for the silence that encoders put in front of sound.
+        picture.edits = [(12_000, 1024)]; sound.edits = [(12_000, 1024)]
+        for (x, y) in [(picture.ordinary, sound.ordinary), (picture.inPieces, sound.inPieces)] {
+            let film = try joined(x, y)
+            try check(film.tracks[0], picture); try check(film.tracks[1], sound)
+            XCTAssertEqual(film.tracks[1].shown[1], 0, accuracy: 0.0001, "sound begins with its second moment")
+            XCTAssertEqual(try XCTUnwrap(film.tracks[0].shown.min()), 0, accuracy: 0.0001)
+        }
+        // One of them starts later. An edit list can say so, and so can the first piece.
+        for late in [0.5, 7.25] {
+            for isPicture in [true, false] {
+                var a = Reel.picture(), b = Reel.sound()
+                if isPicture { a.edits = [(Int64(late * 1000), -1), (0, 0)] } else { b.edits = [(Int64(late * 1000), -1), (0, 0)] }
+                for (x, y) in [(a.ordinary, b.ordinary), (a.inPieces, b.inPieces)] { let film = try joined(x, y); try check(film.tracks[0], a); try check(film.tracks[1], b) }
+                a.edits = []; b.edits = []
+                if isPicture { a.start = Int64(late * 15360) } else { b.start = Int64(late * 48000) }
+                let film = try joined(a.inPieces, b.inPieces)
+                try check(film.tracks[0], a); try check(film.tracks[1], b)
+                XCTAssertEqual(film.tracks[isPicture ? 0 : 1].shown[0], late, accuracy: 0.0001)
+                XCTAssertEqual(film.tracks[isPicture ? 1 : 0].shown[0], 0, accuracy: 0.0001)
+            }
+        }
+        // Counted from when the broadcast began. Both move by the same amount.
+        var a = Reel.picture(), b = Reel.sound()
+        a.start = 15360 * 1_700_000_000 + 7680; b.start = 48000 * 1_700_000_000
+        for from in [[], [(Int64(0), Int64(1024))]] {
+            b.edits = from
+            let film = try joined(a.inPieces, b.inPieces)
+            XCTAssertEqual(film.tracks[0].shown[0] - film.tracks[1].shown[0], 0.5 + (from.isEmpty ? 0 : 1024.0 / 48000), accuracy: 0.0001)
+            XCTAssertEqual(film.seconds, 12.5, accuracy: 0.03)
+        }
+    }
+
+    func testMissingPieces() throws {
+        // What comes after the gap stays where it was. The last picture remains, and sound pauses.
+        for isPicture in [true, false] {
+            var picture = Reel.picture(), sound = Reel.sound()
+            if isPicture { picture.missing = [3, 4, 9] } else { sound.missing = [2, 20, 21] }
+            let film = try joined(picture.inPieces, sound.inPieces)
+            try check(film.tracks[0], picture); try check(film.tracks[1], sound)
+            XCTAssertEqual(film.seconds, 12, accuracy: 0.03)
+            XCTAssertEqual(film.tracks[1].edits.filter { $0.from < 0 }.count, isPicture ? 0 : 2, "macOS only keeps silent when an edit list says so")
+        }
+        // At the end, there is nothing left to wait for.
+        var picture = Reel.picture()
+        picture.missing = [35]
+        try check(joined(picture.inPieces, Reel.sound().inPieces).tracks[0], picture)
+    }
+
+    func testAdvertsInBetween() throws {
+        // Another size, another clock that starts anew, and then the video goes on.
+        let film = Reel.picture()
+        var advert = Reel.picture(count: 50, seed: 7), rest = Reel.picture(count: 60, seed: 8)
+        advert.scale = 25_000; advert.kind = Reel.entry("avc1", Data("other".utf8))
+        for i in advert.moments.indices { advert.moments[i].time = Int64(i) * 1000; advert.moments[i].length = 1000 }
+        rest.start = 15360 * 12
+        let track = try joined(film.inPieces + advert.inPieces + rest.inPieces, Reel.sound().inPieces).tracks[0]
+        XCTAssertEqual(track.data, (film.moments + advert.moments + rest.moments).map(\.data))
+        XCTAssertEqual(track.kinds, [film.kind, advert.kind])
+        XCTAssertEqual(track.kindOf, [Int](repeating: 0, count: 360) + [Int](repeating: 1, count: 50) + [Int](repeating: 0, count: 60))
+        XCTAssertEqual(track.shown[360], 12, accuracy: 0.001)
+        XCTAssertEqual(track.shown[410], 14, accuracy: 0.001)
+        XCTAssertEqual(track.shown[411] - track.shown[410], 1.0 / 30, accuracy: 0.001)
+        // Pieces that overlap a little: time never goes backwards, and what follows is in its place.
+        var second = Reel.picture(count: 60, seed: 9)
+        second.start = 15360 * 12 - 1024
+        let overlapping = try joined(film.inPieces + second.inPieces.dropFirst(second.head.count), Reel.sound().inPieces).tracks[0]
+        XCTAssertEqual(overlapping.data.count, 420)
+        XCTAssertEqual(overlapping.shown[419], 12 + 57.0 / 30, accuracy: 0.001)
+    }
+
+    func testDescriptionsStayAsTheyAre() throws {
+        var picture = Reel.picture(), sound = Reel.sound()
+        picture.kind = Reel.entry("av01", el("av1C", Data([0x81, 9, 0x4C, 0])) + el("colr", Data("nclx".utf8) + Data([0, 9, 0, 16, 0, 9, 0])) + el("mdcv", Data(repeating: 3, count: 24)))
+        picture.matrix = be([UInt32(0), 0x10000, 0, 0xFFFF_0000, 0, 0, 0x0438_0000, 0, 0x4000_0000]) // held upright
+        sound.language = 0x10B2 // German
+        let film = try joined(picture.inPieces, sound.inPieces)
+        XCTAssertEqual(film.tracks[0].kinds, [picture.kind])
+        XCTAssertEqual(film.tracks[0].look, picture.matrix + be([1920 << 16, 1080 << 16] as [UInt32]))
+        XCTAssertEqual(film.tracks[1].language, 0x10B2)
+        XCTAssertEqual(film.tracks[1].kinds, [sound.kind])
+        XCTAssertTrue(film.brands.contains("av01"))
+        // The size of the picture isn't always where players look for it.
+        picture.size = (0, 0)
+        XCTAssertEqual(try joined(picture.inPieces, sound.inPieces).tracks[0].look.suffix(8), be([1920 << 16, 1080 << 16] as [UInt32]))
+        // Apple's encoder has its own way to tell how much silence there is at the front.
+        sound.remark = " 00000000 00000840 000001CA 00000000003F31F6"
+        XCTAssertEqual(try joined(picture.ordinary, sound.ordinary).tracks[1].shown[0], -2112.0 / 48000, accuracy: 0.0001)
+
+        sound.kind = Reel.entry("enca", el("sinf", Data(count: 8)))
+        for y in [sound.ordinary, sound.inPieces] { XCTAssertThrowsError(try joined(picture.ordinary, y)) { XCTAssertEqual($0 as? DownloadError, .protected) } }
+        XCTAssertThrowsError(try joined(picture.ordinary, picture.inPieces)) { XCTAssertTrue("\($0)".contains("don’t fit together")) }
+        XCTAssertThrowsError(try joined(picture.head, Reel.sound().inPieces), "a header without pieces")
+    }
+
+    /// The choice between the ways to join, from the outside.
+    func testMuxer() async throws {
+        func mux(_ files: (Data, String)...) async throws -> URL {
+            let inputs = try files.enumerated().map { n, f in let url = folder.appendingPathComponent("track\(n).\(f.1)"); try f.0.write(to: url); return Muxer.Input(url: url, container: f.1, isVideo: n == 0) }
+            return try await Muxer.mux(inputs, in: folder)
+        }
+        let picture = Reel.picture(), sound = Reel.sound()
+        // What it is called doesn't matter.
+        let pair = try await mux((picture.inPieces, "webm"), (sound.inPieces, "m4a"))
+        XCTAssertEqual(pair.lastPathComponent, "output.mp4")
+        try check(Film(Data(contentsOf: pair)).tracks[1], sound)
+        // A complete file stays exactly as it is, with everything in it.
+        let whole = Reel.both(picture, sound) + el("free", Data("something else".utf8)), kept = try await mux((whole, "mov"))
+        XCTAssertEqual(kept.lastPathComponent, "output.mp4")
+        XCTAssertEqual(try Data(contentsOf: kept), whole)
+        // One in pieces becomes ordinary.
+        let one = try await mux((sound.inPieces, "mp4"))
+        XCTAssertEqual(try Film(Data(contentsOf: one)).boxes, ["ftyp", "moov", "mdat"])
+        // There must never be a video that has lost its sound.
+        do { let r = try await mux((picture.inPieces, "mp4"), (picture.inPieces, "mp4")); XCTFail("made \(r)") } catch {}
+        do { let r = try await mux((picture.inPieces, "mp4"), (Data("nonsense, but long enough".utf8), "mp4")); XCTFail("made \(r)") } catch {}
+    }
+
+    // MARK: - What must not hurt
+
+    /// A few thousand damaged files. Each has to give an error or a well-formed file, and quickly.
+    func testDamagedFiles() throws {
+        var picture = Reel.picture(count: 12, size: 5..<30), sound = Reel.sound(count: 12, size: 5..<30)
+        picture.perPiece = 4; sound.perPiece = 6
+        picture.edits = [(100, -1), (0, 0)]; sound.edits = [(0, 1024)]
+        for i in picture.moments.indices { picture.moments[i].shift = [2, 5, 1, 0][i % 4] * 512 }
+        let files = [picture.ordinary, picture.inPieces, sound.ordinary, sound.inPieces]
+        var g = Generator(seed: 6), whole = 0, broken = 0
+        func attempt(_ bad: Data, _ n: Int, _ what: @autoclosure () -> String) throws {
+            let began = Date()
+            do {
+                let result = try n < 2 ? join(bad, files[3]) : join(files[1], bad)
+                XCTAssertNoThrow(try Film(Data(contentsOf: result)), what())
+                whole += 1
+            } catch is DownloadError { broken += 1 }
+            XCTAssertLessThan(Date().timeIntervalSince(began), 2, what())
+        }
+        for (n, file) in files.enumerated() {
+            for end in stride(from: 0, to: file.count, by: 3) { try attempt(file.prefix(end), n, "file \(n) ends at \(end)") }
+            for _ in 0..<250 {
+                var bad = file, changes: [String] = []
+                for _ in 0..<Int.random(in: 1...4, using: &g) { let i = Int.random(in: 0..<bad.count, using: &g), b = UInt8.random(in: 0...255, using: &g); bad[i] = b; changes.append("\(i)=\(b)") }
+                try attempt(bad, n, "file \(n) with \(changes)")
+            }
+            for odd in [0, 1, 0x7FFF_FFFF, 0xFFFF_FFFF] as [UInt32] {
+                for i in stride(from: Int.random(in: 0..<11, using: &g), to: file.count - 4, by: 11) { var bad = file; bad.replaceSubrange(i..<i + 4, with: be([odd])); try attempt(bad, n, "file \(n), \(odd) at \(i)") }
+            }
+        }
+        XCTAssertGreaterThan(whole, 300)
+        XCTAssertGreaterThan(broken, 300)
+    }
+
+    func testAbsurdNumbers() throws {
+        let sound = Reel.sound(count: 5).inPieces, before = peak, began = Date()
+        for a in [0, 1, 1 << 31, 1 << 40, 1 << 62, 1 << 63, UInt64.max] {
+            // Four billion samples of no size, that begin at the end of time.
+            for (count, size) in [(UInt32.max, UInt32(0)), (.max, 1), (.max, .max), (1000, 0)] {
+                var picture = Reel.picture(count: 5)
+                picture.nonsense = (a, count, size)
+                _ = try? joined(picture.inPieces, sound)
+                _ = try? joined(picture.ordinary, sound)
+            }
+        }
+        // Boxes in boxes, and lots of nothing.
+        let nothing = (0..<200_000).reduce(into: Data()) { d, _ in d += [0, 0, 0, 8, 0x6D, 0x6F, 0x6F, 0x66] }
+        for bad in [nothing, Reel.picture().head + nothing, el("moov", nothing), el("moov", el("trak", nothing))] { XCTAssertThrowsError(try joined(bad, sound)) }
+        XCTAssertLessThan(Date().timeIntervalSince(began), 20)
+        XCTAssertLessThan(peak - before, 300 << 20)
+    }
+
+    private var peak: Int {
+        var info = rusage_info_v4()
+        withUnsafeMutablePointer(to: &info) { $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { _ = proc_pid_rusage(getpid(), RUSAGE_INFO_V4, $0) } }
+        return Int(info.ri_lifetime_max_phys_footprint)
+    }
+
+    // MARK: - Tools
+
+    private func join(_ files: Data...) throws -> URL {
+        let urls = files.indices.map { folder.appendingPathComponent("input\($0)") }
+        for (url, data) in zip(urls, files) { try data.write(to: url) }
+        return try MP4Joiner.join(urls, in: folder)
+    }
+    private func joined(_ files: Data...) throws -> Film { try files.count == 1 ? Film(Data(contentsOf: join(files[0]))) : Film(Data(contentsOf: join(files[0], files[1]))) }
+
+    /// Everything that went in has to come out unchanged, at the right time.
+    private func check(_ track: Film.Track, _ reel: Reel, _ name: String = "", line: UInt = #line) throws {
+        let moments = reel.left
+        XCTAssertEqual(track.isPicture, reel.isPicture, name, line: line)
+        XCTAssertEqual(track.data, moments.map(\.data), name, line: line)
+        XCTAssertEqual(track.isKey, moments.map(\.isKey), name, line: line)
+        XCTAssertEqual(track.kinds, [reel.kind], name, line: line)
+        // Where the file says that it plays, in seconds.
+        let wait = Double(reel.edits.first.map { $0.1 < 0 ? $0.0 : 0 } ?? 0) / 1000, from = reel.edits.first { $0.1 >= 0 }?.1 ?? 0
+        for (i, (shown, m)) in zip(track.shown, moments).enumerated() {
+            let expected = wait + Double(reel.start + m.time + Int64(m.shift) - from) / Double(reel.scale)
+            guard abs(shown - expected) < 0.0001 else { return XCTFail("\(name): number \(i) plays at \(shown) instead of \(expected)", line: line) }
+        }
+        for (i, length) in track.lengths.enumerated() where i + 1 < moments.count { XCTAssertEqual(length, moments[i + 1].time - moments[i].time, name, line: line) }
+        XCTAssertEqual(track.lengths.last, moments.last?.length, name, line: line)
+    }
+}
+
+// MARK: - A maker and a reader of small MP4 files
+
+private func be<T: FixedWidthInteger>(_ list: [T]) -> Data { list.reduce(into: Data()) { d, v in withUnsafeBytes(of: v.bigEndian) { d.append(contentsOf: $0) } } }
+private func be<T: FixedWidthInteger>(_ v: T) -> Data { be([v]) }
+private func el(_ type: String, _ body: Data...) -> Data { let all = body.reduce(Data(), +); return be(UInt32(all.count + 8)) + Data(type.utf8) + all }
+
+/// Makes small MP4 files, either with one table for everything, or in pieces with a table each.
+private struct Reel {
+    /// In ticks of the track.
+    struct Moment { var time: Int64; var length: Int64; var shift: Int32 = 0; var isKey: Bool; var data: Data }
+    var isPicture: Bool, scale: Int64, moments: [Moment], kind: Data, perPiece: Int
+    var id: UInt32 = 1, start: Int64 = 0, missing: Set<Int> = [], edits: [(Int64, Int64)] = [], language: UInt16 = 0x55C4, size: (UInt32, UInt32) = (1920, 1080), remark: String?
+    var matrix = be([0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000] as [UInt32])
+    var isLong = false, tablesLast = false, isTerse = false, usualInHeader = false, usesOldPlaces = false, isPadded = false, hasOther = false, hasTimes = true
+    /// Nonsense for the time of a piece, and for the number and the size of its samples.
+    var nonsense: (time: UInt64, count: UInt32, size: UInt32)?
+
+    static func entry(_ type: String, _ inside: Data) -> Data {
+        el(type, Data(count: 6), be(UInt16(1)), ["avc1", "av01", "encv"].contains(type) ? Data(count: 16) + be([1920, 1080] as [UInt16]) + Data(count: 50) : Data(count: 8) + be([2, 16, 0, 0] as [UInt16]) + be(UInt32(48000 << 16)), inside)
+    }
+    static func picture(count: Int = 360, size: Range<Int> = 20..<200, seed: UInt64 = 3) -> Reel { make(true, 15360, 512, count, size, seed, entry("avc1", el("avcC", Data("settings".utf8))), 10) { $0 % 30 == 0 } }
+    static func sound(count: Int = 563, size: Range<Int> = 20..<90, seed: UInt64 = 4) -> Reel { make(false, 48000, 1024, count, size, seed, entry("mp4a", el("esds", Data("settings".utf8))), 20) { _ in true } }
+    private static func make(_ isPicture: Bool, _ scale: Int64, _ step: Int64, _ count: Int, _ size: Range<Int>, _ seed: UInt64, _ kind: Data, _ perPiece: Int, _ isKey: (Int) -> Bool) -> Reel {
+        var g = Generator(seed: seed)
+        return Reel(isPicture: isPicture, scale: scale, moments: (0..<count).map { i in Moment(time: Int64(i) * step, length: step, isKey: isKey(i), data: Data((0..<Int.random(in: size, using: &g)).map { _ in UInt8.random(in: 0...255, using: &g) })) }, kind: kind, perPiece: perPiece)
+    }
+
+    private var pieces: [Range<Int>] { stride(from: 0, to: moments.count, by: perPiece).map { $0..<min(moments.count, $0 + perPiece) } }
+    /// What arrives.
+    var left: [Moment] { pieces.enumerated().filter { !missing.contains($0.offset) }.flatMap { moments[$0.element] } }
+
+    private func trak(_ stbl: Data) -> Data {
+        func time(_ v: Int) -> Data { isLong ? be(UInt64(v)) : be(UInt32(v)) }
+        let head = be(UInt32(isLong ? 1 << 24 : 0)), list = edits.reduce(into: Data()) { $0 += isLong ? be([$1.0, $1.1]) : be([Int32($1.0), Int32($1.1)]); $0 += be(UInt32(0x10000)) }
+        return el("trak", el("tkhd", head, time(0), time(0), be([id, 0]), time(0), Data(count: 16), matrix, be([size.0 << 16, size.1 << 16])),
+                  edits.isEmpty ? Data() : el("edts", el("elst", head, be(UInt32(edits.count)), list)),
+                  el("mdia", el("mdhd", head, time(0), time(0), be(UInt32(scale)), time(0), be([language, 0])), el("hdlr", Data(count: 8), Data((isPicture ? "vide" : "soun").utf8), Data(count: 13)), el("minf", el("stbl", stbl))))
+    }
+    private func moov(_ trak: Data, _ more: Data = Data()) -> Data {
+        let other = hasOther ? Reel(isPicture: isPicture, scale: 1, moments: [], kind: kind, perPiece: 1).trak(Data()).replacing("vide", "text").replacing("soun", "text") : Data()
+        let note = remark.map { el("udta", el("meta", Data(count: 4), el("ilst", el("----", el("mean", Data(count: 4), Data("com.apple.iTunes".utf8)), el("name", Data(count: 4), Data("iTunSMPB".utf8)), el("data", be([1, 0] as [UInt32]), Data($0.utf8)))))) } ?? Data()
+        return el("moov", el("mvhd", isLong ? be(UInt32(1 << 24)) + Data(count: 16) + be(UInt32(1000)) + Data(count: 88) : Data(count: 12) + be(UInt32(1000)) + Data(count: 84)), other, trak, more, note)
+    }
+    private func flags(_ m: Moment) -> UInt32 { m.isKey ? 0x0200_0000 : 0x0101_0000 }
+    /// Neighbours with the same value share a row.
+    private func rows(_ values: [UInt32]) -> Data {
+        var list: [UInt32] = []
+        for v in values { if list.last == v { list[list.count - 2] += 1 } else { list += [1, v] } }
+        return be([0, UInt32(list.count / 2)] + list)
+    }
+
+    var head: Data {
+        let usual = usualInHeader ? [1, UInt32(moments[0].length), 0, flags(moments.last!)] : [1, 0, 0, 0]
+        return el("ftyp", Data("iso6".utf8), be(UInt32(0)), Data("iso6".utf8)) + moov(trak(el("stsd", be([0, 1] as [UInt32]), kind) + el("stts", Data(count: 8)) + el("stsc", Data(count: 8)) + el("stsz", Data(count: 12)) + el("stco", Data(count: 8))), el("mvex", el("trex", be([0, id] + usual))))
+    }
+
+    var inPieces: Data {
+        var file = head
+        for (n, p) in pieces.enumerated() where !missing.contains(n) {
+            let list = Array(moments[p]), shifts = list.contains { $0.shift != 0 }
+            if isPadded { file += el("styp", Data("msdh".utf8)) + el("sidx", Data(count: 24)) + el("emsg", Data("hello".utf8)) }
+            func moof(_ size: Int) -> Data {
+                var given: UInt32 = 0x01 | 0x200 | (shifts ? 0x800 : 0), rows = Data(), extra = Data(), usual = Data(), header: UInt32 = usesOldPlaces ? 0x01 : 0x20000
+                if usesOldPlaces { usual += be(UInt64(file.count)) }
+                if isTerse {
+                    // The same length for all, and only the first one can stand alone.
+                    if !usualInHeader { header |= 0x28; usual += be([UInt32(list[0].length), flags(list.last!)]) }
+                    if flags(list[0]) != flags(list.last!) { given |= 0x04; extra = be(flags(list[0])) }
+                } else { given |= 0x500 }
+                for m in list { rows += isTerse ? Data() : be(UInt32(m.length)); rows += be(nonsense?.size ?? UInt32(m.data.count)); rows += isTerse ? Data() : be(flags(m)); rows += shifts ? be(m.shift) : Data() }
+                let time = nonsense?.time ?? UInt64(start + list[0].time)
+                let tfdt = !hasTimes ? Data() : nonsense != nil || isLong || time > UInt32.max ? el("tfdt", be(UInt32(1 << 24)), be(time)) : el("tfdt", be([0, UInt32(time)]))
+                return el("moof", el("mfhd", be([0, UInt32(n)])), el("traf", el("tfhd", be([header, id]), usual), tfdt, el("trun", be([given, nonsense?.count ?? UInt32(list.count), UInt32(size + 8)]), extra, rows)))
+            }
+            file += moof(moof(0).count) + el("mdat", list.reduce(Data()) { $0 + $1.data })
+        }
+        return file
+    }
+
+    /// The tables of an ordinary file whose data begins at `at`.
+    private func tables(_ at: Int) -> Data {
+        var places: [Int] = [], at = at, runs: [UInt32] = []
+        for (n, p) in pieces.enumerated() {
+            places.append(at)
+            at += moments[p].reduce(0) { $0 + $1.data.count }
+            if runs.isEmpty || runs[runs.count - 2] != UInt32(p.count) { runs += [UInt32(n + 1), UInt32(p.count), 1] }
+        }
+        var t = el("stsd", be([0, 1] as [UInt32]), kind) + el("stts", rows(moments.map { UInt32($0.length) })) + el("stsc", be([0, UInt32(runs.count / 3)] + runs))
+        t += el("stsz", be([0, nonsense?.size ?? 0, nonsense?.count ?? UInt32(moments.count)]), be(moments.map { UInt32($0.data.count) })) + (isLong ? el("co64", be([0, UInt32(places.count)]), be(places.map { UInt64($0) })) : el("stco", be([0, UInt32(places.count)] + places.map { UInt32($0) })))
+        if moments.contains(where: { $0.shift != 0 }) { t += el("ctts", rows(moments.map { UInt32(bitPattern: $0.shift) })) }
+        if moments.contains(where: { !$0.isKey }) { let keys = moments.indices.filter { moments[$0].isKey }.map { UInt32($0 + 1) }; t += el("stss", be([0, UInt32(keys.count)] + keys)) }
+        return t
+    }
+    var ordinary: Data { Self.file([self]) }
+    static func both(_ a: Reel, _ b: Reel) -> Data { var b = b; b.id = 2; return file([a, b]) }
+    private static func file(_ reels: [Reel]) -> Data {
+        let type = el("ftyp", Data("mp42".utf8), be(UInt32(0)), Data("mp42".utf8)), datas = reels.map { $0.moments.reduce(Data()) { $0 + $1.data } }, data = el("mdat", datas.reduce(Data(), +))
+        func moov(_ at: Int) -> Data {
+            var at = at, traks = Data()
+            for (r, d) in zip(reels, datas) { traks += r.trak(r.tables(at)); at += d.count }
+            return reels[0].remark == nil ? reels[0].moov(traks) : reels[0].moov(traks)
+        }
+        return reels[0].tablesLast ? type + data + moov(type.count + 8) : type + moov(type.count + moov(0).count + 8) + data
+    }
+}
+
+private extension Data {
+    func replacing(_ a: String, _ b: String) -> Data { var d = self; while let r = d.range(of: Data(a.utf8)) { d.replaceSubrange(r, with: Data(b.utf8)) }; return d }
+    func number(_ at: Int, _ size: Int = 4) throws -> Int {
+        guard at >= 0, at + size <= count else { throw Nonsense(why: "nothing at \(at)") }
+        return self[startIndex + at..<startIndex + at + size].reduce(0) { $0 << 8 | Int($1) }
+    }
+    func signed(_ at: Int, _ size: Int = 4) throws -> Int { let v = try number(at, size); return size == 4 ? Int(Int32(truncatingIfNeeded: v)) : v }
+}
+
+private struct Nonsense: Error { var why: String }
+
+private func boxes(_ d: Data) throws -> [(type: String, start: Int, body: Data)] {
+    var list: [(String, Int, Data)] = [], i = 0
+    while i < d.count {
+        var size = try d.number(i), head = 8
+        if size == 1 { size = try d.number(i + 8, 8); head = 16 }
+        guard size >= head, size <= d.count - i else { throw Nonsense(why: "a box of \(size) bytes at \(i) of \(d.count)") }
+        list.append((String(decoding: d[d.startIndex + i + 4..<d.startIndex + i + 8], as: UTF8.self), d.startIndex + i, d[d.startIndex + i + head..<d.startIndex + i + size]))
+        i += size
+    }
+    return list
+}
+
+/// Reads a file strictly. It shares nothing with the joiner.
+private struct Film {
+    struct Track {
+        var isPicture = false, scale = 0, look = Data(), language = 0, kinds: [Data] = []
+        var data: [Data] = [], places: [Int] = [], kindOf: [Int] = [], lengths: [Int64] = [], isKey: [Bool] = []
+        /// When each of them plays, in seconds. What is in front of the first edit has negative times.
+        var shown: [Double] = []
+        var edits: [(length: Int, from: Int)] = []
+    }
+    var tracks: [Track] = [], seconds = 0.0, boxes: [String] = [], brands = ""
+    /// The tracks in the order in which their chunks lie in the file.
+    var order: [Int] = []
+
+    init(_ file: Data) throws {
+        let top = try DownpourCoreTests.boxes(file)
+        boxes = top.map(\.type)
+        guard boxes == ["ftyp", "moov", "mdat"] else { throw Nonsense(why: "\(boxes)") }
+        brands = String(decoding: top[0].body, as: UTF8.self)
+        let inside = top[2].body.startIndex..<top[2].body.endIndex, movie = try DownpourCoreTests.boxes(top[1].body)
+        func find(_ type: String, _ list: [(type: String, start: Int, body: Data)]) throws -> Data {
+            guard let b = list.first(where: { $0.type == type }) else { throw Nonsense(why: "no \(type)") }
+            return b.body
+        }
+        let mvhd = try find("mvhd", movie), isLong = mvhd.first == 1, unit = try mvhd.number(isLong ? 20 : 12)
+        seconds = Double(try mvhd.number(isLong ? 24 : 16, isLong ? 8 : 4)) / Double(unit)
+        var chunks: [(Int, Int)] = [], used = 0
+        for (n, trak) in movie.filter({ $0.type == "trak" }).enumerated() {
+            var t = Track()
+            let parts = try DownpourCoreTests.boxes(trak.body), mdia = try DownpourCoreTests.boxes(find("mdia", parts)), minf = try DownpourCoreTests.boxes(find("minf", mdia)), stbl = try DownpourCoreTests.boxes(find("stbl", minf))
+            let tkhd = try find("tkhd", parts), mdhd = try find("mdhd", mdia), long = mdhd.first == 1
+            t.look = Data(tkhd.suffix(44))
+            t.scale = try mdhd.number(long ? 20 : 12)
+            t.language = try mdhd.number(long ? 32 : 20, 2)
+            t.isPicture = try find("hdlr", mdia).number(8) == 0x7669_6465
+            _ = try find("dinf", minf); _ = try find(t.isPicture ? "vmhd" : "smhd", minf)
+            let stsd = try find("stsd", stbl)
+            t.kinds = try DownpourCoreTests.boxes(stsd.dropFirst(8)).map { stsd[$0.start..<$0.body.endIndex] }.map { Data($0) }
+            guard try stsd.number(4) == t.kinds.count else { throw Nonsense(why: "stsd") }
+
+            func pairs(_ type: String) throws -> [(Int, Int)] { let b = try find(type, stbl); guard try b.count == 8 + 8 * b.number(4) else { throw Nonsense(why: type) }; return try (0..<b.number(4)).map { (try b.number(8 + 8 * $0), try b.signed(12 + 8 * $0)) } }
+            t.lengths = try pairs("stts").flatMap { [Int64](repeating: Int64($0.1), count: $0.0) }
+            let shifts = stbl.contains { $0.type == "ctts" } ? try pairs("ctts").flatMap { [Int](repeating: $0.1, count: $0.0) } : [Int](repeating: 0, count: t.lengths.count)
+            let stsz = try find("stsz", stbl), count = try stsz.number(8), sizes = try (0..<count).map { try stsz.number(4) == 0 ? stsz.number(12 + 4 * $0) : stsz.number(4) }
+            guard sizes.count == t.lengths.count, shifts.count == count, try Int64(mdhd.number(long ? 24 : 16, long ? 8 : 4)) == t.lengths.reduce(0, +) else { throw Nonsense(why: "the tables disagree") }
+            let isWide = stbl.contains { $0.type == "co64" }, stco = try find(isWide ? "co64" : "stco", stbl), stsc = try find("stsc", stbl), w = isWide ? 8 : 4
+            var row = 0, i = 0
+            for c in 0..<(try stco.number(4)) {
+                while try row + 1 < stsc.number(4), try stsc.number(8 + 12 * (row + 1)) <= c + 1 { row += 1 }
+                var at = try stco.number(8 + w * c, w)
+                chunks.append((at, n))
+                for _ in 0..<(try stsc.number(12 + 12 * row)) {
+                    guard i < count, at >= inside.lowerBound, at + sizes[i] <= inside.upperBound else { throw Nonsense(why: "sample \(i) isn't in the data") }
+                    t.data.append(Data(file[at..<at + sizes[i]])); t.places.append(at); t.kindOf.append(try stsc.number(16 + 12 * row) - 1)
+                    guard t.kinds.indices.contains(t.kindOf[i]) else { throw Nonsense(why: "no such description") }
+                    at += sizes[i]; used += sizes[i]; i += 1
+                }
+            }
+            guard i == count, count > 0 else { throw Nonsense(why: "\(i) of \(count) samples are in chunks") }
+            t.isKey = [Bool](repeating: !stbl.contains { $0.type == "stss" }, count: count)
+            if let stss = stbl.first(where: { $0.type == "stss" })?.body { for k in 0..<(try stss.number(4)) { t.isKey[try stss.number(8 + 4 * k) - 1] = true } }
+
+            let elst = try find("elst", DownpourCoreTests.boxes(find("edts", parts))), e = elst.first == 1 ? 8 : 4
+            t.edits = try (0..<elst.number(4)).map { (try elst.number(8 + $0 * (2 * e + 4), e), try elst.signed(8 + e + $0 * (2 * e + 4), e)) }
+            // Follow the edits: which one a sample belongs to says when it plays.
+            var time = 0, starts: [(from: Double, at: Double)] = [], at = 0.0
+            for edit in t.edits { if edit.from >= 0 { starts.append((Double(edit.from) / Double(t.scale), at)) }; at += Double(edit.length) / Double(unit) }
+            guard !starts.isEmpty else { throw Nonsense(why: "nothing is played") }
+            for i in 0..<count {
+                let media = Double(time + shifts[i]) / Double(t.scale), s = starts.last { $0.from <= media + 0.00001 } ?? starts[0]
+                t.shown.append(s.at + media - s.from)
+                time += Int(t.lengths[i])
+            }
+            tracks.append(t)
+        }
+        guard used == inside.count, !tracks.isEmpty else { throw Nonsense(why: "\(used) of \(inside.count) bytes are used") }
+        order = chunks.sorted { $0.0 < $1.0 }.map(\.1)
+    }
+}
