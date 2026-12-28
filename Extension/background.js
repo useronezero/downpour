@@ -266,10 +266,13 @@ function changed(tabId) {
   }, 1000);
 }
 
-/** tabId → the page that is there: { url, isPosted, left }. Another page is another object, and `left` resolves when that comes. */
+/**
+ * tabId → the page that is there: { url, names: all addresses that it has had, isPosted, left }. Another page is another
+ * object, and `left` resolves when that comes.
+ */
 const pages = new Map();
 function newPage(tabId, url, isPosted) {
-  const page = { url, isPosted };
+  const page = { url, names: new Set([addressOf(url)]), isPosted };
   page.left = new Promise(r => { page.leave = r; });
   pages.get(tabId)?.leave();
   pages.set(tabId, page);
@@ -280,14 +283,15 @@ const restored = chrome.storage.session.get('caught').then(s => {
   for (const [k, { finds, pieces, page }] of s.caught ?? []) { caught.set(k, { finds: finds.map(f => ({ ...f, kin: kinOf(f.url) })), pieces, requests: [], frames: [] }); if (page) newPage(k, page); }
 }).catch(() => {});
 const earlier = new Map(); // tab and address → what was known of a page that is gone, in case the user goes back
+const nameOfEarlier = (tabId, url) => `${tabId} ${addressOf(url)}`;
 
 /** The tab shows another page now. Only one that is loaded anew says again what is in it. */
 function turn(tabId, url, isLoaded, isPosted) {
-  const old = pages.get(tabId), known = caught.get(tabId), name = u => `${tabId} ${addressOf(u)}`;
-  if (old && known) earlier.set(name(old.url), known);
-  if (earlier.size > 50) earlier.delete(earlier.keys().next().value);
+  const known = caught.get(tabId);
+  if (known) for (const n of pages.get(tabId)?.names ?? []) earlier.set(nameOfEarlier(tabId, n), known);
+  while (earlier.size > 100) earlier.delete(earlier.keys().next().value);
   newPage(tabId, url, isPosted);
-  const back = !isLoaded && earlier.get(name(url));
+  const back = !isLoaded && earlier.get(nameOfEarlier(tabId, url));
   if (back) caught.set(tabId, back); else caught.delete(tabId);
   unhush(tabId); // nobody is searching this one
   if (known || back) changed(tabId);
@@ -330,8 +334,12 @@ chrome.tabs.onRemoved.addListener(tabId => { pages.get(tabId)?.leave(); for (con
 chrome.tabs.onUpdated.addListener(async (tabId, change) => {
   if (!change.url) return;
   await restored;
-  const here = pages.get(tabId);
-  if (!here) newPage(tabId, change.url); else if (isSamePage(here.url, change.url)) here.url = change.url; else turn(tabId, change.url, false);
+  const here = pages.get(tabId), name = addressOf(change.url);
+  if (!here) newPage(tabId, change.url);
+  else if (here.names.has(name) || isSamePage(here.url, change.url) && !earlier.has(nameOfEarlier(tabId, change.url))) {
+    here.url = change.url;
+    if (here.names.size < 50) here.names.add(name);
+  } else turn(tabId, change.url, false);
 });
 
 // ---------------------------------------------------------------- Telling the page
