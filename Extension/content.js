@@ -272,7 +272,8 @@
   function follow(x, y, path) {
     last = performance.now();
     const m = playerAt(x, y, path);
-    if (m && m !== pointed) { pointed = m; meet(m); players.set(m, players.get(m) || 1e6); choose(); }
+    if (m && m !== pointed) { pointed = m; pause = 500; meet(m); players.set(m, players.get(m) || 1e6); choose(); }
+    else if (!m && pointed !== player) pointed = null;
     if (!host?.isConnected) return;
     // The page could have moved the player, covered it, or shown its own controls where the button is.
     if (m && m === player && !menu && last - checked > 300) {
@@ -302,8 +303,8 @@
     const here = [...players.keys()].filter(m => players.get(m) && fits(m, true));
     if (allowed === undefined && (here.length || bar)) return ask();
     const worth = m => players.get(m) * (m.paused ? 1 : 1000) * (m === player ? 1.2 : 1);
-    if (!allowed || !here.includes(pointed) || !isSeen(pointed)) pointed = null;
-    const all = allowed ? here.filter(m => fits(m)).sort((a, b) => worth(b) - worth(a)).slice(0, 5) : [], best = pointed ?? all.find(isSeen) ?? null;
+    if (!allowed || !here.includes(pointed)) pointed = null;
+    const all = allowed ? here.filter(m => m === pointed || fits(m)).sort((a, b) => (b === pointed) - (a === pointed) || worth(b) - worth(a)).slice(0, 5) : [], best = all.find(isSeen) ?? null;
     // Players fade in, and what is on top of them goes away. A page can also take them all out. Nothing says so.
     if (players.size) again = setTimeout(choose, best || !all.length ? 30000 : pause = Math.min(pause * 1.5, 30000));
     if (allowed && (best || bar)) return show(best);
