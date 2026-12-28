@@ -270,7 +270,7 @@ final class BrowserLink {
         questions[d.id] = Question(client: client, id: id, mime: m["mime"] as? String, size: offer.size, isFreshLink: fresh != nil, isFirst: isFirst)
         if fresh != nil { windows.showProgress(d) } else { center.begin(d) }
         // The browser won't wait for ever before asking its own questions. If it hasn't started yet, there is more time.
-        DispatchQueue.main.asyncAfter(deadline: .now() + (isFirst ? 15 : 11)) { [weak self] in MainActor.assumeIsolated { self?.decline(d, "The server didn't answer in time.") } }
+        DispatchQueue.main.asyncAfter(deadline: .now() + (isFirst ? 15 : 11)) { [weak self] in MainActor.assumeIsolated { self?.decline(d, "The server didn't answer in time.", .late) } }
     }
 
     /// The engine reached the server. Is it really the file the browser was about to save?
@@ -282,7 +282,7 @@ final class BrowserLink {
         let got = Self.vagueness(of: info.mime), isShort = info.total ?? 0 < 100_000
         if q.isFirst {
             // Nobody has seen the answer yet. A page is something for the browser, and so are a few words in place of a file.
-            if got == 2 || got == 1 && isShort && !Self.texts.contains(d.record.request.url.pathExtension.lowercased()) { return decline(d, "The server sent a page instead of a file.", isPage: true) }
+            if got == 2 || got == 1 && isShort && !Self.texts.contains(d.record.request.url.pathExtension.lowercased()) { return decline(d, "The server sent a page instead of a file.", .page) }
             if let total = info.total, total < center.settings.captureMinimum { return decline(d, "The file is smaller than you want them.") }
         } else if got > Self.vagueness(of: q.mime) || got > 0 && q.size == nil && isShort {
             // Links that work once, or only with a login we don't have, usually lead to a web page or a message. Next to a
@@ -312,9 +312,11 @@ final class BrowserLink {
         return !q.isFreshLink
     }
 
-    private func decline(_ d: Download, _ why: String, isPage: Bool = false) {
+    /// What the browser needs to know about it, to find its own way.
+    private enum Refusal: String { case page, late, other }
+    private func decline(_ d: Download, _ why: String, _ kind: Refusal = .other) {
         guard let q = questions.removeValue(forKey: d.id) else { return }
-        q.client.send(["type": "answer", "id": q.id, "taken": false, "why": why, "isPage": isPage])
+        q.client.send(["type": "answer", "id": q.id, "taken": false, "why": why, "kind": kind.rawValue])
         // One that was waiting for a new link keeps what it has.
         if !q.isFreshLink { center.remove([d], deleteFiles: false) }
     }

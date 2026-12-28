@@ -128,15 +128,16 @@ test('a link that is followed takes the cookies that a click would', async () =>
 });
 
 test('a click on a file is asked for as the browser would, and only once', async () => {
-  let taken = true; const cookies = ['strict', 'lax', 'no_restriction'].map(s => cookie(s, s, 'files.test')), b = await start({ cookies, app: m => ({ taken: m.type !== 'download' || taken }) });
+  let answer = { taken: true }; const cookies = ['strict', 'lax', 'no_restriction'].map(s => cookie(s, s, 'files.test')), b = await start({ cookies, app: m => m.type === 'download' ? answer : {} });
   const url = 'https://files.test/a.zip', tab = { id: 1, url: page, title: 'A film', windowId: 1 }, advert = { url: 'https://ads.test/1', frameId: 3, tab };
   assert.equal(await b.ask({ type: 'catch', url }), true); await b.ask({ type: 'catch', url, name: 'b.zip', isQuiet: true }); await b.ask({ type: 'catch', url, name: '' }, advert); await b.ask({ type: 'catch', url, isFar: true }, advert);
   const asked = () => b.told.filter(m => m.type === 'download'); assert.ok(asked().every(m => m.isFirst && m.url === url));
   assert.deepEqual(asked().map(m => [names(m), m.referrer, m.name]), [['lax no_restriction', page, undefined], ['lax no_restriction', '', 'b.zip'], ['no_restriction', advert.url, undefined], ['lax no_restriction', advert.url, undefined]]);
-  // What the app can't get is on its way in the browser now, which doesn't ask the app once more. Another file is another matter.
-  taken = false; assert.equal(await b.ask({ type: 'catch', url: url + '?used' }), false);
-  const names_ = []; for (const u of ['?used', '?new']) await b.fire('naming', { id: 7, url: url + u, finalUrl: url + u, filename: 'a.zip' }, () => names_.push(u));
-  assert.deepEqual([names_, asked().slice(4).map(m => m.url.split('?')[1]), b.calls], [['?used', '?new'], ['used', 'new'], []]);
+  // Now the browser is on its way to them. The app has waited for one in vain, and needn't do that again. The other was refused, which may change when it asks just like the browser.
+  const go = []; for (const [u, kind] of [['?late', 'late'], ['?refused', 'other']]) {
+    answer = { taken: false, kind }; assert.equal(await b.ask({ type: 'catch', url: url + u }), false); await b.fire('naming', { id: 7, url: url + u, finalUrl: url + u, filename: 'a.zip' }, () => go.push(u));
+  }
+  assert.deepEqual([go, asked().slice(4).map(m => m.url.split('?')[1]), b.calls], [['?late', '?refused'], ['late', 'refused', 'refused'], []]);
 });
 
 test('a click isn’t lost if the page has moved on in the meantime', async () => {
@@ -147,11 +148,11 @@ test('a click isn’t lost if the page has moved on in the meantime', async () =
   // If only the address has changed, the page is still there. It must not do that once more.
   for (const movesOn of ['load', 'fire']) assert.deepEqual(await click({ taken: false }, movesOn), [true, [['download', { url: 'https://files.test/a.zip' }]]]);
   assert.deepEqual(await click({ taken: false }), [false, []]);
-  assert.deepEqual(await click({ taken: false, isPage: true }, 'load'), [false, []]); assert.deepEqual(await click({ taken: true }, 'load'), [true, []]);
+  assert.deepEqual(await click({ taken: false, kind: 'page' }, 'load'), [false, []]); assert.deepEqual(await click({ taken: true }, 'load'), [true, []]);
 });
 
 test('in Firefox, a script is stopped before its request is sent', async () => {
-  let taken = true; const b = await start({ isFirefox: true, app: m => ({ taken: m.type !== 'download' || taken }) }), said = [];
+  let taken = true; const b = await start({ isFirefox: true, app: m => ({ taken: m.type !== 'download' || taken, kind: 'late' }) }), said = [];
   const go = async (path, more) => { let r; b.heard.onBeforeRequest[0]({ url: 'https://files.test' + path, method: 'GET', type: 'main_frame', tabId: 1, originUrl: page, ...more }).then(v => { r = v; }); await sleep(20); said.push(!!r?.cancel); };
   await go('/a.zip'); await go('/film.mp4'); await go('/'); await go('/b.zip', { method: 'POST' }); await go('/c.zip', { type: 'sub_frame' }); taken = false; await go('/d.zip'); await go('/d.zip');
   assert.deepEqual([said, b.told.filter(m => m.type === 'download').map(m => m.url.slice(18))], [[true, false, false, false, true, false, false], ['/a.zip', '/c.zip', '/d.zip']]);

@@ -201,7 +201,7 @@ function isBypassed(tabId, time = now()) {
   return true;
 }
 
-/** What the app couldn't get after a click. The browser is on its way to it now, and nobody needs to ask again. */
+/** What the app has waited for in vain after a click. The browser is on its way to it now, and nobody has to wait once more. */
 const declined = new Map(); // address → until when
 const isDeclined = (...urls) => urls.some(u => declined.get(u) > Date.now());
 
@@ -217,11 +217,12 @@ async function catchFirst({ url, name, isQuiet, isFar }, tab, sender) {
     ...await asBrowser([url], null, { ...visitor(tab, frame), isLink: isFar || !frame }), ...(isQuiet ? { referrer: '' } : {}),
   }, 18);
   if (answer?.taken === true) return true;
-  declined.set(url, Date.now() + 60000);
+  // If it was refused, it may still get the file when it asks exactly as the browser does, see `takeOver`.
+  if (!answer || answer.kind === 'late') declined.set(url, Date.now() + 60000);
   if (declined.size > 100) declined.delete(declined.keys().next().value);
   // Many pages go on to say thank you, and then there is nobody left to send the browser to the file.
   // One that has only changed its address is still there, and mustn't do it as well.
-  return !!page && pages.get(tab.id) !== page && !answer?.isPage && saveHere(url, tab).then(() => true, () => false);
+  return !!page && pages.get(tab.id) !== page && answer?.kind !== 'page' && saveHere(url, tab).then(() => true, () => false);
 }
 
 /** Has the browser save something. In Chrome, what an extension downloads never belongs to a private window, so that gets a tab. */

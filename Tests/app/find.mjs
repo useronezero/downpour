@@ -19,6 +19,8 @@ const site = http.createServer((q, r) => {
   const u = new URL(q.url, 'http://x'), name = path.basename(u.pathname);
   seen.push({ path: u.pathname, host: q.headers.host.split(':')[0], cookie: q.headers.cookie ?? '', referrer: q.headers.referer, key: q.headers['x-key'], agent: q.headers['user-agent'] });
   if (u.pathname.endsWith('.m3u8')) { r.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' }); return r.end('#EXTM3U\n#EXT-X-TARGETDURATION:9\n#EXTINF:9,\n1.ts\n#EXT-X-ENDLIST\n'); }
+  // An address that leads to a file elsewhere, but takes its time to say so.
+  if (u.pathname.startsWith('/moved/')) return void setTimeout(() => { r.writeHead(302, { location: `/files/${name}` }); r.end(); }, 2500);
   if (!u.pathname.startsWith('/files/')) { r.writeHead(200, { 'content-type': 'text/html' }); return r.end('<title>Test page</title>'); }
   const b = content(name), m = /bytes=(\d+)-(\d*)/.exec(q.headers.range ?? ''), from = m ? +m[1] : 0, to = m?.[2] ? Math.min(+m[2], b.length - 1) : b.length - 1;
   r.writeHead(m ? 206 : 200, { 'content-type': 'application/octet-stream', 'content-length': to - from + 1, 'accept-ranges': 'bytes', etag: '"1"', ...(m ? { 'content-range': `bytes ${from}-${to}/${b.length}` } : {}) });
@@ -68,6 +70,17 @@ const tests = {
     const mine = seen.filter(r => r.path === '/files/mine.zip'), song = seen.filter(r => r.path === '/files/song.mp3');
     check(mine.every(r => r.cookie === 'session=s3cret' && r.key === 'k' && r.referrer === page('b') && r.agent === 'Test browser'), JSON.stringify(mine[0]));
     check(song.length && song.every(r => r.host === 'localhost' && !r.cookie && !r.key && r.referrer === `${base}/`), 'told another server too much: ' + JSON.stringify(song[0]));
+  },
+  async 'what is ticked stays ticked, and so does what is on its way'() {
+    if (process.env.FINDER !== 'real') return; // only the real search finds out that two are the same
+    // The second address turns out to lead to the first one's file. By then the user has ticked it.
+    for (const [key, act] of [['m1', []], ['m2', ['download']]]) {
+      await find(key, key, [link(`${key}.zip`), { ...link(''), url: `${base}/moved/${key}.zip` }]); const two = await until('two finds', async () => { const s = await press(key); return s.names?.length === 2 && s; });
+      // They look the same. The second is the one that will go.
+      check((await press(key, 'tick last')).ticked === 1, 'not ticked'); for (const a of act) await press(key, a);
+      const s = await shows(key, 1); same([two.names.length, s.names, s.ticked, s.taken], [2, [`${key}.zip`], act.length ? 0 : 1, act.length], act.length ? 'downloaded' : 'ticked');
+    }
+    await until('the file', () => fs.existsSync(path.join(ours, 'Compressed/m2.zip')), 20);
   },
   async 'leaves out what makes no sense'() {
     await find('c1', 'c', [link('good.zip', { text: 7, headers: { a: 1, b: null }, page: 'javascript:1', picture: 'file:///etc/passwd' }), null, 5, 'x', {}, { url: base }, { url: 5, way: 'link' }, link('strange.zip', { way: 'guess' }), { url: 'file:///etc/passwd', way: 'link' }, { url: 'javascript:alert(1)', way: 'link' }, { url: 'https:', way: 'link' }, { url: `${base}/files/${'x'.repeat(20_000)}`, way: 'link' }]);

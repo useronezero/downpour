@@ -60,12 +60,21 @@ extension ContentSearch {
         }
     }
 
-    /// Whether a video isn't in the list yet, and nobody else is being asked about it. With the lock.
+    /// Whether a video isn't in the list yet. If somebody else is being asked about it, that has to be all there is to say
+    /// about it. With the lock.
     private func isNews(_ e: Entry, _ q: Question) -> Bool {
-        guard let video = e.id, !videos.insert(video).inserted, q.isMain || video != ContentFinder.video(at: q.address) else { return true }
+        guard let video = e.id else { return true }
+        let isNew = videos.insert(video).inserted
+        guard let find = finds.place(of: video) else { return isNew || e.hasFormats || !q.isMain && video == ContentFinder.video(at: q.address) }
         // Two players with the same video.
-        if !q.isMain, let find = finds.place(of: video) { finds.alias(ContentFinder.key(q.address), of: find) }
+        if !q.isMain { finds.alias(ContentFinder.key(q.address), of: find) }
         return false
+    }
+
+    /// The find for a video of which nobody has said yet what qualities it has. With the lock.
+    private func rough(_ e: Entry) -> Int? {
+        guard let find = e.id.flatMap(finds.place), case .tool(_, "", _, _)? = finds.list[find].choices.first?.source else { return nil }
+        return find
     }
 
     /// Lists what the engine has found on a page.
@@ -87,6 +96,7 @@ extension ContentSearch {
             if e.hasFormats, e.isGuess || isList && !isOwn { suggest(e, q); continue }
             guard let address = isList ? e.address : q.address, border.isOpen(address), e.address.map({ border.isOpen($0) }) ?? true else { continue }
             if e.hasFormats {
+                if let find = lock.withLock({ rough(e) }) { improve(find, e, q); continue }
                 let offer = MediaInspector.offer(e.info, page: address)
                 if offer.choices.isEmpty { lock.withLock { remark(offer.problem) } } else { list(e, offer.choices, address, q, isOnly: !isList) }
             } else if e.isList { lock.withLock { if isNews(e, q) { put(.ask(Question(address: address, page: q.page, isForeign: q.isForeign)), .asking, 1) } } }
@@ -106,9 +116,10 @@ extension ContentSearch {
             spares[id] = spares[id] ?? tip
             return false
         }) else { return }
-        let e = Entry(info: ["title": name(for: tip) as Any, "thumbnail": tip.picture?.absoluteString as Any]), q = Question(address: tip.url, page: tip.page, isForeign: tip.isForeign)
+        let video = id.split(separator: ":", maxSplits: 1).map(String.init)
+        let e = Entry(info: ["ie_key": video.first as Any, "id": video.last as Any, "title": name(for: tip) as Any, "thumbnail": tip.picture?.absoluteString as Any]), q = Question(address: tip.url, page: tip.page, isForeign: tip.isForeign)
         // Without a title it needs one, and before anybody asks about players that may have nothing to play.
-        if let find = list(e, MediaInspector.standardChoices(for: tip.url, seconds: e.seconds, soundOnly: e.isMusic), tip.url, q, named: id.replacingOccurrences(of: ":", with: " ")), e.title == nil { lock.withLock { put(.ask(Question(address: tip.url, page: tip.page, isOnlyVideo: true, find: find, isForeign: tip.isForeign)), .asking, 1) } }
+        if let find = list(e, MediaInspector.standardChoices(for: tip.url, seconds: e.seconds, soundOnly: e.isMusic), tip.url, q, named: video.joined(separator: " ")), e.title == nil { lock.withLock { put(.ask(Question(address: tip.url, page: tip.page, isOnlyVideo: true, find: find, isForeign: tip.isForeign)), .asking, 1) } }
     }
 
     /// A video as yt-dlp describes it, briefly in a list or with everything about it.
@@ -188,6 +199,7 @@ extension ContentSearch {
                 if let title = e.title { $0.title = title }
             }
             if let title = e.title { finds.rename(id, ContentFinder.file(title, offer.choices[0].ext)) }
+            finds.regain(id)
         }
     }
 

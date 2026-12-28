@@ -136,7 +136,7 @@ final class ContentSearch: @unchecked Sendable {
             seen.insert(ContentFinder.key(page))
             if isSafe {
                 put(.read(Tip(url: page, way: .link, page: page), .page), .reading)
-                if !border.leavesOutYouTube || isAtVideoSite { askAboutPage(isRead: false) }
+                if isAtVideoSite { askAboutPage(isRead: false) }
             } else { others = nil }
             firstLeads = []
         }
@@ -436,7 +436,7 @@ final class ContentSearch: @unchecked Sendable {
         }
         guard await border.mayPass(tip.url), !Task.isCancelled else { return }
         let isPage = paper == .page || paper == .frame
-        var request = spec(for: tip).urlRequest(), answer: Answer?
+        var request = spec(for: tip).urlRequest(), answer: Answer?, isLedAstray = false
         request.setValue("gzip, deflate, br", forHTTPHeaderField: "Accept-Encoding")
         if isPage { request.setValue("text/html,application/xhtml+xml,*/*;q=0.8", forHTTPHeaderField: "Accept") }
         // Everything else depends on the page itself, so that one gets another chance.
@@ -445,26 +445,30 @@ final class ContentSearch: @unchecked Sendable {
                 if Task.isCancelled { return }
                 if let spare = tip.spare { var other = tip; other.url = spare; other.spare = nil; return await read(other, paper) }
                 let e = DownloadError(error)
+                // A redirect that wasn't followed leads somewhere it mustn't.
+                if case .http(300..<400) = e { isLedAstray = true }
                 if attempt == 1 || e.isPermanent { if paper == .page { lock.withLock { problem = e.message } }; break }
                 if paper == .data, tip.way == .link { return list(tip, Self.guess(tip), isAsked: true) }
             }
         }
-        defer { if isPage, border.leavesOutYouTube, !Task.isCancelled { decideAboutEngine(answer, tip, paper) } }
-        guard let answer, !Task.isCancelled else { return }
-        var tip = tip
-        tip.isDoubtful = false
-        if Self.isPlaylist(answer.type) { return lock.withLock { put(.inspect(tip, answer), .playlists) } }
-        if Self.isReadable(answer.type), answer.info.dispositionName == nil || !isPage { scan(answer, tip, paper) } else { settle(tip, answer.info, answer.type) }
+        if let answer, !Task.isCancelled {
+            var tip = tip
+            tip.isDoubtful = false
+            if Self.isPlaylist(answer.type) { lock.withLock { put(.inspect(tip, answer), .playlists) } }
+            else if Self.isReadable(answer.type), answer.info.dispositionName == nil || !isPage { scan(answer, tip, paper) } else { settle(tip, answer.info, answer.type) }
+        }
+        if isPage, !Task.isCancelled { await decideAboutEngine(answer, tip, paper, isLedAstray: isLedAstray) }
     }
 
-    /// If YouTube is to be left alone, that goes for the engine too. It follows whatever is built into a page, so it only gets
-    /// to see those without anything from there.
-    private func decideAboutEngine(_ answer: Answer?, _ tip: Tip, _ paper: Paper) {
-        let isFine = answer.map { !Border.hasYouTube(PageScan.text(of: $0.data, contentType: $0.info.mime), at: $0.info.finalURL) } ?? false
+    /// The engine only gets to see harmless pages. One that can't be read may be that as well, unless it has led somewhere it
+    /// mustn't. For the extension from Google's store, somebody has to have read it.
+    private func decideAboutEngine(_ answer: Answer?, _ tip: Tip, _ paper: Paper, isLedAstray: Bool) async {
+        let isFine = if let answer { await border.isHarmless(PageScan.text(of: answer.data, contentType: answer.info.mime), at: answer.info.finalURL) } else { !isLedAstray && !border.leavesOutYouTube }
+        guard !Task.isCancelled else { return }
         lock.withLock {
-            if paper == .frame { return isFine && ContentFinder.mayPlay(tip.url) ? put(.ask(Question(address: tip.url, page: tip.page, isRead: true, isForeign: tip.isForeign)), .asking, 2) : () }
+            if paper == .frame { return isFine && ContentFinder.mayPlay(tip.url) ? put(.ask(Question(address: tip.url, page: tip.page, isRead: answer != nil, isForeign: tip.isForeign)), .asking, 2) : () }
             guard !isAtVideoSite else { return }
-            if isFine { return askAboutPage(isRead: true) }
+            if isFine { return askAboutPage(isRead: answer != nil) }
             if let others, !others.isEmpty { put(.offer(others), .sorting) }
             others = nil
         }
@@ -612,9 +616,8 @@ final class ContentSearch: @unchecked Sendable {
     private func enter(_ tip: Tip) {
         guard !ContentFinder.isNoise(tip.url), !SiteGrabber.isRisky(tip.url), tip.depth < 2 else { return }
         if let verdict = ContentFinder.judge(tip.url, title: name(for: tip)) { return list(tip, verdict) } // a document, for instance
-        let isKnown = ContentFinder.video(at: tip.url) != nil || MediaInspector.isVideoPage(tip.url), mayPlay = ContentFinder.mayPlay(tip.url)
-        if isKnown || mayPlay && !border.leavesOutYouTube { lock.withLock { put(.ask(Question(address: tip.url, page: tip.page, isForeign: tip.isForeign)), .asking, isKnown ? 1 : 2) } }
-        guard !isKnown, tip.way == .frame || mayPlay && border.leavesOutYouTube else { return }
+        if ContentFinder.video(at: tip.url) != nil || MediaInspector.isVideoPage(tip.url) { return lock.withLock { put(.ask(Question(address: tip.url, page: tip.page, isForeign: tip.isForeign)), .asking, 1) } }
+        guard tip.way == .frame || ContentFinder.mayPlay(tip.url) else { return }
         var tip = tip
         tip.depth += 1
         want(tip, .frame, 1)

@@ -94,6 +94,9 @@ const site = http.createServer(async (req, res) => {
     case '/leaflet.pdf': return sendFile(req, res, file('leaflet.pdf', 1 * MB), '', { 'content-type': 'application/pdf' });
     // Works once as well, and nothing says beforehand that it is a file.
     case '/ticket': if (used.has('/ticket')) return html('<h1>This link has already been used</h1>'); used.add('/ticket'); return sendFile(req, res, file('once.zip', 1 * MB), 'once.zip');
+    case '/locked/': case '/locked/plans.zip':
+      if (req.headers.authorization !== 'Basic ' + Buffer.from('bob:secret').toString('base64')) { res.writeHead(401, { 'www-authenticate': 'Basic realm="vault"', 'content-type': 'text/html' }); return res.end('no'); }
+      return u.pathname === '/locked/' ? html(page('<a id=plans href=plans.zip>plans</a>')) : sendFile(req, res, file('plans.zip', 1 * MB), 'plans.zip');
     case '/private/report.pkg':
       if (!cookies.includes('session=s3cret') || !req.headers.referer?.startsWith(`http://127.0.0.1:${port}/`)) { res.writeHead(403, { 'content-type': 'text/html' }); return res.end('<h1>Log in</h1>'); }
       return sendFile(req, res, file('report.pkg', 4 * MB), 'report.pkg');
@@ -304,6 +307,7 @@ const tests = {
   },
   async 'a page that starts one download after another has to ask the browser'() { if (isFirefox) return 'only Chrome asks'; await browser.page(base + '/greedy'); await until('the second', () => byBrowser('/files/greedy2.zip')); check(!byBrowser('/files/greedy1.zip'), 'the browser was first'); },
   async 'a file that needs a login and the right page'() { await click('#private'); await goesToDownpour('report.pkg', file('report.pkg', 4 * MB)); },
+  async 'a server with a password that the browser knows'() { const p = await browser.page(base.replace('//', '//bob:secret@') + '/locked/'); await p.click('#plans'); await goesToDownpour('plans.zip', file('plans.zip', 1 * MB)); },
   async 'a link that only works once'() { await click('#once'); await goesToDownpour('ticket.zip', file('ticket.zip', 2 * MB)); },
   async 'a link that expires politely'() { await click('#expired'); await goesToDownpour('expired.zip', file('expired.zip', 1 * MB, 79)); },
   async 'a link that only works once, and doesn’t say what it is, stays in the browser'() { const p = await browser.page(base + '/buttons?once'); await p.click('#once'); await staysInBrowser('once.zip', file('once.zip', 1 * MB)); },
@@ -318,7 +322,7 @@ const tests = {
     await tellApp({ type: 'add', url: `${base}/dying/big.zip` }); const saved = () => JSON.parse(fs.readFileSync(path.join(home, 'downloads.json'))).find(d => d.name === 'big.zip');
     await until('the link to expire', () => saved()?.status === 'failed' && saved().received > 1e6, 25); await sleep(300); const had = saved().received;
     await tellApp({ type: 'test-await' });
-    await click('#other'); await staysInBrowser('other.zip', file('other.zip', 1 * MB, 78)); // a different file, though nobody knows its size
+    await click('#other'); await goesToDownpour('other.zip', file('other.zip', 1 * MB, 78)); // a different file, though nobody knows its size, becomes a download of its own
     await tellApp({ type: 'test-await' });
     await tellApp({ type: 'add', url: `${base}/files/beside.zip` }); await landed(ours, 'beside.zip', file('beside.zip', 3 * MB)); // asked for by hand, and also something else
     await tellApp({ type: 'test-await' });

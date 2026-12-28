@@ -246,10 +246,11 @@ extension ContentFinder {
     private static let marks = words("fbclid gclid dclid msclkid yclid igshid mc_cid mc_eid _ga _gl ref_src ref_url")
 
     /// The end of an address, from the number that only this video has. That stays the same on another server, or behind
-    /// another signature: "/s=81f0/8f3a9c21/1.ts" → "8f3a9c21/1.ts". Without one, it takes all of it, and the website.
+    /// another signature: "/s=81f0/8f3a9c21/1.ts" → "8f3a9c21/1.ts". Without one, it takes all of it, and the website. Every
+    /// video there can have a "stream_0" or a "1080p_5000k", so those say nothing.
     static func trail(_ url: URL) -> String {
         let steps = url.path.split(separator: "/").map(String.init)
-        guard let i = steps.dropLast().lastIndex(where: { $0.utf8.count >= 8 && $0.contains(where: \.isNumber) }) else { return GrabPlan.domain(url.host?.lowercased() ?? "") + url.path }
+        guard let i = steps.dropLast().lastIndex(where: { UUID(uuidString: $0) != nil || isRandom($0, 8) || $0.utf8.count > 8 && $0.allSatisfy { $0.isASCII && $0.isNumber } }) else { return GrabPlan.domain(url.host?.lowercased() ?? "") + url.path }
         return steps[i...].joined(separator: "/")
     }
 
@@ -289,7 +290,7 @@ extension ContentFinder {
         let steps = url.path.split(separator: "/").map(String.init), first = steps.first ?? "", second = steps.count > 1 ? steps[1] : ""
         func parameter(_ name: String) -> String? { URLComponents(url: url, resolvingAgainstBaseURL: true)?.queryItems?.first { $0.name == name }?.value.flatMap { $0.isEmpty ? nil : $0 } }
         func number(_ s: String?) -> String? { s.flatMap { !$0.isEmpty && $0.allSatisfy(\.isNumber) ? $0 : nil } }
-        func named(_ site: String, _ id: String?) -> String? { id.map { site + ":" + $0 } }
+        func named(_ site: String, _ id: String?) -> String? { id.flatMap { $0.isEmpty ? nil : site + ":" + $0 } }
         switch host {
         case "youtube.com", "youtube-nocookie.com":
             let id = first == "watch" ? parameter("v") : ["embed", "shorts", "live", "v"].contains(first) ? second : nil
@@ -300,7 +301,7 @@ extension ContentFinder {
         case "dailymotion.com", "geo.dailymotion.com":
             // The engine passes on what follows the address in the page as well: "x8abcd\"><".
             let id = (first == "video" ? second : first == "embed" && steps.count > 2 ? steps[2] : parameter("video") ?? "").prefix { $0.isLetter || $0.isNumber }
-            return id.isEmpty ? nil : named("dailymotion", String(id))
+            return named("dailymotion", String(id))
         case "dai.ly": return named("dailymotion", first)
         case "tiktok.com": return second == "video" && steps.count > 2 ? named("tiktok", number(steps[2])) : nil
         case "twitch.tv": return first == "videos" ? named("twitchvod", number(second).map { "v" + $0 }) : nil
