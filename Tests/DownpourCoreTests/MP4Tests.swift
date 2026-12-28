@@ -1,3 +1,4 @@
+import AVFoundation
 import XCTest
 @testable import DownpourCore
 
@@ -173,6 +174,62 @@ final class MP4Tests: XCTestCase {
         do { let r = try await mux((picture.inPieces, "mp4"), (Data("nonsense, but long enough".utf8), "mp4")); XCTFail("made \(r)") } catch {}
     }
 
+    /// The decoder's settings are at the front of the file in any case, but macOS goes by the name.
+    func testHEVCGetsTheNameThatMacOSPlays() async throws {
+        let file = folder.appendingPathComponent("a.mp4"), writer = try AVAssetWriter(outputURL: file, fileType: .mp4), size = (width: 320, height: 240)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [AVVideoCodecKey: AVVideoCodecType.hevc, AVVideoWidthKey: size.width, AVVideoHeightKey: size.height]), pictures = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: nil)
+        writer.add(input)
+        guard writer.startWriting() else { throw XCTSkip("this Mac can't encode HEVC") }
+        writer.startSession(atSourceTime: .zero)
+        for i in 0..<30 {
+            var buffer: CVPixelBuffer?
+            CVPixelBufferCreate(nil, size.width, size.height, kCVPixelFormatType_32BGRA, nil, &buffer)
+            CVPixelBufferLockBaseAddress(buffer!, [])
+            memset(CVPixelBufferGetBaseAddress(buffer!)!, Int32(i * 8), CVPixelBufferGetDataSize(buffer!))
+            CVPixelBufferUnlockBaseAddress(buffer!, [])
+            while !input.isReadyForMoreMediaData { try await Task.sleep(for: .milliseconds(5)) }
+            pictures.append(buffer!, withPresentationTime: CMTime(value: CMTimeValue(i), timescale: 30))
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        guard writer.status == .completed else { throw XCTSkip("this Mac can't encode HEVC") }
+
+        /// How many pictures macOS can decode.
+        func count(_ url: URL) async throws -> Int {
+            let asset = AVURLAsset(url: url)
+            guard try await asset.load(.isPlayable), let track = try await asset.loadTracks(withMediaType: .video).first else { return 0 }
+            let reader = try AVAssetReader(asset: asset), output = AVAssetReaderTrackOutput(track: track, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
+            reader.add(output); reader.startReading()
+            var n = 0
+            while let s = output.copyNextSampleBuffer() { if CMSampleBufferGetImageBuffer(s) != nil { n += 1 } }
+            return n
+        }
+        let plain = try Data(contentsOf: file), other = plain.replacing("hvc1", "hev1")
+        try other.write(to: file)
+        let before = try await count(file)
+        XCTAssertEqual(before, 0, "macOS plays both names now, so this could go")
+        for whole in [true, false] {
+            let result = whole ? try await Muxer.mux([.init(url: file, container: "mp4", isVideo: true)], in: folder) : try MP4Joiner.join([folder.appendingPathComponent("output.mp4")], in: try sub("again")), n = try await count(result)
+            XCTAssertEqual(n, 30, whole ? "as it is" : "joined")
+            if whole { try other.write(to: folder.appendingPathComponent("output.mp4")) }
+        }
+        // Without the settings, the other name would be a lie.
+        let empty = Reel.entry("hev1", el("hvcC", Data(count: 23)))
+        var picture = Reel.picture(); picture.kind = empty
+        XCTAssertEqual(try joined(picture.inPieces).tracks[0].kinds, [empty])
+    }
+    private func sub(_ name: String) throws -> URL { let url = folder.appendingPathComponent(name); try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true); return url }
+
+    func testOnlyTheSound() throws {
+        let sound = Reel.sound(), file = folder.appendingPathComponent("both.mp4")
+        try Reel.both(Reel.picture(), sound).write(to: file)
+        let film = try Film(Data(contentsOf: MP4Joiner.join([file], in: folder, soundOnly: true)))
+        XCTAssertEqual(film.tracks.count, 1)
+        try check(film.tracks[0], sound)
+        try Reel.picture().ordinary.write(to: file)
+        XCTAssertThrowsError(try MP4Joiner.join([file], in: folder, soundOnly: true))
+    }
+
     // MARK: - What must not hurt
 
     /// A few thousand damaged files. Each has to give an error or a well-formed file, and quickly.
@@ -265,7 +322,7 @@ private func be<T: FixedWidthInteger>(_ v: T) -> Data { be([v]) }
 private func el(_ type: String, _ body: Data...) -> Data { let all = body.reduce(Data(), +); return be(UInt32(all.count + 8)) + Data(type.utf8) + all }
 
 /// Makes small MP4 files, either with one table for everything, or in pieces with a table each.
-private struct Reel {
+struct Reel {
     /// In ticks of the track.
     struct Moment { var time: Int64; var length: Int64; var shift: Int32 = 0; var isKey: Bool; var data: Data }
     var isPicture: Bool, scale: Int64, moments: [Moment], kind: Data, perPiece: Int
@@ -276,7 +333,7 @@ private struct Reel {
     var nonsense: (time: UInt64, count: UInt32, size: UInt32)?
 
     static func entry(_ type: String, _ inside: Data) -> Data {
-        el(type, Data(count: 6), be(UInt16(1)), ["avc1", "av01", "encv"].contains(type) ? Data(count: 16) + be([1920, 1080] as [UInt16]) + Data(count: 50) : Data(count: 8) + be([2, 16, 0, 0] as [UInt16]) + be(UInt32(48000 << 16)), inside)
+        el(type, Data(count: 6), be(UInt16(1)), ["avc1", "av01", "encv", "hev1"].contains(type) ? Data(count: 16) + be([1920, 1080] as [UInt16]) + Data(count: 50) : Data(count: 8) + be([2, 16, 0, 0] as [UInt16]) + be(UInt32(48000 << 16)), inside)
     }
     static func picture(count: Int = 360, size: Range<Int> = 20..<200, seed: UInt64 = 3) -> Reel { make(true, 15360, 512, count, size, seed, entry("avc1", el("avcC", Data("settings".utf8))), 10) { $0 % 30 == 0 } }
     static func sound(count: Int = 563, size: Range<Int> = 20..<90, seed: UInt64 = 4) -> Reel { make(false, 48000, 1024, count, size, seed, entry("mp4a", el("esds", Data("settings".utf8))), 20) { _ in true } }

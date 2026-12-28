@@ -203,10 +203,19 @@ struct DownloadCard: View {
         } else if d.record.error == .fileChanged {
             Panel {
                 Label(DownloadError.fileChanged.message, systemImage: "exclamationmark.triangle.fill").foregroundStyle(d.tint).fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 6) {
-                    Text("If only its date is new, you can go on.").foregroundStyle(.secondary)
-                    Button("Continue anyway") { center.continueAnyway(d) }.buttonStyle(.plain).foregroundStyle(Palette.water).fontWeight(.medium)
+                if d.record.source == nil {
+                    HStack(spacing: 6) {
+                        Text("If only its date is new, you can go on.").foregroundStyle(.secondary)
+                        Button("Continue anyway") { center.continueAnyway(d) }.buttonStyle(.plain).foregroundStyle(Palette.water).fontWeight(.medium)
+                    }
                 }
+            }
+        } else if stage == .running, d.record.source?.needsBrowser == true, state.isUpdatingLink || d.record.error?.needsFreshLink == true {
+            // The addresses of its pieces came from a player, and only a player can get new ones.
+            Panel {
+                Label(d.record.error == .differentFile ? "That was another video, or another quality" : "The addresses of a video only work for a while", systemImage: "link").fontWeight(.medium).foregroundStyle(d.tint).fixedSize(horizontal: false, vertical: true)
+                Text("Play the video in your browser and click Download there, in the same quality as before. It carries on from here.").foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                if let page = d.record.page { Button("Open web page") { NSWorkspace.shared.open(page) } }
             }
         } else if stage == .running, state.isUpdatingLink || d.record.error?.needsFreshLink == true {
             Panel {
@@ -361,7 +370,7 @@ struct DownloadCard: View {
             }
             WhenDonePicker(title: "When finished", selection: Binding { d.record.after } set: { center.setAfter($0, for: d) }, opens: "Open it")
             Divider()
-            Button("Update link…") { withAnimation { state.isUpdatingLink = true } }
+            if d.hasLink { Button("Update link…") { withAnimation { state.isUpdatingLink = true } } }
             Button("Start over") { center.startOver(d) }
             if let page = d.record.page { Button("Open web page") { NSWorkspace.shared.open(page) } }
         }

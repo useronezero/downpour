@@ -209,7 +209,7 @@ struct MainView: View {
             if let one = open.first, list.count == 1 { Button("Show progress") { windows.showProgress(one) } }
             if list.contains(where: \.canResume) { Button(list.allSatisfy { $0.status == .queued } ? "Start now" : "Resume") { list.filter(\.canResume).forEach(center.startNow) } }
             if list.contains(where: \.canPause) { Button("Pause") { list.filter(\.canPause).forEach(center.pause) } }
-            if let one = open.first, list.count == 1 { Button("Update link…") { windows.updateLink(one) } }
+            if let one = open.first, list.count == 1, one.hasLink { Button("Update link…") { windows.updateLink(one) } }
             let idle = open.filter { !$0.isRunning }
             if !idle.isEmpty {
                 if center.settings.queues.count > 1 {
@@ -384,7 +384,7 @@ struct DownloadRow: View {
             icon("xmark", "Remove", remove).opacity(isHovered ? 1 : 0)
             Button("Update link") { windows.updateLink(d) }.controlSize(.small).fixedSize()
         default:
-            if isHovered { icon("xmark", "Remove", remove); icon("link", "Update link") { windows.updateLink(d) } }
+            if isHovered { icon("xmark", "Remove", remove); if d.hasLink { icon("link", "Update link") { windows.updateLink(d) } } }
             if d.isRunning { icon("pause.fill", "Pause") { center.pause(d) } }
             else if d.status == .failed { icon("arrow.clockwise", "Try again") { center.begin(d) } }
             else { icon("play.fill", d.status == .queued ? "Start now" : "Resume") { center.startNow(d) } }

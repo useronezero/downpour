@@ -1,0 +1,124 @@
+import Network
+import XCTest
+@testable import DownpourCore
+
+/// Videos that come in pieces or as two files, from the list down to the finished file.
+@MainActor
+final class StreamTests: XCTestCase {
+    private var home: URL!
+    private let page = URL(string: "https://site.example/watch")!
+
+    override func setUp() async throws {
+        home = FileManager.default.temporaryDirectory.appendingPathComponent("stream-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+    }
+    override func tearDown() async throws { try? FileManager.default.removeItem(at: home) }
+
+    /// An HLS video in twelve pieces of about 200 KB. The same number of seconds, whatever is in them.
+    private struct Clip {
+        let whole: Data, files: [String: Data]
+        init(seed: UInt64) {
+            var reel = Reel.picture(count: 48, size: 45_000..<55_000, seed: seed)
+            reel.perPiece = 4
+            let data = reel.inPieces
+            var list = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MAP:URI=\"head.mp4\"\n", pieces = ["head.mp4": reel.head], at = reel.head.count
+            func size(_ i: Int) -> Int { data[i..<i + 4].reduce(0) { $0 << 8 | Int($1) } }
+            for n in 0..<12 {
+                let end = at + size(at) + size(at + size(at)) // its table, and what is in it
+                pieces["\(n).m4s"] = data.subdata(in: at..<end)
+                list += "#EXTINF:0.133,\n\(n).m4s\n"
+                at = end
+            }
+            pieces["list.m3u8"] = Data((list + "#EXT-X-ENDLIST\n").utf8)
+            whole = data
+            files = pieces
+        }
+        /// - Parameter until: what comes after this piece is refused.
+        func replies(at folder: String, until: Int = 12) -> [String: PageServer.Reply] {
+            Dictionary(uniqueKeysWithValues: files.map { name, data in ("/\(folder)/\(name)", PageServer.Reply(type: "video/mp4", body: data, status: (Int(name.prefix { $0.isNumber }) ?? 0) < until ? 200 : 403)) })
+        }
+    }
+
+    private func center() -> DownloadCenter {
+        let c = DownloadCenter(home: home.appendingPathComponent("support"))
+        c.settings.folder = home.appendingPathComponent("Downloads").path
+        return c
+    }
+    private func offer(_ server: PageServer, _ folder: String, name: String = "Film.mp4", page: URL? = nil) -> DownloadCenter.Offer {
+        let list = server.base.appendingPathComponent(folder + "/list.m3u8")
+        return .init(request: RequestSpec(url: list), name: name, source: .hls(playlist: list, audio: nil), page: page ?? self.page)
+    }
+    private func see(_ what: String, _ seconds: Double = 20, _ done: () -> Bool) async throws {
+        let end = Date().addingTimeInterval(seconds)
+        while !done() {
+            guard Date() < end else { return XCTFail("timed out waiting for \(what)") }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
+    func testAnExpiredVideoGoesOnFromTheBrowser() async throws {
+        let film = Clip(seed: 1), other = Clip(seed: 2)
+        let server = try PageServer(film.replies(at: "old", until: 8).merging(film.replies(at: "new")) { a, _ in a }.merging(other.replies(at: "other")) { a, _ in a }.merging(["/gone/list.m3u8": .init(body: Data(), status: 410)]) { a, _ in a })
+        let c = center(), d = c.add(offer(server, "old"))
+        c.begin(d)
+        try await see("the refusal") { d.status == .failed }
+        XCTAssertEqual(d.record.error, .linkExpired(403))
+        let kept = d.record.received
+        XCTAssertGreaterThan(kept, 1_500_000)
+
+        // Not this one: another page, another name, or not even a stream.
+        XCTAssertNil(c.claimStream(offer(server, "new", page: URL(string: "https://site.example/other")!)))
+        XCTAssertNil(c.claimStream(offer(server, "new", name: "Other.mp4")))
+        XCTAssertNil(c.claimStream(.init(request: RequestSpec(url: server.base), name: "Film.mp4", page: page)))
+
+        // Another quality: as many pieces, just as long. What is there stays as it is.
+        XCTAssertTrue(c.claimStream(offer(server, "other")) === d)
+        try await see("the comparison") { d.status == .failed && d.record.error != .linkExpired(403) }
+        XCTAssertEqual(d.record.error, .differentFile)
+        XCTAssertEqual(d.record.received, kept)
+        XCTAssertEqual(d.record.source, offer(server, "old").source)
+
+        // The right one, with new addresses.
+        XCTAssertTrue(c.claimStream(offer(server, "new")) === d)
+        try await see("the film") { d.status == .finished && d.record.ready == nil }
+        let work = home.appendingPathComponent("expected"), whole = home.appendingPathComponent("whole.mp4")
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        try film.whole.write(to: whole)
+        XCTAssertEqual(try Data(contentsOf: d.record.file), try Data(contentsOf: MP4Joiner.join([whole], in: work)))
+        XCTAssertEqual(server.requests.filter { $0.hasPrefix("/new/") && $0.hasSuffix(".m4s") }.count, 5, "four that were missing, and one to compare")
+
+        // Its playlist can go before its pieces do.
+        let late = c.add(offer(server, "gone"))
+        c.begin(late)
+        try await see("the other refusal") { late.status == .failed }
+        XCTAssertEqual(late.record.error, .linkExpired(410))
+    }
+
+    /// The space for the joined video is needed as well. Needs a small second disk: DOWNPOUR_TEST_VOLUME=/Volumes/Something
+    func testNoRoomForASecondCopy() async throws {
+        guard let path = ProcessInfo.processInfo.environment["DOWNPOUR_TEST_VOLUME"] else { throw XCTSkip("no second disk") }
+        let picture = try MiniServer(size: 36_000_000), sound = try MiniServer(size: 100_000), work = URL(fileURLWithPath: path).appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: work) }
+        picture.speed = 200_000
+        func track(_ kind: String, _ s: MiniServer) -> String { "<AdaptationSet mimeType='\(kind)/mp4'><Representation id='1' bandwidth='1000'><BaseURL>\(s.url)</BaseURL></Representation></AdaptationSet>" }
+        let server = try PageServer(["/m.mpd": .init(type: "application/dash+xml", body: Data("<MPD mediaPresentationDuration='PT9S'><Period>\(track("video", picture))\(track("audio", sound))</Period></MPD>".utf8))]), url = server.base.appendingPathComponent("m.mpd")
+        let job = StreamDownload(spec: RequestSpec(url: url), source: .dash(manifest: url, video: "1", audio: "1"), work: work), began = Date()
+        do { _ = try await job.run(); XCTFail("there is no room") } catch { XCTAssertEqual(error as? DownloadError, .diskFull(needed: 36_100_000)) }
+        XCTAssertLessThan(Date().timeIntervalSince(began), 5, "at the start, not at the end")
+    }
+
+    func testPausingWhileNobodyAnswers() async throws {
+        let silent = try NWListener(using: .tcp, on: .any), ready = DispatchSemaphore(value: 0)
+        silent.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
+        silent.newConnectionHandler = { $0.start(queue: .global()) } // takes the call and says nothing
+        silent.start(queue: .global())
+        defer { silent.cancel() }
+        ready.wait()
+        let c = center(), list = URL(string: "http://127.0.0.1:\(silent.port!.rawValue)/list.m3u8")!
+        let d = c.add(.init(request: RequestSpec(url: list), name: "Film.mp4", source: .hls(playlist: list, audio: nil), page: page))
+        c.begin(d)
+        try await Task.sleep(for: .milliseconds(500))
+        c.pause(d)
+        try await see("the pause", 2) { d.live.phase == .stopped }
+    }
+}

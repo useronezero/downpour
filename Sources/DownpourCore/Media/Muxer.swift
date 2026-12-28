@@ -21,8 +21,8 @@ enum Muxer {
             }
         }
         let files = inputs.map(\.url), kinds = Set(inputs.map(\.container))
-        // A file that is complete can have more in it than a picture and a sound, such as other languages.
-        if inputs.count == 1, kinds == ["mp4"] && MP4Joiner.isComplete(files[0]) || kinds == ["webm"] && WebMJoiner.isComplete(files[0]) { return try keep(inputs[0], in: work) }
+        // A file that is complete can have more in it than a picture and a sound, such as other languages. And an MP3 is one.
+        if inputs.count == 1, kinds == ["mp4"] ? MP4Joiner.isComplete(files[0]) : kinds == ["webm"] ? WebMJoiner.isComplete(files[0]) : kinds.isDisjoint(with: ["ts", "aac"]) { return try keep(inputs[0], in: work) }
 
         var problem: DownloadError?
         do {

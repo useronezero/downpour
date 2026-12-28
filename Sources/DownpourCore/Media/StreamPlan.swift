@@ -50,7 +50,7 @@ struct StreamPlan: Equatable {
         var largestRequest: Int64?
 
         /// For its files while it is being fetched. The site has a say in the id.
-        var name: String { (isVideo ? "picture" : "sound") + "-" + id.filter { $0.isASCII && ($0.isLetter || $0.isNumber || "-_.".contains($0)) }.prefix(60) }
+        var name: String { (isVideo ? "picture" : entries.isEmpty ? "sound" : "stretch") + "-" + id.filter { $0.isASCII && ($0.isLetter || $0.isNumber || "-_.".contains($0)) }.prefix(60) }
     }
 
     var tracks: [Track]

@@ -73,6 +73,11 @@ const site = http.createServer(async (req, res) => {
     case '/watch': return html(page(`<h2>A stream</h2><video id=v width=720 height=405 autoplay muted loop src=/video/src360.mp4></video><script>fetch('/video/ts/master.m3u8').then(()=>fetch('/video/ts/720.m3u8'))</script>`, 'Rainy day - 127'));
     case '/clip': return html(page(`<video id=v width=720 height=405 autoplay muted loop src=/video/src720.mp4></video>`));
   }
+  // A video whose addresses change with every visit. The first ones only last for half of it.
+  if (u.pathname.startsWith('/brief/')) {
+    const [, , visit, name] = u.pathname.split('/'); if (visit === 'first' && +name.slice(4, 7) > 5) { res.writeHead(403); return res.end(); }
+    res.writeHead(200, { 'content-type': name.endsWith('.ts') ? 'video/mp2t' : 'application/vnd.apple.mpegurl' }); return res.end(fs.readFileSync(path.join(fixtures, 'ts', name)));
+  }
   if (u.pathname.startsWith('/files/')) { const n = path.basename(u.pathname); return sendFile(req, res, file(n, n === 'plain.zip' ? 30 * MB : 3 * MB), n); }
   if (u.pathname.startsWith('/video/')) {
     let data; try { data = fs.readFileSync(path.join(fixtures, u.pathname.slice(7))); } catch { res.writeHead(404); return res.end(); }
@@ -155,6 +160,14 @@ const tests = {
   async 'names with accents'() { await click('#named'); await goesToDownpour('naïve résumé.zip', file('naïve résumé.zip', 1 * MB)); },
   async 'pictures stay in the browser'() { await click('#picture'); await staysInBrowser('photo.png', file('photo.png', 0.5 * MB)); },
   async 'a server that never answers us'() { const t = Date.now(); await click('#late'); await staysInBrowser('late.zip', file('late.zip', 1 * MB)); return `browser finished it after ${((Date.now() - t) / 1000).toFixed(0)}s`; },
+  async 'a video goes on when it is picked again in the browser'() {
+    const pick = (visit, q) => { const url = `${base}/brief/${visit}/${q}.m3u8`; return tellApp({ type: 'grab', url, page: base + '/brief', title: 'Brief film', choice: { id: 'p' + q, label: q + 'p', ext: 'mp4', url, source: { hls: { playlist: url } } } }); };
+    const saved = () => JSON.parse(fs.readFileSync(path.join(home, 'downloads.json'))).filter(d => d.name.startsWith('Brief film')), height = n => execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v', '-show_entries', 'stream=height', '-of', 'csv=p=0', path.join(ours, n)], { encoding: 'utf8' }).trim();
+    await pick('first', 720); await until('the refusal', () => saved()[0]?.status === 'failed' && saved()[0].received > 1e6, 25);
+    await pick('other', 360); await landed(ours, 'Brief film.mp4'); check(height('Brief film.mp4') === '360', 'another quality is another download'); await until('the first to be left alone', () => saved()[0].status === 'failed');
+    await pick('second', 720); await landed(ours, 'Brief film (1).mp4'); check(height('Brief film (1).mp4') === '720', 'the wrong one');
+    const n = seen.filter(q => q.path.startsWith('/brief/second/') && q.path.endsWith('.ts')).length; check(n === 7, `${n} of 12 pieces`); return 'six pieces kept';
+  },
   async 'video button: choose a quality'() {
     const p = await browser.page(base + '/watch'); await sleep(900);
     const [x, y, w] = await p.evaluate(`(() => { const b = v.getBoundingClientRect(); return [b.x, b.y, b.width]; })()`);

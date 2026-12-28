@@ -18,13 +18,15 @@ function serve(o = {}) {
     stats.hits[name] = (stats.hits[name] ?? 0) + 1;
     if (o.referer && req.headers.referer !== o.referer) { res.writeHead(403); return res.end(); }
     if (o.missing?.some(m => name.endsWith(m))) { res.writeHead(404); return res.end(); }
+    const stumble = o.stumble?.[path.basename(name)]?.[stats.hits[name] - 1]; if (stumble > 1) { res.writeHead(stumble); return res.end(); }
+    if (o.most && /\.(ts|m4s)$/.test(name)) { if (stats.open >= o.most) { stats.refused = (stats.refused ?? 0) + 1; res.writeHead(403); return res.end(); } stats.open = (stats.open ?? 0) + 1; res.once('close', () => stats.open--); }
     if (o.flaky && /\.(ts|m4s)$/.test(name) && stats.hits[name] === 1 && Math.random() < o.flaky) return req.socket.destroy();
-    let data; try { data = fs.readFileSync(path.join(root, name)); } catch { res.writeHead(404); return res.end(); }
+    let data; try { data = fs.readFileSync([dir, root].map(d => path.join(d, name)).find(fs.existsSync)); } catch { res.writeHead(404); return res.end(); }
     stats.active++; stats.peak = Math.max(stats.peak, stats.active);
     if (o.latency) await new Promise(r => setTimeout(r, o.latency));
     stats.active--;
     const m = /bytes=(\d+)-(\d+)/.exec(req.headers.range ?? '');
-    if (m) { const a = +m[1], b = Math.min(+m[2], data.length - 1); res.writeHead(206, { 'content-range': `bytes ${a}-${b}/${data.length}`, 'content-length': b - a + 1 }); return res.end(data.subarray(a, b + 1)); }
+    if (m) { const a = stumble === 1 ? +m[1] + 5000 : +m[1], b = Math.min(+m[2], data.length - 1); res.writeHead(206, { 'content-range': `bytes ${a}-${b}/${data.length}`, 'content-length': b - a + 1 }); return res.end(data.subarray(a, b + 1)); }
     res.writeHead(200, { 'content-length': data.length }); res.end(data);
   });
   return new Promise(r => s.listen(0, '127.0.0.1', () => r({ url: `http://127.0.0.1:${s.address().port}`, stats })));
@@ -91,6 +93,18 @@ const tests = {
     await cliRun([s.url + '/ts/master.m3u8', '--pick', '720p', '--header', 'Referer=https://site.example/watch', '-o', out('ref.mp4')]); return good(out('ref.mp4'));
   },
   async 'one piece missing'() { const s = await serve({ missing: ['720-005.ts'] }); const r = await cliRun([s.url + '/ts/master.m3u8', '--pick', '720p', '-o', out('gap.mp4')]); check(r.includes('"finished"'), r); return 'finished with a gap'; },
+  // Without these, the rest is worth nothing. A video of 0 bytes, or without its picture, isn't finished.
+  async 'the piece that describes the others is lost, for a moment'() { const s = await serve({ stumble: { 'v-init.mp4': [404, 404] } }); const r = await cliRun([s.url + '/fmp4/master.m3u8', '--pick', '720p', '-o', out('init.mp4')], noTools); check(r.includes('"finished"'), r); return good(out('init.mp4')); },
+  async 'the first, the only one, or too many pieces are lost'() {
+    fs.mkdirSync(path.join(dir, 'one')); fs.writeFileSync(path.join(dir, 'one/i.m3u8'), '#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nclip.ts\n#EXT-X-ENDLIST\n');
+    await Promise.all([['first', '/ts/master.m3u8', '720p', ['720-000.ts']], ['only', '/one/i.m3u8', 'Video', ['clip.ts']], ['many', '/ts/master.m3u8', '720p', ['720-003.ts', '720-004.ts', '720-009.ts']], ['head', '/fmp4/master.m3u8', '720p', ['v-init.mp4']]].map(async ([n, list, q, missing]) => { const s = await serve({ missing }), r = await cliRun([s.url + list, '--pick', q, '-o', out(n + '.mp4')], noTools); check(r.includes('linkExpired(404)') && !fs.existsSync(out(n + '.mp4')), n + ': ' + r); }));
+  },
+  async 'the key doesn’t come at once'() { const s = await serve({ stumble: { 'key.bin': [503, 503, 503, 503, 503] } }); const r = await cliRun([s.url + '/enc/index.m3u8', '--pick', 'Video', '-o', out('key.mp4')]); check(r.includes('"finished"'), r); return good(out('key.mp4')); },
+  async 'no more than three connections'() { const s = await serve({ most: 3, latency: 150 }), t = Date.now(); const r = await cliRun([s.url + '/ts/master.m3u8', '--pick', '720p', '-o', out('three.mp4')]); check(r.includes('"finished"'), r); check(Date.now() - t < 12000, `took ${Date.now() - t} ms`); await good(out('three.mp4')); return `${s.stats.refused} refused`; },
+  async 'pieces of one file, and a server that sends another one'() {
+    fs.mkdirSync(path.join(dir, 'range')); await sh('ffmpeg', ['-v', 'error', '-i', path.join(root, 'src720.mp4'), '-c', 'copy', '-f', 'hls', '-hls_time', '2', '-hls_playlist_type', 'vod', '-hls_flags', 'single_file', '-hls_segment_filename', path.join(dir, 'range/all.ts'), path.join(dir, 'range/i.m3u8')]);
+    const s = await serve({ stumble: { 'all.ts': [1, 0, 1, 0, 0, 1] } }), r = await cliRun([s.url + '/range/i.m3u8', '--pick', 'Video', '-o', out('range.mp4')]); check(r.includes('"finished"'), r); return good(out('range.mp4'));
+  },
   async 'refuses DRM and live'() {
     const s = await serve();
     const d = await cliRun([s.url + '/fmp4/drm.m3u8', '--inspect']); check(d.includes('DRM'), d);

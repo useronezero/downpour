@@ -322,6 +322,7 @@ public final class DownloadCenter {
         switch event {
         case .ready(let info):
             d.record.previousRequest = nil
+            d.record.previousSource = nil
             d.mime = info.mime
             if d.record.source == nil {
                 d.record.version = FileVersion(etag: info.etag, lastModified: info.lastModified, size: info.total)
@@ -453,8 +454,9 @@ public final class DownloadCenter {
         var error = reason
         if let old = d.record.previousRequest {
             // The updated link was no good. Go back to the old one, so nothing has been lost.
+            if d.record.received > 0 { d.record.request = old; d.record.source = d.record.previousSource ?? d.record.source }
             d.record.previousRequest = nil
-            if d.record.received > 0 { d.record.request = old }
+            d.record.previousSource = nil
             if reason == .fileChanged || reason == .cannotResume { error = .differentFile }
         }
         if let s = d.job?.snapshot(), s.received > 0 || d.record.received == 0 { count(s, for: d); absorb(s, into: d) }
@@ -653,6 +655,24 @@ public final class DownloadCenter {
         return match
     }
 
+    /// The addresses of a video that comes from a player only last for a while. When the user picks the same one again in the
+    /// browser, it goes on with the new ones. The engine checks that it is the same video before adding to it.
+    public func claimStream(_ offer: Offer) -> Download? {
+        guard let source = offer.source, source.needsBrowser, let page = offer.page?.separated.url else { return nil }
+        let name = offer.name.map(FileNaming.sanitize), match = downloads.last { d in
+            guard d.record.page == page, d.record.name == name, !d.isProvisional, [.paused, .failed].contains(d.status), let old = d.record.source else { return false }
+            switch (old, source) {
+            case (.hls, .hls): return true
+            // A manifest has names for the qualities.
+            case (.dash(_, let video, let audio), .dash(_, let newVideo, let newAudio)): return video == newVideo && audio == newAudio
+            default: return false
+            }
+        }
+        guard let match else { return nil }
+        replaceLink(match, with: offer.request, source: source)
+        return match
+    }
+
     /// Continues an unfinished download from a link the user pasted. Everything already downloaded is
     /// kept, and the engine checks that the new link leads to the same file before adding to it.
     public func updateLink(_ d: Download, to url: URL) {
@@ -667,15 +687,16 @@ public final class DownloadCenter {
             request = d.record.request.aimed(at: request.url, from: d.record.page)
             if let login { request.use(login) } // written in the new link itself
         }
-        if case .hls = d.record.source { d.record.source = .hls(playlist: request.url, audio: nil) }
         replaceLink(d, with: request)
     }
 
-    public func replaceLink(_ d: Download, with request: RequestSpec) {
+    /// - Parameter source: for a video that isn't simply a file.
+    public func replaceLink(_ d: Download, with request: RequestSpec, source: MediaSource? = nil) {
         guard d.status != .finished else { return }
         awaitingLink[d.id] = nil
         halt(d) { [self] in
             d.record.previousRequest = d.record.request
+            if let source { d.record.previousSource = d.record.source; d.record.source = source }
             d.record.request = request
             d.record.request.separateLogin()
             // The old redirect target is what expired.

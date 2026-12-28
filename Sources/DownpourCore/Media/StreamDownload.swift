@@ -146,10 +146,11 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
         lock.withLock {
             phase = .downloading
             current = nil
-            parts = groups.map { g in g.allSatisfy(isThere) ? Self.finished(g.map { files[$0] }) : Self.expected(g.map { tracks[$0].size }) }
+            parts = groups.map { g in g.allSatisfy(isThere) ? Self.finished(g.map { files[$0] }) : expected(g.map { tracks[$0] }) }
         }
-        for (n, group) in groups.enumerated().reversed() where !group.allSatisfy(isThere) {
-            let made: [URL]
+        for (n, whole) in groups.enumerated().reversed() {
+            let group = whole.filter { !isThere($0) }, made: [URL]
+            if group.isEmpty { continue }
             if tracks[group[0]].parts == nil { made = [try await fetchFile(tracks[group[0]], n)] } else {
                 let job = PieceDownload(group.map { tracks[$0] }, work: work, connections: lock.withLock { connections }, proxy: options.proxy, limiters: limiters)
                 lock.withLock { current = (n, job) }
@@ -160,13 +161,13 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
                 }
             }
             for (from, to) in zip(made, group.map { files[$0] }) { try FileManager.default.moveItem(at: from, to: to) }
-            lock.withLock { current = nil; parts[n] = Self.finished(group.map { files[$0] }) }
+            lock.withLock { current = nil; parts[n] = Self.finished(whole.map { files[$0] }) }
         }
         return files
     }
 
     /// An ordinary file is a job for the regular engine.
-    private func fetchFile(_ track: StreamPlan.Track, _ n: Int) async throws -> URL {
+    private func fetchFile(_ track: StreamPlan.Track, _ n: Int, isSecondTry: Bool = false) async throws -> URL {
         let part = work.appendingPathComponent(track.name + ".part"), state = work.appendingPathComponent(track.name + ".state")
         // The address is new, and can lead to another server with a date of its own. The size and the contents have to be the same.
         SegmentedDownload.edit(state) { $0.finalURL = track.request.url; $0.etag = nil; $0.lastModified = nil }
@@ -184,14 +185,15 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
             if !Muxer.isWebPage(file) { return file }
             try? FileManager.default.removeItem(at: file)
             throw DownloadError.http(403)
-        } catch DownloadError.fileChanged where job.snapshot().received < PieceDownload.little {
+        } catch DownloadError.fileChanged where !isSecondTry && job.snapshot().received < PieceDownload.little {
             for file in [part, state] { try? FileManager.default.removeItem(at: file) }
-            return try await fetchFile(track, n)
+            return try await fetchFile(track, n, isSecondTry: true)
         }
     }
 
     private func makeSure(of needed: Int64) throws {
-        let space = try? work.resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeAvailableCapacityForImportantUsageKey])
+        // A URL remembers the answer, so this takes a new one.
+        let space = try? URL(fileURLWithPath: work.path).resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeAvailableCapacityForImportantUsageKey])
         // The second counts what macOS would clear away, but not every disk knows it.
         let free = max(Int64(space?.volumeAvailableCapacity ?? .max), space?.volumeAvailableCapacityForImportantUsage ?? 0)
         if free < needed { throw DownloadError.diskFull(needed: needed) }
@@ -233,9 +235,11 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
         return s
     }
 
-    private static func expected(_ sizes: [Int64?]) -> JobSnapshot {
+    /// Until it is their turn.
+    private func expected(_ tracks: [StreamPlan.Track]) -> JobSnapshot {
         var s = JobSnapshot()
-        s.total = sizes.contains(nil) ? nil : sizes.reduce(Int64(0)) { $0.plus($1!) }
+        s.received = tracks.reduce(0) { $0 + SegmentedDownload.received(work.appendingPathComponent($1.name + ".state")) }
+        s.total = tracks.contains { $0.size == nil } ? nil : tracks.reduce(0) { $0.plus($1.size!) }
         s.totalIsExact = false
         return s
     }

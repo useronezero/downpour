@@ -154,7 +154,7 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     }
 
     private static func line(_ p: Piece) -> String { if case .added(let size) = p { "\(size)" } else { "-" } }
-    private static func sum(_ list: [Piece]) -> Int64 { list.reduce(0) { switch $1 { case .here(let n), .added(let n): $0 + n; default: $0 } } }
+    private static func sum(_ list: some Sequence<Piece>) -> Int64 { list.reduce(0) { switch $1 { case .here(let n), .added(let n): $0 + n; default: $0 } } }
 
     /// What is continued has to be the same video in the same quality. Neither the number of its pieces nor their names tell,
     /// so one of them is fetched once more. An archive has checksums for that.
@@ -165,7 +165,7 @@ final class PieceDownload: PartJob, @unchecked Sendable {
             defer { try? FileManager.default.removeItem(at: again) }
             _ = try await load(place, to: again, using: worker) { [self] _ in lock.withLock(hear) }
             let fresh = try Data(contentsOf: again), isAdded = i < added[t], old = try PartFile(url: isAdded ? file(t) : file(place), size: nil, startOver: false)
-            let at = isAdded ? Self.sum(Array(pieces[t][..<i])) : 0, size = Self.sum([pieces[t][i]])
+            let at = isAdded ? Self.sum(pieces[t][..<i]) : 0, size = Self.sum([pieces[t][i]])
             if Int64(fresh.count) == size, old.matches(fresh, at: at) { continue }
             try? FileManager.default.removeItem(at: again)
             try clear(t)
@@ -185,12 +185,10 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     }
 
     private func add(_ t: Int) throws {
-        let start = lock.withLock { added[t] }, (next, before) = lock.withLock {
-            (pieces[t][start...].prefix { switch $0 { case .here, .missing: true; default: false } }, Self.sum(Array(pieces[t][..<start])))
-        }
+        let list = lock.withLock { pieces[t] }, next = list[added[t]...].prefix { switch $0 { case .here, .missing: true; default: false } }
         guard !next.isEmpty else { return }
         let output = try PartFile(url: file(t), size: nil, startOver: false)
-        var end = before, new: [Piece] = []
+        var end = Self.sum(list[..<added[t]]), new: [Piece] = []
         for (i, piece) in zip(next.indices, next) {
             try Task.checkCancellation()
             guard case .here = piece else { new.append(.missing); continue }
@@ -277,6 +275,7 @@ final class PieceDownload: PartJob, @unchecked Sendable {
             let list = pieces[place.track]
             guard list.count(where: { $0 == .missing }) < max(1, list.count / 100) else { throw e }
             pieces[place.track][place.index] = .missing
+            trouble[place] = nil
             left -= 1
             return
         case .http:

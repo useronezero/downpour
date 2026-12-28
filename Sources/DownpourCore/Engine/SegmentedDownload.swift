@@ -817,6 +817,9 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         try? JSONEncoder().encode(saved).write(to: state, options: .atomic)
     }
 
+    /// How much of a paused download is there.
+    static func received(_ state: URL) -> Int64 { (try? Data(contentsOf: state)).flatMap { try? JSONDecoder().decode(SavedState.self, from: $0) }?.map.received ?? 0 }
+
     private func removeSavedState() {
         saver.sync {} // a save that is under way would put the file straight back
         try? FileManager.default.removeItem(at: stateURL)

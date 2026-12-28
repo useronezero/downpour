@@ -79,6 +79,9 @@ enum Words {
 }
 
 extension Download {
+    /// Whether a new address could be of any use. For a video on a page, Downpour gets that itself.
+    @MainActor var hasLink: Bool { switch record.source { case .tool, .site: false; default: true } }
+
     /// Where it comes from.
     @MainActor var host: String { Snapshots.isRunning ? "downloads.example.com" : record.request.url.host ?? "" }
 

@@ -146,6 +146,10 @@ const tests = {
     for (const [n, list] of ['/fmp4/a.m3u8', '/aac/a.m3u8'].entries()) { let w; w = await world('mixed' + n, () => info(sound(w.url, { protocol: 'm3u8_native', ext: 'mp4', url: w.url + list }), picture(w.url))); const l = await w.run(['--inspect']); check(l.startsWith('720p |'), l); done(await w.run(['--pick', '720p', '-o', out(`mixed${n}.mp4`)])); w.close(); notes.push(await good(out(`mixed${n}.mp4`))); }
     return notes.join();
   },
+  async 'an MP3 stays one, whatever is installed'() {
+    execFileSync('ffmpeg', [...G, '-i', path.join(root, 'sound.m4a'), '-c:a', 'libmp3lame', out('song.mp3')]);
+    let w; w = await world('song', () => info(sound(w.url, { ext: 'mp3', acodec: 'mp3', url: w.url + '/song.mp3' }))); done(await w.run(['--pick', 'Audio only', '-o', out('kept.mp3')], { DOWNPOUR_NO_TOOLS: undefined })); w.close(); check(fs.readFileSync(out('kept.mp3')).equals(fs.readFileSync(out('song.mp3'))), 'changed');
+  },
   async 'only the sound of a complete file'() {
     let w; w = await world('taken', () => info(picture(w.url, { format_id: '18', height: 360, acodec: 'mp4a', filesize: 3e6, url: w.url + '/src360.mp4' }), picture(w.url, { format_id: '22', acodec: 'mp4a', filesize: 9e6, url: w.url + '/src720.mp4' })));
     const l = await w.run(['--inspect']); check(/^720p[^\n]*\n360p[^\n]*\nAudio only[^\n]*$/.test(l), l); done(await w.run(['--pick', 'Audio only', '-o', out('taken.m4a')])); check(w.asked.every(q => q.path === '/src360.mp4'), 'not the smallest'); w.close(); return good(out('taken.m4a'), { video: false });
