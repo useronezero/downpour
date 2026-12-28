@@ -324,7 +324,7 @@ final class BrowserLink {
         Task {
             let offer = isPage ? await MediaInspector.inspectPage(request.url, as: request) { await engine.renew() } : await MediaInspector.inspect(request, proxy: proxy)
             let choices = (try? JSONEncoder().encode(offer.choices)).flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? []
-            client.send(["type": "offer", "id": id, "title": offer.title ?? NSNull(), "choices": choices, "problem": offer.problem ?? NSNull(), "note": offer.note ?? NSNull()])
+            client.send(["type": "offer", "id": id, "title": offer.title ?? NSNull(), "choices": choices, "problem": offer.problem ?? NSNull(), "note": offer.note ?? NSNull(), "addresses": offer.addresses ?? NSNull()])
         }
     }
 

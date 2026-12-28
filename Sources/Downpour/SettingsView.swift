@@ -7,7 +7,7 @@ struct SettingsPane: View {
         case general, speed, folders, browser, queues, network
         var title: String { switch self { case .general: "General"; case .speed: "Speed"; case .folders: "Folders"; case .browser: "Browser"; case .queues: "Queues"; case .network: "Network" } }
         var symbol: String { switch self { case .general: "gearshape"; case .speed: "speedometer"; case .folders: "folder"; case .browser: "globe"; case .queues: "list.bullet.rectangle"; case .network: "network" } }
-        fileprivate var height: CGFloat { switch self { case .general: 600; case .speed: 480; case .folders: 560; case .browser: 500; case .queues: 540; case .network: 330 } }
+        fileprivate var height: CGFloat { switch self { case .general: 600; case .speed: 480; case .folders: 560; case .browser: 590; case .queues: 540; case .network: 330 } }
     }
     @Bindable var center: DownloadCenter
     let windows: WindowManager
@@ -143,6 +143,7 @@ struct SettingsPane: View {
     private var browser: some View {
         Form {
             Section {
+                LabeledContent(windows.browser?.names.isEmpty == false ? "Connected to \(windows.browser!.names.formatted())" : "No browser connected") { Button("Connect a browser…") { windows.showBrowserSetup() } }
                 Toggle("Take over downloads from the browser", isOn: $center.settings.captureOn)
                 Toggle("Show a download button on videos", isOn: $center.settings.captureVideo)
             } footer: {
@@ -161,15 +162,12 @@ struct SettingsPane: View {
             Section {
                 Toggle(isOn: $center.settings.updatesEngine) {
                     Text("Keep the video engine up to date")
-                    Text("yt-dlp\(windows.engine.version.map { " " + $0 } ?? ""), from GitHub. Sites like YouTube change often, and an old version soon stops working.")
+                    Text("Sites like YouTube change often, and an old one soon stops working.")
                 }
-                LabeledContent(windows.engine.isUpdating ? "Looking for a newer version" : "Look for a newer version now") {
-                    Button("Check") { Task { await windows.engine.update() } }.disabled(windows.engine.isUpdating)
+                LabeledContent(windows.engine.isUpdating ? "Looking for a newer version" : "yt-dlp\(windows.engine.version.map { " " + $0 } ?? "")") {
+                    Button("Check now") { Task { await windows.engine.update() } }.disabled(windows.engine.isUpdating)
                 }
             } header: { Text("Videos from YouTube and similar sites") }
-            Section {
-                LabeledContent(windows.browser?.names.isEmpty == false ? "Connected to \(windows.browser!.names.formatted())" : "No browser connected") { Button("Connect a browser…") { windows.showBrowserSetup() } }
-            }
         }
     }
 
