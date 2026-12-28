@@ -15,19 +15,24 @@
     <button id="open" type="button">Open app</button>
   </header>
 
-  <section id="found" aria-live="polite"></section>
+  <section id="page">
+    <h2 id="title"></h2>
+    <div id="found" aria-live="polite"></div>
+    <button id="find" type="button">
+      <svg viewBox="0 0 15 15" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 1.5a4.5 4.5 0 1 0 0 9a4.5 4.5 0 1 0 0-9M9.5 9.5l4 4"/></svg>
+      <span>Find downloadable content</span>
+    </button>
+    <p class="more"><button id="links" type="button">Links on this page</button><button id="grab" type="button">Whole website</button></p>
+  </section>
 
   <section class="settings">
     <label><span>Take over downloads</span><input id="capture" type="checkbox" role="switch"></label>
-    <label id="siteRow"><span>Also on <b id="site"></b></span><input id="onSite" type="checkbox" role="switch"></label>
+    <label class="also" id="captureHere"><span>Also on <b class="site"></b></span><input id="onSite" type="checkbox" role="switch"></label>
     <label><span>Button on videos</span><input id="video" type="checkbox" role="switch"></label>
+    <label class="also" id="videoHere"><span>Also on <b class="site"></b></span><input id="videoOnSite" type="checkbox" role="switch"></label>
   </section>
-
-  <div class="more">
-    <button id="links" type="button">Links on this page</button>
-    <button id="grab" type="button">Whole website</button>
-  </div>
-  <p class="hint">Hold Option while clicking a link to use the browser instead.</p>
+  <p class="hint">Option-click a link to use the browser instead.</p>
+  <script src="list.js"></script>
   <script src="popup.js" type="module"></script>
 </body>
 </html>

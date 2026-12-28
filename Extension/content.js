@@ -4,180 +4,385 @@
   window.__downpour = true;
   // Firefox calls it "browser". A page can have an element of that name, which would turn up here instead.
   const chrome = typeof globalThis.browser?.runtime?.connect === 'function' ? globalThis.browser : globalThis.chrome;
+  const { make, fill, rain } = downpourList;
 
   const send = message => { try { return chrome.runtime.sendMessage(message).catch(() => null); } catch { return Promise.resolve(null); } };
 
   addEventListener('click', e => { if (e.altKey && e.isTrusted) send({ type: 'bypass', url: e.composedPath().find(n => n.localName === 'a')?.href }); }, true);
 
-  // See storeForbids in rules.js, which this file can't import.
-  const isAllowed = !(chrome.runtime.getManifest().update_url && /(^|\.)(youtube\.com|youtu\.be)$/.test(location.hostname));
-  let enabled = isAllowed;
-  chrome.storage.local.get('settings').then(s => { enabled = isAllowed && (s.settings?.captureVideo ?? true); });
-  chrome.storage.onChanged.addListener(c => { if (c.settings) { enabled = isAllowed && (c.settings.newValue?.captureVideo ?? true); if (!enabled) hide(); } });
-
   // ------------------------------------------------------------ Looks
 
+  // Nothing here moves while nobody is looking, and nothing blurs the video behind it, which would cost power.
   const css = `
-    :host { all: initial; position: fixed; z-index: 2147483647; top: 0; left: 0; }
-    * { box-sizing: border-box; font: 13px/1.35 system-ui, -apple-system, sans-serif; }
-    .wrap { position: absolute; right: 0; top: 0; display: grid; justify-items: end; gap: 6px; opacity: 0; transition: opacity .16s; }
+    :host { all: initial !important; position: fixed !important; z-index: 2147483647 !important; top: 0 !important; left: 0 !important; }
+    * { box-sizing: border-box; margin: 0; font: 13px/1.35 system-ui, -apple-system, sans-serif; }
+    .wrap { position: absolute; opacity: 0; transition: opacity .18s; }
     .wrap.on { opacity: 1; }
-    button { border: 0; margin: 0; color: #fff; background: none; cursor: pointer; text-align: left; }
-    button:focus-visible { outline: 2px solid #8FDDEC; outline-offset: 1px; }
-    .pill { display: flex; align-items: center; gap: 7px; height: 32px; padding: 0 12px 0 9px; border-radius: 9px; font-weight: 600; white-space: nowrap;
-            background: rgba(18, 34, 44, .92); box-shadow: 0 0 0 1px rgba(255,255,255,.16), 0 4px 14px rgba(0,0,0,.35); }
-    .pill:hover, .pill[aria-expanded=true] { background: #0E7C96; }
-    .pill svg { width: 15px; height: 15px; flex: none; }
-    .menu { width: 272px; max-height: 330px; overflow: auto; padding: 5px; border-radius: 12px; color: #fff; background: rgba(18, 34, 44, .97);
-            box-shadow: 0 0 0 1px rgba(255,255,255,.14), 0 12px 34px rgba(0,0,0,.45); }
-    .row { display: grid; grid-template-columns: 1fr auto auto; gap: 12px; align-items: baseline; width: 100%; padding: 8px 10px; border-radius: 8px; }
+    button { border: 0; padding: 0; color: inherit; background: none; cursor: pointer; text-align: left; }
+    button:focus-visible { outline: 2px solid #8FDDEC; outline-offset: -2px; }
+
+    .pill { position: absolute; top: 0; right: 0; display: flex; width: max-content; height: 32px; border-radius: 16px; color: #fff; background: rgba(18, 34, 44, .92); white-space: nowrap;
+            box-shadow: 0 0 0 1px rgba(255, 255, 255, .16), 0 4px 14px rgba(0, 0, 0, .35); transition: background .15s, opacity .2s; }
+    .beside .pill { right: auto; left: 0; }
+    .pill:hover, .open .pill { background: #0E7C96; }
+    .main { display: flex; align-items: center; height: 32px; padding: 0 9px 0 8.5px; border-radius: 16px; }
+    .main svg { width: 15px; height: 15px; flex: none; }
+    .text { display: grid; grid-template-columns: 1fr; transition: grid-template-columns .26s cubic-bezier(.3, .8, .3, 1), opacity .2s; }
+    .text span { overflow: hidden; font-weight: 600; }
+    .text span::before { content: ''; display: inline-block; width: 7px; }
+    .text span::after { content: ''; display: inline-block; width: 4px; }
+    .small .text { grid-template-columns: 0fr; opacity: 0; }
+    .small .pill:not(:hover) { opacity: .86; }
+
+    .close { display: none; width: 30px; margin-left: -6px; border-radius: 0 16px 16px 0; color: rgba(255, 255, 255, .62); }
+    .close:hover { color: #fff; }
+    .close svg { display: block; width: 9px; height: 9px; margin: auto; }
+    .bar:not(.small) .close { display: block; }
+    .count { display: none; position: absolute; top: -5px; right: -5px; min-width: 17px; height: 17px; padding: 0 4.5px; border-radius: 9px; background: #0E7C96; font-size: 10.5px; font-weight: 650; line-height: 17px; text-align: center;
+             box-shadow: 0 0 0 1.5px rgba(255, 255, 255, .85); pointer-events: none; }
+    .bar.small .count { display: block; }
+
+    .menu { position: absolute; top: 38px; right: 0; display: flex; flex-direction: column; width: 300px; max-width: calc(100vw - 16px); border-radius: 14px; color: #fff; background: #13232D; overflow: hidden;
+            box-shadow: 0 0 0 1px rgba(255, 255, 255, .14), 0 12px 34px rgba(0, 0, 0, .45); }
+    .up .menu { top: auto; bottom: 6px; }
+    .list { flex: 0 1 auto; min-height: 34px; max-height: 312px; overflow: auto; overscroll-behavior: contain; padding: 5px; scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, .3) transparent; }
+    .row { display: grid; grid-template-columns: 1fr auto minmax(50px, auto); gap: 12px; align-items: baseline; width: 100%; padding: 7.5px 10px; border-radius: 9px; }
     .row:hover, .row:focus-visible { background: rgba(67, 185, 211, .28); }
-    .row b { font-weight: 600; } .row span { color: #A9C3CD; font-variant-numeric: tabular-nums; }
-    .line { height: 1px; margin: 5px 10px; background: rgba(255,255,255,.12); }
-    .note { padding: 9px 10px; color: #D5E3E8; } .quiet { color: #8FA9B4; font-size: 12px; padding: 7px 10px; }
-    .rain i { display: inline-block; width: 2px; height: 11px; margin-right: 3px; border-radius: 1px; background: #8FDDEC; animation: fall .9s ease-in infinite; vertical-align: -1px; }
-    .rain i:nth-child(2) { animation-delay: .2s; } .rain i:nth-child(3) { animation-delay: .45s; }
+    .row b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .row span { color: #A9C3CD; font-variant-numeric: tabular-nums; text-align: right; }
+    hr { height: 1px; margin: 5px 10px; border: 0; background: rgba(255, 255, 255, .12); }
+    .note { padding: 8px 10px; color: #D5E3E8; }
+    .quiet, .heading { color: #8FA9B4; font-size: 12px; }
+    .quiet { padding-top: 3px; }
+    .heading { padding: 5px 10px 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .looking { color: #A9C3CD; }
+    .looking i { display: inline-block; width: 2px; height: 10px; margin-right: 3px; border-radius: 1px; background: #8FDDEC; animation: fall .9s ease-in infinite; vertical-align: -1px; }
+    .looking i:nth-child(2) { animation-delay: .2s; } .looking i:nth-child(3) { animation-delay: .45s; margin-right: 9px; }
     @keyframes fall { 0% { transform: translateY(-4px); opacity: 0; } 40% { opacity: 1; } 100% { transform: translateY(5px); opacity: 0; } }
-    @media (prefers-reduced-motion: reduce) { .rain i { animation: none; } .wrap { transition: none; } }
+
+    .foot { flex: none; padding: 0 5px 5px; }
+    .foot hr { margin-top: 0; }
+    .less { display: flex; justify-content: space-between; padding: 0 2px 2px; }
+    .less button { padding: 5px 8px; border-radius: 8px; color: #8FA9B4; font-size: 12px; }
+    .less button:hover { color: #fff; }
+    .find { display: flex; align-items: center; justify-content: center; gap: 8px; width: 100%; height: 34px; border-radius: 9px; font-weight: 600; background: rgba(67, 185, 211, .2); }
+    .find:hover { background: #0E7C96; }
+    .find svg { width: 13px; height: 13px; }
+
+    @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } .looking i { opacity: .7; } }
+    @media print { :host { display: none !important; } }
   `;
 
-  const make = (tag, props = {}, ...children) => { const e = Object.assign(document.createElement(tag), props); e.append(...children); return e; };
-  const size = n => n >= 1e9 ? `${(n / 1e9).toFixed(2)} GB` : n >= 1e6 ? `${Math.round(n / 1e6)} MB` : `${Math.max(1, Math.round(n / 1e3))} KB`;
-
-  function glyph() {
-    const ns = 'http://www.w3.org/2000/svg', svg = document.createElementNS(ns, 'svg');
+  /** The falling rain of the app's icon, a cross, and a magnifying glass. */
+  function draw(shape) {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'), path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
     svg.setAttribute('viewBox', '0 0 15 15');
-    [[0, 5.5], [3, 9.5], [6, 14], [9, 9.5], [12, 5.5]].forEach(([x, bottom]) => {
-      const r = document.createElementNS(ns, 'rect');
-      for (const [k, v] of Object.entries({ x: x + .5, y: 1, width: 2, height: bottom - 1, rx: 1, fill: 'currentColor' })) r.setAttribute(k, v);
-      svg.append(r);
-    });
+    const line = { stroke: 'currentColor', 'stroke-width': 2, 'stroke-linecap': 'round', fill: 'none' };
+    for (const [k, v] of Object.entries({ ...line, d: { rain: 'M1.5 2v2.5M4.5 2v6.5M7.5 2v11M10.5 2v6.5M13.5 2v2.5', cross: 'M2 2l11 11M13 2L2 13', glass: 'M6 1.5a4.5 4.5 0 1 0 0 9a4.5 4.5 0 1 0 0-9M9.5 9.5l4 4' }[shape] })) path.setAttribute(k, v);
+    svg.append(path);
     return svg;
   }
+  const button = (className, press, ...children) => {
+    const b = make('button', { type: 'button', className }, ...children);
+    b.addEventListener('click', e => { if (e.isTrusted) press(e); });
+    return b;
+  };
 
-  let host, wrap, pill, menu, video = null, dismissed = new WeakSet(), hideTimer;
+  let host, root, wrap, pill, main, words, count, menu;
 
   function build() {
     if (host) return;
     host = document.createElement('downpour-button');
-    const root = host.attachShadow({ mode: 'closed' });
+    root = host.attachShadow({ mode: 'closed' });
     try { // An adopted sheet works even on pages that forbid inline styles.
       const sheet = new CSSStyleSheet();
       sheet.replaceSync(css);
       root.adoptedStyleSheets = [sheet];
-    } catch { // Firefox doesn't let extensions do that, but doesn't apply the page's rules to this either.
-      const style = document.createElement('style');
-      style.textContent = css;
-      root.append(style);
-    }
-    pill = make('button', { className: 'pill', title: 'Download this video with Downpour' }, glyph(), 'Download');
-    pill.setAttribute('aria-expanded', 'false');
-    wrap = make('div', { className: 'wrap' }, pill);
+    } catch { root.append(make('style', {}, css)); } // Firefox doesn't let extensions do that, but doesn't apply the page's rules to this either.
+    words = make('span'); count = make('span', { className: 'count' });
+    main = button('main', e => menu ? close() : open(e.detail === 0), draw('rain'), make('span', { className: 'text' }, words));
+    main.setAttribute('aria-expanded', 'false');
+    const cross = button('close', () => { dismissed = location.href; bar = null; choose(); }, draw('cross'));
+    cross.title = 'Hide this on this page'; cross.setAttribute('aria-label', cross.title);
+    pill = make('div', { className: 'pill' }, main, cross, count);
+    wrap = make('div', { className: 'wrap small' }, pill);
     root.append(wrap);
-    pill.addEventListener('click', toggle);
-    // Keep the player underneath from pausing, seeking or going full screen.
+    // Keep the player underneath from pausing, seeking or going full screen, and leave the keyboard where it is.
     for (const type of ['click', 'dblclick', 'mousedown', 'mouseup', 'pointerdown', 'pointerup', 'keydown', 'keyup']) host.addEventListener(type, e => e.stopPropagation());
-    wrap.addEventListener('pointerenter', () => clearTimeout(hideTimer));
-    wrap.addEventListener('pointerleave', () => { if (!menu) hideSoon(1500); });
+    wrap.addEventListener('mousedown', e => e.preventDefault());
+    wrap.addEventListener('pointerenter', () => { grow(); send({ type: 'prepare', ...playing() }); });
+    wrap.addEventListener('pointerleave', shrinkSoon);
+    wrap.addEventListener('focusin', () => { if (root.activeElement?.matches(':focus-visible')) grow(); });
+    wrap.addEventListener('keydown', e => {
+      const step = { ArrowDown: 1, ArrowUp: -1 }[e.key], all = [...menu?.querySelectorAll('button') ?? []];
+      if (!step || !all.length) return;
+      e.preventDefault();
+      (all[all.indexOf(root.activeElement) + step] ?? all.at(step > 0 ? 0 : -1)).focus();
+    });
   }
 
-  // ------------------------------------------------------------ Where it goes
+  // ------------------------------------------------------------ Players on the page
 
-  /** The video under the pointer. Players usually cover it with their own controls, so compare positions. */
-  function videoAt(x, y, path) {
-    const roots = new Set([document]);
-    for (const n of path) { const r = n.getRootNode?.(); if (r instanceof ShadowRoot) roots.add(r); if (n.shadowRoot) roots.add(n.shadowRoot); }
-    for (const root of roots) for (const v of root.querySelectorAll('video')) {
-      const b = v.getBoundingClientRect();
-      if (b.width >= 220 && b.height >= 120 && x >= b.left && x <= b.right && y >= b.top && y <= b.bottom && (v.currentSrc || v.srcObject || v.readyState) && !dismissed.has(v)) return v;
+  const players = new Map(); // video or audio element → how much of it can be seen, in square points
+  const unwanted = new WeakSet(), greeted = new WeakSet(); // where the button is hidden, and where it has been in full
+  let player = null, pointed = null; // the one that has the button, and the last one the pointer was on
+  let bar = null, dismissed = ''; // what to show at the bottom of the page instead, and the page where that isn't wanted
+  let allowed, asking = false; // whether there may be a button here
+
+  /** Worth a button: not tiny, not a camera, and not a small clip that moves for decoration. */
+  function fits(m) {
+    if (!m.isConnected || unwanted.has(m) || !(m.currentSrc || m.srcObject || m.readyState) || m.srcObject && 'getTracks' in m.srcObject) return false;
+    const { width, height } = m.getBoundingClientRect();
+    if (m.localName === 'audio') return m.controls && width >= 100;
+    return width >= 220 && height >= 120 && !(m.muted && m.loop && !m.controls && width * height < 130000);
+  }
+
+  const watcher = new IntersectionObserver(entries => {
+    for (const { target, intersectionRect: r } of entries) {
+      if (target.isConnected) players.set(target, r.width * r.height);
+      else { players.delete(target); watcher.unobserve(target); }
+    }
+    choose();
+  }, { threshold: [0, .25, .5, .75, 1] });
+
+  function meet(m) { if (!players.has(m)) { players.set(m, 0); watcher.observe(m); } }
+
+  function listen(place) {
+    for (const type of ['loadedmetadata', 'playing', 'pause', 'emptied']) place.addEventListener(type, e => {
+      if (!e.isTrusted) return;
+      if (type === 'emptied') greeted.delete(e.target); // the next video in the same player deserves a button in full again
+      else meet(e.target);
+      choose();
+    }, true);
+  }
+  listen(document);
+
+  /** The inside of an element that keeps it to itself. Events of players in there don't get out. */
+  const inside = n => { try { return n instanceof HTMLElement ? n.openOrClosedShadowRoot ?? chrome.dom?.openOrClosedShadowRoot(n) ?? n.shadowRoot : null; } catch { return null; } };
+  const explored = new WeakSet();
+  let looked = -1e9;
+  function explore(place = document) {
+    if (place === document) { if (performance.now() - looked < 2000) return; looked = performance.now(); }
+    for (const m of place.querySelectorAll('video, audio')) meet(m);
+    for (const e of place.querySelectorAll('*')) {
+      const r = inside(e);
+      if (!r) continue;
+      if (!explored.has(r)) { explored.add(r); listen(r); }
+      explore(r);
+    }
+  }
+
+  /** The player under the pointer. Most cover their video with controls of their own, so compare positions. */
+  function playerAt(x, y, path) {
+    const places = new Set([document]);
+    const enter = n => { const r = inside(n); if (r && !places.has(r)) { places.add(r); r.elementsFromPoint(x, y).forEach(enter); } };
+    for (const n of path) { if (n instanceof ShadowRoot) places.add(n); enter(n); }
+    for (const p of places) for (const m of p.querySelectorAll('video, audio')) {
+      const b = m.getBoundingClientRect();
+      if (x >= b.left && x <= b.right && y >= b.top && y <= b.bottom && fits(m)) return m;
     }
     return null;
   }
 
-  function place() {
-    if (!video?.isConnected || document.fullscreenElement) return hide();
-    const b = video.getBoundingClientRect();
-    if (b.width < 60 || b.bottom < 40 || b.top > innerHeight) return hide();
-    host.style.transform = `translate(${Math.min(innerWidth, b.right) - 12}px, ${Math.max(0, b.top) + 12}px)`;
-  }
-
   let last = 0;
   addEventListener('pointermove', e => {
-    // Only the user's own mouse counts. Otherwise a page could make the button appear, to find out it exists.
-    if (!e.isTrusted || !enabled || e.timeStamp - last < 100 || document.fullscreenElement) return;
+    // Only the user's own mouse counts.
+    if (!e.isTrusted || e.timeStamp - last < 100 || document.fullscreenElement) return;
     last = e.timeStamp;
     if (host && e.composedPath().includes(host)) return;
-    const v = videoAt(e.clientX, e.clientY, e.composedPath());
-    if (v) show(v); else if (video && !menu) hideSoon(700);
+    const m = playerAt(e.clientX, e.clientY, e.composedPath());
+    if (m && m !== pointed) { pointed = m; meet(m); players.set(m, players.get(m) || 1); choose(); }
+    if (!host?.isConnected) return;
+    place(); // the page could have moved it
+    const b = pill.getBoundingClientRect(), near = 90;
+    if (e.clientX > b.left - near && e.clientX < b.right + near && e.clientY > b.top - near && e.clientY < b.bottom + near) shrinkSoon();
   }, { capture: true, passive: true });
-  for (const type of ['scroll', 'resize']) addEventListener(type, () => { if (video) place(); }, { capture: true, passive: true });
-  document.addEventListener('fullscreenchange', () => { if (document.fullscreenElement) hide(); });
 
-  function show(v) {
+  for (const type of ['scroll', 'resize', 'load']) addEventListener(type, () => { if (host?.isConnected) place(); }, { capture: true, passive: true });
+  document.addEventListener('fullscreenchange', () => { if (document.fullscreenElement) hide(); else choose(); });
+  addEventListener('pagehide', () => { if (player) send({ type: 'moved', on: false }); });
+
+  // ------------------------------------------------------------ Where the button goes
+
+  /** On the player under the pointer, or else on one that is playing and best to be seen. Or at the bottom of the page. */
+  function choose() {
+    if (menu) return;
+    if (document.fullscreenElement) return hide();
+    const worth = m => players.get(m) * (m.paused ? 1 : 1000) * (m === player ? 1.2 : 1);
+    let best = players.get(pointed) && fits(pointed) ? pointed : null;
+    if (!best) for (const [m, area] of players) if (area && fits(m) && (!best || worth(m) > worth(best))) best = m;
+    if (best || bar) {
+      if (allowed === undefined) return ask();
+      if (allowed) return show(best);
+    }
+    carry(null);
+    hide();
+  }
+
+  /** Whether there may be a button. That depends on the page in the tab, which a frame inside it can't see. */
+  async function ask() {
+    if (asking) return;
+    asking = true;
+    allowed = await send({ type: 'may-show' }) === true;
+    asking = false;
+    choose();
+  }
+  chrome.storage.onChanged.addListener(c => { if (c.settings && (players.size || bar)) { allowed = undefined; choose(); } });
+
+  function carry(m) {
+    if (m === player) return;
+    if (!m !== !player) send({ type: 'moved', on: !!m });
+    player?.removeEventListener('timeupdate', place);
+    player = m;
+    player?.addEventListener('timeupdate', place); // pages move things about without telling anybody
+  }
+
+  function show(m) {
     build();
-    if (video !== v) { closeMenu(); video = v; }
-    if (!host.isConnected) (document.body ?? document.documentElement).append(host);
+    carry(m);
+    wrap.classList.toggle('bar', !m);
+    words.textContent = m ? 'Download' : bar.text;
+    count.textContent = m ? '' : bar.count > 99 ? '99+' : bar.count;
+    main.title = m ? `Download this ${m.localName} with Downpour` : 'Download with Downpour';
+    main.setAttribute('aria-label', m ? main.title : bar.text);
+    // What is in front of everything else has to contain the button as well.
+    const front = m?.closest(':is(:modal, :popover-open)') ?? document.documentElement;
+    if (host.parentNode !== front) front.append(host);
+    if (m ? !greeted.has(m) : !bar.greeted) { if (m) greeted.add(m); else bar.greeted = true; grow(); }
     place();
     requestAnimationFrame(() => wrap.classList.add('on'));
-    if (!menu) hideSoon(3200);
   }
-  function hideSoon(ms) { clearTimeout(hideTimer); hideTimer = setTimeout(hide, ms); }
+
+  function place() {
+    if (player && !player.isConnected) return choose();
+    const b = player?.getBoundingClientRect(), width = document.documentElement.clientWidth || innerWidth;
+    // An audio player has no room to spare. The button goes next to it, or else on its edge.
+    const isSound = player?.localName === 'audio', isBeside = isSound && b.right + 130 < width;
+    wrap.classList.toggle('beside', isBeside);
+    const [x, y] = !b ? [width - 16, innerHeight - 48 - bar.lift] : isSound ? isBeside ? [b.right + 8, b.top + b.height / 2 - 16] : [Math.min(width, b.right) - 6, b.top - 22]
+      // In the corner of what can be seen of the video, but never outside it.
+      : [Math.max(Math.min(width, b.right) - 12, b.left + 44), Math.min(Math.max(0, b.top) + 12, b.bottom - 44)];
+    const o = host.getBoundingClientRect(), to = `translate(${Math.round(x - o.left)}px, ${Math.round(y - o.top)}px)`;
+    if (wrap.style.transform !== to) wrap.style.transform = to;
+  }
+
+  let shrinking;
+  function grow() { wrap.classList.remove('small'); shrinkSoon(); }
+  function shrinkSoon() {
+    clearTimeout(shrinking);
+    shrinking = setTimeout(() => {
+      if (menu) return;
+      if (wrap.matches(':hover') || root.activeElement?.matches(':focus-visible')) return shrinkSoon();
+      wrap.classList.add('small');
+      pointed = null;
+      choose();
+    }, 5000);
+  }
+
   function hide() {
-    clearTimeout(hideTimer);
+    clearTimeout(shrinking);
     if (!host) return;
-    closeMenu();
+    if (menu) close();
     wrap.classList.remove('on');
-    video = null;
-    setTimeout(() => { if (!video) host.remove(); }, 200);
+    setTimeout(() => { if (!wrap.classList.contains('on')) host.remove(); }, 200);
   }
 
   // ------------------------------------------------------------ Choosing a quality
 
-  function closeMenu() { menu?.remove(); menu = null; pill?.setAttribute('aria-expanded', 'false'); }
+  /** What the menu is for. Streams don't say where they come from, but their running time gives them away. */
+  const playing = () => ({ source: /^https?:/.test(player?.currentSrc ?? '') ? player.currentSrc : undefined, duration: Number.isFinite(player?.duration) ? player.duration : undefined });
+  const lost = 'Downpour can’t be reached. Reload this page and try again.', failed = 'That didn’t work. Reload this page and try again.';
 
-  async function toggle(e) {
-    if (e && !e.isTrusted) return;
-    if (menu) return closeMenu();
-    clearTimeout(hideTimer);
-    const mine = menu = make('div', { className: 'menu' }, make('div', { className: 'note rain' }, make('i'), make('i'), make('i'), ' Looking for video'));
-    pill.setAttribute('aria-expanded', 'true');
-    wrap.append(menu);
-    const src = video?.currentSrc ?? '';
-    const found = await send({ type: 'offers', source: /^https?:/.test(src) ? src : '' });
-    if (menu !== mine) return;
-    menu.replaceChildren();
-    if (!found?.groups?.length) menu.append(make('div', { className: 'note' }, found?.problem ?? 'Downpour can’t be reached. Reload this page and try again.'));
-    if (found?.action === 'tools') {
-      const get = make('button', { className: 'row' }, make('b', {}, 'Get the video helper'));
-      get.addEventListener('click', () => { send({ type: 'tools' }); hide(); });
-      menu.append(get);
-    }
-    (found?.groups ?? []).forEach((group, i) => {
-      if (i) menu.append(make('div', { className: 'line' }));
-      for (const c of group) {
-        const row = make('button', { className: 'row' }, make('b', {}, c.label), make('span', {}, c.detail ?? ''), make('span', {}, c.size ? size(c.size) : ''));
-        row.addEventListener('click', async e => {
-          if (!e.isTrusted) return;
-          const ok = await send({ type: 'grab', ref: c.ref, title: found.title });
-          if (menu !== mine) return;
-          menu.replaceChildren(make('div', { className: 'note' }, ok ? 'Sent to Downpour' : 'That didn’t work. Reload this page and try again.'));
-          setTimeout(hide, 1400);
-        });
-        menu.append(row);
-      }
-    });
-    menu.append(make('div', { className: 'line' }));
-    const never = make('button', { className: 'row quiet' }, 'Hide this button here');
-    never.addEventListener('click', () => { if (video) dismissed.add(video); hide(); });
-    menu.append(never);
+  let line; // to the background, while the menu is open
+  function close() {
+    menu?.remove();
+    menu = null;
+    line?.disconnect();
+    line = null;
+    wrap.classList.remove('open');
+    main.setAttribute('aria-expanded', 'false');
+    shrinkSoon();
   }
 
-  addEventListener('pointerdown', e => { if (menu && !e.composedPath().includes(host)) closeMenu(); }, true);
-  addEventListener('keydown', e => { if (menu && e.key === 'Escape') { closeMenu(); pill.focus(); } }, true);
+  function open(byKeyboard) {
+    clearTimeout(shrinking);
+    wrap.classList.remove('small');
+    const list = make('div', { className: 'list' }), say = (...what) => { list.replaceChildren(...what); foot.remove(); };
+    const leave = () => { close(); choose(); };
+    const less = make('div', { className: 'less' }, button('', () => { send({ type: 'never' }); allowed = false; leave(); }, 'Never on this site'));
+    if (player) less.prepend(button('', () => { unwanted.add(player); leave(); }, 'Hide this button here'));
+    const foot = make('div', { className: 'foot' }, make('hr'), less, button('find', async () => {
+      say(rain('Opening Downpour'));
+      const ok = await send({ type: 'find' });
+      if (menu !== mine) return;
+      if (ok) leave(); else say(make('p', { className: 'note' }, failed));
+    }, draw('glass'), 'Find downloadable content'));
+    const mine = menu = make('div', { className: 'menu' }, list, foot);
+    fill(list, { groups: [], isLooking: true });
+    wrap.append(menu);
+    wrap.classList.add('open');
+    main.setAttribute('aria-expanded', 'true');
+    fit();
 
-  chrome.runtime.onMessage.addListener(m => {
-    if (m.type !== 'open-menu') return;
-    const v = [...document.querySelectorAll('video, audio')].sort((a, b) => b.getBoundingClientRect().width - a.getBoundingClientRect().width)[0];
-    if (v) { show(v); if (!menu) toggle(); }
+    const pick = async (ref, row, e) => {
+      if (!e.isTrusted) return;
+      const ok = await send({ type: 'grab', ref });
+      if (menu !== mine) return;
+      say(make('p', { className: 'note' }, ok ? 'Sent to Downpour' : failed));
+      setTimeout(() => { if (menu === mine) leave(); }, 1400);
+    };
+    let hasFocus = !byKeyboard, isAnswered = false;
+    try {
+      line = chrome.runtime.connect({ name: 'offers' });
+      line.onMessage.addListener(found => {
+        if (menu !== mine || !foot.isConnected) return;
+        isAnswered = true;
+        fill(list, found, pick);
+        fit();
+        if (!hasFocus && found.groups.length) { hasFocus = true; list.querySelector('.row').focus(); }
+      });
+      line.onDisconnect.addListener(() => { if (menu === mine && !isAnswered) say(make('p', { className: 'note' }, lost)); });
+      line.postMessage(playing());
+    } catch { say(make('p', { className: 'note' }, lost)); }
+  }
+
+  /** Opens the menu to where there is room for it. */
+  function fit() {
+    const b = pill.getBoundingClientRect(), below = innerHeight - b.bottom - 14, above = b.top - 14, up = below < 300 && above > below;
+    wrap.classList.toggle('up', up);
+    menu.style.maxHeight = `${Math.max(100, up ? above : below)}px`;
+    menu.style.right = `${wrap.getBoundingClientRect().left - Math.min(Math.max(b.right, menu.offsetWidth + 8), innerWidth - 8)}px`;
+  }
+
+  addEventListener('pointerdown', e => { if (menu && !e.composedPath().includes(host)) { close(); choose(); } }, true);
+  addEventListener('keydown', e => { if (menu && e.key === 'Escape') { const had = root.activeElement; close(); if (had) main.focus(); choose(); } }, true);
+
+  // ------------------------------------------------------------ What the background has to say
+
+  chrome.runtime.onMessage.addListener((m, _, reply) => {
+    if (m.type === 'has-player') {
+      // Something has been loaded. Whatever plays it could be where its events can't be heard.
+      if (!player) explore();
+      setTimeout(() => { if (player) reply(true); }, player ? 0 : 250);
+      return true;
+    }
+    if (m.type === 'bar') {
+      const text = location.href === dismissed ? '' : m.text;
+      bar = text ? { ...m, greeted: bar?.greeted, lift: bar?.lift ?? lift() } : null;
+      if (!player) choose();
+    }
+    if (m.type === 'open-menu') {
+      explore();
+      const [m] = [...players.keys()].sort((a, b) => b.getBoundingClientRect().width - a.getBoundingClientRect().width);
+      if (m) { show(m); if (!menu) open(); }
+    }
   });
+
+  /** How far the bar has to go up so as not to cover what the page has in that corner, such as a chat. */
+  function lift() {
+    let n = document.elementFromPoint(innerWidth - 40, innerHeight - 40);
+    while (n && getComputedStyle(n).position !== 'fixed') n = n.parentElement;
+    const b = n?.getBoundingClientRect();
+    return b && b.width < innerWidth / 2 && b.height < innerHeight / 2 ? innerHeight - b.top - 4 : 0;
+  }
 })();
