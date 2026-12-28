@@ -419,11 +419,23 @@ chrome.tabs.onUpdated.addListener(async (tabId, { status, url }) => {
 const telling = new Map(); // tabId → timer
 const arrived = new Map(); // tabId → when a player there last got the button
 
+/** With only another address, a page can go on with the same video, or with one that it had made ready. Then that belongs to it as well. */
+async function keepPlaying(tabId) {
+  const state = caught.get(tabId);
+  if (!state?.before.length) return;
+  const players = await Promise.race([chrome.tabs.sendMessage(tabId, { type: 'what-plays' }, { frameId: 0 }).catch(() => null), sleep(600)]) ?? [];
+  const isPlayed = f => players.some(p => p.source ? f.key === p.source.split('#')[0] : Math.abs(now() - f.time - p.age) < 3000);
+  const kept = state.before.filter(f => isPlayed(f) && !state.finds.some(i => i.key === f.key));
+  state.finds = [...kept, ...state.finds];
+  state.before = state.before.filter(f => !kept.includes(f));
+}
+
 /** Says how much was found: on the icon, and at the bottom of the page unless a player on it has the button already. */
 function tellPage(tabId, soon = 1500) {
   // Players take a moment to appear once their playlist is there.
   if (!telling.has(tabId)) telling.set(tabId, setTimeout(async () => {
     telling.delete(tabId);
+    await keepPlaying(tabId);
     const tab = await chrome.tabs.get(tabId).catch(() => null), n = tally(caught.get(tabId)?.finds ?? []), count = n.videos + n.sounds;
     if (!tab) return;
     action.setBadgeBackgroundColor({ color: '#0E7C96' });
@@ -496,7 +508,8 @@ async function offers(tab, from, show) {
   const isFed = from.duration > 0 && !isWeb(from.source), isOfUse = i => !i.isOld || isFed;
   const files = list.filter(i => i.kind === 'file' && isOfUse(i) && (!i.isOld || i.scripted)).map((f, _, all) => {
     const name = all.length > 1 ? nameOfFile(f) : '';
-    return { url: f.url, item: f, isIts: f.isIts, title: name.replace(/\.\w{1,5}$/, ''), choices: [{ id: f.url, label: f.height ? `${f.height}p` : name || `${f.ext.toUpperCase()} file`, detail: f.height ? f.ext.toUpperCase() : undefined, size: f.size, ext: f.ext, url: f.url }] };
+    // What a script feeds to a player, it has fetched itself. What it feeds with is only shown once the app has had a look.
+    return { url: f.url, item: f, isIts: f.isIts, isOthers: isFed && !f.isIts && !f.scripted, title: name.replace(/\.\w{1,5}$/, ''), choices: [{ id: f.url, label: f.height ? `${f.height}p` : name || `${f.ext.toUpperCase()} file`, detail: f.height ? f.ext.toUpperCase() : undefined, size: f.size, ext: f.ext, url: f.url }] };
   });
   // What only may be a playlist waits for the user as well.
   const playlists = list.filter(i => i.kind === 'stream' && isOfUse(i) && (from.isChosen || !i.isOnlyNamed && !i.posted && !i.unsure)), some = (most, f) => near(playlists.filter(f), most);
@@ -519,15 +532,17 @@ async function offers(tab, from, show) {
   let page;
   const looking = items.map(async (i, n) => { const o = await inspect('stream', i, tab, from); streams[n] = o && { ...o, item: i }; });
   if (isFed) looking.push(...near(files.map(f => f.item).filter(i => i.scripted && !i.posted), 6).map(async i => {
-    const o = await inspect('file', i, tab, from), n = files.findIndex(f => f.item === i), [mine] = files[n].choices, [theirs] = o?.choices ?? [];
-    if (theirs) files[n] = { ...files[n], lasts: o.lasts, choices: [{ ...mine, label: files[n].title ? mine.label : theirs.label, detail: theirs.detail, size: mine.size ?? theirs.size }] };
+    const n = files.findIndex(f => f.item === i), file = files[n], [mine] = file.choices;
+    file.isWaiting = true;
+    const o = await inspect('file', i, tab, from), [theirs] = o?.choices ?? [];
+    files[n] = { ...file, isWaiting: false, ...theirs ? { lasts: o.lasts, choices: [{ ...mine, label: file.title ? mine.label : theirs.label, detail: theirs.detail, size: mine.size ?? theirs.size }] } : {} };
   }));
   const work = [...looking, read().then(p => { page = p; })];
   let left = work.length, isEarly = true;
   const rows = new Map(); // offer → what the page gets to see of it
   const update = () => {
     if (left && isEarly) return;
-    const all = merge({ streams: streams.filter(Boolean), files, page, pageFirst, playing }), own = from.on ? playedBy(playing, all, pageFirst && page?.choices.length ? page : undefined) : null;
+    const all = merge({ streams: streams.filter(Boolean), files: files.filter(f => !f.isWaiting), page, pageFirst, playing }), own = from.on ? playedBy(playing, all, pageFirst && page?.choices.length ? page : undefined) : null;
     const found = all.filter(o => !o.item?.isOld || own?.includes(o)), groups = [];
     for (const [n, o] of found.entries()) {
       if (!rows.has(o)) rows.set(o, group(o, o.title || title, tab, from.frame));

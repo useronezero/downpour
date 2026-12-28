@@ -222,6 +222,7 @@ test('offers what the player shows, and never the next one in its place', () => 
   assert.equal(own({}, [at('one', 9)]), undefined, 'no telling');
   assert.equal(own({ duration: 5400 }, [at('film.m3u8', 5403.2), at('film.mpd', 5401.5), at('other', 5500)]), 'film.m3u8 film.mpd', 'playlists of long films are not that exact');
   assert.equal(own({ source: 'https://x/v.php?id=2', duration: 15 }, [at('v.php?id=3'), at('film.m3u8', 15), at('v.php?id=2'), at('v.php?id=1')]), 'v.php?id=2 film.m3u8', 'the very address comes first');
+  assert.equal(own({ duration: 15 }, [{ ...at('theirs'), isOthers: true }, at('this')]), 'this', 'another player has asked for that by its address');
   // What the engine finds on a page, or in a post with several videos.
   const page = at('page', 600), second = at('second', 15);
   assert.equal(own({ duration: 15 }, [page, second], page), 'page second', 'an advertisement plays before the film');
@@ -231,6 +232,8 @@ test('offers what the player shows, and never the next one in its place', () => 
   // Files behind one script are told apart by a number at the end.
   const found = { addresses: ['https://x/v.php?id=1', 'https://x/v.php?id=1&hd=1'], choices: [{ label: '1080p' }, { label: '720p' }] }, [a, b, c] = [1, 2, 3].map(n => at(`v.php?id=${n}`));
   assert.deepEqual(merge({ files: [a, b, c], page: found }), [b, c, found]);
+  // The same file at a new address, and one that is only a little longer.
+  const post = { choices: [{ label: '1080p', size: 540123 }] }, [same, longer] = [540123, 540124].map(size => ({ ...at(`${size}`), item: { size } })); assert.deepEqual(merge({ files: [same, longer], page: post, pageFirst: true }), [post, longer]);
 });
 test('shows the newest first', () => {
   const at = (...times) => newestFirst(times.map(time => ({ time }))).map(f => f.time);

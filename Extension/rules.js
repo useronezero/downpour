@@ -290,7 +290,8 @@ const siteOf = url => hostOf(url).split('.').slice(-2).join('.');
 function looksAlike(page, other) {
   // Playlists can have a new address on every visit. The same qualities and running time are no coincidence.
   const [few, many] = [page, other].map(o => pictures(o).map(c => `${c.label} ${seconds(c.detail)}`)).sort((a, b) => a.length - b.length);
-  return few.length > 0 && few.every(q => seconds(q.split(' ')[1]) !== 0 && many.includes(q));
+  // Nor is it one if files are equally long to the byte.
+  return few.length > 0 && few.every(q => seconds(q.split(' ')[1]) !== 0 && many.includes(q)) || !!other.item && page.choices.some(c => c.size > 1e5 && c.size === other.item.size);
 }
 
 /** The newest first, because that is what the user has just started. But what was asked for together stays in that order. */
@@ -305,12 +306,13 @@ const lengthOf = o => o.lasts ?? Math.max(0, ...o.choices.map(c => seconds(c.det
 
 /**
  * Those of the offers that a player shows: what it names itself, and what lasts as long. Pages load the next video ahead,
- * so of several that nearly fit, only the best will do. Null if there is no telling.
+ * so of several that nearly fit, only the best will do, and none that `isOthers`. Null if there is no telling.
  * @param {object} playing what the player says about itself: { source, duration }. `isEmpty` if it has nothing to play yet,
  *   while others on the page do. `isPost` if it is in a post, which can have several videos
  * @param {object} first what the video engine has found, where that is about this very player
  */
-export function playedBy({ source, duration, isEmpty, isPost }, offers, first) {
+export function playedBy({ source, duration, isEmpty, isPost }, all, first) {
+  const offers = all.filter(o => !o.isOthers);
   const off = o => Math.max(0, Math.abs(lengthOf(o) - duration) - (o.lasts ? 0 : .5)), fits = o => off(o) <= 1 + duration / 200;
   const near = duration ? offers.filter(o => lengthOf(o) && fits(o)) : [], best = Math.min(...near.map(off)), isAnother = first && isPost && duration && lengthOf(first) && !fits(first);
   const isIts = o => o.isIts || !!source && o.url === source || o === first && !isAnother;

@@ -201,8 +201,9 @@ test('knows after a rest which page its finds are from', async () => {
   const other = await start({ session: session() }); await other.fire('updated', 1, { url: 'https://site.test/other' }); assert.equal(await rows(other), 0);
 });
 
-/** What the popup lists, or the menu on a player: each group as its labels, and a line before what is elsewhere. */
-const listed = async (b, player, tab) => (await b.connect(player ? { on: 'video', ...player } : { tabId: 1 }, player ? { url: page, frameId: 0, tab: tab ?? { id: 1, url: page, title: 'A film' } } : popup)).at(-1).groups.flatMap(g => [...g.isElsewhere ? ['elsewhere'] : [], ...g.rows.map(r => [r.label, r.detail].filter(Boolean).join(' '))]);
+/** What the popup lists, or the menu on a player: the labels, and a line before what is elsewhere. */
+const lines = shown => shown.groups.flatMap(g => [...g.isElsewhere ? ['elsewhere'] : [], ...g.rows.map(r => [r.label, r.detail].filter(Boolean).join(' '))]);
+const listed = async (b, player, tab) => lines((await b.connect(player ? { on: 'video', ...player } : { tabId: 1 }, player ? { url: page, frameId: 0, tab: tab ?? { id: 1, url: page, title: 'A film' } } : popup)).at(-1));
 /** An app that knows how long everything lasts: address → seconds. */
 const lasts = times => m => m.type !== 'inspect' ? { taken: true } : times[m.url] ? { choices: [{ label: m.kind === 'file' ? '720p' : 'Video', detail: `0:${String(Math.round(times[m.url])).padStart(2, '0')}` }], lasts: times[m.url] } : { choices: [] };
 const film = n => `https://site.test/film/${n}/i.m3u8`, video = { 'Content-Type': 'video/mp4', 'Content-Length': '9000000' };
@@ -218,12 +219,22 @@ test('in a feed that changes its address, the button offers the film that plays'
   assert.deepEqual(await listed(c), ['Video 0:06']);
 });
 
+test('a page that puts its address in place while a video plays keeps that', async () => {
+  const other = 'https://site.test/film/9.mp4', b = await start({ app: lasts({ [film(1)]: 6 }), hears: m => m.type === 'what-plays' ? [{ age: 1700 }, { source: other + '#t=1' }] : undefined }), move = () => b.fire('updated', 1, { status: 'loading', url: 'https://site.test/a-film' });
+  await b.load({ url: film(2) }); const real = performance.now.bind(performance); performance.now = () => real() + 60000; // the one before that is long over
+  try { await b.load({ url: film(1) }); await b.load({ url: other, type: 'media' }, {}, video); await move(); await sleep(1600); assert.deepEqual((await listed(b)).sort(), ['MP4 file', 'Video 0:06']); } finally { performance.now = real; }
+});
+
 test('of the files that a script feeds to players, each button has its own', async () => {
   const [one, two] = [1, 2].map(n => `https://cdn.site.test/${n}/aB3x`), b = await start({ app: lasts({ [one]: 12.28, [two]: 6.87 }) });
   await b.load({ url: one }, {}, video); await b.load({ url: two }, {}, video);
   assert.deepEqual(await listed(b, { duration: 12.28, age: 60 }), ['720p 0:12', 'elsewhere', '720p 0:07']); assert.deepEqual(await listed(b, { duration: 6.8717, age: 60 }), ['720p 0:07', 'elsewhere', '720p 0:12']);
+  // Until the app has looked at them, none is said to be this one's. What another player has asked for by its address never is.
+  const slow = await start({ app: m => m.type === 'inspect' && m.url === two ? sleep(700).then(() => b.app(m)) : b.app(m) }); await slow.load({ url: one }, {}, video); await slow.load({ url: two }, {}, video); await slow.load({ url: 'https://site.test/intro.mp4', type: 'media' }, {}, video);
+  const shown = await slow.connect({ on: 'video', duration: 6.8717, age: 60 }); await sleep(900);
+  assert.deepEqual([...new Set(shown.map(s => lines(s).join()))], ['elsewhere,720p 0:12,intro.mp4', '720p 0:07,elsewhere,720p 0:12,intro.mp4']); assert.ok(shown[0].isMissing && shown[0].isLooking);
   // One that has nothing yet, while the others do.
-  const [shown] = (await b.connect({ on: 'video', isEmpty: true })).slice(-1); assert.ok(shown.groups[0].isElsewhere && /Start playing/.test(shown.missing), JSON.stringify(shown));
+  const empty = (await b.connect({ on: 'video', isEmpty: true })).at(-1); assert.ok(empty.groups[0].isElsewhere && /Start playing/.test(empty.missing), JSON.stringify(empty));
 });
 
 test('a link to a file leaves the page as it is, whatever the browser does with it', async () => {
