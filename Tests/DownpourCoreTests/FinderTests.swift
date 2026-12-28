@@ -491,11 +491,25 @@ final class FinderTests: XCTestCase {
         XCTAssertEqual(Set(left.map(\.name)), ["Video dQw4w9WgXcQ.mp4", "Video abcdefghijk.mp4", "Bunny.mp4", "still.jpg"])
         XCTAssertEqual(left.first { $0.name == "Bunny.mp4" }?.choices.count, 5)
         XCTAssertEqual(left.first { $0.name == "Bunny.mp4" }?.picture?.lastPathComponent, "still.jpg")
-        XCTAssertEqual(engine.asked.first, page)
+        XCTAssertTrue(engine.asked.contains(page))
         XCTAssertEqual(engine.asked.count, 13, "the page and 12 players")
         XCTAssertTrue(engine.asked.prefix(6).contains { $0.lastPathComponent == "dQw4w9WgXcQ" }, "the well-known ones first, whether the player or the link was seen first: \(engine.asked)")
         XCTAssertLessThanOrEqual(engine.atOnce, 3)
         XCTAssertFalse(engine.asked.contains { $0.host == "www.googletagmanager.com" })
+    }
+
+    /// The browser knows the players before the page has been read here. They mustn't take all of the engine's time.
+    func testThePageDoesNotWaitForItsPlayers() async throws {
+        let site = try PageServer(["/": html("<title>Page</title>")]), page = site.base.appendingPathComponent("/")
+        let engine = Engine { page, _ in Self.film("7", "The film", heights: [720], at: page.absoluteString) }
+        let f = finder(page, (1...9).map { Lead(url: URL(string: "https://www.youtube.com/embed/abcdefghij\($0)")!, way: .frame) }) { p, _, o in
+            if p != page { try await Task.sleep(for: .seconds(60)) }
+            return try await engine.read(p, o)
+        }
+        f.start()
+        for _ in 0..<150 where engine.asked.isEmpty { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(engine.asked, [page])
+        f.stop()
     }
 
     /// Twenty videos on a site that the engine knows, each in a player.
@@ -1114,6 +1128,18 @@ final class FinderTests: XCTestCase {
         let other = try PageServer(mixed), (progress, some, _) = try await finish(finder(other.base.appendingPathComponent("/")), 60)
         XCTAssertGreaterThanOrEqual(some.count, 390)
         XCTAssertEqual(progress.note?.contains("may be more"), true)
+    }
+
+    /// "Downloads" in the menu of a website leads to everything that it has, on every one of its pages.
+    func testSomebodysArchive() async throws {
+        func links(_ name: String, _ count: Int) -> String { (1...count).map { "<a href=/f/\(name)\($0).zip>\($0)</a><a href='/f/\(name)\($0).zip#x'>again</a>" }.joined() }
+        func data(_ name: String, _ count: Int) -> PageServer.Reply { text("[" + (1...count).map { "\"/f/\(name)\($0).zip\"" }.joined(separator: ",") + "]", "application/json") }
+        var replies = ["/": html("<title>About us</title><a href=/downloads/>Downloads</a><a href=/get/tool>Download the tool</a><a href=/all.json>All of them</a><a href=/few.json>The latest</a><script>load('/gallery.json')</script>"),
+                       "/downloads/": html(links("old", 150)), "/get/tool": html(links("tool", 90)), "/all.json": data("all", 150), "/few.json": data("few", 5), "/gallery.json": data("mine", 150)]
+        for (name, count) in [("old", 150), ("tool", 90), ("all", 150), ("few", 5), ("mine", 150)] { for n in 1...count { replies["/f/\(name)\(n).zip"] = file("application/zip") } }
+        let site = try PageServer(replies), (_, left, _) = try await finish(finder(site.base.appendingPathComponent("/")), 60)
+        let names = left.map { $0.name.prefix { $0.isLetter } }
+        XCTAssertEqual(["old", "tool", "all", "few", "mine"].map { name in names.filter { $0 == name }.count }, [0, 90, 1, 6, 150], "what the page itself loads is part of it, and the lists are files as well")
     }
 
     func testNumbersCloseUp() async throws {
