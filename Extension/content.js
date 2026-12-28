@@ -150,13 +150,14 @@
 
   /**
    * Worth a button: not tiny, not a camera, and not a small clip that moves for decoration. A large one that does, such
-   * as the film behind a front page, has to be pointed at. So does one that is still empty.
+   * as the film behind a front page, has to be pointed at, except on sites where even the posts play like that. So does
+   * one that is still empty.
    */
   function fits(m, isPointed = false) {
     if (!m.isConnected || unwanted.has(m) || !(isPointed || m.currentSrc || m.srcObject || m.readyState) || m.srcObject && 'getTracks' in m.srcObject) return false;
     const { width, height } = m.getBoundingClientRect(), isDecoration = m.muted && m.loop && !m.controls;
     if (m.localName === 'audio') return m.controls && width >= 100;
-    return width >= 220 && height >= 120 && !(isDecoration && (!isPointed || width * height < 130000));
+    return width >= 220 && height >= 120 && !(isDecoration && (width * height < 130000 || !isPointed && !allowed?.hasPosts));
   }
 
   /** What lies on top of a player at a point, also inside the elements that it is in. `null` if the player isn't there. */
@@ -170,16 +171,32 @@
     return out;
   }
 
-  const PICTURE = /^(img|canvas|video|iframe|object|embed)$/;
-  /** Whether something hides a player at a point. A picture there is its poster, as long as it hasn't started. */
-  const isHidden = (m, x, y) => above(m, x, y)?.some(o => {
-    const style = getComputedStyle(o), hasPicture = PICTURE.test(o.localName) || style.backgroundImage.includes('url(');
-    return +style.opacity > .8 && style.pointerEvents !== 'none' && (hasPicture ? !m.paused : /^rgb\(|, (0\.9\d*|1)\)$/.test(style.backgroundColor));
-  }) ?? true;
+  const isSolid = color => !/^rgba\(.*, 0(\.[0-8]\d*)?\)$|\/ 0(\.[0-8]\d*)?\)$/.test(color);
+  /** The background of a page is behind everything, even behind what says that it is further back. */
+  const isBackdrop = o => o === document.documentElement || o === document.body && !isSolid(getComputedStyle(document.documentElement).backgroundColor);
+
+  /**
+   * Whether something hides a player at a point. As long as it hasn't started, a picture there is its poster. After
+   * that, only one that nobody can see through counts: many sites put an invisible one on top, or a frame.
+   */
+  function isHidden(m, x, y) {
+    const all = above(m, x, y)?.filter(o => !isBackdrop(o)).map(o => [o, getComputedStyle(o)]);
+    if (!all) return true;
+    const hasPicture = ([o, s]) => o.localName === 'img' || s.backgroundImage.includes('url(');
+    if (m.paused && all.some(hasPicture)) return false;
+    return all.some(([o, s]) => +s.opacity > .8 && (isSolid(s.backgroundColor) || o.localName === 'video' && o.readyState > 1
+      || o.localName === 'img' && /jpe?g/i.test(o.currentSrc) || /jpe?g/i.test(s.backgroundImage) && /cover|contain|100%/.test(s.backgroundSize)));
+  }
+
+  const cut = new WeakMap(); // player → how much of its sides the boxes around it cut off
+  function boxOf(m) {
+    const { left, right, top, bottom } = m.getBoundingClientRect(), [l, r] = cut.get(m) ?? [0, 0];
+    return { left: left + l, right: right - r, top, bottom, width: right - left - l - r, height: bottom - top };
+  }
 
   /** Whether the user can see a player: enough of it, not see-through, and not covered by something else. */
   function isSeen(m) {
-    const b = m.getBoundingClientRect(), left = Math.max(0, b.left), top = Math.max(0, b.top), width = Math.min(innerWidth, b.right) - left, height = Math.min(innerHeight, b.bottom) - top;
+    const b = boxOf(m), left = Math.max(0, b.left), top = Math.max(0, b.top), width = Math.min(innerWidth, b.right) - left, height = Math.min(innerHeight, b.bottom) - top;
     if (m.localName === 'audio') return width > 40 && height > 10;
     // There has to be room for the button.
     if (width < 130 || height < 56 || players.get(m) < Math.min(.2 * b.width * b.height, 40000)) return false;
@@ -187,11 +204,17 @@
     let opacity = 1;
     for (let n = m, i = 0; n && i < 12; n = n.parentElement ?? n.getRootNode().host, i++) opacity *= +getComputedStyle(n).opacity;
     if (opacity < .2) return false;
-    return [[.5, .5], [.25, .25], [.75, .25], [.25, .75], [.75, .75]].filter(([x, y]) => isHidden(m, left + x * width, top + y * height)).length < 4;
+    if (getComputedStyle(m).pointerEvents === 'none') return true; // then there is no telling what is on top of it
+    const isClear = ([x, y]) => !isHidden(m, left + x * width, top + y * height);
+    return isClear([.5, .5]) || [[.25, .25], [.75, .25], [.25, .75], [.75, .75]].filter(isClear).length > 1;
   }
 
   const watcher = new IntersectionObserver(entries => {
-    for (const { target, intersectionRect: r } of entries) if (players.has(target)) players.set(target, r.width * r.height);
+    for (const { target, boundingClientRect: b, intersectionRect: r } of entries) if (players.has(target)) {
+      players.set(target, r.width * r.height);
+      cut.set(target, r.width ? [r.left - b.left, b.right - r.right] : [0, 0]);
+    }
+    pause = 500;
     choose();
   }, { threshold: [0, .25, .5, .75, 1] });
 
@@ -204,6 +227,7 @@
       if (!e.isTrusted) return;
       if (type === 'emptied') greeted.delete(e.target); // the next video in the same player deserves a button in full again
       else meet(e.target);
+      pause = 500;
       choose();
     }, true);
   }
@@ -264,25 +288,25 @@
   document.addEventListener('fullscreenchange', () => { if (document.fullscreenElement) hide(); else choose(); });
   addEventListener('pagehide', () => { if (player) send({ type: 'moved', on: false }); });
   let rightClicked = null; // the player that the browser's menu was opened on
-  addEventListener('contextmenu', e => { if (e.isTrusted) rightClicked = playerAt(e.clientX, e.clientY, e.composedPath(), () => true); }, { capture: true, passive: true });
+  addEventListener('contextmenu', e => { if (e.isTrusted) { const m = playerAt(e.clientX, e.clientY, e.composedPath(), () => true); rightClicked = m && new WeakRef(m); } }, { capture: true, passive: true });
 
   // ------------------------------------------------------------ Where the button goes
 
-  let sweeping, checked = 0;
+  let again, pause = 500, checked = 0;
   /** On the player under the pointer, or else on one that is playing and best to be seen. Or at the bottom of the page. */
   function choose() {
     forgetGone();
-    clearTimeout(sweeping);
-    if (players.size) sweeping = setTimeout(choose, 30000); // a page can take them all out, and nothing happens after that
+    clearTimeout(again);
     if (menu) return;
     if (document.fullscreenElement) return hide();
+    const here = [...players.keys()].filter(m => players.get(m) && fits(m, true));
+    if (allowed === undefined && (here.length || bar)) return ask();
     const worth = m => players.get(m) * (m.paused ? 1 : 1000) * (m === player ? 1.2 : 1);
-    if (!players.get(pointed) || !fits(pointed, true) || !isSeen(pointed)) pointed = null;
-    const best = pointed ?? [...players.keys()].filter(m => players.get(m) && fits(m)).sort((a, b) => worth(b) - worth(a)).slice(0, 5).find(isSeen) ?? null;
-    if (best || bar) {
-      if (allowed === undefined) return ask();
-      if (allowed) return show(best);
-    }
+    if (!allowed || !here.includes(pointed) || !isSeen(pointed)) pointed = null;
+    const all = allowed ? here.filter(m => fits(m)).sort((a, b) => worth(b) - worth(a)).slice(0, 5) : [], best = pointed ?? all.find(isSeen) ?? null;
+    // Players fade in, and what is on top of them goes away. A page can also take them all out. Nothing says so.
+    if (players.size) again = setTimeout(choose, best || !all.length ? 30000 : pause = Math.min(pause * 1.5, 30000));
+    if (allowed && (best || bar)) return show(best);
     carry(null);
     hide();
   }
@@ -307,7 +331,7 @@
   /** Pages move things about, or put something on top, without telling anybody. While a video plays, this notices. */
   function passing() {
     place();
-    if (performance.now() - checked < 1000) return;
+    if (document.hidden || performance.now() - checked < 1000) return;
     checked = performance.now();
     if (!isSeen(player)) choose();
   }
@@ -315,7 +339,7 @@
   const spots = new WeakMap(); // player → which of its places the button has
   /** Where the button can go on a player, best first: { x, y, isBeside, isRoom }. `x` is its right edge, or its left one beside a player. */
   function placesOn(m) {
-    const b = m.getBoundingClientRect(), width = document.documentElement.clientWidth || innerWidth, edge = Math.min(width, b.right) - 6;
+    const b = boxOf(m), width = document.documentElement.clientWidth || innerWidth, edge = Math.min(width, b.right) - 6;
     // An audio player has no room to spare. There it goes next to it, or else on its edge.
     if (m.localName === 'audio') return [{ x: b.right + 8, y: b.top + b.height / 2 - 16, isBeside: true, isRoom: b.right + 130 < width }, { x: edge, y: b.top - 22, isRoom: true }, { x: edge, y: b.bottom - 10, isRoom: true }];
     // In the corner of what can be seen of the video, but never outside it. Or lower, or further to the left.
@@ -336,7 +360,7 @@
       return a.width * a.height < .4 * b.width * b.height;
     };
     const left = isBeside ? x : x - 108;
-    for (let i = left + 4; i <= left + 104; i += 20) for (const j of [y + 3, y + 16, y + 29]) for (const o of above(m, i, j) ?? []) {
+    for (let i = left + 4; i <= left + 104; i += 20) for (const j of [y + 3, y + 16, y + 29]) for (const o of above(m, i, j) ?? document.elementsFromPoint(i, j)) {
       if (!known.has(o)) known.set(o, isControl(o));
       if (known.get(o)) return true;
     }
@@ -356,7 +380,7 @@
     const front = m?.closest(':is(:modal, :popover-open)') ?? document.documentElement;
     if (host.parentNode !== front) front.append(host);
     if (m && (!spots.has(m) || !isShown)) spots.set(m, freeSpot(m));
-    if (m ? !greeted.has(m) : !isKnown) { if (m) greeted.add(m); else isKnown = true; grow(); }
+    if (m ? !greeted.has(m) : !isKnown) { if (m) greeted.add(m); isKnown = true; grow(); }
     else if (!isShown) wrap.classList.add('small');
     place();
     isShown = true;
@@ -482,8 +506,9 @@
     fade(list);
   }
 
-  addEventListener('pointerdown', e => { if (menu && !e.composedPath().includes(host)) { close(); choose(); } }, true);
-  addEventListener('keydown', e => { if (menu && e.key === 'Escape') { const had = root.activeElement; close(); if (had) main.focus(); choose(); } }, true);
+  // What is meant for the menu itself never gets here, see above.
+  addEventListener('pointerdown', () => { if (menu) { close(); choose(); } }, true);
+  addEventListener('keydown', e => { if (menu && e.key === 'Escape') { close(); choose(); } }, true);
 
   // ------------------------------------------------------------ What the background has to say
 
@@ -500,7 +525,7 @@
       bar = m.text && location.href !== dismissed ? { ...m, lift: bar?.lift ?? lift() } : null;
       if (!player) choose();
     }
-    if (m.type === 'open-menu') openOn(rightClicked);
+    if (m.type === 'open-menu') openOn(rightClicked?.deref());
     if (m.type === 'waking') watchUser();
     if (m.type === 'theirs') globalThis.downpourIsTheirs = true;
   });
