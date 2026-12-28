@@ -165,23 +165,30 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     /// What is continued has to be the same video in the same quality. Neither the number of its pieces nor their names tell,
     /// so one of them is fetched once more. An archive has checksums for that.
     private func compare(using worker: Worker) async throws {
-        for t in tracks.indices where tracks[t].entries.isEmpty {
-            guard let place = sample(of: t) else { continue }
-            var tries = 0, fresh: Data?
-            while fresh == nil {
-                do { fresh = try await again(place, using: worker) } catch {
-                    try Task.checkCancellation()
-                    if Reachability.shared.isOnline { tries += 1 }
-                    let e = DownloadError(error)
-                    guard !e.isPermanent, tries < 6 else { throw e }
-                    try await Task.sleep(for: .seconds(0.5 * pow(2, Double(tries))))
-                }
-            }
-            let isAdded = place.index < added[t], old = try PartFile(url: isAdded ? file(t) : file(place), size: nil, startOver: false)
-            if let fresh, Int64(fresh.count) == Self.sum([pieces[t][place.index]]), old.matches(fresh, at: isAdded ? Self.sum(pieces[t][..<place.index]) : 0) { continue }
+        for t in tracks.indices where tracks[t].entries.isEmpty && Self.sum(pieces[t]) > 0 {
+            // The opening alone doesn't tell, and that of another quality would spoil everything that follows.
+            if let place = sample(of: t), try await isSame(place, using: worker) { continue }
             try clear(t)
             added = []
             try restore()
+        }
+    }
+
+    /// Whether the server still has the same piece.
+    private func isSame(_ place: Place, using worker: Worker) async throws -> Bool {
+        var tries = 0
+        while true {
+            do {
+                let fresh = try await again(place, using: worker), list = pieces[place.track], isAdded = place.index < added[place.track]
+                let old = try PartFile(url: isAdded ? file(place.track) : file(place), size: nil, startOver: false)
+                return Int64(fresh.count) == Self.sum([list[place.index]]) && old.matches(fresh, at: isAdded ? Self.sum(list[..<place.index]) : 0)
+            } catch {
+                try Task.checkCancellation()
+                if Reachability.shared.isOnline { tries += 1 }
+                let e = DownloadError(error)
+                guard !e.isPermanent, tries < 6 else { throw e }
+                try await Task.sleep(for: .seconds(0.5 * pow(2, Double(tries))))
+            }
         }
     }
 
@@ -242,7 +249,8 @@ final class PieceDownload: PartJob, @unchecked Sendable {
                 let size = try await load(place, to: file(place), using: worker) { [self] n in
                     lock.withLock {
                         received += Int64(n); counted += Int64(n)
-                        hear()
+                        // Many servers give the opening to everybody, but not what follows.
+                        if !parts[place.track][place.index].isHead { hear() }
                     }
                 }
                 lock.withLock { pieces[place.track][place.index] = .here(size); trouble[place] = nil; left -= 1 }

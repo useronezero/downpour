@@ -21,9 +21,10 @@ final class StreamTests: XCTestCase {
     /// An HLS video in twelve pieces of about 200 KB. The same number of seconds, whatever is in them.
     private struct Clip {
         let whole: Data, files: [String: Data]
-        init(seed: UInt64) {
+        init(seed: UInt64, width: UInt32 = 1920) {
             var reel = Reel.picture(count: 48, size: 45_000..<55_000, seed: seed)
             reel.perPiece = 4
+            reel.size.0 = width
             let data = reel.inPieces
             var list = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MAP:URI=\"head.mp4\"\n", pieces = ["head.mp4": reel.head], at = reel.head.count
             func size(_ i: Int) -> Int { data[i..<i + 4].reduce(0) { $0 << 8 | Int($1) } }
@@ -37,9 +38,9 @@ final class StreamTests: XCTestCase {
             whole = data
             files = pieces
         }
-        /// - Parameter until: what comes after this piece is refused.
+        /// - Parameter until: this piece and what comes after it is refused.
         func replies(at folder: String, until: Int = 12) -> [String: PageServer.Reply] {
-            Dictionary(uniqueKeysWithValues: files.map { name, data in ("/\(folder)/\(name)", PageServer.Reply(type: "video/mp4", body: data, status: (Int(name.prefix { $0.isNumber }) ?? 0) < until ? 200 : 403)) })
+            Dictionary(uniqueKeysWithValues: files.map { name, data in ("/\(folder)/\(name)", PageServer.Reply(type: "video/mp4", body: data, status: (Int(name.prefix { $0.isNumber }) ?? -1) < until ? 200 : 403)) })
         }
     }
 
@@ -85,10 +86,7 @@ final class StreamTests: XCTestCase {
         // The right one, with new addresses.
         XCTAssertTrue(c.claimStream(offer(server, "new")) === d)
         try await see("the film") { d.status == .finished && d.record.ready == nil }
-        let work = home.appendingPathComponent("expected"), whole = home.appendingPathComponent("whole.mp4")
-        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
-        try film.whole.write(to: whole)
-        XCTAssertEqual(try Data(contentsOf: d.record.file), try Data(contentsOf: MP4Joiner.join([whole], in: work)))
+        XCTAssertEqual(try Data(contentsOf: d.record.file), try joined(film))
         XCTAssertEqual(server.requests.filter { $0.hasPrefix("/new/") && $0.hasSuffix(".m4s") }.count, 5, "four that were missing, and one to compare")
 
         // Its playlist can go before its pieces do.
@@ -96,6 +94,26 @@ final class StreamTests: XCTestCase {
         c.begin(late)
         try await see("the other refusal") { late.status == .failed }
         XCTAssertEqual(late.record.error, .linkExpired(410))
+    }
+
+    /// What it should be in the end.
+    private func joined(_ clip: Clip) throws -> Data {
+        let work = home.appendingPathComponent("expected"), whole = home.appendingPathComponent("whole.mp4")
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        try clip.whole.write(to: whole)
+        return try Data(contentsOf: MP4Joiner.join([whole], in: work))
+    }
+
+    /// The opening of a video says how the rest is packed. With that of another quality, the whole film would be rubbish.
+    func testAnotherQualityAfterABadStart() async throws {
+        let large = Clip(seed: 4), small = Clip(seed: 5, width: 640), server = try PageServer(large.replies(at: "large", until: 0).merging(small.replies(at: "small")) { a, _ in a })
+        let c = center(), d = c.add(offer(server, "large"))
+        c.begin(d)
+        try await see("the refusal") { d.status == .failed }
+        XCTAssertEqual(d.record.received, Int64(large.files["head.mp4"]!.count), "nothing but the opening")
+        XCTAssertTrue(c.claimStream(offer(server, "small")) === d)
+        try await see("the film") { d.status == .finished && d.record.ready == nil }
+        XCTAssertEqual(try Data(contentsOf: d.record.file), try joined(small))
     }
 
     /// The space for the joined video is needed as well.
