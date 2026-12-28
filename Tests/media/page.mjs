@@ -158,6 +158,13 @@ const tests = {
     let w, later = false; w = await world('same', () => info(picture(w.url, { format_id: 'hls', protocol: 'm3u8_native', acodec: 'mp4a', url: w.url + '/list.m3u8' })), { latency: 60, serve: (u, q, r) => { if (u.pathname !== '/list.m3u8') return; r.end(fs.readFileSync(path.join(root, 'ts', later ? '360.m3u8' : '720.m3u8'), 'utf8').replace(/^(\d+-\d+\.ts)$/gm, 'ts/$1')); return true; } });
     const a = ['--pick', '720p', '-n', '1', '-o', out('same.mp4')], r = await w.run([...a, '--stop-after', '5000000']); check(r.includes('stopped'), r); later = true; gaveUp(await w.run(a), 'fileChanged'); later = false; done(await w.run(a)); w.close(); return good(out('same.mp4'));
   },
+  async 'pieces whose address has expired aren’t lost'() {
+    // This server says 404 when it means that. The first answer after resuming is an error, too.
+    let w, now = 0, n = 0; w = await world('token', () => { now++; n = 0; return info(picture(w.url, { format_id: 'hls', protocol: 'm3u8_native', acodec: 'mp4a', url: `${w.url}/list.m3u8?t=${now}` })); }, { latency: 30, serve: (u, q, r) => {
+      if (u.pathname === '/list.m3u8') { r.end(fs.readFileSync(path.join(root, 'ts/720.m3u8'), 'utf8').replace(/^(\d+-\d+\.ts)$/gm, `ts/$1${u.search}`)); return true; } n++;
+      const code = u.search !== '?t=' + now || now === 1 && n > 5 ? 404 : now === 2 && n === 1 ? 503 : 0; if (code) { r.writeHead(code); r.end(); return true; } } });
+    done(await w.run(['--pick', '720p', '-o', out('token.mp4')])); check(now === 2, `asked ${now} times`); w.close(); return good(out('token.mp4'));
+  },
   async 'a playlist without an end'() {
     let w; w = await world('long', () => info(picture(w.url, { format_id: 'hls', protocol: 'm3u8_native', acodec: 'mp4a', url: w.url + '/long.m3u8' })), { serve: (u, q, r) => { r.writeHead(200); r.write('#EXTM3U\n'); const b = Buffer.alloc(1 << 20, '#EXTINF:2,\na.ts\n'), more = () => { while (r.write(b)); r.once('drain', more); }; r.on('error', () => {}); more(); return true; } });
     const r = await w.run(['--pick', '720p', '-o', out('long.mp4')]); w.close(); gaveUp(r, 'too long');

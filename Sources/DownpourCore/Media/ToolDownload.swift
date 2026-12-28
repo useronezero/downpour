@@ -52,7 +52,7 @@ final class ToolDownload: PartJob, @unchecked Sendable {
         guard result.status == 0 else { throw result.errors.contains("Requested format is not available") ? StreamPlan.gone : EngineRoom.explain(result.errors).asDownloadError }
         return try ids.map { id in
             // It says nothing about one of several that isn't there.
-            guard let file = lock.withLock({ files[id] }), FileManager.default.fileExists(atPath: file.path) else { throw StreamPlan.gone }
+            guard let file = lock.withLock({ files[id] }), file.path.hasPrefix(work.path + "/"), FileManager.default.fileExists(atPath: file.path) else { throw StreamPlan.gone }
             if Muxer.isWebPage(file) { try? FileManager.default.removeItem(at: file); throw DownloadError.unsupported("The site sent a web page instead of the video.") }
             return file
         }

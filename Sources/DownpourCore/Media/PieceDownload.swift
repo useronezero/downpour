@@ -121,7 +121,7 @@ final class PieceDownload: PartJob, @unchecked Sendable {
             // Without its end, a line may be cut off.
             var lines = noted.split(separator: "\n", omittingEmptySubsequences: false).dropLast().map(String.init)
             if lines.first != layout {
-                try clear(t)
+                if !noted.isEmpty || Self.size(file(t)) != nil { try clear(t) }
                 lines = []
             }
             let there = Self.size(file(t)) ?? 0
@@ -136,7 +136,11 @@ final class PieceDownload: PartJob, @unchecked Sendable {
             file.truncate(to: end)
             do { try ([layout] + list.map(Self.line)).map { $0 + "\n" }.joined().write(to: ledger(t), atomically: true, encoding: .utf8) } catch { throw DownloadError.cannotWrite(error.localizedDescription) }
             added.append(list.count)
-            for i in list.count..<parts[t].count { list.append(Self.size(self.file(Place(track: t, index: i))).map(Piece.here) ?? .waiting) }
+            for i in list.count..<parts[t].count {
+                // After a power cut, a file can be there without its contents.
+                let size = Self.size(self.file(Place(track: t, index: i))) ?? 0
+                list.append(size > 0 ? .here(size) : .waiting)
+            }
             found.append(list)
         }
         lock.withLock {
@@ -160,18 +164,35 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     /// so one of them is fetched once more. An archive has checksums for that.
     private func compare(using worker: Worker) async throws {
         for t in tracks.indices where tracks[t].entries.isEmpty {
-            guard let i = parts[t].indices.last(where: { i in if case .waiting = pieces[t][i] { false } else { pieces[t][i] != .missing && !parts[t][i].isHead } }) else { continue }
-            let again = work.appendingPathComponent(tracks[t].name + ".again"), place = Place(track: t, index: i)
-            defer { try? FileManager.default.removeItem(at: again) }
-            _ = try await load(place, to: again, using: worker) { [self] _ in lock.withLock(hear) }
-            let fresh = try Data(contentsOf: again), isAdded = i < added[t], old = try PartFile(url: isAdded ? file(t) : file(place), size: nil, startOver: false)
-            let at = isAdded ? Self.sum(pieces[t][..<i]) : 0, size = Self.sum([pieces[t][i]])
-            if Int64(fresh.count) == size, old.matches(fresh, at: at) { continue }
-            try? FileManager.default.removeItem(at: again)
+            guard let place = sample(of: t) else { continue }
+            var tries = 0, fresh: Data?
+            while fresh == nil {
+                do { fresh = try await again(place, using: worker) } catch {
+                    try Task.checkCancellation()
+                    if Reachability.shared.isOnline { tries += 1 }
+                    let e = DownloadError(error)
+                    guard !e.isPermanent, tries < 6 else { throw e }
+                    try await Task.sleep(for: .seconds(0.5 * pow(2, Double(tries))))
+                }
+            }
+            let isAdded = place.index < added[t], old = try PartFile(url: isAdded ? file(t) : file(place), size: nil, startOver: false)
+            if let fresh, Int64(fresh.count) == Self.sum([pieces[t][place.index]]), old.matches(fresh, at: isAdded ? Self.sum(pieces[t][..<place.index]) : 0) { continue }
             try clear(t)
             added = []
-            return try restore()
+            try restore()
         }
+    }
+
+    /// One of the pieces that are there. With the lock, unless nobody else is at work.
+    private func sample(of t: Int) -> Place? {
+        parts[t].indices.last { i in !parts[t][i].isHead && parts[t][i].bytes == nil && Self.sum([pieces[t][i]]) > 0 }.map { Place(track: t, index: $0) }
+    }
+
+    private func again(_ place: Place, using worker: Worker) async throws -> Data {
+        let copy = work.appendingPathComponent(tracks[place.track].name + ".again-\(worker.index)")
+        defer { try? FileManager.default.removeItem(at: copy) }
+        _ = try await load(place, to: copy, using: worker) { [self] _ in lock.withLock(hear) }
+        return try Data(contentsOf: copy)
     }
 
     /// Adds pieces to the file of their track, for as long as there are any to come.
@@ -224,7 +245,10 @@ final class PieceDownload: PartJob, @unchecked Sendable {
                 }
                 lock.withLock { pieces[place.track][place.index] = .here(size); trouble[place] = nil; left -= 1 }
             } catch {
-                try lock.withLock { received -= counted; try failed(place, error) }
+                guard try lock.withLock({ received -= counted; return try failed(place, error) }) else { continue }
+                guard let sample = lock.withLock({ sample(of: place.track) }) else { throw error }
+                do { _ = try await again(sample, using: worker) } catch { if DownloadError(error).isPermanent { throw error }; continue }
+                try lock.withLock { try goWithout(place) }
             }
         }
     }
@@ -260,34 +284,39 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     }
 
     /// Decides what a failure means. Throws if there is no point in going on. With the lock.
-    private func failed(_ place: Place, _ error: Error) throws {
+    /// - Returns: true if the piece may be lost. Then again, some servers answer like that when an address has expired. If one
+    ///   of the pieces that are there can still be had, it isn't that.
+    private func failed(_ place: Place, _ error: Error) throws -> Bool {
         pieces[place.track][place.index] = .waiting
         if Task.isCancelled { throw CancellationError() }
-        guard Reachability.shared.isOnline else { return }
+        guard Reachability.shared.isOnline else { return false }
         let e = DownloadError(error), now = monotonicNow(), tries = (trouble[place]?.tries ?? 0) + 1
         trouble[place] = (tries, now + min(10, 0.25 * pow(2, Double(tries))))
         // Others are getting through, so it isn't the address, and the server just has a limit.
         let othersWork = alive.map { now - $0 < 3 } ?? false
         switch e {
-        case .http(404) where canDoWithout(place):
-            guard tries > 3 else { return }
-            // One lost piece is a small jump in the picture. Many means something is wrong.
-            let list = pieces[place.track]
-            guard list.count(where: { $0 == .missing }) < max(1, list.count / 100) else { throw e }
-            pieces[place.track][place.index] = .missing
-            trouble[place] = nil
-            left -= 1
-            return
+        case .http(404) where canDoWithout(place): return tries > 3
         case .http:
             proven = max(proven, workers.count { $0.isReceiving })
             allowed = max(1, othersWork ? min(allowed, proven) : allowed / 2)
             growAt = now + 8
-            if othersWork, tries < 8 { return }
+            if othersWork, tries < 8 { return false }
         case .network, .sizeMismatch: break
         default: throw e
         }
         // As long as the regular engine would keep trying. Nobody wants to wait minutes for a server that doesn't exist.
         if e.isPermanent || tries > 3 && now - (alive ?? began) > (received > 0 ? 180 : 10) { throw e }
+        return false
+    }
+
+    /// One lost piece is a small jump in the picture. Many means something is wrong. With the lock.
+    private func goWithout(_ place: Place) throws {
+        let list = pieces[place.track]
+        guard list[place.index] == .waiting else { return } // somebody else has it by now
+        guard list.count(where: { $0 == .missing }) < max(1, list.count / 100) else { throw DownloadError.http(404) }
+        pieces[place.track][place.index] = .missing
+        trouble[place] = nil
+        left -= 1
     }
 
     /// The first and the only one are too much to lose, and an archive has to be complete.
