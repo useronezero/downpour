@@ -260,8 +260,15 @@ function changed(tabId) {
   }, 1000);
 }
 
-/** tabId → the page that is there: { url, isPosted }. Another page is another object, which is how a search notices. */
+/** tabId → the page that is there: { url, isPosted, left }. Another page is another object, and `left` resolves when that comes. */
 const pages = new Map();
+function newPage(tabId, url, isPosted) {
+  const page = { url, isPosted };
+  page.left = new Promise(r => { page.leave = r; });
+  pages.get(tabId)?.leave();
+  pages.set(tabId, page);
+  return page;
+}
 const earlier = new Map(); // tab and address → what was known of a page that is gone, in case the user goes back
 
 /** The tab shows another page now. Only one that is loaded anew says again what is in it. */
@@ -269,7 +276,7 @@ function turn(tabId, url, isLoaded, isPosted) {
   const old = pages.get(tabId), known = caught.get(tabId), name = u => `${tabId} ${addressOf(u)}`;
   if (old && known) earlier.set(name(old.url), known);
   if (earlier.size > 50) earlier.delete(earlier.keys().next().value);
-  pages.set(tabId, { url, isPosted });
+  newPage(tabId, url, isPosted);
   const back = !isLoaded && earlier.get(name(url));
   if (back) caught.set(tabId, back); else caught.delete(tabId);
   unhush(tabId); // nobody is searching this one
@@ -306,12 +313,12 @@ async function tabOf(site) {
   return open.sort((a, b) => b.active - a.active || (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0))[0]?.id ?? -1;
 }
 
-chrome.tabs.onRemoved.addListener(tabId => { for (const map of [caught, pages, arrived, hushed]) map.delete(tabId); });
+chrome.tabs.onRemoved.addListener(tabId => { pages.get(tabId)?.leave(); for (const map of [caught, pages, arrived, hushed]) map.delete(tabId); });
 // Sites like YouTube go from page to page without loading one, and browsers bring back earlier pages as they were.
 chrome.tabs.onUpdated.addListener((tabId, change) => {
   if (!change.url) return;
   const here = pages.get(tabId);
-  if (!here) pages.set(tabId, { url: change.url }); else if (isSamePage(here.url, change.url)) here.url = change.url; else turn(tabId, change.url, false);
+  if (!here) newPage(tabId, change.url); else if (isSamePage(here.url, change.url)) here.url = change.url; else turn(tabId, change.url, false);
 });
 
 // ---------------------------------------------------------------- Telling the page
@@ -536,7 +543,8 @@ function unhush(tabId) {
  * @param {object} page the one in the tab when the search began. Once there is another, or the user does something, it ends
  */
 async function wakeUp(tab, page) {
-  const isOver = () => pages.get(tab.id) !== page || page.isTheirs;
+  let isOver = () => pages.get(tab.id) !== page;
+  const over = Promise.race([page.left, new Promise(r => { page.giveBack = r; })]).then(() => { isOver = () => true; });
   if ((await chrome.tabs.get(tab.id)).audible || isOver()) return; // somebody is listening to it
   const tell = () => chrome.tabs.sendMessage(tab.id, { type: 'waking' }).catch(() => {}); // see content.js
   try {
@@ -544,12 +552,12 @@ async function wakeUp(tab, page) {
     tell();
     const top = (await framesOf(tab)).get(0);
     if (!top || isOver()) return;
-    await run(tab, top.target, wake, 12);
+    await Promise.race([over, run(tab, top.target, wake, 12)]);
     if (isOver()) return;
     // Frames further down only load once the page has been there.
     tell();
     const frames = await framesOf(tab);
-    if (!isOver()) await Promise.all([...frames].filter(([id]) => id).map(([, { target }]) => run(tab, target, wake, 12)));
+    if (!isOver()) await Promise.race([over, Promise.all([...frames].filter(([id]) => id).map(([, { target }]) => run(tab, target, wake, 12)))]);
   } finally {
     // For another five seconds, players that start late are stopped again.
     if (isOver()) unhush(tab.id); else if (hushed.has(tab.id)) hushed.set(tab.id, setTimeout(unhush, 5500, tab.id));
@@ -561,17 +569,16 @@ const searching = new WeakMap(); // page → whether the app has opened its wind
 /** Finds everything on a page, however well hidden, and has the app show it. */
 function find(tab) {
   if (!isWeb(tab?.url) || isFromStore && storeForbids(tab.url)) return Promise.resolve(false);
-  const page = pages.get(tab.id) ?? pages.set(tab.id, { url: tab.url }).get(tab.id);
+  const page = pages.get(tab.id) ?? newPage(tab.id, tab.url);
   if (!searching.has(page)) searching.set(page, search(tab, page));
   return searching.get(page);
 }
 
 async function search(tab, page) {
   const key = crypto.randomUUID(), known = new Map([[tab.url.split('#')[0], 'link']]), state = at(tab.id), isHere = () => pages.get(tab.id) === page;
-  page.isTheirs = false;
   const round = async (seconds, done) => {
     // The user can go somewhere else at any time. What is there has nothing to do with this.
-    const found = isHere() ? await everything(tab, state, await framesOf(tab), seconds) : [];
+    const found = isHere() ? await Promise.race([page.left.then(() => []), framesOf(tab).then(frames => everything(tab, state, frames, seconds))]) : [];
     const leads = isHere() ? leadsFrom(found, known) : [];
     const hosts = new Map();
     for (const url of [tab.url, ...leads.map(l => l.url)]) if (hosts.size < 40 && !hosts.has(hostOf(url))) hosts.set(hostOf(url), url);
@@ -620,8 +627,7 @@ const frameOf = sender => sender.frameId ? sender.url : undefined;
 const playerIn = ({ source, duration, versions, post }, sender) => ({ source, duration, versions, post, frame: frameOf(sender) });
 /** The user has touched the page while it was being woken up. From here on, it is theirs. */
 function giveBack(tabId) {
-  const page = pages.get(tabId);
-  if (page) page.isTheirs = true;
+  pages.get(tabId)?.giveBack?.();
   chrome.tabs.sendMessage(tabId, { type: 'theirs' }).catch(() => {}); // for the other frames
   unhush(tabId);
 }
