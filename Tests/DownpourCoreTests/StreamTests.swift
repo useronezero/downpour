@@ -228,10 +228,13 @@ final class StreamTests: XCTestCase {
         XCTAssertNil(full.record.note)
         XCTAssertEqual(Set(server.requests), ["/1080.mp4"])
         XCTAssertEqual(asked, 2)
-        // And some videos don't have more. Then the user gets to know, also tomorrow.
+        // And some videos don't have more. Then the user gets to know, also tomorrow. The same if it doesn't like to be asked again.
         try pretend(answer(360))
         let small = try await fetch("https://site.example/old")
         XCTAssertEqual(asked, 2)
+        try pretend("if [ $n = 1 ]; then \(answer(360)); else echo 'ERROR: [x] 1: Sign in to confirm that you are not a robot' >&2; exit 1; fi")
+        let other = try await fetch("https://site.example/strict")
+        XCTAssertEqual(other.record.note, "1080p wasn’t on offer, so this is 360p.")
         c.save()
         XCTAssertEqual(DownloadCenter(home: home.appendingPathComponent("support"), startsWorking: false)[small.id]?.record.note, "1080p wasn’t on offer, so this is 360p.")
     }
