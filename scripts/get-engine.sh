@@ -1,5 +1,5 @@
 #!/bin/bash
-# Fetches the video engine that is built into the app: yt-dlp, which knows how YouTube and about 1,800 other sites
+# Fetches the video engine that is built into the app: yt-dlp, which knows how YouTube and more than 1,000 other sites
 # hide their videos, and QuickJS, which solves the puzzles on YouTube's pages.
 #   get-engine.sh [folder]    the versions in Assets/Engine/versions.txt, each checked against its checksum
 #   get-engine.sh --newest    writes the newest versions into that file. Worth doing before every release, because

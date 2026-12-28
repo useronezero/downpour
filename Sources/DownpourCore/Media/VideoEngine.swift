@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 
-/// What knows how YouTube and about 1,800 other sites hide their videos: yt-dlp, with a small JavaScript engine for
+/// What knows how YouTube and more than 1,000 other sites hide their videos: yt-dlp, with a small JavaScript engine for
 /// the puzzles on YouTube's pages. Both come inside the app. They are renewed from their projects' pages on GitHub,
 /// because sites change often, and an old version stops working within weeks.
 @MainActor @Observable
