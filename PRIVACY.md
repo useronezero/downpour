@@ -2,7 +2,7 @@
 
 Downpour and its browser extension collect nothing. There are no accounts, no statistics and no ads, and nobody but you can see what you download.
 
-**What the extension reads.** To hand a download to the app, the extension looks at requests as your browser makes them, and passes on what the server needs to recognise you: the address, the page it came from, your browser's name, the cookies for that site, and any login token the page itself uses. It also notices video on the pages you visit, so that it can offer to save it. All of this goes to the Downpour app on the same Mac, through a private channel that only your user account can open. None of it goes anywhere else.
+**What the extension reads.** To hand a download to the app, the extension looks at requests as your browser makes them, and passes on what the server needs to recognise you: the address, the page it came from, your browser's name, the cookies for that site, and any login token the page itself uses. It also notices video on the pages you visit, so that it can offer to save it. When you ask it to find downloadable content, it reads the page you are on for addresses, and passes those on as well. All of this goes to the Downpour app on the same Mac, through a private channel that only your user account can open. None of it goes anywhere else.
 
 **What the app keeps.** The list of your downloads, your settings and, for unfinished downloads, the cookies and login tokens needed to continue them. They are in `~/Library/Application Support/Downpour`, readable only by you. Cookies and tokens are removed when a download finishes, unless its queue is set to keep files up to date. Passwords you enter are in your keychain, if you want them remembered at all.
 
@@ -11,7 +11,8 @@ Downpour and its browser extension collect nothing. There are no accounts, no st
 **Who the app talks to.**
 - The servers you download from.
 - GitHub, once a day, to ask for the number of the newest version. Turn it off under **Settings > General**.
-- GitHub, to fetch yt-dlp and QuickJS, if you ask for the video helper, and every few days after that to update them.
+- GitHub, every few days, to keep the video engine up to date ([yt-dlp](https://github.com/yt-dlp/yt-dlp) and [QuickJS](https://github.com/quickjs-ng/quickjs)).
+- For videos and for “Find downloadable content”: the website you are on, and the servers it names for its videos, files and embedded players. Only the website itself gets your cookies for it.
 
 As with any website, those servers can see your IP address.
 

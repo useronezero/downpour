@@ -2,9 +2,10 @@
 
 ## A new version
 
-1. Write what changed in `docs/releases/v1.2.0.md`. The app shows this text to people who update.
-2. Run `scripts/set-version.sh 1.2.0`. It changes the app and both extensions.
-3. Commit, then push a tag: `git tag v1.2.0 && git push origin main v1.2.0`
+1. Run `scripts/get-engine.sh --newest`. The video engine inside the app has to be recent, because sites like YouTube change often. The app renews it by itself later on.
+2. Write what changed in `docs/releases/v1.2.0.md`. The app shows this text to people who update.
+3. Run `scripts/set-version.sh 1.2.0`. It changes the app and both extensions.
+4. Commit, then push a tag: `git tag v1.2.0 && git push origin main v1.2.0`
 
 GitHub builds the app from that tag and publishes it ([release.yml](../.github/workflows/release.yml)). Everyone who has Downpour is offered it within a day. `scripts/release.sh` makes the same files on your own Mac.
 
@@ -17,6 +18,8 @@ macOS only opens a downloaded app without questions if Apple has checked it. Tha
 1. Create a "Developer ID Application" certificate in Xcode.
 2. Store a login for Apple's checks: `xcrun notarytool store-credentials downpour`
 3. Build with both: `SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" NOTARY_PROFILE=downpour scripts/release.sh`
+
+This also signs the programs inside the video engine ([sign-engine.sh](../scripts/sign-engine.sh)), because Apple looks into archives as well. It has only been tried without a real certificate so far.
 
 The app updates itself to a version signed this way like to any other. After that, it only accepts versions signed by the same developer.
 

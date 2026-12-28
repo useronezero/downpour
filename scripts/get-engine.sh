@@ -1,5 +1,5 @@
 #!/bin/bash
-# Fetches the video engine that is built into the app: yt-dlp, which knows how YouTube and about 1,800 other sites
+# Fetches the video engine that is built into the app: yt-dlp, which knows how YouTube and more than 1,000 other sites
 # hide their videos, and QuickJS, which solves the puzzles on YouTube's pages.
 #   get-engine.sh [folder]    the versions in Assets/Engine/versions.txt, each checked against its checksum
 #   get-engine.sh --newest    writes the newest versions into that file. Worth doing before every release, because
@@ -48,3 +48,4 @@ while read -r name version url sum; do
     mv "$OUT/$name.part" "$OUT/$name"
   fi
 done < "$LIST"
+awk '$1=="yt-dlp.zip"{t=$2} $1=="qjs-arm64"{e=$2} END{printf "{\"tool\":\"%s\",\"engine\":\"%s\"}\n", t, e}' "$LIST" > "$OUT/versions.json"
