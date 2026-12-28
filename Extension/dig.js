@@ -629,5 +629,88 @@ export function digPlayers() {
   return found;
 }
 
-/** Makes a page show what it only loads when needed: scrolls through it, and starts its players without sound. */
-export async function wake() {}
+/** Makes a page show what it only loads when needed: scrolls through it, and starts its players without sound. Takes at most 6 seconds, and leaves everything as it was. */
+export async function wake() {
+  const end = performance.now() + 5500, left = () => end - performance.now();
+  const rest = ms => new Promise(done => setTimeout(done, Math.max(0, Math.min(ms, left()))));
+  /** Also looks inside open shadow roots. */
+  const all = what => {
+    const out = [], boxes = [document];
+    for (let i = 0, n = 0; i < boxes.length && n < 50000; i++) {
+      for (const el of boxes[i].querySelectorAll(what)) out.push(el);
+      for (const el of boxes[i].querySelectorAll('*')) if (++n < 50000 && el.shadowRoot) boxes.push(el.shadowRoot);
+    }
+    return out;
+  };
+  const isAd = el => !!el.closest('ins, [id*="google_ads" i], [class*="advert" i], [class*="sponsor" i], [class~="ad" i], [class~="ads" i], [data-ad], [data-ad-slot]');
+
+  // As soon as the user does something, the page is theirs again.
+  let isTheirs = false;
+  const signs = ['wheel', 'touchstart', 'pointerdown', 'keydown'], sign = e => { if (e.isTrusted) isTheirs = true; };
+  for (const name of signs) addEventListener(name, sign, { capture: true, passive: true });
+  const isOver = () => isTheirs || left() <= 0;
+
+  const playing = new Set(all('video, audio').filter(p => !p.paused)), before = new Map();
+  function adopt(player) { before.set(player, { time: player.currentTime, muted: player.muted, volume: player.volume }); player.muted = true; }
+  function start() {
+    for (const player of all('video, audio').slice(0, 40)) {
+      // One that has been played has asked for everything already. One with a file of its own has nothing more to tell, and would lose its poster.
+      if (before.has(player) || !player.paused || player.played.length || /^https?:/.test(player.currentSrc || player.src) || isAd(player)) continue;
+      adopt(player);
+      player.play()?.catch(() => {});
+    }
+  }
+  /** What begins to play because of a click here is this one's to stop. */
+  const watch = e => { const player = e?.target; for (const p of player instanceof HTMLMediaElement ? [player] : all('video, audio')) if (!p.paused && !playing.has(p) && !before.has(p) && !isTheirs) adopt(p); };
+
+  /** Large play buttons in the middle of a player that has loaded nothing yet. */
+  function buttons() {
+    const said = el => `${el.getAttribute('class') ?? ''} ${el.id} ${el.getAttribute('aria-label') ?? ''} ${el.getAttribute('title') ?? ''}`, out = [];
+    for (const el of all('button, [role=button], [class*=play i], [aria-label*=play i]').slice(0, 500)) {
+      const b = el.getBoundingClientRect(), x = b.x + b.width / 2, y = b.y + b.height / 2, link = el.closest('a[href]');
+      if (b.width < 36 || b.height < 36 || !/(?:^|[\s_-])play(?:$|[\s_-]|button|btn|icon)/i.test(said(el)) || !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) continue;
+      // Not what leads away, sends something, opens something on top, or would bring in another site's player.
+      if (link && !/^(?:#!?|javascript:.*)$/i.test(link.getAttribute('href')) || el.closest('form') || isAd(el) || el.closest('lite-youtube, lite-vimeo, [videoid], [data-youtube-id], [data-vimeo-id]')) continue;
+      let box = el.parentElement, n = 0;
+      const isPlayer = b2 => b2.getBoundingClientRect().width >= 200 && b2.getBoundingClientRect().height >= 110 && (b2.querySelector('video, audio') || /(?:^|[\s_-])(?:video|player)/i.test(said(b2)));
+      while (box && n++ < 6 && !isPlayer(box)) box = box.parentElement;
+      if (!box || n > 6 || /modal|light-?box|fancybox|pop-?up/i.test(said(box) + said(el) + el.getAttributeNames().map(name => name + el.getAttribute(name)).join(' '))) continue;
+      const a = box.getBoundingClientRect();
+      if (Math.abs(x - a.x - a.width / 2) > a.width / 4 || Math.abs(y - a.y - a.height / 2) > a.height / 4 || box.querySelector('iframe') || [...box.querySelectorAll('video, audio')].some(p => p.currentSrc || p.srcObject)) continue;
+      if (!out.some(o => o.box === box)) out.push({ el, box });
+    }
+    return out.slice(0, 5);
+  }
+
+  const canScroll = el => el.scrollHeight > el.clientHeight + 100, page = document.scrollingElement;
+  const inner = [...document.querySelectorAll('div, main, section, ul')].slice(0, 20000).find(el => el.clientHeight > innerHeight / 2 && el.clientWidth > innerWidth / 2 && canScroll(el) && /auto|scroll/.test(getComputedStyle(el).overflowY));
+  const places = [page, inner].filter(el => el && canScroll(el)).map(el => ({ el, left: el.scrollLeft, top: el.scrollTop }));
+  const goBack = () => { for (const { el, left, top } of places) if (el.scrollTop !== top || el.scrollLeft !== left) el.scrollTo({ left, top, behavior: 'instant' }); };
+  /** Players that load for a while can start by themselves later on. */
+  const hush = e => { if (before.has(e.target) && !isTheirs) e.target.pause(); };
+
+  try {
+    start();
+    for (const { el } of places) for (let y = 0, step = Math.max(el.clientHeight * 0.9, el.scrollHeight / 28); y < el.scrollHeight && !isOver() && left() > 2300; y += step) { el.scrollTo({ top: y, behavior: 'instant' }); await rest(80); }
+    if (!isOver()) start();
+    const clicks = isOver() ? [] : buttons();
+    if (clicks.length) document.addEventListener('play', watch, true);
+    for (const { el } of clicks) el.click();
+    // Long enough for a player to ask for its playlist.
+    if (before.size || clicks.length) for (let n = 0; n < 15 && !isOver(); n++) { if (clicks.length) watch(); await rest(100); }
+  } finally {
+    document.removeEventListener('play', watch, true);
+    document.addEventListener('play', hush, true);
+    for (const [player, was] of before) {
+      player.pause();
+      if (player.currentTime !== was.time) try { player.currentTime = was.time; } catch {}
+      player.volume = was.volume;
+      player.muted = was.muted;
+    }
+    goBack();
+    setTimeout(() => { document.removeEventListener('play', hush, true); for (const name of signs) removeEventListener(name, sign, { capture: true }); }, 5000);
+  }
+  // Once more, in case the page has moved in answer to all this.
+  await new Promise(done => setTimeout(done, 150));
+  if (!isTheirs) { goBack(); for (const player of before.keys()) if (!player.paused) player.pause(); }
+}

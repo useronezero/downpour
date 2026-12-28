@@ -283,6 +283,22 @@ const breakage = {
   'clocks': `Date.now = performance.now = () => 0;`,
 };
 
+/** Loads most of what it has only when someone scrolls, plays or clicks. */
+const player = (id, more, button = 'left:200px;top:95px;width:80px;height:80px', attributes = '') => `<div ${more} style="position:relative;width:480px;height:270px"><img src="/pic/poster.jpg" width=480 height=270><button id=${id} aria-label="Play" class="big-play" ${attributes} style="position:absolute;${button}"></button></div>`;
+const lazyPage = `<!doctype html><title>Lazy</title><style>html { scroll-behavior: smooth } section { height: 900px }</style>
+  <section><video id=fresh width=320 height=180></video><video id=theirs src="/media/theirs.wav" loop></video><audio id=tune></audio></section>${'<section>…</section>'.repeat(7)}
+  <div id=far style="height:300px">far down</div>${player('real', 'class="player-box"')}
+  <a href="/leads/away">${player('away', 'class="video-box"')}</a>${player('ad', 'class="video ad"')}${player('small', 'class="player"', 'left:230px;top:125px;width:20px;height:20px')}${player('modal', 'class="video"', undefined, 'data-toggle="modal"')}${player('corner', 'class="player"', 'left:0;top:220px;width:50px;height:50px')}
+  <form>${player('form', 'class="player"')}</form><script>
+  const load = address => fetch(address).then(r => r.text()), wrong = [];
+  new IntersectionObserver((l, o) => { if (l[0].isIntersecting) { o.disconnect(); load('/late/far.m3u8'); } }).observe(far);
+  fresh.volume = 0.7; tune.volume = 0.3; theirs.volume = 0.01;
+  fresh.addEventListener('play', () => { load('/late/on-play.m3u8'); setTimeout(() => { window.late = true; fresh.play().catch(() => {}); }, 4000); }, { once: true });
+  for (const id of ['away', 'ad', 'small', 'modal', 'corner', 'form']) document.getElementById(id).onclick = e => { e.preventDefault(); wrong.push(id); };
+  document.getElementById('real').onclick = () => { load('/late/clicked.m3u8'); const v = window.made = document.createElement('video'); v.src = '/media/made.wav'; document.querySelector('.player-box').append(v); v.play(); };
+  theirs.play();
+</script>`;
+
 const asked = [];
 const site = http.createServer((req, res) => {
   const u = new URL(req.url, `http://${req.headers.host}`); asked.push(u.pathname);
@@ -291,6 +307,7 @@ const site = http.createServer((req, res) => {
     // Nothing on it may be fetched from the internet.
     case '/': return send('text/html', mainPage({ port }), 200, { 'content-security-policy': "default-src 'self' http://localhost:* data: blob: 'unsafe-inline'" });
     case '/frame': return send('text/html', `<!doctype html><base href="/frame-files/sub/"><a href="based.zip">b</a><script>fetch('/frame-files/log.m3u8').then(r => r.text())</script>`);
+    case '/lazy': return send('text/html', lazyPage);
     case '/players': return send('text/html', playersPage);
     case '/hostile': return send('text/html', hostilePage.replace('BREAK', breakage[u.searchParams.get('what')] ?? ''));
     case '/huge': return send('text/html', hugePage());
@@ -396,6 +413,23 @@ Object.assign(tests, {
     assert.equal(await page.evaluate('document.title'), 'Players', 'ran something of the page’s');
     return `${found.length} finds`;
   },
+  async 'wakes a page up, and leaves it as it was'() {
+    const page = await open('/lazy'); await page.evaluate(`scrollTo({ top: 733, behavior: 'instant' })`);
+    await until('the video someone is watching', () => page.evaluate('!theirs.paused && theirs.currentTime > 0'));
+    const state = () => page.evaluate(`[scrollX, scrollY, location.href, ...[fresh, tune].map(p => [p.paused, p.muted, p.volume, p.currentTime].join()), [theirs.paused, theirs.muted, theirs.volume].join()].join(' ')`);
+    const was = await state(), t = Date.now();
+    await page.run(wake, { frames: false });
+    const ms = Date.now() - t;
+    assert.equal(await state(), was);
+    await until('the player that starts by itself later on', () => page.evaluate('window.late')); await sleep(200);
+    assert.equal(await state(), was, 'it changed afterwards');
+    for (const name of ['far', 'on-play', 'clicked']) assert.ok(asked.includes(`/late/${name}.m3u8`), `didn’t load ${name}`);
+    assert.deepEqual(await page.evaluate('[wrong, made.paused, made.currentTime]'), [[], true, 0]);
+    assert.ok(ms < 6500, `took ${ms} ms`);
+    const [{ items }] = await page.run(dig, { frames: false });
+    assert.deepEqual(items.filter(i => i.url.includes('/late/')).map(i => i.way), ['file', 'file', 'file']);
+    return `${ms} ms`;
+  },
   async 'pages that sabotage everything'() {
     const notes = [];
     for (const what of ['', ...Object.keys(breakage)]) {
@@ -405,9 +439,10 @@ Object.assign(tests, {
       if (!['text', 'objects', 'answers', 'JSON and sets'].includes(what)) assert.ok(players.some(i => isIt(i, '/hostile/honest.mp4')), `${what}: missed the honest one`);
       assert.ok(items.some(i => isIt(i, '/files/still-here.zip')), `${what}: dig missed the link`);
       assert.equal(await page.evaluate('document.title'), 'Hostile', `${what}: touched a trap`);
-      const ms = await page.evaluate(`(() => { const t = performance.timeOrigin + performance.now(), clock = document.timeline.currentTime; (${digPlayers})(); return performance.timeOrigin + performance.now() - t; })()`);
-      notes.push(`${what || 'plain'} ${ms.toFixed()}`);
-      assert.ok(ms < 700, `${what}: took ${ms} ms`);
+      // Measured from outside, because some of these pages stop the clock.
+      const t = Date.now(); await page.evaluate(`void (${digPlayers})()`); const ms = Date.now() - t;
+      notes.push(`${what || 'plain'} ${ms}`);
+      assert.ok(ms < 1000, `${what}: took ${ms} ms`);
       await page.close();
     }
     return notes.join(', ') + ' ms';
