@@ -150,7 +150,7 @@ public enum MediaInspector {
     static func label(height: Int?, width: Int?, fps: Double?) -> String? {
         guard let height else { return nil }
         let h = lines(height: height, width: width), rate = (fps ?? 0).within(0...1000)
-        let name = h >= 4320 ? "8K" : h >= 2880 ? "5K" : h >= 2160 ? "4K" : "\(h)p"
+        let name = h >= 4320 ? "8K" : (2160..<2880).contains(h) ? "4K" : "\(h)p"
         return rate > 40 ? name + "\(Int(rate.rounded()))" : name
     }
 
