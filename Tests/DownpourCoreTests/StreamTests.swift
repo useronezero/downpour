@@ -137,9 +137,6 @@ final class StreamTests: XCTestCase {
         do { let file = try await Muxer.mux([input], in: work); XCTFail("made \(file.lastPathComponent)") } catch { XCTAssertEqual(DownloadError(error), .diskFull(needed: 30_000_000)) }
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: work.path), [])
 
-        // The same if somebody else takes the room in the meantime.
-        do { try await TSRemuxer.remux([input.url], to: work.appendingPathComponent("output.mp4")); XCTFail("there is no room") } catch { XCTAssertEqual(DownloadError(error), .diskFull(needed: 30_000_000)) }
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: work.path), [])
         XCTAssertEqual(DownloadError(CocoaError(.fileWriteOutOfSpace)), .diskFull(needed: 0))
         XCTAssertEqual(DownloadError.diskFull(needed: 0).message, "There isn't enough disk space.")
     }

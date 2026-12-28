@@ -9,49 +9,34 @@ enum Muxer {
     /// - Parameter soundOnly: leaves out the picture. This works for MP4.
     static func mux(_ given: [Input], in work: URL, soundOnly: Bool = false) async throws -> URL {
         // Sites aren't always right about what they send.
-        var inputs = given.map { Input(url: $0.url, container: container(of: $0.url) ?? $0.container, isVideo: $0.isVideo) }
-        if soundOnly { return try MP4Joiner.join(inputs.map(\.url), in: work, soundOnly: true) }
+        let inputs = given.map { Input(url: $0.url, container: container(of: $0.url) ?? $0.container, isVideo: $0.isVideo) }, files = inputs.map(\.url), kinds = Set(inputs.map(\.container))
+        if soundOnly { return try MP4Joiner.join(files, in: work, soundOnly: true) }
         // A file that is complete can have more in it than a picture and a sound, such as other languages. And an MP3 is one.
         if inputs.count == 1, isComplete(inputs[0]) { return try keep(inputs[0], in: work) }
         // Everything else makes a second copy.
-        try PartFile.makeSure(of: PartFile.size(of: inputs.map(\.url)), in: work)
-        // A video that is a file can have its sound in a stream, which often has another container.
-        if inputs.contains(where: { $0.container == "mp4" }) {
-            for i in inputs.indices where ["ts", "aac"].contains(inputs[i].container) {
-                let mp4 = work.appendingPathComponent("converted-\(i).mp4")
-                try await TSRemuxer.remux([inputs[i].url], to: mp4)
-                inputs[i] = Input(url: mp4, container: "mp4", isVideo: inputs[i].isVideo)
-            }
-        }
-        let files = inputs.map(\.url), kinds = Set(inputs.map(\.container))
+        try PartFile.makeSure(of: PartFile.size(of: files), in: work)
+
         var problem: DownloadError?
         do {
-            if kinds == ["mp4"] { return try MP4Joiner.join(files, in: work) }
             if kinds == ["webm"] { return try WebMJoiner.join(files, in: work) }
+            if !kinds.contains("webm") { return try MP4Joiner.join(files, in: work) }
         } catch let e as DownloadError {
             // Others may still make something of it. When there is no room, or it is protected, they can't do better.
             switch e { case .damaged, .unsupported: problem = e; default: throw e }
         }
 
-        let mp4 = work.appendingPathComponent("output.mp4")
-        try? FileManager.default.removeItem(at: mp4)
-        if let ffmpeg = Tool.find("ffmpeg") {
-            if try await run(ffmpeg, inputs, to: mp4, extra: ["-movflags", "+faststart", "-f", "mp4"]) { return mp4 }
-            // VP9, Opus and a few others don't belong in MP4 on every version of ffmpeg.
-            let mkv = work.appendingPathComponent("output.mkv")
-            if try await run(ffmpeg, inputs, to: mkv, extra: ["-f", "matroska"]) { return mkv }
-        }
-
-        if kinds == ["mp4"], problem != .damaged, try await passthrough(inputs, to: mp4) { return mp4 }
-        if kinds.isSubset(of: ["ts", "aac"]) {
-            do {
-                try await TSRemuxer.remux(files, to: mp4)
-                return mp4
-            } catch {
-                try Task.checkCancellation()
-                if case .diskFull = DownloadError(error) { throw error }
-                // It is something unusual, and stays as it is.
+        // A stream that doesn't fit into an MP4 stays one. Players that know such things take it as it is, and ffmpeg would
+        // lose everything after an advert.
+        if inputs.count > 1 || kinds.isDisjoint(with: ["ts", "aac"]) {
+            let mp4 = work.appendingPathComponent("output.mp4")
+            try? FileManager.default.removeItem(at: mp4)
+            if let ffmpeg = Tool.find("ffmpeg") {
+                if try await run(ffmpeg, inputs, to: mp4, extra: ["-movflags", "+faststart", "-f", "mp4"]) { return mp4 }
+                // VP9, Opus and a few others don't belong in MP4 on every version of ffmpeg.
+                let mkv = work.appendingPathComponent("output.mkv")
+                if try await run(ffmpeg, inputs, to: mkv, extra: ["-f", "matroska"]) { return mkv }
             }
+            if kinds == ["mp4"], problem != .damaged, try await passthrough(inputs, to: mp4) { return mp4 }
         }
         guard inputs.count == 1 else { throw problem ?? .unsupported("The sound and picture of this video don’t fit together. Try another quality.") }
         return try keep(inputs[0], in: work)
@@ -109,9 +94,13 @@ enum Muxer {
         }
         arguments += inputs.count > 1 ? ["-map", "0:v:0", "-map", "1:a:0"] : ["-map", "0:v?", "-map", "0:a?"]
         arguments += ["-c", "copy"] + extra + [output.path]
-        let result = try await Tool.run(ffmpeg, arguments)
-        let size = (try? FileManager.default.attributesOfItem(atPath: output.path)[.size] as? Int64) ?? 0
-        if result.status == 0, size > 0 { return true }
+        return try await Tool.run(ffmpeg, arguments).status == 0 && isWhole(output, inputs)
+    }
+
+    /// Others can stop at the first thing they don't understand, and still call it a success. Nothing is encoded anew, so what
+    /// comes out has to be about as large as what went in.
+    private static func isWhole(_ output: URL, _ inputs: [Input]) -> Bool {
+        if PartFile.size(of: [output]) > PartFile.size(of: inputs.map(\.url)) / 4 * 3 { return true }
         try? FileManager.default.removeItem(at: output)
         return false
     }
@@ -137,6 +126,6 @@ enum Muxer {
         export.outputFileType = .mp4
         export.shouldOptimizeForNetworkUse = true
         await export.export()
-        return export.status == .completed
+        return export.status == .completed && isWhole(output, inputs)
     }
 }
