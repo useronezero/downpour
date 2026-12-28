@@ -228,8 +228,10 @@ final class CenterTests: XCTestCase {
         var most = 0
         try await wait(30) { most = max(most, c.active.count); return done }
         XCTAssertEqual(most, 2)
-        try await wait { list.allSatisfy { FileManager.default.fileExists(atPath: $0.record.file.path) } }
+        // The last one may still be on its way to its folder. Only then does it have its name.
+        try await wait { list.allSatisfy { $0.record.ready == nil } }
         XCTAssertEqual(Set(list.map(\.record.name)).count, 5)
+        for d in list { XCTAssertEqual(try Data(contentsOf: d.record.file), server.body) }
     }
 
     func testFreshLinkContinuesAnExpiredDownload() async throws {
