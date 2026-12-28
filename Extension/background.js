@@ -193,7 +193,7 @@ const isDeclined = (...urls) => urls.some(u => declined.get(u) > Date.now());
  * @param isFar it would have opened in a window of its own, so it doesn't belong to the frame it was in
  */
 async function catchFirst({ url, name, isQuiet, isFar }, tab, sender) {
-  const frame = frameOf(sender);
+  const frame = frameOf(sender), page = pages.get(tab.id);
   if (!shouldTake({ url, filename: name ?? '' }, { method: 'GET', type: 'main_frame' }, tab.url, settings)) return false;
   const answer = await ask({
     type: 'download', open: true, isFirst: true, url, name: extensionOf(name) ? name : undefined, page: frame ?? tab.url, title: tab.title,
@@ -202,8 +202,14 @@ async function catchFirst({ url, name, isQuiet, isFar }, tab, sender) {
   if (answer?.taken === true) return true;
   declined.set(url, Date.now() + 60000);
   if (declined.size > 100) declined.delete(declined.keys().next().value);
+  // Many pages go on to say thank you, and then there is nobody left to send the browser to the file.
+  if (page && pages.get(tab.id) !== page && !answer?.isPage) await saveHere(url, tab).catch(() => {});
   return false;
 }
+
+/** Has the browser save something. In Chrome, what an extension downloads never belongs to a private window, so that gets a tab. */
+const saveHere = (url, tab) => isFirefox ? chrome.downloads.download({ url, incognito: tab?.incognito, cookieStoreId: tab?.cookieStoreId })
+  : tab?.incognito ? chrome.tabs.create({ url, windowId: tab.windowId, openerTabId: tab.id }) : chrome.downloads.download({ url });
 
 // This event holds the browser's own download at the point where it is about to be named. It is only
 // cancelled once the app confirms that it can fetch the same file. If anything goes wrong, the browser
@@ -272,10 +278,7 @@ async function add(url, tab, frame, isLink) {
   if (isFromStore && storeForbids(url)) return;
   const page = tab?.url ?? (await pageOf(-1)).url, who = tab ? visitor(tab, frame) : { page, pages: [page].filter(isWeb) };
   if (await deliver({ type: 'add', url, page, ...await asBrowser([url], null, { ...who, isLink }) }) || !isWeb(url)) return;
-  if (isFirefox) await chrome.downloads.download({ url, incognito: tab?.incognito, cookieStoreId: tab?.cookieStoreId });
-  // Chrome's downloads of an extension always belong to the ordinary windows. A private one gets a tab of its own.
-  else if (tab?.incognito) await chrome.tabs.create({ url, windowId: tab.windowId, openerTabId: tab.id });
-  else await chrome.downloads.download({ url });
+  await saveHere(url, tab);
 }
 
 // ---------------------------------------------------------------- What a tab has loaded

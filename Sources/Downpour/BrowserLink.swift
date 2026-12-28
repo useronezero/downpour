@@ -281,7 +281,7 @@ final class BrowserLink {
         if q.isFirst {
             // Nobody has seen the answer yet. A page is something for the browser, and so are a few words in place of a file.
             let isPage = info.mime?.lowercased().contains("html") == true, isShort = info.total ?? 0 < 100_000
-            if isPage || isShort && Self.isMessage(info.mime) && !Self.texts.contains(d.record.request.url.pathExtension.lowercased()) { return decline(d, "The server sent a page instead of a file.") }
+            if isPage || isShort && Self.isMessage(info.mime) && !Self.texts.contains(d.record.request.url.pathExtension.lowercased()) { return decline(d, "The server sent a page instead of a file.", isPage: true) }
             if let total = info.total, total < center.settings.captureMinimum { return decline(d, "The file is smaller than you want them.") }
         }
         // Links that work once, or only with a login we don't have, usually lead to a web page or a message.
@@ -305,9 +305,9 @@ final class BrowserLink {
         return !q.isFreshLink
     }
 
-    private func decline(_ d: Download, _ why: String) {
+    private func decline(_ d: Download, _ why: String, isPage: Bool = false) {
         guard let q = questions.removeValue(forKey: d.id) else { return }
-        q.client.send(["type": "answer", "id": q.id, "taken": false, "why": why])
+        q.client.send(["type": "answer", "id": q.id, "taken": false, "why": why, "isPage": isPage])
         // One that was waiting for a new link keeps what it has.
         if !q.isFreshLink { center.remove([d], deleteFiles: false) }
     }

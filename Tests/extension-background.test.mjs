@@ -28,7 +28,7 @@ async function start({ isFirefox, manifest, saved = {}, session = {}, slow = 0, 
           told.push(m);
           if (!app) return m.id && say({ type: 'offline', id: m.id });
           if (m.type === 'hello') say({ type: 'welcome', captureOn: true, captureVideo: true, captureMinimum: 0, skipHosts: [], skipExtensions: [], extensionVersion: '1.0.0', ...welcome });
-          if (m.id) say({ type: 'answer', id: m.id, ...app(m) });
+          if (m.id) Promise.resolve(app(m)).then(a => say({ type: 'answer', id: m.id, ...a }));
         } };
       },
     },
@@ -136,6 +136,15 @@ test('a click on a file is asked for as the browser would, and only once', async
   taken = false; assert.equal(await b.ask({ type: 'catch', url: url + '?used' }), false);
   const names_ = []; for (const u of ['?used', '?new']) await b.fire('naming', { id: 7, url: url + u, finalUrl: url + u, filename: 'a.zip' }, () => names_.push(u));
   assert.deepEqual([names_, asked().slice(4).map(m => m.url.split('?')[1]), b.calls], [['?used', '?new'], ['used', 'new'], []]);
+});
+
+test('a click isn’t lost if the page has moved on in the meantime', async () => {
+  const click = async (answer, movesOn) => {
+    let done; const b = await start({ app: m => m.type === 'download' ? sleep(80).then(() => answer) : {} }), url = 'https://files.test/a.zip'; await b.load({ url: page, type: 'main_frame' });
+    const waits = b.ask({ type: 'catch', url }).then(v => { done = v; }); if (movesOn) b.load({ url: 'https://site.test/thanks', type: 'main_frame' }); await waits; return [done, b.calls];
+  };
+  assert.deepEqual(await click({ taken: false }, true), [false, [['download', { url: 'https://files.test/a.zip' }]]]); assert.deepEqual(await click({ taken: false }, false), [false, []]);
+  assert.deepEqual(await click({ taken: false, isPage: true }, true), [false, []]); assert.deepEqual(await click({ taken: true }, true), [true, []]);
 });
 
 test('in Firefox, a script is stopped before its request is sent', async () => {
