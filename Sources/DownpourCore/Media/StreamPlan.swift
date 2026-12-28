@@ -183,8 +183,10 @@ extension StreamPlan {
     }
 
     /// Cuts a single large file into pieces, so it can be fetched over several connections.
-    static func slices(of url: URL, _ fetcher: Fetcher) async throws -> [Part] {
-        let (_, http) = try await fetcher.piece(of: url, 0..<1)
+    static func slices(of address: URL, _ fetcher: Fetcher) async throws -> [Part] {
+        let (_, http) = try await fetcher.piece(of: address, 0..<1)
+        // YouTube, for one, first sends everybody on to another server. Once is enough.
+        let url = http.url ?? address
         guard http.statusCode == 206, let total = ContentRange(http.value(forHTTPHeaderField: "Content-Range"))?.total else {
             return [Part(url: url, size: http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init).flatMap { $0 > 0 ? $0 : nil })]
         }

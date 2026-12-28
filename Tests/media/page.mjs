@@ -20,6 +20,7 @@ async function world(name, answer, o = {}) {
     if (u.pathname === '/engine') { let b = ''; for await (const c of q) b += c; const call = { ...JSON.parse(b), n: calls.length + 1 }; calls.push(call); return r.end(JSON.stringify(answer(call))); }
     asked.push({ path: u.pathname, query: u.search, headers: q.headers });
     active++; peak = Math.max(peak, active); await new Promise(f => setTimeout(f, o.latency ?? 0)); active--;
+    if (u.pathname.startsWith('/go/')) { r.writeHead(302, { location: u.pathname.slice(3) }); return r.end(); }
     const refuse = o.refuse?.(u, q, asked.length); if (refuse) { r.writeHead(refuse); return r.end(); }
     const file = [dir, root].map(d => path.join(d, u.pathname)).find(f => fs.existsSync(f)); if (!file) { r.writeHead(404); return r.end(); }
     const data = fs.readFileSync(file), m = /bytes=(\d+)-(\d+)/.exec(q.headers.range ?? '');
@@ -96,6 +97,10 @@ const tests = {
   async 'a server without ranges'() {
     let w; w = await world('whole', () => info(picture(w.url, { url: w.url + '/src720.mp4', acodec: 'mp4a' })), { noRange: true });
     const r = await w.run(['--pick', '720p', '-o', out('whole.mp4')]); check(r.includes('"finished"') && r.includes(`"total":${fs.statSync(path.join(root, 'src720.mp4')).size}`), r); w.close(); return good(out('whole.mp4'));
+  },
+  async 'a server that sends everybody on to another'() {
+    let w; w = await world('go', () => info(sound(w.url, { url: w.url + '/go/sound.m4a' }), picture(w.url, { url: w.url + '/go/picture.mp4' }))); const r = await w.run(['--pick', '720p', '-o', out('go.mp4')]); check(r.includes('"finished"'), r);
+    const n = w.asked.filter(q => q.path.startsWith('/go/')).length; check(n === 2, `asked the way ${n} times`); w.close(); return good(out('go.mp4'));
   },
   async 'stop and resume'() {
     let w; w = await world('resume', () => info(sound(w.url), picture(w.url)), { latency: 200 });
