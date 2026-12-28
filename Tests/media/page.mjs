@@ -88,7 +88,7 @@ const tests = {
     done(await w.run(['--pick', '720p', '-o', out('shy.mp4')])); check(asks(w) === 'ask,ask,ask,fetch', asks(w)); w.close(); return good(out('shy.mp4'));
   },
   async 'one stray 404, and one 503 at the start'() {
-    let w, n = 0; w = await world('stray', () => one(w.url), { speed: 1 << 15, refuse: () => ({ 1: 503, 5: 404 })[++n] }); done(await w.run(['--pick', '720p', '-o', out('stray.mp4')])); check(n > 5 && asks(w) === 'ask', `${n} ${asks(w)}`); w.close(); original('stray.mp4', 'src720.mp4');
+    let w, n = 0, stray = false; w = await world('stray', () => one(w.url), { speed: 1 << 14, refuse: (u, q) => { if (++n === 1) return 503; if (!stray && !/=0-/.test(q.headers.range)) { stray = true; return 404; } } }); done(await w.run(['--pick', '720p', '-o', out('stray.mp4')])); check(stray && asks(w) === 'ask', `${n} ${asks(w)}`); w.close(); original('stray.mp4', 'src720.mp4');
   },
   async 'a connection that repeats itself'() {
     // A network filter does this now and then: the first 64 KB come twice, header included.
