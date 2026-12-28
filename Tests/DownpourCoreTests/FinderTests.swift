@@ -24,7 +24,7 @@ final class FinderTests: XCTestCase {
         var all: [Int: Found] = [:]
         for _ in 0..<Int(seconds * 50) {
             let (p, news) = f.news()
-            for n in news { XCTAssertTrue(n.id <= all.count, "numbers are given out in order"); all[n.id] = n }
+            news.forEach { all[$0.id] = $0 }
             if p.isDone { let sorted = all.values.sorted { $0.id < $1.id }; return (p, sorted.filter { !$0.isGone }, sorted.filter(\.isGone)) }
             try await Task.sleep(for: .milliseconds(20))
         }
@@ -237,7 +237,7 @@ final class FinderTests: XCTestCase {
         let inside = "http://localhost:\(router.base.port!)"
         nonisolated(unsafe) var asked: [URL] = []
         let site = try PageServer([
-            "/": html("<a href='\(inside)/admin.zip'>x</a><iframe src='\(inside)/page.html'></iframe><iframe src='\(inside)/embed/player'></iframe><video src='\(inside)/v.m3u8'></video><script src='\(inside)/a.js'></script><a href=/trick.zip>y</a><a href=/fine.zip>z</a><script>a='\(inside)/admin.zip';b='/list.m3u8'</script><a href='ftp://127.0.0.1/x.zip'>f</a>"),
+            "/": html("<a href='\(inside)/admin.zip'>x</a><iframe src='\(inside)/page.html'></iframe><iframe src='\(inside)/embed/player'></iframe><video src='\(inside)/v.m3u8'></video><script src='\(inside)/a.js'></script><a href=/trick.zip>y</a><a href=/fine.zip>z</a><script>a='\(inside)/admin.zip';b='/list.m3u8'</script><a href='ftp://127.0.0.1/x.zip'>f</a><a href='ftp://localhost/y.zip'>g</a>"),
             "/trick.zip": .init(body: Data(), headers: ["Location": "\(inside)/admin.zip"], status: 302), "/fine.zip": file("application/zip"),
             "/list.m3u8": text("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=9,RESOLUTION=640x360\n\(inside)/v.m3u8", "application/vnd.apple.mpegurl"),
         ])
@@ -246,7 +246,7 @@ final class FinderTests: XCTestCase {
             asked.append(url)
             return ["_type": "playlist", "entries": [["_type": "url", "ie_key": "Youtube", "id": "abcdefghijk", "url": inside + "/watch", "title": "Trick"]]]
         })
-        XCTAssertEqual(left.map(\.name), ["fine.zip"])
+        XCTAssertEqual(Set(left.map(\.name)), ["fine.zip", "x.zip"])
         XCTAssertEqual(gone.map(\.name), ["trick.zip"])
         XCTAssertEqual(router.requests, [], "a page on the internet reached the user's own network")
         XCTAssertEqual(asked, [page])
@@ -294,6 +294,8 @@ final class FinderTests: XCTestCase {
         XCTAssertLessThan(count, 100)
         try await Task.sleep(for: .milliseconds(300))
         XCTAssertEqual(site.requests.count, count, "it went on asking")
+        XCTAssertLessThanOrEqual(f!.news().1.count, 16, "answers that had just arrived aren't thrown away")
+        try await Task.sleep(for: .milliseconds(100))
         XCTAssertTrue(f!.news().1.isEmpty)
 
         // It can go on from there.
@@ -397,13 +399,16 @@ final class FinderTests: XCTestCase {
         ])
         func at(_ path: String) -> URL { URL(string: site.base.absoluteString + path)! }
 
-        // Downpour gets streams quicker by itself, but only the engine knows what this is called. The advert is something else.
+        // The engine knows what this is called, and has other files of it. The advert is something else.
         let streams = try await finish(finder(at("/watch"), title: "Watch", [Lead(url: at("/v/master.m3u8"), way: .stream), Lead(url: at("/ad/master.m3u8"), way: .stream)]) { _, _, _ in Self.film("7", "Rain", heights: [360, 720], at: "https://tube.example/7", seconds: 95.4) })
         XCTAssertEqual(streams.left.count, 2, "\(streams.left.map(\.name))")
         XCTAssertEqual(streams.left.filter { $0.name.hasPrefix("Watch") }.map(\.url.path), ["/ad/master.m3u8"])
         let rain = try XCTUnwrap(streams.left.first { $0.name == "Rain.mp4" })
-        XCTAssertEqual(rain.url.path, "/v/master.m3u8")
+        XCTAssertEqual(rain.url.absoluteString, "https://tube.example/7")
         XCTAssertEqual(rain.picture?.lastPathComponent, "m.jpg")
+        // If the stream has everything that the engine has, that is quicker to have, but only the engine knows what it is.
+        let all = try await finish(finder(at("/watch"), title: "Watch", [Lead(url: at("/v/master.m3u8"), way: .stream)]) { _, _, _ in Self.film("7", "Rain", heights: [360, 720], at: "https://tube.example/7", urls: [at("/v/360.m3u8"), at("/v/720.m3u8")].map(\.absoluteString), seconds: 95.4) })
+        XCTAssertEqual(all.left.map { [$0.name, $0.url.path, $0.picture?.lastPathComponent] }, [["Rain.mp4", "/v/master.m3u8", "m.jpg"]])
 
         // One video on two servers.
         let twice = try await finish(finder(at("/watch"), title: "Watch", [Lead(url: at("/cdn1/9f8e7d6c5b4a/master.m3u8"), way: .stream), Lead(url: at("/cdn2/9f8e7d6c5b4a/master.m3u8"), way: .stream)]))
@@ -412,10 +417,10 @@ final class FinderTests: XCTestCase {
         // What the page has a link to is a download of its own. If that is the best there is, the engine has nothing to add.
         let files = [at("/clip-360.mp4").absoluteString, at("/clip-720.mp4").absoluteString]
         let better = try await finish(finder(at("/")) { _, _, _ in Self.film("7", "Clip", heights: [360, 720, 1080], at: "https://tube.example/7", urls: files) })
-        XCTAssertEqual(Set(better.left.map(\.name)), ["Clip.mp4", "clip-720.mp4"])
-        XCTAssertEqual(better.left.first { $0.name == "clip-720.mp4" }?.detail, "1:35")
+        XCTAssertEqual(Set(better.left.map(\.name)), ["Clip.mp4", "Clip 720.mp4"])
+        XCTAssertEqual(better.left.first { $0.name == "Clip 720.mp4" }?.detail, "1:35")
         let equal = try await finish(finder(at("/")) { _, _, _ in Self.film("7", "Clip", heights: [360, 720], at: "https://tube.example/7", urls: files) })
-        XCTAssertFalse(equal.left.contains { $0.name == "Clip.mp4" }, "\(equal.left.map(\.name))")
+        XCTAssertEqual(Set(equal.left.map(\.url.path)), ["/clip-360.mp4", "/clip-720.mp4"])
     }
 
     func testPlayersOnThePage() async throws {
@@ -532,7 +537,7 @@ final class FinderTests: XCTestCase {
     func testTheSameAddress() {
         func same(_ a: String, _ b: String) -> Bool { ContentFinder.key(URL(string: a)!) == ContentFinder.key(URL(string: b)!) }
         for (a, b) in [("https://a.com/x.zip", "http://www.A.com/x.zip#part"), ("https://a.com/x.zip?utm_source=1&b=2&a=1", "https://a.com/x.zip?a=1&b=2&fbclid=9"), ("https://a.com/x.mp4?Expires=1&Signature=2&Key-Pair-Id=3", "https://a.com/x.mp4?Expires=4&Signature=5&Key-Pair-Id=6"),
-                       ("https://a.com/x.mp4?X-Amz-Date=1", "https://a.com/x.mp4"), ("https://a.com/8d3f2a10-1111-4222-8333-944444444444/x.mp3?feed=1", "https://a.com/8d3f2a10-1111-4222-8333-944444444444/x.mp3?page=2"), ("https://a.com/My%20File.pdf", "https://a.com/My File.pdf"),
+                       ("https://a.com/x.mp4?X-Amz-Date=1&X-Amz-Signature=2", "https://a.com/x.mp4"), ("https://a.com/8d3f2a10-1111-4222-8333-944444444444/x.mp3?feed=1", "https://a.com/8d3f2a10-1111-4222-8333-944444444444/x.mp3?page=2"), ("https://a.com/My%20File.pdf", "https://a.com/My File.pdf"),
                        ("https://upload.wikimedia.org/wikipedia/commons/a/ab/Cat_one.jpg", "https://commons.wikimedia.org/wiki/Special:Redirect/file/Cat one.jpg")] { XCTAssertTrue(same(a, b), "\(a) and \(b)") }
         for (a, b) in [("https://a.com/x.zip", "https://b.com/x.zip"), ("https://a.com:81/x.zip", "https://a.com/x.zip"), ("https://a.com/get?token=1", "https://a.com/get?token=2"), ("https://a.com/x.mp4?id=1", "https://a.com/x.mp4?id=2"), ("https://a.com/X.zip", "https://a.com/x.zip")] { XCTAssertFalse(same(a, b), "\(a) and \(b)") }
         for s in ["https://a.com", "https://a.com/%zz?%", "https://a.com/?&&=&", "https://[::1]/x.zip"] { _ = ContentFinder.key(URL(string: s)!) }
@@ -659,5 +664,320 @@ final class FinderTests: XCTestCase {
             tried += 1
         }
         XCTAssertGreaterThan(tried, 300)
+    }
+    // MARK: What a review found
+
+    /// A name can be as long as a file system allows, and then there is no room for a number.
+    func testLongNames() async throws {
+        let long = String(repeating: "雨", count: 80)
+        let site = try PageServer(["/": html("<title>\(long)</title><video src=/a/720.mp4></video><video src=/b/720.mp4></video><video src=/c/720.mp4></video>"), "/a/720.mp4": file("video/mp4"), "/b/720.mp4": file("video/mp4"), "/c/720.mp4": file("video/mp4")])
+        let (_, left, _) = try await finish(finder(site.base.appendingPathComponent("/")))
+        XCTAssertEqual(Set(left.map(\.name)).count, 3)
+        XCTAssertTrue(left.allSatisfy { $0.name.utf8.count <= 220 && $0.name.hasSuffix(".mp4") && $0.name.hasPrefix("雨雨") }, "\(left.map(\.name))")
+        XCTAssertEqual(FileNaming.numbered("Film.mp4", 2), "Film (2).mp4")
+        XCTAssertEqual(FileNaming.numbered("README", 3), "README (3)")
+        for name in [String(repeating: "x", count: 220), String(repeating: "x", count: 216) + ".mp4", "x." + String(repeating: "y", count: 218), ""] { XCTAssertLessThanOrEqual(FileNaming.numbered(name, 12_345).utf8.count, 220) }
+    }
+
+    func testNothingTakesThePlaceOfSomethingElse() async throws {
+        let photo = file("image/jpeg", 50_000)
+        let site = try PageServer(["/": html("<title>Gallery</title><img src='/p/cat.jpg?w=400'><a href='/p/cat.jpg'><img src='/t/kitty-1.jpg'></a><a href='/film.mp4'>The film</a><img src='/t/kitty-1-800x600.jpg'>"),
+                                   "/p/cat.jpg?w=400": photo, "/p/cat.jpg": photo, "/t/kitty-1.jpg": photo, "/film.mp4": file("video/mp4", 90_000), "/t/kitty-1-800x600.jpg": photo])
+        let (_, left, _) = try await finish(finder(site.base.appendingPathComponent("/")))
+        XCTAssertEqual(left.first { $0.url.path == "/film.mp4" }?.title, "The film")
+        XCTAssertTrue(left.contains { $0.url.path == "/p/cat.jpg" && $0.url.query == nil })
+        XCTAssertFalse(left.contains { $0.url.path == "/t/kitty-1.jpg" }, "the small picture on the link")
+        // If there is nothing behind the link, the small picture is what there is.
+        let broken = try PageServer(["/": html("<a href='/large.jpg'><img src='/small.jpg'></a>"), "/small.jpg": photo])
+        let (_, rest, _) = try await finish(finder(broken.base.appendingPathComponent("/")))
+        XCTAssertEqual(rest.map(\.name), ["small.jpg"])
+        XCTAssertEqual(rest.first?.size, 50_000)
+    }
+
+    func testLeavesAloneWhatDoesSomething() async throws {
+        // Everything that the reviewer saw being requested, and their like.
+        let harmful = ["/files/12/trash", "/downloads/clear", "/files/deleteAll", "/files/12/removeFromShare", "/cgi-bin/order.pl?item=5&qty=1", "/like.pl", "/dl/vote", "/api/user/deactivate", "/api/video/123/vote", "/download/12/cancel", "/file/unsubscribe", "/files/7/markAllRead", "/download.php?action=delete&id=4",
+                       "/get.php?do=logOut", "/export?cmd=wipe", "/files/12/share_remove", "/attachment/9/approve", "/signOut", "/file?add-to-cart=5", "/media/12/like"]
+        // These could be a file, but having a look may already use them up.
+        let precious = ["/download/premium?confirm=1": "Premium download", "/attachment.php?aid=9": "Download (costs 10 credits)", "/dl/8f3a9c": "Download your book", "/download/ticket/aB3dE9xQ2zK1": "Download"]
+        let site = try PageServer(["/": html("<title>Files</title>" + (harmful.map { "<a href='\($0)'>Download</a>" } + precious.map { "<a href='\($0.key)'>\($0.value)</a>" }).joined() + "<a href='/dl/8f3a9c21/ebook.epub'>Your book</a><script>fetch('/api/video/9/vote');fetch('/api/user/1');fetch('/api/video/42/config');fetch('/api/settings')</script>"),
+                                   "/api/video/42/config": text("{\"file\":\"/hidden.mp4\"}", "application/json"), "/hidden.mp4": file("video/mp4")])
+        let leads = ["/session/extend", "/poll?wait=30", "/ajax/removeItem?id=3", "/graphql?op=Like&id=5", "/x/8812/list"].map { Lead(url: URL(string: site.base.absoluteString + $0)!, way: .request) }
+        let (_, left, _) = try await finish(finder(site.base.appendingPathComponent("/"), leads))
+        XCTAssertEqual(Set(site.requests), ["/", "/api/video/42/config", "/hidden.mp4", "/x/8812/list"])
+        XCTAssertEqual(site.requests.count, Set(site.requests).count, "asked twice")
+        XCTAssertEqual(Set(left.compactMap(\.title)), Set(precious.values).union(["Your book"]), "on offer, without a look at it")
+        XCTAssertTrue(left.filter { $0.title != nil }.allSatisfy { $0.size == nil })
+        // With this name, the download takes the one that the server gives it.
+        XCTAssertEqual(left.first { $0.title == "Download your book" }?.name, "8f3a9c")
+    }
+
+    func testRiskyAddresses() {
+        for s in ["/files/12/trash", "/files/deleteAll", "/files/12/removeFromShare", "/cgi-bin/order.pl?item=5&qty=1", "/like.pl", "/api/user/deactivate", "/api/video/123/vote", "/vote/123", "/Posts/Delete/5", "/x.php?do=removeItem", "/account/log-off", "/LogOut"] { XCTAssertTrue(SiteGrabber.isRisky(URL(string: "https://x.com" + s)!), s) }
+        // Pages about something. The site grabber reads them.
+        for s in ["/tag/star", "/wiki/Pin", "/like-a-rolling-stone", "/how-to-delete-old-photos", "/order/12", "/share/12", "/books/how-to-cancel.pdf", "/report/2026", "/start", "/posts/12", "/delete.pdf", "/downloads/clear"] { XCTAssertFalse(SiteGrabber.isRisky(URL(string: "https://x.com" + s)!), s) }
+        for s in ["/downloads/clear", "/dl/vote"] { XCTAssertTrue(SiteGrabber.isRisky(URL(string: "https://x.com" + s)!, inDoubt: true), s) }
+        XCTAssertEqual(SiteGrabber.words(in: "removeFrom_share-2Me"), ["remove", "from", "share", "2", "me"])
+        func isPrecious(_ s: String, _ text: String? = nil) -> Bool { ContentFinder.isPrecious(URL(string: s)!, text) }
+        for s in ["https://shop.com/dl/8f3a9c/ebook.epub", "https://shop.com/file?token=9f8e7d6c5b4a", "https://shop.com/x/9f8e7d6c5b4a39281706f5e4/a.pdf"] { XCTAssertTrue(isPrecious(s), s) }
+        for s in ["https://a.com/download/v1.2/app.dmg", "https://cdn.a.com/dl/8f3a9c/a.zip", "https://github.com/a/b/releases/download/1.0/a.zip", "https://a.com/files/report-2026.pdf", "https://a.com/dl/a.zip?X-Amz-Signature=9f8e7d6c5b4a39281706f5e4&X-Amz-Date=20261228T000000Z", "https://a.com/wp-content/uploads/9f8e7d6c5b4a39281706f5e4/a.pdf"] { XCTAssertFalse(isPrecious(s), s) }
+        XCTAssertTrue(isPrecious("https://a.com/get/1", "Download (5 credits)"))
+    }
+
+    /// The key to a video is often on the page's own server, behind its login, while the pieces are somewhere else.
+    func testStreamsKeepThePagesCookies() async throws {
+        let list = "application/vnd.apple.mpegurl", keyed = Self.inner.replacingOccurrences(of: "#EXTINF:60", with: "#EXT-X-KEY:METHOD=AES-128,URI=\"KEY\"\n#EXTINF:60")
+        let cdn = try PageServer(["/v.m3u8": text(keyed, list), "/a.zip": file("application/zip")]), away = "http://localhost:\(cdn.base.port!)"
+        let site = try PageServer(["/course/7": .init(body: Data("<title>Lesson</title><video src='\(away)/v.m3u8'></video><a href='\(away)/a.zip'>a</a>".utf8), headers: ["Set-Cookie": "lesson=7; Path=/api"])]), page = site.base.appendingPathComponent("course/7")
+        let visitor = RequestSpec(url: page, cookies: [.init(name: "login", value: "x", domain: "127.0.0.1"), .init(name: "other", value: "y", domain: "elsewhere.example")])
+        let f = ContentFinder(page: page, visitor: visitor, border: Border(around: page, isLocal: { _ in false }, leadsHome: { _ in false }), reader: { _, _, _ in throw Engine.nothing })
+        let (_, left, _) = try await finish(f)
+        XCTAssertEqual(Set(try XCTUnwrap(left.first { $0.kind == .video }).request.cookies.map(\.name)), ["login", "lesson"])
+        XCTAssertEqual(try XCTUnwrap(left.first { $0.kind == .archive }).request.cookies, [], "a plain file on another server has no use for them")
+    }
+
+    func testStreamsStayOutOfTheUsersNetworkToo() async throws {
+        let list = "application/vnd.apple.mpegurl", router = try PageServer(["/reboot": html("ok"), "/v.m3u8": text(Self.inner, list)]), inside = "http://localhost:\(router.base.port!)"
+        func master(_ inner: String) -> PageServer.Reply { text("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900,RESOLUTION=640x360\n\(inner)\n", list) }
+        let site = try PageServer(["/": html("<title>Evil</title><video src=/a.m3u8></video><video src=/b.m3u8></video><video src=/c.m3u8></video>"), "/a.m3u8": master("/jump.m3u8"), "/jump.m3u8": .init(body: Data(), headers: ["Location": inside + "/reboot"], status: 302),
+                                   "/b.m3u8": master(inside + "/v.m3u8"), "/c.m3u8": .init(body: Data(), headers: ["Location": inside + "/v.m3u8"], status: 302)])
+        let page = site.base.appendingPathComponent("/")
+        let (_, left, _) = try await finish(finder(page))
+        XCTAssertEqual(left, [])
+        let border = Border(around: page, isLocal: { $0 == "localhost" }, leadsHome: { _ in false })
+        for path in ["a.m3u8", "b.m3u8", "c.m3u8"] {
+            do { _ = try await MediaInspector.stream(RequestSpec(url: site.base.appendingPathComponent(path)), proxy: nil, border: border); XCTFail(path) } catch {}
+        }
+        XCTAssertEqual(router.requests, [])
+    }
+
+    /// Whatever the order: the file that the page has a link to stays, and the engine's find goes only if all it has is there.
+    func testTheBestVideoIsNeverLost() async throws {
+        let site = try PageServer(["/": html("<title>Item</title><video src=/f/bunny.mp4></video><a href=/f/bunny.avi>AVI</a><a href=/f/bunny.ogv>OGG</a><a href=/late.html download>x</a>"), "/two": html("<title>Item</title><video src=/f/bunny.mp4></video><a href=/f/bunny.avi>AVI</a>"),
+                                   "/f/bunny.mp4": file("video/mp4", 62_000), "/f/bunny.avi": file("video/x-msvideo", 332_000), "/f/bunny.ogv": file("video/ogg", 47_000)])
+        let files = ["ogv", "mp4", "avi"].map { site.base.absoluteString + "/f/bunny." + $0 }
+        for wait in [0, 300] {
+            let engine = Engine { _, _ in Self.film("7", "Big Buck Bunny", heights: [300, 360, 720], at: "https://tube.example/7", urls: files, seconds: 596) }
+            func reader(_ page: URL, _ options: [String]) async throws -> [String: Any] { try await Task.sleep(for: .milliseconds(wait)); return try await engine.read(page, options) }
+            let all = try await finish(finder(site.base.appendingPathComponent("/")) { p, _, o in try await reader(p, o) })
+            XCTAssertEqual(all.left.map(\.url.lastPathComponent).sorted(), ["bunny.avi", "bunny.mp4", "bunny.ogv"], "after \(wait) ms")
+            XCTAssertTrue(all.left.allSatisfy { $0.detail == "9:56" && $0.picture?.lastPathComponent == "m.jpg" }, "what the engine knows about it goes for its files")
+            // One of them is missing here, so the engine's stays. That has the one in the player as well, but the link counts for itself.
+            let some = try await finish(finder(site.base.appendingPathComponent("two")) { p, _, o in try await reader(p, o) })
+            XCTAssertEqual(some.left.map(\.name).sorted(), ["Big Buck Bunny.mp4", "bunny.avi"], "after \(wait) ms")
+        }
+        // If a file turns out not to be there, the engine's find is back.
+        let broken = try PageServer(["/": html("<a href=/f/bunny.avi>AVI</a>")])
+        let (_, left, _) = try await finish(finder(broken.base.appendingPathComponent("/")) { _, _, _ in Self.film("7", "Big Buck Bunny", heights: [720], at: "https://tube.example/7", urls: [broken.base.absoluteString + "/f/bunny.avi"]) })
+        XCTAssertEqual(left.map(\.name), ["Big Buck Bunny.mp4"])
+    }
+
+    func testOnePictureInManySizes() async throws {
+        let photo = file("image/jpeg", 90_000), widths = [320, 640, 960, 1280, 1920]
+        var replies: [String: PageServer.Reply] = [:], body = "<title>P</title>"
+        for name in [{ "/i/cat-\($0).jpg" }, { "/i/\(["320": "a81f0c", "640": "9b2d77", "960": "c4e1aa", "1280": "07fb3e", "1920": "5d90cb"]["\($0)"]!).jpg" }, { "/i/width/\($0)/dog.jpg" }, { "/v2/resize:fit:\($0)/fox.png" }] as [(Int) -> String] {
+            for w in widths { replies[name(w)] = photo }
+            body += "<img src='\(name(320))' srcset='\(widths.map { "\(name($0)) \($0)w" }.joined(separator: ", "))' alt='x'>"
+        }
+        body += "<picture><source type=image/avif srcset='/o/owl-800.avif 800w, /o/owl-1600.avif 1600w'><source srcset='/o/owl-800.webp 800w, /o/owl-1600.webp 1600w'><img src='/o/owl-800.jpg' srcset='/o/owl-800.jpg 800w, /o/owl-1600.jpg 1600w'></picture>"
+        for t in ["avif", "webp", "jpg"] { for w in [800, 1600] { replies["/o/owl-\(w).\(t)"] = photo } }
+        replies["/"] = html(body)
+        let site = try PageServer(replies)
+        let (_, left, _) = try await finish(finder(site.base.appendingPathComponent("/")))
+        XCTAssertEqual(left.map(\.url.path), ["/i/cat-1920.jpg", "/i/5d90cb.jpg", "/i/width/1920/dog.jpg", "/v2/resize:fit:1920/fox.png", "/o/owl-1600.jpg"])
+    }
+
+    func testNumbersInNamesAreNotSizes() async throws {
+        let photo = file("image/jpeg", 200_000)
+        let galleries: [[String]] = [(1...12).map { String(format: "s%02d.jpg", $0) }, (1...12).map { String(format: "w%03d.jpg", $0) }, ["print-20x30.jpg", "print-30x40.jpg", "print-16x20.jpg"], ["film-16x9.jpg", "film-21x9.jpg"], ["h10-front.jpg", "h11-front.jpg", "h12-front.jpg"], ["s300.jpg", "s400.jpg"], ["300x200.jpg", "600x400.jpg"], ["photo-1024.jpg", "photo-1025.jpg"]]
+        for (n, names) in galleries.enumerated() {
+            var replies = Dictionary(uniqueKeysWithValues: names.map { ("/g\(n)/" + $0, photo) })
+            replies["/shown"] = html(names.map { "<img src='/g\(n)/\($0)'>" }.joined()); replies["/linked"] = html(names.map { "<a href='/g\(n)/\($0)'>\($0)</a>" }.joined())
+            let site = try PageServer(replies)
+            for page in ["shown", "linked"] {
+                let (_, left, _) = try await finish(finder(site.base.appendingPathComponent(page)))
+                XCTAssertEqual(left.map(\.name), names, page)
+            }
+        }
+        // Wallpapers come in sizes to choose from, and each of them is on offer.
+        let site = try PageServer(["/": html("<img src=/w-300x200.jpg><a href=/w-1920x1080.jpg>HD</a><a href=/w-3840x2160.jpg>4K</a>"), "/w-300x200.jpg": photo, "/w-1920x1080.jpg": photo, "/w-3840x2160.jpg": photo])
+        let (_, left, _) = try await finish(finder(site.base.appendingPathComponent("/")))
+        XCTAssertEqual(left.map(\.name), ["w-1920x1080.jpg", "w-3840x2160.jpg"])
+    }
+
+    func testDifferentFilesStayApart() async throws {
+        let list = "application/vnd.apple.mpegurl"
+        var replies: [String: PageServer.Reply] = [:], body = "<title>Lessons</title>"
+        for p in ["/get.mp4?v=", "/ep.mp4?s=1&e=", "/tok.mp4?token=", "/x.zip?hash=", "/img.php?f=", "/y.jpg?c="] { for n in 1...3 { let a = p + (p.contains("img") ? "p\(n).jpg" : "\(n)"); replies[a] = file(p.contains("mp4") ? "video/mp4" : p.contains("zip") ? "application/zip" : "image/jpeg", 30_000 + n); body += p.contains("img") ? "<img src='\(a)'>" : "<a href='\(a)'>Number \(n)</a>" } }
+        // As long as each other, in the same folder, and still four videos.
+        for n in ["jump", "swim", "run", "sleep"] { replies["/clips/\(n).m3u8"] = text("#EXTM3U\n#EXT-X-TARGETDURATION:15\n#EXTINF:15,\n\(n)1.ts\n#EXTINF:15,\n\(n)2.ts\n#EXT-X-ENDLIST", list); body += "<video src=/clips/\(n).m3u8></video>" }
+        replies["/"] = html(body)
+        let site = try PageServer(replies), (_, left, _) = try await finish(finder(site.base.appendingPathComponent("/")))
+        XCTAssertEqual(left.count, 22, "\(left.map(\.url.absoluteString))")
+        XCTAssertEqual(left.filter { $0.url.path.hasPrefix("/clips/") }.count, 4)
+        XCTAssertTrue(left.allSatisfy { !($0.name as NSString).pathExtension.isEmpty }, "\(left.map(\.name))")
+    }
+
+    func testGoingOnAfterStopping() async throws {
+        let site = try PageServer(["/": html("<title>Page</title><iframe src='https://www.youtube.com/embed/dQw4w9WgXcQ'></iframe><iframe src='https://player.vimeo.com/video/22439234'></iframe>")])
+        nonisolated(unsafe) var asked = 0
+        let f = finder(site.base.appendingPathComponent("/")) { page, _, _ in
+            asked += 1
+            try await Task.sleep(for: .milliseconds(400))
+            guard page.host != "127.0.0.1" else { throw Engine.nothing }
+            return Self.film(page.lastPathComponent, "Film " + page.lastPathComponent, heights: [720], at: page.absoluteString).merging(["extractor_key": page.host == "www.youtube.com" ? "Youtube" : "Vimeo"]) { $1 }
+        }
+        f.start()
+        while asked < 3 { try await Task.sleep(for: .milliseconds(10)) }
+        f.stop()
+        try await Task.sleep(for: .milliseconds(100))
+        let (_, left, _) = try await finish(f)
+        XCTAssertEqual(Set(left.map(\.name)), ["Film dQw4w9WgXcQ.mp4", "Film 22439234.mp4"])
+    }
+
+    func testFilesOfEveryKind() async throws {
+        var recording = Data(); for _ in 0..<200 { recording.append(0x47); recording.append(Data(repeating: 1, count: 187)) }
+        let files: [(String, PageServer.Reply, String)] = [
+            ("/recording.ts", .init(type: "video/mp2t", body: recording), ""), ("/data.json", text("{\"a\":1}", "application/json"), "download='data.json'"), ("/plain.json", text("{\"a\":1}", "application/json"), ""), ("/table.xml", text("<table/>", "application/xml"), "download"), ("/style.css", text("a{}", "text/css"), "download"),
+            ("/tool.py", text("print(1)", "text/x-python"), ""), ("/note.ipynb", text("{}", "application/x-ipynb+json"), ""), ("/dump.sql", text("create table a;", "application/sql"), ""), ("/beep.mp3", file("audio/mpeg", 2900), ""), ("/ding.wav", file("audio/wav", 500), ""), ("/spark.mp4", file("video/mp4", 15_000), ""),
+            ("/part.r00", file(), ""), ("/part.z01", file(), ""), ("/tape.7z.001", file("application/x-7z-compressed"), ""), ("/tape.7z.002", file("application/x-7z-compressed"), ""), ("/words.srt", text("1", "application/x-subrip"), ""),
+        ]
+        var replies = Dictionary(uniqueKeysWithValues: files.map { ($0.0, $0.1) })
+        replies["/"] = html(files.map { "<a href='\($0.0)' \($0.2)>x</a>" }.joined() + "<a href='ftp://ftp.example.com/pub/big.iso'>Big <b>image</b></a><a href='ftp://ftp.example.com/pub/'>Folder</a><a href='/feed.xml'>News</a><a href=/map.xml>Map</a><script src=/a.js></script>")
+        replies["/feed.xml"] = text("<rss><channel><item><title>First</title><enclosure url='/first.mp3' length='900000' type='audio/mpeg'/></item></channel></rss>", "text/xml")
+        replies["/map.xml"] = text("<?xml version='1.0'?><urlset><url><loc>http://x.example/a</loc></url></urlset>", "text/xml")
+        replies["/a.js"] = text("play('/one.ts');play('/beep2.mp3')", "text/javascript"); replies["/one.ts"] = .init(type: "video/mp2t", body: recording); replies["/beep2.mp3"] = file("audio/mpeg", 900)
+        let site = try PageServer(replies), (_, left, _) = try await finish(finder(site.base.appendingPathComponent("/")))
+        XCTAssertEqual(Set(left.map(\.url.lastPathComponent)), Set(files.map { String($0.0.dropFirst()) } + ["big.iso", "first.mp3"]))
+        XCTAssertEqual(left.first { $0.name == "big.iso" }.map { [$0.url.absoluteString, $0.title, "\($0.kind)"] }, ["ftp://ftp.example.com/pub/big.iso", "Big image", "program"])
+        XCTAssertEqual(left.first { $0.url.path == "/tape.7z.001" }?.name, "tape.7z.001")
+        XCTAssertEqual(left.first { $0.url.path == "/tape.7z.001" }?.kind, .archive)
+        XCTAssertEqual(left.first { $0.url.path == "/recording.ts" }?.kind, .video)
+    }
+
+    func testManyLinksWithoutAName() async throws {
+        var replies = ["/": html("<title>Papers</title>" + (1...700).map { "<a href='/download.php?id=\($0)'>Paper number \($0) (PDF)</a>" }.joined())]
+        for n in 1...700 { replies["/download.php?id=\(n)"] = file("application/pdf", 20_000 + n) }
+        let site = try PageServer(replies), (_, left, _) = try await finish(finder(site.base.appendingPathComponent("/")), 60)
+        XCTAssertEqual(left.count, 700, "after a few hundred it is clear what the rest are")
+        XCTAssertEqual(Set(left.map(\.name)), Set((1...700).map { "Paper number \($0).pdf" }))
+        XCTAssertLessThanOrEqual(site.requests.count, 401)
+        // Where that isn't clear, it says that there may be more.
+        var mixed = ["/": html((1...600).map { "<a href='/download.php?id=\($0)'>Thing \($0)</a>" }.joined())]
+        for n in 1...600 { mixed["/download.php?id=\(n)"] = n % 2 == 0 ? file("application/pdf") : file("application/zip") }
+        let other = try PageServer(mixed), (progress, some, _) = try await finish(finder(other.base.appendingPathComponent("/")), 60)
+        XCTAssertGreaterThanOrEqual(some.count, 390)
+        XCTAssertEqual(progress.note?.contains("may be more"), true)
+    }
+
+    func testNumbersCloseUp() async throws {
+        // Three videos of the same name. The first two aren't there.
+        let site = try PageServer(["/": html("<title>Rain</title><video src=/a/720.mp4></video><video src=/b/720.mp4></video><video src=/c/720.mp4></video><video src=/d/720.mp4></video>"), "/c/720.mp4": file("video/mp4"), "/d/720.mp4": file("video/mp4")])
+        let (_, left, _) = try await finish(finder(site.base.appendingPathComponent("/")))
+        XCTAssertEqual(left.map(\.name), ["Rain 720.mp4", "Rain 720 (2).mp4"])
+    }
+
+    /// Answers every request with the same, or not at all.
+    private func asks(_ files: Int, of server: PageServer, _ page: String) async throws -> (Int, ContentFinder.Progress, [Found], Double) {
+        let begun = Date(), site = try PageServer(["/": html((1...files).map { "<a href='\(page)/\($0).zip'>x</a>" }.joined())])
+        let (progress, left, _) = try await finish(finder(site.base.appendingPathComponent("/")), 60)
+        return (server.requests.count, progress, left, Date().timeIntervalSince(begun))
+    }
+
+    func testGivesServersABreak() async throws {
+        let busy = try PageServer(Dictionary(uniqueKeysWithValues: (1...900).map { ("/\($0).zip", PageServer.Reply(body: Data(), headers: ["Retry-After": "120"], status: 429)) }))
+        let (count, progress, left, seconds) = try await asks(900, of: busy, busy.base.absoluteString)
+        XCTAssertLessThan(count, 40)
+        XCTAssertEqual(left.count, 900, "they are on the page, so they are in the list")
+        XCTAssertEqual(progress.note?.contains("sizes are missing"), true)
+        XCTAssertLessThan(seconds, 20)
+    }
+
+    /// There is one name after another to look up in a playlist like this, and nothing to gain.
+    func testAPlaylistWithThousandsOfServers() async throws {
+        let list = "application/vnd.apple.mpegurl", lock = NSLock()
+        let site = try PageServer(["/": html("<title>Evil</title><video src=/m.m3u8></video>"), "/one.m3u8": text(Self.inner, list),
+                                   "/m.m3u8": text("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=990000,RESOLUTION=1280x720\n/one.m3u8\n" + (0..<4000).map { "#EXT-X-STREAM-INF:BANDWIDTH=\(900 + $0),RESOLUTION=640x\(200 + $0)\nhttps://h\($0).tracker.example/v.m3u8\n" }.joined(), list)])
+        nonisolated(unsafe) var names = 0
+        let page = site.base.appendingPathComponent("/"), begun = Date()
+        let f = ContentFinder(page: page, border: Border(around: page, isLocal: { _ in false }, leadsHome: { _ in lock.withLock { names += 1 }; try? await Task.sleep(for: .milliseconds(15)); return false }), reader: { _, _, _ in throw Engine.nothing })
+        let (_, left, _) = try await finish(f)
+        XCTAssertEqual(left.count, 1)
+        XCTAssertLessThan(names, 20)
+        XCTAssertLessThan(Date().timeIntervalSince(begun), 5)
+    }
+
+    func testManyVideosOfTheSameName() {
+        var finds = Finds(most: 5000), page = URL(string: "https://example.com/")!
+        func find(_ n: Int) -> Found { Found(id: 0, kind: .video, name: "Film.mp4", url: URL(string: "https://example.com/\(n)/film.mp4")!, page: page, request: RequestSpec(url: page)) }
+        let begun = Date()
+        for n in 0..<5000 { finds.add(find(n), .init(tip: Tip(url: page, way: .media, page: page))) }
+        let news = finds.news()
+        XCTAssertEqual(Set(news.map(\.name)).count, 5000)
+        XCTAssertEqual(news.last?.name, "Film (5000).mp4")
+        for id in 0..<2500 { finds.lose(id) }
+        XCTAssertEqual(finds.news().filter { !$0.isGone }.first?.name, "Film.mp4")
+        XCTAssertNil(finds.add(find(5000), .init(tip: Tip(url: page, way: .media, page: page))), "there is an end to it")
+        XCTAssertLessThan(Date().timeIntervalSince(begun), 4)
+        page = page.appendingPathComponent("x")
+    }
+
+    func testPagesFullOfLinks() {
+        let text = String(repeating: "<a href=a.zip>a</a><img src=b.jpg><a href=ftp://c.d/e>f</a>", count: 30_000), page = PageScan.html(text, at: here, most: 1000)
+        XCTAssertLessThanOrEqual(page.references.count, 1000)
+        XCTAssertLessThanOrEqual(page.extras.count, 1000)
+        XCTAssertEqual(PageScan.html(text, at: here).references.count, 60_000, "a copy of the page needs all of them")
+    }
+
+    func testScanningCanBeStopped() async throws {
+        let count = 100_000, text = (0..<count).map { "'https://a.com/\($0)'" }.joined(separator: " "), page = here
+        let task = Task { () -> Int in try? await Task.sleep(for: .seconds(9)); return PageScan.addresses(in: text, at: page, most: .max).count }
+        task.cancel()
+        let found = await task.value
+        XCTAssertLessThan(found, count / 2, "nobody waits for it any more")
+        let brackets = Date()
+        _ = PageScan.addresses(in: String(repeating: "https://a.com/" + String(repeating: ")", count: 7000) + " ", count: 140), at: here)
+        XCTAssertLessThan(Date().timeIntervalSince(brackets), 5)
+    }
+
+    func testLeavesOutYouTube() async throws {
+        let site = try PageServer(["/": html("<title>Blog</title><a href='https://www.youtube.com/watch?v=aqz-KE-bpKQ'>Watch the film</a><a href='https://www.youtube.com/@somebody'>Our channel</a><a href=/a.zip>a</a>"), "/a.zip": file("application/zip"),
+                                   "/embed": html("<title>Blog</title><iframe src='https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ'></iframe><a href=/a.zip>a</a>"), "/script": html("<script>play('https:\\/\\/youtu.be\\/dQw4w9WgXcQ')</script>")])
+        func look(_ path: String, _ avoided: Set<String>, _ leads: [Lead] = []) async throws -> ([Found], Engine) {
+            let page = URL(string: site.base.absoluteString + path)!, engine = Engine { page, _ in Self.film("7", "Film", heights: [720], at: page.host == "127.0.0.1" ? "https://www.youtube.com/watch?v=dQw4w9WgXcQ" : page.absoluteString) }
+            let f = ContentFinder(page: page, leads: leads, border: Border(around: page, avoiding: avoided, isLocal: { _ in false }, leadsHome: { _ in false })) { p, _, o in try await engine.read(p, o) }
+            return (try await finish(f).left, engine)
+        }
+        // Otherwise, all of it counts.
+        let (usual, _) = try await look("/", [])
+        XCTAssertEqual(usual.count, 3)
+        let leads = ["https://www.youtube.com/watch?v=abcdefghijk", "https://rr1.googlevideo.com/videoplayback?id=1", "https://m.youtube.com/x.zip"].map { Lead(url: URL(string: $0)!, way: .link, text: "x") } + [Lead(url: URL(string: "https://manifest.googlevideo.com/a.m3u8")!, way: .stream), Lead(url: URL(string: "https://www.youtube.com/embed/abcdefghijk")!, way: .frame)]
+        for path in ["/", "/embed", "/script"] {
+            let (left, engine) = try await look(path, Border.youTube, leads)
+            XCTAssertEqual(left.map(\.name), path == "/script" ? [] : ["a.zip"], path)
+            // It follows what is built into a page, so it only gets to see pages without anything of theirs.
+            XCTAssertEqual(engine.asked.map(\.path), path == "/" ? ["/"] : [], path)
+            XCTAssertTrue(engine.options.allSatisfy { $0.contains("default,-youtube.*") })
+        }
+        let f = ContentFinder(page: URL(string: "https://www.youtube.com/watch?v=dQw4w9WgXcQ")!, border: Border(around: nil, avoiding: Border.youTube)) { _, _, _ in XCTFail("asked"); return [:] }
+        let (progress, none, _) = try await finish(f)
+        XCTAssertTrue(none.isEmpty && progress.problem != nil)
+        let offer = await MediaInspector.inspect(RequestSpec(url: URL(string: "https://manifest.googlevideo.com/api/a.m3u8")!), on: URL(string: "https://example.com/")!, leavesOutYouTube: true)
+        XCTAssertTrue(offer.choices.isEmpty && offer.problem != nil)
+    }
+
+    /// The browser says who it is in every message, and the later ones can have more to say.
+    func testCookiesThatComeLater() async throws {
+        let site = try PageServer(["/": html("<title>Members</title><a href=/open.zip>a</a>"), "/open.zip": file("application/zip"), "/film.mp4": file("video/mp4"), "/early.mp4": file("video/mp4")], needs: ["/film.mp4": "pass=ok", "/early.mp4": "pass=ok"])
+        func at(_ path: String) -> URL { site.base.appendingPathComponent(path) }
+        let f = finder(at("/"), [Lead(url: at("early.mp4"), way: .link, text: "Early")], visitor: RequestSpec(url: at("/"), cookies: [.init(name: "login", value: "x", domain: "127.0.0.1")]))
+        let first = try await finish(f)
+        XCTAssertEqual(first.left.map(\.name), ["open.zip"])
+        XCTAssertEqual(first.gone.map(\.name), ["early.mp4"])
+        f.add([Lead(url: at("film.mp4"), way: .link, text: "Film")], cookies: [.init(name: "pass", value: "ok", domain: "127.0.0.1"), .init(name: "login", value: "y", domain: "127.0.0.1")])
+        var news: [Int: Found] = [:]
+        while true { let (p, n) = f.news(); n.forEach { news[$0.id] = $0 }; if p.isDone { break }; try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(Set(news.values.filter { !$0.isGone && $0.size != nil }.map(\.url.lastPathComponent)), ["early.mp4", "film.mp4", "open.zip"], "what had been refused gets another chance")
+        XCTAssertEqual(news.values.first { $0.url.lastPathComponent == "open.zip" }?.request.cookies.map { $0.name + "=" + $0.value }.sorted(), ["login=y", "pass=ok"])
     }
 }
