@@ -137,7 +137,7 @@ test('puts the menu together without saying anything twice', () => {
 });
 test('shows the newest first', () => {
   const at = (...times) => newestFirst(times.map(time => ({ time }))).map(f => f.time);
-  assert.deepEqual(at(1, 500, 2000, 9000, 9100, 60000), [60000, 9000, 9100, 1, 500, 2000], 'but in their order if they came together');
+  assert.deepEqual(at(1, 2000, 500, 9000, 9100, 60000), [60000, 9000, 9100, 1, 500, 2000], 'but in their order if they were asked for together');
   assert.deepEqual(at(), []);
 });
 test('names files so that they can be told apart', () => {

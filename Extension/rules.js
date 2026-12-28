@@ -201,10 +201,10 @@ function isTwin(page, other) {
   return few.length > 0 && few.every(q => seconds(q.split(' ')[1]) !== 0 && many.includes(q));
 }
 
-/** The newest first, because that is what the user has just started. But what was loaded together stays in its order. */
+/** The newest first, because that is what the user has just started. But what was asked for together stays in that order. */
 export function newestFirst(finds) {
   const bursts = [];
-  finds.forEach((f, n) => { if (n && f.time - finds[n - 1].time < 2000) bursts[0].push(f); else bursts.unshift([f]); });
+  [...finds].sort((a, b) => a.time - b.time).forEach((f, n, all) => { if (n && f.time - all[n - 1].time < 2000) bursts[0].push(f); else bursts.unshift([f]); });
   return bursts.flat();
 }
 

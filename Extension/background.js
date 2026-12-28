@@ -12,6 +12,7 @@ const HOST = 'io.github.useronezero.downpour';
 const WEB = ['http://*/*', 'https://*/*'];
 const EXTRA = isFirefox ? [] : ['extraHeaders'];
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+const now = () => performance.timeOrigin + performance.now(); // fine enough to tell what came first
 
 // ---------------------------------------------------------------- Settings
 
@@ -95,7 +96,7 @@ const recent = new Map(); // address → the same, for matching downloads to req
 chrome.webRequest.onSendHeaders.addListener(d => {
   const headers = {};
   for (const h of d.requestHeaders ?? []) if (h.name.toLowerCase() !== 'cookie') headers[h.name] = h.value;
-  const seen = { method: d.method, headers, tabId: d.tabId, type: d.type, time: Date.now() };
+  const seen = { method: d.method, headers, tabId: d.tabId, type: d.type, time: now() };
   sent.set(d.requestId, seen);
   if (d.type === 'main_frame' || d.type === 'sub_frame' || d.type === 'other') {
     recent.delete(d.url);
@@ -247,7 +248,7 @@ chrome.webRequest.onResponseStarted.addListener(async d => {
   const tabId = d.tabId < 0 ? await tabOf(d.initiator ?? d.originUrl) : d.tabId, frame = Math.max(0, d.frameId);
   if (tabId < 0) return;
   if (found) {
-    const item = { ...found, key: d.url.split('#')[0], url: d.url, headers: seen?.headers ?? {}, scripted: d.type === 'xmlhttprequest', frame, time: Date.now() };
+    const item = { ...found, key: d.url.split('#')[0], url: d.url, headers: seen?.headers ?? {}, scripted: d.type === 'xmlhttprequest', frame, time: seen?.time ?? now() };
     if (remember(at(tabId), item)) changed(tabId);
   } else {
     const tab = at(tabId);

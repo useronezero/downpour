@@ -4,7 +4,7 @@
   window.__downpour = true;
   // Firefox calls it "browser". A page can have an element of that name, which would turn up here instead.
   const chrome = typeof globalThis.browser?.runtime?.connect === 'function' ? globalThis.browser : globalThis.chrome;
-  const { make, fill, rain } = downpourList;
+  const { make, fill, fade, rain } = downpourList;
 
   const send = message => { try { return chrome.runtime.sendMessage(message).catch(() => null); } catch { return Promise.resolve(null); } };
 
@@ -12,7 +12,8 @@
 
   // ------------------------------------------------------------ Looks
 
-  // Nothing here moves while nobody is looking, and nothing blurs the video behind it, which would cost power.
+  // Nothing here moves while nobody is looking, and nothing blurs the video behind it, which would cost power. What
+  // grows to the left or upwards is moved by a transform. Otherwise the page would count it as an unsteady layout.
   const css = `
     :host { all: initial !important; position: fixed !important; z-index: 2147483647 !important; top: 0 !important; left: 0 !important; }
     * { box-sizing: border-box; margin: 0; font: 13px/1.35 system-ui, -apple-system, sans-serif; }
@@ -21,9 +22,9 @@
     button { border: 0; padding: 0; color: inherit; background: none; cursor: pointer; text-align: left; }
     button:focus-visible { outline: 2px solid #8FDDEC; outline-offset: -2px; }
 
-    .pill { position: absolute; top: 0; right: 0; display: flex; width: max-content; height: 32px; border-radius: 16px; color: #fff; background: rgba(18, 34, 44, .92); white-space: nowrap;
+    .pill { position: absolute; top: 0; left: 0; transform: translateX(-100%); display: flex; width: max-content; height: 32px; border-radius: 16px; color: #fff; background: rgba(18, 34, 44, .92); white-space: nowrap;
             box-shadow: 0 0 0 1px rgba(255, 255, 255, .16), 0 4px 14px rgba(0, 0, 0, .35); transition: background .15s, opacity .2s; }
-    .beside .pill { right: auto; left: 0; }
+    .beside .pill { transform: none; }
     .pill:hover, .open .pill { background: #0E7C96; }
     .main { display: flex; align-items: center; height: 32px; padding: 0 9px 0 8.5px; border-radius: 16px; }
     .main svg { width: 15px; height: 15px; flex: none; }
@@ -34,18 +35,22 @@
     .small .text { grid-template-columns: 0fr; opacity: 0; }
     .small .pill:not(:hover) { opacity: .86; }
 
-    .close { display: none; width: 30px; margin-left: -6px; border-radius: 0 16px 16px 0; color: rgba(255, 255, 255, .62); }
+    .close { display: none; visibility: hidden; width: 30px; margin-left: -6px; border-radius: 0 16px 16px 0; color: rgba(255, 255, 255, .62); }
     .close:hover { color: #fff; }
     .close svg { display: block; width: 9px; height: 9px; margin: auto; }
-    .bar:not(.small) .close { display: block; }
-    .count { display: none; position: absolute; top: -5px; right: -5px; min-width: 17px; height: 17px; padding: 0 4.5px; border-radius: 9px; background: #0E7C96; font-size: 10.5px; font-weight: 650; line-height: 17px; text-align: center;
+    .bar .close { display: block; }
+    .bar.small .close { width: 0; margin: 0; }
+    .bar:not(.small) .close { visibility: visible; transition: visibility 0s .27s; }
+    .count { visibility: hidden; position: absolute; top: -5px; right: -5px; min-width: 17px; height: 17px; padding: 0 4.5px; border-radius: 9px; background: #0E7C96; font-size: 10.5px; font-weight: 650; line-height: 17px; text-align: center;
              box-shadow: 0 0 0 1.5px rgba(255, 255, 255, .85); pointer-events: none; }
-    .bar.small .count { display: block; }
+    .bar.small .count { visibility: visible; transition: visibility 0s .27s; }
 
     .menu { position: absolute; top: 38px; right: 0; display: flex; flex-direction: column; width: 300px; max-width: calc(100vw - 16px); border-radius: 14px; color: #fff; background: #13232D; overflow: hidden;
             box-shadow: 0 0 0 1px rgba(255, 255, 255, .14), 0 12px 34px rgba(0, 0, 0, .45); }
-    .up .menu { top: auto; bottom: 6px; }
-    .list { flex: 0 1 auto; min-height: 34px; max-height: 312px; overflow: auto; overscroll-behavior: contain; padding: 5px; scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, .3) transparent; }
+    .up .menu { top: -6px; transform: translateY(-100%); }
+    .list { flex: 0 1 auto; min-height: 34px; max-height: 404px; /* ten qualities and a note */ overflow: auto; overscroll-behavior: contain; padding: 5px; scrollbar-width: thin; scrollbar-color: rgba(255, 255, 255, .3) transparent;
+            --above: 0px; --below: 0px; -webkit-mask-image: linear-gradient(transparent, #000 var(--above), #000 calc(100% - var(--below)), transparent); }
+    .above { --above: 30px; } .below { --below: 40px; }
     .row { display: grid; grid-template-columns: 1fr auto minmax(50px, auto); gap: 12px; align-items: baseline; width: 100%; padding: 7.5px 10px; border-radius: 9px; }
     .row:hover, .row:focus-visible { background: rgba(67, 185, 211, .28); }
     .row b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -60,7 +65,7 @@
     .looking i:nth-child(2) { animation-delay: .2s; } .looking i:nth-child(3) { animation-delay: .45s; margin-right: 9px; }
     @keyframes fall { 0% { transform: translateY(-4px); opacity: 0; } 40% { opacity: 1; } 100% { transform: translateY(5px); opacity: 0; } }
 
-    .foot { flex: none; padding: 0 5px 5px; }
+    .foot { position: absolute; top: 0; left: 0; right: 0; padding: 0 5px 5px; }
     .foot hr { margin-top: 0; }
     .less { display: flex; justify-content: space-between; padding: 0 2px 2px; }
     .less button { padding: 5px 8px; border-radius: 8px; color: #8FA9B4; font-size: 12px; }
@@ -307,7 +312,7 @@
   function open(byKeyboard) {
     clearTimeout(shrinking);
     wrap.classList.remove('small');
-    const list = make('div', { className: 'list' }), say = (...what) => { list.replaceChildren(...what); foot.remove(); };
+    const list = make('div', { className: 'list' }), say = (...what) => { list.replaceChildren(...what); foot.remove(); fit(); };
     const leave = () => { close(); choose(); };
     const less = make('div', { className: 'less' }, button('', () => { send({ type: 'never' }); allowed = false; leave(); }, 'Never on this site'));
     if (player) less.prepend(button('', () => { unwanted.add(player); leave(); }, 'Hide this button here'));
@@ -348,10 +353,14 @@
 
   /** Opens the menu to where there is room for it. */
   function fit() {
+    const [list, foot] = menu.children;
+    menu.style.paddingBottom = `${foot?.offsetHeight ?? 0}px`;
     const b = pill.getBoundingClientRect(), below = innerHeight - b.bottom - 14, above = b.top - 14, up = below < 300 && above > below;
     wrap.classList.toggle('up', up);
     menu.style.maxHeight = `${Math.max(100, up ? above : below)}px`;
     menu.style.right = `${wrap.getBoundingClientRect().left - Math.min(Math.max(b.right, menu.offsetWidth + 8), innerWidth - 8)}px`;
+    if (foot) foot.style.transform = `translateY(${list.offsetHeight}px)`;
+    fade(list);
   }
 
   addEventListener('pointerdown', e => { if (menu && !e.composedPath().includes(host)) { close(); choose(); } }, true);

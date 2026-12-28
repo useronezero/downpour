@@ -13,7 +13,8 @@ var downpourList = (() => {
    * @param {function} pick gets the number of the chosen one, its row, and the click
    */
   function fill(list, found, pick) {
-    const parts = known.get(list) ?? known.set(list, new Map()).get(list), wanted = [];
+    if (!known.has(list)) { known.set(list, new Map()); list.addEventListener('scroll', () => fade(list), { passive: true }); }
+    const parts = known.get(list), wanted = [];
     const want = (name, create) => { if (!parts.has(name)) parts.set(name, create()); wanted.push(parts.get(name)); };
     const row = r => {
       const b = make('button', { type: 'button', className: 'row', title: r.label }, make('b', {}, r.label), make('span', {}, r.detail ?? ''), make('span', {}, r.size ? size(r.size) : ''));
@@ -37,7 +38,14 @@ var downpourList = (() => {
     for (const e of [...list.children]) if (!wanted.includes(e)) e.remove();
     wanted.forEach((e, i) => { if (list.children[i] !== e) list.insertBefore(e, list.children[i] ?? null); });
     if (places.some(([r, top]) => r.offsetTop !== top)) list.movedAt = performance.now();
+    fade(list);
   }
 
-  return { make, fill, rain };
+  /** Has the edges fade where there is more to scroll to. */
+  function fade(list) {
+    list.classList.toggle('above', list.scrollTop > 4);
+    list.classList.toggle('below', list.scrollTop + list.clientHeight < list.scrollHeight - 4);
+  }
+
+  return { make, fill, fade, rain };
 })();

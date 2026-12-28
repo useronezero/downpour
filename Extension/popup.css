@@ -21,8 +21,11 @@ button:disabled { opacity: .5; cursor: default; }
 :focus-visible { outline: 2px solid var(--water); outline-offset: 2px; }
 
 #page { margin-bottom: 10px; }
-#title { padding: 9px 12px 2px; border-radius: 10px 10px 0 0; background: var(--sky); font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#found { max-height: 216px; overflow: auto; overscroll-behavior: contain; margin-bottom: 8px; padding: 2px 0 5px; border-radius: 0 0 10px 10px; background: var(--sky); scrollbar-width: thin; }
+.found { margin-bottom: 8px; border-radius: 10px; background: var(--sky); }
+#title { padding: 9px 12px 2px; font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#found { max-height: 234px; /* browsers cut off a popup at 600 */ overflow: auto; overscroll-behavior: contain; padding: 2px 0 5px; scrollbar-width: thin;
+         --above: 0px; --below: 0px; -webkit-mask-image: linear-gradient(transparent, #000 var(--above), #000 calc(100% - var(--below)), transparent); }
+#found.above { --above: 30px; } #found.below { --below: 40px; }
 .row { display: grid; grid-template-columns: 1fr auto minmax(50px, auto); gap: 12px; align-items: baseline; width: 100%; padding: 6.5px 12px; border-radius: 0; text-align: left; color: var(--ink); background: none; }
 .row:focus-visible { outline-offset: -2px; }
 .row b { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

@@ -26,7 +26,9 @@ fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify(quiet));
 function pretendEngine(base) {
   const at = path.join(home, 'Tools/yt-dlp'); fs.mkdirSync(at, { recursive: true });
   const known = { more: { title: 'Behind the page', duration: 31, formats: [{ format_id: '1', ext: 'webm', vcodec: 'vp9', acodec: 'opus', height: 1440, filesize: 5e6, url: base + '/video/other.webm' }] },
-    same: { title: 'The same', formats: [{ format_id: '0', ext: 'mp4', url: base + '/video/src720.mp4?key=2' }] } };
+    same: { title: 'The same', formats: [{ format_id: '0', ext: 'mp4', url: base + '/video/src720.mp4?key=2' }] },
+    // As YouTube has them.
+    ten: { title: 'Ten', duration: 635, formats: [{ format_id: 'a', ext: 'm4a', vcodec: 'none', acodec: 'mp4a', filesize: 1e7 }, { format_id: 'b', ext: 'webm', vcodec: 'none', acodec: 'opus', filesize: 1e7 }, ...[2160, 1440, 1080, 720, 480, 360, 240, 144].map(h => ({ format_id: 'v' + h, ext: h > 1080 ? 'webm' : 'mp4', vcodec: h > 1080 ? 'vp9' : 'avc1', acodec: 'none', height: h, fps: h > 480 ? 60 : 30, filesize: h * 3e5 }))] } };
   fs.writeFileSync(path.join(at, 'yt-dlp_macos'), `#!/bin/bash\nfor page; do :; done; sleep 1.5\ncase "$page" in ${Object.entries(known).map(([n, a]) => `*/${n}) echo '${JSON.stringify(a)}';;`).join(' ')} *) echo "ERROR: Unsupported URL: $page" >&2; exit 1;; esac\n`, { mode: 0o755 });
 }
 // What looks through pages is tested by itself, so simple stand-ins will do.
@@ -101,6 +103,7 @@ const site = http.createServer(async (req, res) => {
     case '/radio': return html(page(`<h2>Radio</h2><script>const a = new Audio('/video/sound.m4a'); a.play()</script>`, 'Radio'));
     case '/podcast': return html(page(`<audio id=a controls src=/video/sound.m4a></audio>`, 'Podcast'));
     case '/more': case '/same': return html(page(`<video id=v width=640 height=360 autoplay muted controls src=/video/src720.mp4?key=1></video><script>fetch('/video/ts/master.m3u8')</script>`));
+    case '/ten': return html(page(`<video id=v width=640 height=360 autoplay muted></video><script>fetch('/video/src360.mp4?range=all').then(r => r.blob()).then(b => { v.src = URL.createObjectURL(b); })</script>`, 'Ten'));
     case '/many': return html(page(`<h2>Songs</h2><script>window.songs = ['Mist', 'Drizzle', 'Shower', 'Hail', 'Sleet', 'Snow', 'Thunder', 'Fog', 'Frost', 'Dew'].map((n, i) => { const a = new Audio('/song/' + (i + 1) + ' ' + n + '.m4a'); a.preload = 'metadata'; a.load(); return a; }); fetch('/odd?list=film.m3u8')</script>`, 'Songs'));
     case '/odd': res.writeHead(200, { 'content-type': 'text/plain' }); return res.end(`#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4200000,RESOLUTION=1280x720\n/video/ts/720.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=640x360\n/video/ts/360.m3u8\n`);
     case '/app': case '/app/2': return html(page(`<h2>An app</h2><a id=zip href=/files/app.zip>zip</a><script>fetch('/video/ts/master.m3u8')</script>`, 'App'));
@@ -270,9 +273,12 @@ const tests = {
   },
   async 'many files, and a playlist with an odd name'() {
     const p = await front(base + '/many'); await see(p, 'the bar', s => s.kind === 'bar' && s.says === '11 files found'); await choose(p, '.main');
-    const s = await see(p, 'all of them', s => s.rows.length === 12 && !/Looking/.test(s.menu)); check(/^720p/.test(s.rows[0]) && /^360p/.test(s.rows[1]) && s.rows[2] === '1 Mist.m4a 389 KB' && s.rows[11] === '10 Dew.m4a 389 KB', s.rows.join('|')); await shot(p, 'many');
-    const [all, seen] = await inside(p, `root => { const l = root.querySelector('.list'); return [l.scrollHeight, l.clientHeight]; }`); check(all > seen, 'does not scroll'); await sleep(400);
+    const s = await see(p, 'all of them', s => s.rows.length === 12 && !/Looking/.test(s.menu)); check(/^720p/.test(s.rows[0]) && /^360p/.test(s.rows[1]) && s.rows.slice(2).every(r => /^\d+ \w+\.m4a 389 KB$/.test(r)) && new Set(s.rows).size === 12, s.rows.join('|')); await shot(p, 'many');
+    const edges = () => inside(p, `root => root.querySelector('.list').className`); check(await edges() === 'list below', 'nothing shows that there is more: ' + await edges());
+    await inside(p, `root => { root.querySelector('.list').scrollTop = 9999; }`); await until('the other edge to fade', async () => await edges() === 'list above'); await sleep(400);
     await choose(p, '.row', 'Frost'); await landed(ours, '9 Frost.m4a'); await p.close();
+    const q = await front(base + '/ten'); await see(q, 'the button', s => s.kind === 'button'); await choose(q, '.main'); const t = await see(q, 'ten qualities', s => s.rows.length > 7 && !/Looking/.test(s.menu)); await shot(q, 'ten');
+    const [has, shows] = await inside(q, `root => { const l = root.querySelector('.list'); return [l.scrollHeight, l.clientHeight]; }`); check(t.rows.length === 9 && /4K60 and 1440p60 need/.test(t.menu) && has === shows, `cut off although there is room: ${shows} of ${has}, ${t.rows.join('|')}`); await q.close();
   },
   async 'never on this site'() {
     const there = `http://localhost:${port}`, p = await front(there + '/plays'); await see(p, 'the button', s => s.kind === 'button'); await choose(p, '.main'); await choose(p, '.less button', 'Never on this site'); await goes(p); await p.close();
