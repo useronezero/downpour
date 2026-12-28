@@ -102,7 +102,6 @@ public final class ContentFinder: @unchecked Sendable {
     /// Starting again goes on where this stopped.
     public func stop() { search.stop() }
     /// More from the browser, while this is already looking.
-    public func add(_ leads: [Lead]) { search.add(leads, []) }
     /// - Parameter cookies: those that the new ones need. What was refused without them gets another chance.
     public func add(_ leads: [Lead], cookies: [BrowserCookie] = []) { search.add(leads, cookies) }
     /// What is new or has changed since the last call.

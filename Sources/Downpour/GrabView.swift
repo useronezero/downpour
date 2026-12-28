@@ -234,8 +234,7 @@ struct GrabView: View {
             return .init(request: request, name: r.found.name, size: r.found.size, page: r.found.page, folder: target)
         })
         close()
-        center.enqueue(list)
-        if startNow { center.startQueue() }
+        if startNow { center.download(list) } else { center.enqueue(list) }
         windows.showMain()
     }
 

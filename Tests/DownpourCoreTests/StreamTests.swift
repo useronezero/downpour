@@ -11,8 +11,12 @@ final class StreamTests: XCTestCase {
     override func setUp() async throws {
         home = FileManager.default.temporaryDirectory.appendingPathComponent("stream-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        setenv("DOWNPOUR_NO_TOOLS", "1", 1) // hardly anybody has ffmpeg
     }
-    override func tearDown() async throws { try? FileManager.default.removeItem(at: home) }
+    override func tearDown() async throws {
+        unsetenv("DOWNPOUR_NO_TOOLS")
+        try? FileManager.default.removeItem(at: home)
+    }
 
     /// An HLS video in twelve pieces of about 200 KB. The same number of seconds, whatever is in them.
     private struct Clip {
@@ -94,10 +98,11 @@ final class StreamTests: XCTestCase {
         XCTAssertEqual(late.record.error, .linkExpired(410))
     }
 
-    /// The space for the joined video is needed as well. Needs a small second disk: DOWNPOUR_TEST_VOLUME=/Volumes/Something
+    /// The space for the joined video is needed as well.
     func testNoRoomForASecondCopy() async throws {
-        guard let path = ProcessInfo.processInfo.environment["DOWNPOUR_TEST_VOLUME"] else { throw XCTSkip("no second disk") }
-        let picture = try MiniServer(size: 36_000_000), sound = try MiniServer(size: 100_000), work = URL(fileURLWithPath: path).appendingPathComponent(UUID().uuidString)
+        let disk = try SmallDisk()
+        defer { disk.giveBack() }
+        let picture = try MiniServer(size: 36_000_000), sound = try MiniServer(size: 100_000), work = disk.url.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: work) }
         picture.speed = 200_000
         func track(_ kind: String, _ s: MiniServer) -> String { "<AdaptationSet mimeType='\(kind)/mp4'><Representation id='1' bandwidth='1000'><BaseURL>\(s.url)</BaseURL></Representation></AdaptationSet>" }
@@ -105,6 +110,55 @@ final class StreamTests: XCTestCase {
         let job = StreamDownload(spec: RequestSpec(url: url), source: .dash(manifest: url, video: "1", audio: "1"), work: work), began = Date()
         do { _ = try await job.run(); XCTFail("there is no room") } catch { XCTAssertEqual(error as? DownloadError, .diskFull(needed: 36_100_000)) }
         XCTAssertLessThan(Date().timeIntervalSince(began), 5, "at the start, not at the end")
+    }
+
+    /// Sound as it comes in a stream. Nobody listens to it here.
+    private func stream(frames: Int) throws -> Muxer.Input {
+        let size = 2000, head: [UInt8] = [0xFF, 0xF1, 0x4C, 0x80 | UInt8(size >> 11), UInt8(size >> 3 & 0xFF), UInt8(size & 7) << 5 | 0x1F, 0xFC], file = home.appendingPathComponent("a.aac")
+        try (0..<frames).reduce(into: Data()) { d, _ in d += head + [UInt8](repeating: 7, count: size - head.count) }.write(to: file)
+        return .init(url: file, container: "aac", isVideo: false)
+    }
+
+    /// It must not pass for finished, with a file that hardly any player opens.
+    func testPausingWhileJoining() async throws {
+        let input = try stream(frames: 5000), folder = home!, task = Task { try await Muxer.mux([input], in: folder) }
+        task.cancel()
+        do { let file = try await task.value; XCTFail("made \(file.lastPathComponent)") } catch { XCTAssertTrue(error is CancellationError, "\(error)") }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["a.aac"])
+        let file = try await Muxer.mux([input], in: folder)
+        XCTAssertEqual(file.lastPathComponent, "output.mp4")
+    }
+
+    func testNoRoomToConvert() async throws {
+        let disk = try SmallDisk(), input = try stream(frames: 15_000), work = disk.url.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: work); disk.giveBack() }
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        try disk.leave(15_000_000)
+        do { let file = try await Muxer.mux([input], in: work); XCTFail("made \(file.lastPathComponent)") } catch { XCTAssertEqual(DownloadError(error), .diskFull(needed: 30_000_000)) }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: work.path), [])
+
+        // The same if somebody else takes the room in the meantime.
+        do { try await TSRemuxer.remux([input.url], to: work.appendingPathComponent("output.mp4")); XCTFail("there is no room") } catch { XCTAssertEqual(DownloadError(error), .diskFull(needed: 30_000_000)) }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: work.path), [])
+        XCTAssertEqual(DownloadError(CocoaError(.fileWriteOutOfSpace)), .diskFull(needed: 0))
+        XCTAssertEqual(DownloadError.diskFull(needed: 0).message, "There isn't enough disk space.")
+    }
+
+    /// The number is there so that people know how much to clear away. One piece isn't enough.
+    func testAFullDiskSaysHowMuchIsNeeded() async throws {
+        let disk = try SmallDisk(), film = Clip(seed: 3), server = try PageServer(film.replies(at: "film")), list = server.base.appendingPathComponent("film/list.m3u8"), size = Int64(film.whole.count)
+        let work = disk.url.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: work); disk.giveBack() }
+        try disk.leave(1_500_000)
+        func fetch() async throws -> URL { try await StreamDownload(spec: RequestSpec(url: list), source: .hls(playlist: list, audio: nil), work: work).run() }
+        do { _ = try await fetch(); XCTFail("there is no room") } catch {
+            guard case .diskFull(let needed) = DownloadError(error) else { return XCTFail("\(error)") }
+            XCTAssertTrue((size - 1_500_000...2 * size + 1000).contains(needed), "\(needed) of \(size)")
+        }
+        disk.makeRoom()
+        let file = try await fetch()
+        XCTAssertGreaterThan(try Data(contentsOf: file).count, film.whole.count / 2)
+        XCTAssertLessThan(server.requests.filter { $0.hasSuffix(".m4s") }.count, 24, "from the beginning")
     }
 
     /// Two qualities of one video. The engine is only asked once, and the answer is for both, even if the first loses interest.
@@ -133,12 +187,12 @@ final class StreamTests: XCTestCase {
     }
 
     func testPausingWhileNobodyAnswers() async throws {
-        let silent = try NWListener(using: .tcp, on: .any), ready = DispatchSemaphore(value: 0)
-        silent.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
+        let silent = try NWListener(using: .tcp, on: .any), ready = expectation(description: "a port")
+        silent.stateUpdateHandler = { if case .ready = $0 { ready.fulfill() } }
         silent.newConnectionHandler = { $0.start(queue: .global()) } // takes the call and says nothing
         silent.start(queue: .global())
         defer { silent.cancel() }
-        ready.wait()
+        await fulfillment(of: [ready], timeout: 5)
         let c = center(), list = URL(string: "http://127.0.0.1:\(silent.port!.rawValue)/list.m3u8")!
         let d = c.add(.init(request: RequestSpec(url: list), name: "Film.mp4", source: .hls(playlist: list, audio: nil), page: page))
         c.begin(d)

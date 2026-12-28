@@ -30,6 +30,7 @@ button:disabled { opacity: .5; cursor: default; }
 .row:focus-visible { outline-offset: -2px; }
 .row b { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .row span { color: var(--soft); font-weight: 400; font-variant-numeric: tabular-nums; text-align: right; }
+.further b { color: var(--water); }
 hr { height: 1px; margin: 4px 12px; border: 0; background: var(--line); }
 .note { padding: 6.5px 12px; color: var(--soft); }
 .quiet { font-size: 12px; padding-top: 2px; }

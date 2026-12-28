@@ -10,15 +10,16 @@ var downpourList = (() => {
   /**
    * Shows what has been found so far. This is called again whenever there is more, so what is there already stays the
    * same: the user could be pointing at it.
-   * @param {function} pick gets the number of the chosen one, its row, and the click
+   * @param {function} pick gets the number of the chosen one, and its row
+   * @param {function} lookFurther for a list that waits to be asked for the rest
    */
-  function fill(list, found, pick) {
+  function fill(list, found, pick, lookFurther) {
     if (!known.has(list)) { known.set(list, new Map()); list.addEventListener('scroll', () => fade(list), { passive: true }); }
     const parts = known.get(list), wanted = [];
     const want = (name, create) => { if (!parts.has(name)) parts.set(name, create()); wanted.push(parts.get(name)); };
     const row = r => {
       const b = make('button', { type: 'button', className: 'row', title: r.label }, make('b', {}, r.label), make('span', {}, r.detail ?? ''), make('span', {}, r.size ? size(r.size) : ''));
-      b.addEventListener('click', e => pick(r.ref, b, e));
+      b.addEventListener('click', () => pick(r.ref, b));
       return b;
     };
     const looking = (text = found.groups.length ? 'Looking for more' : 'Looking for video') => want(text, () => rain(text));
@@ -32,6 +33,7 @@ var downpourList = (() => {
     });
     if (found.isLooking && !found.pageFirst) looking();
     if (found.problem) want('problem', () => make('p', { className: 'note' }, found.problem));
+    if (found.more) want('more', () => { const b = make('button', { type: 'button', className: 'row further' }, make('b', {}, found.more)); b.addEventListener('click', lookFurther); return b; });
 
     if (wanted.length !== list.children.length || wanted.some((e, i) => e !== list.children[i])) changedAt.set(list, performance.now());
     for (const e of [...list.children]) if (!wanted.includes(e)) e.remove();

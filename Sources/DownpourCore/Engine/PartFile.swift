@@ -37,6 +37,19 @@ final class PartFile {
 
     deinit { close(fd) }
 
+    static func size(of files: [URL]) -> Int64 {
+        files.reduce(0) { $0 + ((try? FileManager.default.attributesOfItem(atPath: $1.path)[.size] as? Int64) ?? 0) }
+    }
+
+    /// Throws if there isn't that much room.
+    static func makeSure(of needed: Int64, in folder: URL) throws {
+        // A URL remembers the answer, so this takes a new one.
+        let space = try? URL(fileURLWithPath: folder.path).resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeAvailableCapacityForImportantUsageKey])
+        // The second counts what macOS would clear away, but not every disk knows it.
+        let free = max(Int64(space?.volumeAvailableCapacity ?? .max), space?.volumeAvailableCapacityForImportantUsage ?? 0)
+        if free < needed { throw DownloadError.diskFull(needed: needed) }
+    }
+
     /// - Parameter skip: how many bytes at the front of `data` to leave out.
     func write(_ data: Data, skip: Int = 0, count: Int, at offset: Int64) throws {
         var skip = skip

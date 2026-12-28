@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { classify, cleanTitle, defaults, isSamePage, leadsFrom, mayMention, merge, nameOf, nameOfFile, needsTool, newestFirst, remember, shouldTake, storeForbids, summary, tally, willBeSaved } from '../Extension/rules.js';
+import { addressOf, classify, cleanTitle, cookiesToSend, defaults, isSamePage, leadsFrom, marksIn, mayMention, merge, nameOf, nameOfFile, namesSet, needsTool, newestFirst, referrerFor, remember, shouldTake, storeForbids, summary, tally, willBeSaved } from '../Extension/rules.js';
 
 const item = o => ({ url: 'https://dl.example.com/a.zip', filename: 'a.zip', totalBytes: 5e6, ...o });
 const get = { method: 'GET' };
-const response = (url, headers = {}, type = 'media', statusCode = 200) => classify({ url, type, statusCode, header: n => headers[n] });
+const response = (url, headers = {}, type = 'media', statusCode = 200, dest) => classify({ url, type, statusCode, header: n => headers[n], dest });
 const typed = (mime, length) => ({ 'content-type': mime, ...(length ? { 'content-length': `${length}` } : {}) });
 
 test('takes ordinary downloads', () => {
@@ -25,6 +25,39 @@ test('leaves the rest to the browser', () => {
   assert(shouldTake(item({ totalBytes: -1, fileSize: 0 }), get, '', { ...defaults, captureMinimum: 50000 }), 'unknown size');
 });
 
+test('sends no more cookies than the browser would', () => {
+  const cookie = (name, sameSite, o) => ({ name, value: name + '=1', domain: 'bank.test', path: '/', hostOnly: true, sameSite, ...o }), apart = site => ({ partitionKey: { topLevelSite: site } });
+  const all = [cookie('strict', 'strict'), cookie('lax', 'lax'), cookie('plain', 'unspecified'), cookie('none', 'no_restriction'), cookie('here', 'no_restriction', apart('https://cats.test')), cookie('there', 'no_restriction', apart('https://dogs.test'))];
+  const goes = (by, sent, list = all, url = 'https://bank.test/transfer?to=me') => cookiesToSend(list, url, sent, by).map(c => c.name).join(' '), cats = { pages: ['https://cats.test/'], site: 'https://cats.test' }, home = { pages: ['https://bank.test/film'], site: 'https://bank.test' };
+  assert.equal(goes(cats), 'none here', 'to another site’s page');
+  assert.equal(goes({ ...cats, isFirefox: true }), 'here', 'Firefox keeps sites apart');
+  assert.equal(goes({ ...cats, isLink: true }), 'lax plain none', 'a link that the user follows');
+  assert.equal(goes(home), 'strict lax plain none');
+  assert.equal(goes({ ...home, pages: [...home.pages, 'https://ads.test/ad'] }), 'none', 'an advertisement on the bank’s own page');
+  assert.equal(goes({ ...home, pages: ['http://bank.test/'] }), 'none', 'a page that anybody could have changed on its way');
+  assert.equal(goes({ pages: [] }), 'strict lax plain none here there'.replace(' here there', ''), 'an address that the user has typed');
+  // What belongs to a site: Chrome says so. Without that, only what is certain counts.
+  const shop = [cookie('host', 'lax', { domain: 'media.shop.test' }), cookie('all', 'lax', { domain: '.shop.test', hostOnly: false })], from = (page, site) => goes({ pages: [page], site }, undefined, shop, 'https://media.shop.test/a.m3u8');
+  assert.equal(from('https://www.shop.test/', 'https://shop.test'), 'host all');
+  assert.equal(from('https://www.shop.test/'), 'all');
+  assert.equal(from('https://shop.test/'), 'host all');
+  assert.equal(from('https://eshop.test/'), '');
+  // The browser has asked for it already. Then it is only what was sent, unless that has changed since.
+  assert.equal(goes(home, marksIn('none=none=1; lax=lax=1')), 'lax none');
+  assert.equal(goes(home, []), '', 'asked without any');
+  assert.equal(goes(home, marksIn('lax=an older one')), 'lax');
+  assert.equal(goes(cats, marksIn('lax=an older one; none=none=1')), 'none');
+  assert.equal(goes(cats, marksIn('strict=strict=1')), 'strict', 'whatever the reason, it was sent');
+  // Some servers hand out a pass with a playlist, and want to see it for every piece.
+  const pass = namesSet([{ name: 'Set-Cookie', value: 'none=x; Secure\nlax=y; Path=/' }, { name: 'set-cookie', value: 'strict' }, { name: 'date', value: 'plain=1' }]);
+  assert.deepEqual(pass, ['none=', 'lax=', 'strict=']); assert.equal(goes(home, pass), 'strict lax none'); assert.equal(goes(cats, pass), 'none');
+});
+test('says no more about the page than a browser would', () => {
+  assert.equal(referrerFor('https://x.test/a?b=c#d', 'https://x.test/e'), 'https://x.test/a?b=c');
+  assert.equal(referrerFor('https://x.test/a?b=c', 'https://y.test/e'), 'https://x.test/');
+  assert.equal(referrerFor('https://x.test/a', 'http://x.test/e') + referrerFor('about:blank', 'https://y.test/e') + referrerFor(undefined, 'https://y.test/'), '');
+});
+
 test('finds video', () => {
   assert.equal(response('https://x/a.m3u8?t=1').kind, 'stream');
   assert.equal(response('https://x/play', typed('application/vnd.apple.mpegURL; charset=utf-8'), 'xmlhttprequest').kind, 'stream');
@@ -41,6 +74,10 @@ test('finds smaller files, and more kinds of them', () => {
   for (const e of 'ogv 3gp mpg mpeg wmv m4b aif aiff f4v mts mka weba flv avi mkv oga'.split(' ')) assert.equal(response(`https://x/a.${e}`, typed('application/octet-stream', 9e6))?.ext, e, e);
   for (const [mime, e] of [['video/ogg', 'ogv'], ['video/3gpp', '3gp'], ['video/quicktime', 'mov'], ['video/x-flv', 'flv'], ['audio/wav', 'wav'], ['audio/x-flac', 'flac'], ['audio/unheard-of', 'mp3'], ['video/unheard-of', 'mp4'], ['application/mp4', 'mp4']]) assert.equal(response('https://x/get?id=3', typed(mime, 9e6))?.ext, e, mime);
   assert.equal(response('https://x/live', { 'content-type': 'video/mp4', 'content-range': 'bytes 0-1/*', 'content-length': '2' }, 'media', 206).size, undefined, 'a size nobody knows is not a small one');
+  // Servers don’t always know what they have, but the browser knows what it is for.
+  assert.deepEqual(['video', 'audio'].flatMap(dest => ['application/octet-stream', undefined].map(mime => response('https://x/object/77ab', typed(mime, 4e6), 'media', 200, dest)?.ext)), ['mp4', 'mp4', 'mp3', 'mp3']);
+  assert.equal(response('https://x/film.mp4', typed('video/mp4'), 'xmlhttprequest')?.kind, 'file', 'all of it, though nobody says how much that is');
+  for (const [u, status] of [['https://x/film.mp4', 206], ['https://x/chunk-7.mp4', 200], ['https://x/init.mp4', 200]]) assert.equal(response(u, typed('video/mp4'), 'xmlhttprequest', status), null, 'a piece: ' + u);
 });
 test('leaves out the sounds that pages make', () => {
   for (const n of ['notification.mp3', 'click.ogg', 'newMessage.mp3', 'ui-beep-02.mp3', '1-second-of-silence.mp3', 'ding']) assert.equal(response(`https://x/${n}`, typed('audio/mpeg', 90e3)), null, n);
@@ -54,11 +91,15 @@ test('finds playlists that hide', () => {
   assert.deepEqual(stream('https://x/get?file=film.m3u8&t=1', 'text/plain'), { kind: 'stream' });
   assert.deepEqual(stream('https://x/hls/film_m3u8/', 'application/octet-stream'), { kind: 'stream' });
   assert.deepEqual(stream('https://x/v/12?format=mpd', 'application/xml'), { kind: 'stream' });
-  assert.deepEqual(stream('https://x/get', undefined), null);
+  assert.deepEqual(stream('https://x/get/7', 'application/x-hls'), { kind: 'stream' });
   // These could be something else, so the app has to look first.
-  for (const [u, m] of [['https://x/manifest/12', 'text/plain'], ['https://x/a/playlist?id=2', 'application/octet-stream'], ['https://x/play.php?u=a.m3u8', 'text/html']]) assert.deepEqual(stream(u, m), { kind: 'stream', unsure: true }, u);
-  for (const [u, m] of [['https://x/manifest.json', 'text/plain'], ['https://x/api/playlist', 'application/json'], ['https://x/playlist/seg-12', 'application/octet-stream'], ['https://x/playlist/12.ts', 'application/octet-stream'], ['https://x/playlist/cover.jpg', 'text/plain'], ['https://x/compdb3', 'text/plain']]) assert.equal(stream(u, m), null, u);
+  for (const [u, m] of [['https://x/manifest/12', 'text/plain'], ['https://x/a/playlist?id=2', 'application/octet-stream'], ['https://x/play.php?u=a.m3u8', 'text/html'], ['https://x/get', undefined], ['https://x/hls/index.txt', 'text/plain'], ['https://x/v/abc123', 'application/octet-stream'],
+    ['https://x/player/index.php', 'text/html'], ['https://x/a/style.css', 'text/css'], ['https://x/a/cover.jpg', 'image/jpeg'], ['https://x/a/cover.jpg', 'text/plain']]) assert.deepEqual(stream(u, m), { kind: 'stream', unsure: true }, u);
+  for (const [u, m] of [['https://x/manifest.json', 'text/plain'], ['https://x/api/playlist', 'application/json'], ['https://x/playlist/seg-12', 'application/octet-stream'], ['https://x/playlist/12.ts', 'application/octet-stream'], ['https://x/news', 'text/html'], ['https://x/app.js', 'text/javascript']]) assert.equal(stream(u, m), null, u);
   assert.equal(stream('https://x/playlist/12', 'application/octet-stream', 'xmlhttprequest', 4e6), null, 'far too long for a playlist');
+  assert.equal(stream('https://x/a/photo.jpg', 'image/jpeg', 'xmlhttprequest', 9e5), null, 'too long for one in disguise');
+  assert.equal(stream('https://x/a/style.css', 'text/css', 'other'), null, 'not for a script');
+  assert.deepEqual(stream('https://x/live/9', undefined, 'media', 900), { kind: 'stream', unsure: true }, 'too short to be anything else, and a player asks for it');
   assert.equal(stream('https://x/manifest', 'text/plain', 'other'), null, 'every web app has a manifest');
   assert.equal(stream('https://x/playlist.txt', 'text/plain', 'main_frame'), null, 'somebody is reading it');
 });
@@ -95,8 +136,9 @@ test('keeps pieces of streams out', () => {
   assert.deepEqual(names(loaded(['https://x/init.mp4', scripted], ['https://x/a.m3u8'], ['https://x/b/1.mp4', scripted])), ['/a.m3u8'], 'what is fetched from where the playlist is');
   assert.deepEqual(names(loaded(['https://x/a/i.m3u8'], ['https://x/a/film.mp4'], ...[1, 2, 3, 4, 5].map(n => [`https://x/a/s/${n}.mp4`]))), ['/a/i.m3u8', '/a/film.mp4'], 'also when the browser plays the stream by itself');
   const songs = ['Mist', 'Rain', 'Hail', 'Snow', 'Sleet'].map(n => `/s/${n}.mp3`); assert.deepEqual(names(loaded(['https://x/s/i.m3u8'], ...songs.map(n => [`https://x${n}`]))), ['/s/i.m3u8', ...songs], 'songs next to a stream are songs');
-  assert.deepEqual(names(loaded(...[1, 2, 3, 4, 5].map(n => [`https://x/playlist/${n}?m3u8`, { unsure: true }]))), [], 'and what only looks like playlists');
+  assert.deepEqual(names(loaded(...[1, 2, 3, 4, 5].map(n => [`https://x/playlist/${n}?m3u8`, { unsure: true }]))), ['/playlist/1?m3u8'], 'of what only looks like playlists, the first could be one');
   assert.equal(loaded(...Array.from({ length: 130 }, (_, n) => [`https://x/${n}.mp4`])).finds.length, 100);
+  assert.equal(loaded(['https://x/a.mp4'], ...Array.from({ length: 130 }, (_, n) => [`https://x/${'abcdefghijkl'[n % 12]}${'mnopqrstuvwxyz'[n % 13]}/m3u8`, { unsure: true }])).finds[0].url, 'https://x/a.mp4', 'what may be nothing makes room first');
   const t = performance.now(); loaded([`https://x/${'a'.repeat(8000)}.mp4`, scripted], [`https://x/${'a'.repeat(8000)}/b.mp4`, scripted]); assert(performance.now() - t < 50);
 });
 test('counts videos, not playlists', () => {
@@ -108,10 +150,16 @@ test('counts videos, not playlists', () => {
   assert.equal(count(['https://x/a.mp3', { ext: 'mp3' }]), '1 audio file found');
   assert.equal(count(['https://x/a.mp3', { mime: 'audio/mpeg' }], ['https://x/b.mp4']), '2 files found');
   assert.equal(count(['https://x/playlist?m3u8', { unsure: true }]), '');
+  // A page can ask for a hundred of them, each as long as it likes, and again and again.
+  const long = 'a'.repeat(7900), many = loaded(...Array.from({ length: 100 }, (_, n) => [`https://x/${long}/${n}/i.m3u8?${n}`, { time: n * 9000 }])), t = performance.now();
+  for (let n = 0; n < 20; n++) tally(many.finds); assert(performance.now() - t < 500, `20 times took ${performance.now() - t} ms`);
 });
 test('knows when a tab still shows the same page', () => {
   assert(isSamePage('https://x/watch?v=1&utm_source=mail', 'https://x/watch?v=1') && isSamePage('https://x/watch?v=1', 'https://x/watch?v=1&t=30'));
   assert(!isSamePage('https://x/watch?v=1', 'https://x/watch?v=2') && !isSamePage('https://x/a', 'https://x/b') && !isSamePage('about:blank', 'https://x/b') && !isSamePage(undefined, ''));
+  // Some sites have their pages behind a "#/". Elsewhere, that is a place within the page.
+  assert(!isSamePage('https://x/#/film/1', 'https://x/#/film/2') && !isSamePage('https://x/', 'https://x/#!film/1') && isSamePage('https://x/#top', 'https://x/#more') && isSamePage('https://x/', 'https://x/#more'));
+  assert.equal(addressOf('https://x/a?b=1#top'), 'https://x/a?b=1'); assert.equal(addressOf('https://x/a#/film/1'), 'https://x/a#/film/1'); assert.equal(addressOf('no address'), '');
 });
 
 test('puts the menu together without saying anything twice', () => {

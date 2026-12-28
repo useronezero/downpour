@@ -834,7 +834,10 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     private func save(wait: Bool) {
         lastSave = monotonicNow()
         let (current, target) = lock.withLock { (map, file) }
-        guard let current, let info, ranges != .no, current.received != lastSavedBytes else { return }
+        guard let current, let info, ranges != .no, current.received != lastSavedBytes else {
+            if wait { saver.sync {} } // the last one may still be on its way
+            return
+        }
         lastSavedBytes = current.received
         let state = SavedState(map: current, etag: info.etag, lastModified: info.lastModified, finalURL: info.finalURL)
         let work = { [stateURL] in

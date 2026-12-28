@@ -284,20 +284,23 @@ const breakage = {
 };
 
 /** Loads most of what it has only when someone scrolls, plays or clicks. */
-const player = (id, more, button = 'left:200px;top:95px;width:80px;height:80px', attributes = '') => `<div ${more} style="position:relative;width:480px;height:270px"><img src="/pic/poster.jpg" width=480 height=270><button id=${id} aria-label="Play" class="big-play" ${attributes} style="position:absolute;${button}"></button></div>`;
+const player = (id, more = 'class="video-js"') => `<div ${more} style="position:relative;width:480px;height:270px"><img src="/pic/poster.jpg" width=480 height=270><button id=${id} aria-label="Play" class="${more.includes('video-js') ? 'vjs-big-play-button' : 'play-button'}" style="position:absolute;left:200px;top:95px;width:80px;height:80px"></button></div>`;
 const lazyPage = `<!doctype html><title>Lazy</title><style>html { scroll-behavior: smooth } section { height: 900px }</style>
   <section><video id=fresh width=320 height=180></video><video id=theirs src="/media/theirs.wav" loop></video><audio id=tune></audio></section>${'<section>…</section>'.repeat(7)}
-  <div id=far style="height:300px">far down</div>${player('real', 'class="player-box"')}
-  <a href="/leads/away">${player('away', 'class="video-box"')}</a>${player('ad', 'class="video ad"')}${player('small', 'class="player"', 'left:230px;top:125px;width:20px;height:20px')}${player('modal', 'class="video"', undefined, 'data-toggle="modal"')}${player('corner', 'class="player"', 'left:0;top:220px;width:50px;height:50px')}
-  <form>${player('form', 'class="player"')}</form><script>
+  <div id=far style="height:300px">far down</div>${player('real')}
+  <a href="/leads/away">${player('away')}</a>${player('ad', 'class="video-js ad"')}<form>${player('form')}</form>${player('own', 'class="player"')}
+  <div class="video-card" onclick="wrong.push('card'); location.href = '/leads/card'"><div id=card class="play-icon" style="width:60px;height:60px"></div></div><script>
   const load = address => fetch(address).then(r => r.text()), wrong = [];
   new IntersectionObserver((l, o) => { if (l[0].isIntersecting) { o.disconnect(); load('/late/far.m3u8'); } }).observe(far);
   fresh.volume = 0.7; tune.volume = 0.3; theirs.volume = 0.01;
   fresh.addEventListener('play', () => { load('/late/on-play.m3u8'); setTimeout(() => { window.late = true; fresh.play().catch(() => {}); }, 4000); }, { once: true });
-  for (const id of ['away', 'ad', 'small', 'modal', 'corner', 'form']) document.getElementById(id).onclick = e => { e.preventDefault(); wrong.push(id); };
-  document.getElementById('real').onclick = () => { load('/late/clicked.m3u8'); const v = window.made = document.createElement('video'); v.src = '/media/made.wav'; document.querySelector('.player-box').append(v); v.play(); };
+  for (const id of ['away', 'ad', 'form', 'own']) document.getElementById(id).onclick = e => { e.preventDefault(); wrong.push(id); };
+  document.getElementById('real').onclick = () => { load('/late/clicked.m3u8'); const v = window.made = document.createElement('video'); v.src = '/media/made.wav'; document.querySelector('.video-js').append(v); v.play(); };
   theirs.play();
 </script>`;
+
+/** Pictures that load when they are near, and don't say how high they are. */
+const articlePage = `<!doctype html><title>Article</title><style>p { min-height: 600px }</style>${Array.from({ length: 30 }, (_, i) => `<p id=p${i}>Paragraph ${i}. ${'word '.repeat(60)}</p><img loading=lazy src="/tall/${i}.svg">`).join('')}`;
 
 const asked = [];
 const site = http.createServer((req, res) => {
@@ -308,6 +311,7 @@ const site = http.createServer((req, res) => {
     case '/': return send('text/html', mainPage({ port }), 200, { 'content-security-policy': "default-src 'self' http://localhost:* data: blob: 'unsafe-inline'" });
     case '/frame': return send('text/html', `<!doctype html><base href="/frame-files/sub/"><a href="based.zip">b</a><script>fetch('/frame-files/log.m3u8').then(r => r.text())</script>`);
     case '/lazy': return send('text/html', lazyPage);
+    case '/article': return send('text/html', articlePage);
     case '/players': return send('text/html', playersPage);
     case '/hostile': return send('text/html', hostilePage.replace('BREAK', breakage[u.searchParams.get('what')] ?? ''));
     case '/huge': return send('text/html', hugePage());
@@ -317,6 +321,7 @@ const site = http.createServer((req, res) => {
   if (/\.(m3u8|mpd)$/.test(u.pathname)) return send('application/vnd.apple.mpegurl', '#EXTM3U\n');
   if (/\.(mp4|webm|mp3|wav)$/.test(u.pathname)) return send('audio/wav', silence(30));
   if (/\.(ts|m4s|key)$/.test(u.pathname)) return send('video/mp2t', 'x');
+  if (u.pathname.startsWith('/tall/')) return send('image/svg+xml', '<svg xmlns="http://www.w3.org/2000/svg" width="600" height="400"/>');
   if (/\.(gif|png|jpg|webp)$/.test(u.pathname)) return send('image/gif', Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64'));
   send('text/plain', 'nothing here', 404);
 });
@@ -358,7 +363,7 @@ async function open(where) {
     }
     return worker.evaluate(`(async () => {
       const tab = (await chrome.tabs.query({})).find(t => t.url === ${JSON.stringify(url)});
-      return (await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: ${frames} }, world: '${own ? 'MAIN' : 'ISOLATED'}', func: ${func.name} })).map(r => r.result);
+      return (await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: ${frames} }, world: '${own ? 'MAIN' : 'ISOLATED'}', func: ${[dig, digPlayers, wake].includes(func) ? func.name : `(${func})`} })).map(r => r.result);
     })()`);
   };
   return page;
@@ -419,7 +424,10 @@ Object.assign(tests, {
     const page = await open('/lazy'); await page.evaluate(`scrollTo({ top: 733, behavior: 'instant' })`);
     await until('the video someone is watching', () => page.evaluate('!theirs.paused && theirs.currentTime > 0'));
     const state = () => page.evaluate(`[scrollX, scrollY, location.href, ...[fresh, tune].map(p => [p.paused, p.muted, p.volume, p.currentTime].join()), [theirs.paused, theirs.muted, theirs.volume].join()].join(' ')`);
-    const was = await state(), t = Date.now();
+    const was = await state();
+    // What a test does counts as a click of the user, and nothing is pressed for as long as that lets the page open windows.
+    await page.evaluate(`window.open('about:blank')?.close()`); await until('the click to be spent', () => page.run(() => !navigator.userActivation?.isActive, { frames: false }).then(r => r[0]));
+    const t = Date.now();
     await page.run(wake, { frames: false });
     const ms = Date.now() - t;
     assert.equal(await state(), was);
@@ -431,6 +439,13 @@ Object.assign(tests, {
     const [{ items }] = await page.run(dig, { frames: false });
     assert.deepEqual(items.filter(i => i.url.includes('/late/')).map(i => i.way), ['file', 'file', 'file']);
     return `${ms} ms`;
+  },
+  async 'the reader stays where he was, and what he does comes first'() {
+    const page = await open('/article'); await page.evaluate(`p15.scrollIntoView({ behavior: 'instant' })`); await sleep(300);
+    const where = () => page.evaluate(`[Math.round(p15.getBoundingClientRect().top), document.documentElement.scrollHeight]`), [top, height] = await where();
+    await page.run(wake, { frames: false }); await sleep(300); const [now, after] = await where(); assert.ok(after > height + 1000, `nothing was loaded: ${height}, ${after}`); assert.ok(Math.abs(now - top) <= 3, `paragraph 15 was at ${top} and is at ${now}`);
+    // Told that the user is there, it gives up at once.
+    const lazy = await open('/lazy'), t = Date.now(), waking = lazy.run(wake, { frames: false }); await sleep(250); await lazy.run(() => { globalThis.downpourIsTheirs = true; }, { frames: false }); await waking; assert.ok(Date.now() - t < 1500, `took ${Date.now() - t} ms`);
   },
   async 'pages that sabotage everything'() {
     if (isFirefox) return 'only in Chrome: Firefox’s connection for tests breaks on such pages itself';

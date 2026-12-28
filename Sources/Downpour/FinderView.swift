@@ -5,7 +5,7 @@ import SwiftUI
 protocol PageSearch: AnyObject {
     func start()
     func stop()
-    func add(_ leads: [ContentFinder.Lead])
+    func add(_ leads: [ContentFinder.Lead], cookies: [BrowserCookie])
     func news() -> (ContentFinder.Progress, [ContentFinder.Found])
 }
 extension ContentFinder: PageSearch {}
@@ -57,6 +57,7 @@ final class FinderModel {
     @ObservationIgnored private var leads: [ContentFinder.Lead] = []
     @ObservationIgnored private var search: (any PageSearch)?
     @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var leavesOutYouTube = false
     /// Until when the browser may still have something to say.
     @ObservationIgnored private var listensUntil = Date.distantPast
     /// What is on screen is from the search before, and stays there until this one has something to show.
@@ -79,12 +80,14 @@ final class FinderModel {
     ///   - leads: what the browser has come across on the page.
     ///   - visitor: who to be: the browser's cookies, for pages that need a login.
     ///   - isAll: false if the browser is still going through the page, and more will come.
-    func look(at page: URL, title: String? = nil, leads: [ContentFinder.Lead] = [], visitor: RequestSpec? = nil, isAll: Bool = true) {
+    ///   - leavesOutYouTube: for the extension from Google's store.
+    func look(at page: URL, title: String? = nil, leads: [ContentFinder.Lead] = [], visitor: RequestSpec? = nil, isAll: Bool = true, leavesOutYouTube: Bool = false) {
         search?.stop()
         self.page = page
         self.title = title.flatMap { $0.isEmpty ? nil : $0 }
         self.leads = leads
         self.visitor = visitor
+        self.leavesOutYouTube = leavesOutYouTube
         progress = ContentFinder.Progress()
         startsOver = true
         thumbnails = Thumbnails(on: page, proxy: center.settings.proxy)
@@ -94,7 +97,7 @@ final class FinderModel {
         // The page is made up, but its pictures come from this Mac.
         if search != nil, let demo = ProcessInfo.processInfo.environment["DOWNPOUR_DEMO"].flatMap(URL.init(string:)) { thumbnails = Thumbnails(on: demo) }
         #endif
-        search = search ?? ContentFinder(page: page, title: self.title, leads: leads, visitor: visitor, proxy: center.settings.proxy) { [engine] in await engine.renew() }
+        search = search ?? ContentFinder(page: page, title: self.title, leads: leads, visitor: visitor, proxy: center.settings.proxy, leavesOutYouTube: leavesOutYouTube) { [engine] in await engine.renew() }
         search?.start()
         listen(isAll)
     }
@@ -102,13 +105,14 @@ final class FinderModel {
     /// From the beginning, or if the user has stopped it, from there.
     func lookAgain() {
         if wasStopped, let search { search.start(); listen(true) }
-        else if let page { look(at: page, title: title, leads: leads, visitor: visitor) }
+        else if let page { look(at: page, title: title, leads: leads, visitor: visitor, leavesOutYouTube: leavesOutYouTube) }
     }
 
     /// More from the browser, which is going through the page while this does the same.
-    func add(_ more: [ContentFinder.Lead], isAll: Bool) {
+    func add(_ more: [ContentFinder.Lead], cookies: [BrowserCookie] = [], isAll: Bool) {
         if leads.count < 20_000 { leads += more }
-        search?.add(more)
+        if let old = visitor?.cookies { visitor?.cookies = old + cookies.filter { !old.contains($0) }.prefix(5000) }
+        search?.add(more, cookies: cookies)
         // Nobody wants to see more after pressing "Stop". It is there when they want to go on.
         if !wasStopped { listen(isAll) }
     }
@@ -184,6 +188,8 @@ final class FinderModel {
         showsCurrent = false
         if count == 2 {
             list.tick([id], !list.ticked.contains(id)) // as it was before the first click
+            // One that is on its way already isn't wanted a second time.
+            if let d = download(of: id) { return showProgress(d) }
             return download([id], .atOnce)
         }
         guard count < 2 else { return }
@@ -193,16 +199,21 @@ final class FinderModel {
     }
 
     func setTicked(_ id: Int, _ on: Bool) { list.tick([id], on); current = id }
-    func tickAll() { list.tick(list.selectable(of: shown), true) }
+    func tickAll() {
+        // What the user has removed from the list of downloads isn't theirs any more.
+        list.setTaken(downloads.keys.filter { download(of: $0) == nil }, false)
+        list.tick(list.selectable(of: shown), true)
+    }
     func tickNone() { list.tick(shown, false) }
     var allAreTicked: Bool { !shown.isEmpty && list.ticked.isSuperset(of: list.selectable(of: shown)) }
 
     func choose(_ choice: MediaChoice, for id: Int) { list.choose(choice, for: id) }
     func choose(_ quality: FinderList.Quality) { list.choose(quality, for: list.ticked) }
 
-    /// Moves the keyboard's place. Pressing an arrow key for the first time only shows where that is.
-    func move(by step: Int) {
+    /// Moves the keyboard's place. Pressing an arrow key for the first time only shows where that is, but a leap is one.
+    func move(by step: Int, isLeap: Bool = false) {
         guard !shown.isEmpty else { return }
+        if isLeap { showsCurrent = true; current = current ?? shown[0] }
         let now = current.flatMap(shown.firstIndex(of:))
         current = shown[now.map { showsCurrent ? min(max($0 + step, 0), shown.count - 1) : $0 } ?? 0]
         showsCurrent = true
@@ -226,7 +237,7 @@ final class FinderModel {
         list.setTaken(offers.map(\.0))
         switch when {
         case .atOnce: added.forEach(center.begin)
-        case .inTurn: center.enqueue(added); center.startQueue()
+        case .inTurn: center.download(added)
         case .later: center.enqueue(added)
         }
     }
@@ -362,7 +373,7 @@ struct FinderView: View {
             ContentUnavailableView {
                 Label(model.progress.problem == nil ? "Nothing found" : "This page couldn’t be read", systemImage: "drop")
             } description: {
-                Text(model.progress.problem ?? "If there is a video, start it in your browser and look again. If the page needs a login, log in there first.")
+                Text(model.progress.problem ?? "If there is a video, start it in your browser, and use Downpour’s button there. If the page needs a login, log in there first.")
             } actions: {
                 Button("Open the page") { if let page = model.page { NSWorkspace.shared.open(page) } }
             }
@@ -382,8 +393,8 @@ struct FinderView: View {
             }
             ViewThatFits(in: .horizontal) {
                 if size.bytes > 0 {
-                    Text((size.isAll ? "" : "at least ") + Words.size(size.bytes)).fixedSize()
-                    Text(Words.size(size.bytes)).font(.callout).fixedSize()
+                    Text((size.isAll ? "" : "over ") + Words.size(size.bytes)).fixedSize()
+                    Text((size.isAll ? "" : "> ") + Words.size(size.bytes)).font(.callout).fixedSize()
                 }
                 Color.clear.frame(width: 0, height: 0)
             }
@@ -423,9 +434,10 @@ private struct FilterField: NSViewRepresentable {
 
         func controlTextDidChange(_ notification: Notification) { model.words = (notification.object as? NSSearchField)?.stringValue ?? "" }
 
-        /// Escape shows everything again. The down arrow goes on in the list.
+        /// Escape shows everything again. The down arrow and Return go on in the list. Return must not download yet: it
+        /// would also take what the filter hides.
         func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
-            guard [#selector(NSResponder.cancelOperation(_:)), #selector(NSResponder.moveDown(_:))].contains(command) else { return false }
+            guard [#selector(NSResponder.cancelOperation(_:)), #selector(NSResponder.moveDown(_:)), #selector(NSResponder.insertNewline(_:))].contains(command) else { return false }
             if command == #selector(NSResponder.cancelOperation(_:)) { model.words = "" }
             model.takeKeyboard()
             return true

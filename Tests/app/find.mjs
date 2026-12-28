@@ -54,6 +54,12 @@ const tests = {
     same((await find('a1', 'a', [link('three.zip')])).taken, true, 'second answer');
     const s = await shows('a', 3); same([...s.names].sort(), ['one.zip', 'three.zip', 'two.pdf'], 'names'); same([s.title, s.windows, windows() - before], ['Test page', 1, 1], 'title and windows');
   },
+  async 'a login that only comes with the second message'() {
+    await find('l1', 'l', [link('early.zip')], { done: false });
+    await find('l1', 'l', [{ ...link('late.zip'), url: `${elsewhere}/files/late.zip` }], { cookies: [{ name: 'late', value: '1', domain: 'localhost', path: '/', secure: false, hostOnly: true }] });
+    await shows('l', 2); await press('l', 'select all'); await press('l', 'download'); await until('late.zip', () => fs.existsSync(path.join(ours, 'Compressed/late.zip')), 20);
+    const late = seen.filter(r => r.path === '/files/late.zip'), early = seen.filter(r => r.path === '/files/early.zip'); check(late.length && late.every(r => r.cookie === 'late=1') && early.every(r => r.cookie === 'session=s3cret'), JSON.stringify([late, early].map(l => l.map(r => r.cookie))));
+  },
   async 'downloads what is ticked, as the browser would have'() {
     await find('b1', 'b', [link('mine.zip', { way: 'file', headers: { 'X-Key': 'k' } }), { ...link('song.mp3'), url: `${elsewhere}/files/song.mp3` }]);
     await shows('b', 2); await press('b', 'select all'); same((await press('b')).ticked, 2, 'ticked'); await press('b', 'download');

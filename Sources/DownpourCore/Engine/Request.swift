@@ -192,7 +192,7 @@ public enum DownloadError: Error, Equatable, Codable, Sendable {
         case .differentFile: return "That link leads to a different file. What you already have is safe, so try another link."
         case .sizeMismatch(let expected, let got):
             return "The file ended early: got \(got.formatted(.byteCount(style: .file))) of \(expected.formatted(.byteCount(style: .file)))."
-        case .diskFull(let needed): return "There isn't enough disk space. \(needed.formatted(.byteCount(style: .file))) is needed."
+        case .diskFull(let needed): return "There isn't enough disk space." + (needed > 0 ? " \(needed.formatted(.byteCount(style: .file))) is needed." : "")
         case .cannotWrite(let why): return "Couldn't write to the download folder: \(why)."
         case .network(let why): return why
         case .insecure(let why): return "The connection isn't secure: \(why)"
