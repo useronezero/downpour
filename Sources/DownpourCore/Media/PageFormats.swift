@@ -184,7 +184,7 @@ extension StreamPlan {
     /// The very files behind a page, so that Downpour can fetch them itself, over many connections.
     /// - Parameter isFresh: ask the page again, because the addresses it gave have expired.
     static func page(_ page: URL, _ format: String, _ quality: String, as visitor: RequestSpec, isFresh: Bool, proxy: ProxySettings?) async throws -> StreamPlan {
-        let ids = format.split(separator: "+").map(String.init)
+        let ids = format.split(separator: "+").map(String.init), wanted = quality.hasPrefix("max") ? Int(quality.dropFirst(3)) : nil
         // YouTube sometimes offers less than it has.
         for attempt in 0..<3 {
             let isFresh = isFresh || attempt > 0, info: [String: Any]
@@ -193,10 +193,13 @@ extension StreamPlan {
                 info = (answer["entries"] as? [[String: Any]])?.first ?? answer
             } catch let problem as EngineRoom.Problem { throw problem.asDownloadError }
             guard let option = MediaInspector.option(ids, quality, in: info) else { continue }
+            let lines = option.picture?.lines
+            if attempt == 0, let wanted, let lines, lines < wanted { continue }
             // How long it is, or nil if it may still be going on.
             let isLive = info["is_live"] as? Bool, seconds = isLive == true ? nil : (info["duration"] as? NSNumber)?.doubleValue ?? (isLive == false ? 0 : nil)
 
             var plan = StreamPlan(tracks: [], isSoundOnly: option.isTakenOut, format: option.files.map(\.id).joined(separator: "+"), quality: option.id)
+            if let wanted, let lines, lines != wanted, let name = MediaInspector.label(height: lines, width: nil, fps: nil) { plan.note = "\(wanted)p wasn’t on offer, so this is \(name)." }
             do {
                 for f in option.files {
                     // For what is left to yt-dlp, it is enough to know what it is.

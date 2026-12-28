@@ -370,6 +370,7 @@ public final class DownloadCenter {
         let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int64) ?? d.live.received
         d.record.total = size
         d.record.received = size
+        d.record.note = d.live.note ?? d.record.note
         if d.record.source?.isVideo == true {
             // Joining may have produced a different container than expected.
             let stem = (d.record.name as NSString).deletingPathExtension
@@ -500,6 +501,7 @@ public final class DownloadCenter {
         if s.received > 0 || s.phase == .downloading { d.record.received = s.received }
         if let total = s.total { d.record.total = total }
         if let r = s.resumable { d.record.resumable = r }
+        if let note = s.note { d.record.note = note }
     }
 
     public func pause(_ d: Download) {
@@ -558,6 +560,7 @@ public final class DownloadCenter {
             d.record.status = .paused
             d.record.finished = nil
             d.record.activeSeconds = 0
+            d.record.note = nil
             d.live = JobSnapshot()
             begin(d)
         }

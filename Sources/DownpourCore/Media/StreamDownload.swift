@@ -20,7 +20,7 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
     /// What there is to fetch, and which of it is being fetched now.
     private var parts: [JobSnapshot] = []
     private var current: (index: Int, job: any PartJob)?
-    private var isAnnounced = false
+    private var isAnnounced = false, note: String?
 
     /// - Parameter work: a folder for what arrives. It is kept when stopping, so the download can resume.
     public init(spec: RequestSpec, source: MediaSource, work: URL, options: EngineOptions = .init(), limiters: [RateLimiter] = []) {
@@ -107,10 +107,10 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
     /// Finds out where everything is. If the network or the site is in trouble, it keeps trying for as long as the regular
     /// engine would.
     private func look(isFresh: Bool = false) async throws -> StreamPlan {
-        let note = work.appendingPathComponent("choice"), isNew = !FileManager.default.fileExists(atPath: work.path)
+        let choice = work.appendingPathComponent("choice"), isNew = !FileManager.default.fileExists(atPath: work.path)
         var source = source, tries = 0
         // The source can leave open which quality it is, and the site can have other files by now. Then the first choice counts.
-        if case .tool(let page, _, _, let ext) = source, let words = (try? String(contentsOf: note, encoding: .utf8))?.split(separator: "\n"), words.count == 2 {
+        if case .tool(let page, _, _, let ext) = source, let words = (try? String(contentsOf: choice, encoding: .utf8))?.split(separator: "\n"), words.count == 2 {
             source = .tool(page: page, format: String(words[0]), quality: String(words[1]), ext: ext)
         }
         while true {
@@ -118,7 +118,8 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
             do {
                 let plan = try await StreamPlan.make(source, as: spec, isFresh: isFresh, proxy: options.proxy)
                 try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
-                if isPage { try "\(plan.format)\n\(plan.quality)".write(to: note, atomically: true, encoding: .utf8) }
+                if isPage { try "\(plan.format)\n\(plan.quality)".write(to: choice, atomically: true, encoding: .utf8) }
+                lock.withLock { note = plan.note ?? note }
                 return plan
             } catch {
                 try Task.checkCancellation()
@@ -241,7 +242,7 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
     }
 
     public func snapshot() -> JobSnapshot {
-        let (phase, now, expected) = lock.withLock { (self.phase, current, parts) }
+        let (phase, now, expected, note) = lock.withLock { (self.phase, current, parts, self.note) }
         var parts = expected
         if let now {
             parts[now.index] = now.job.snapshot()
@@ -249,6 +250,7 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
         }
         var s = JobSnapshot.together(parts)
         s.phase = phase
+        s.note = note
         guard phase == .downloading else { s.speed = 0; s.connections = []; if case .processing = phase { s.fraction = 1 }; return s }
         // While one follows the other, the whole goes on.
         if let one = now.map({ parts[$0.index].phase }), [.retrying, .offline].contains(one) || one == .connecting && s.received == 0 { s.phase = one }

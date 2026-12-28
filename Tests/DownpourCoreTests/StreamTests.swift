@@ -6,7 +6,7 @@ import XCTest
 @MainActor
 final class StreamTests: XCTestCase {
     private var home: URL!
-    private let page = URL(string: "https://site.example/watch")!
+    private let page = URL(string: "https://site.example/watch")!, realHome = ProcessInfo.processInfo.environment["DOWNPOUR_HOME"]
 
     override func setUp() async throws {
         home = FileManager.default.temporaryDirectory.appendingPathComponent("stream-\(UUID().uuidString)")
@@ -14,9 +14,22 @@ final class StreamTests: XCTestCase {
         setenv("DOWNPOUR_NO_TOOLS", "1", 1) // hardly anybody has ffmpeg
     }
     override func tearDown() async throws {
-        unsetenv("DOWNPOUR_NO_TOOLS")
+        unsetenv("DOWNPOUR_NO_TOOLS"); unsetenv("DOWNPOUR_FENCE_ALSO")
+        if let realHome { setenv("DOWNPOUR_HOME", realHome, 1) } else { unsetenv("DOWNPOUR_HOME") }
         try? FileManager.default.removeItem(at: home)
     }
+
+    /// A stand-in for yt-dlp: a shell script that knows how often it has been asked, as `$n`.
+    private func pretend(_ script: String) throws {
+        let engine = home.appendingPathComponent("engine/Tools/yt-dlp"), file = engine.appendingPathComponent("yt-dlp_macos")
+        try FileManager.default.createDirectory(at: engine, withIntermediateDirectories: true)
+        try? FileManager.default.removeItem(at: calls)
+        try "#!/bin/bash\nread page\necho x >> '\(calls.path)'\nn=0; while read l; do n=$((n + 1)); done < '\(calls.path)'\n\(script)\n".write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: file.path)
+        setenv("DOWNPOUR_HOME", home.appendingPathComponent("engine").path, 1); setenv("DOWNPOUR_FENCE_ALSO", "/bin", 1)
+    }
+    private var calls: URL { home.appendingPathComponent("engine/Tools/cache/calls") }
+    private var asked: Int { (try? String(contentsOf: calls, encoding: .utf8))?.filter { $0 == "x" }.count ?? 0 }
 
     /// An HLS video in twelve pieces of about 200 KB. The same number of seconds, whatever is in them.
     private struct Clip {
@@ -181,19 +194,13 @@ final class StreamTests: XCTestCase {
 
     /// Two qualities of one video. The engine is only asked once, and the answer is for both, even if the first loses interest.
     func testPausingOneOfTwoFromTheSamePage() async throws {
-        let engine = home.appendingPathComponent("engine/Tools/yt-dlp"), notes = home.appendingPathComponent("engine/Tools/cache/calls"), sound = Reel.sound(count: 300, size: 900..<1100).ordinary
-        let server = try PageServer(["/a.m4a": .init(type: "audio/mp4", body: sound), "/b.m4a": .init(type: "audio/mp4", body: sound)])
-        try FileManager.default.createDirectory(at: engine, withIntermediateDirectories: true)
+        let sound = Reel.sound(count: 300, size: 900..<1100).ordinary, server = try PageServer(["/a.m4a": .init(type: "audio/mp4", body: sound), "/b.m4a": .init(type: "audio/mp4", body: sound)])
         let formats = ["a", "b"].map { "{\"format_id\":\"\($0)\",\"ext\":\"m4a\",\"vcodec\":\"none\",\"acodec\":\"mp4a\",\"protocol\":\"http\",\"url\":\"\(server.base)/\($0).m4a\"}" }.joined(separator: ",")
-        let script = "#!/bin/bash\nread page\necho x >> '\(notes.path)'\nSECONDS=0; while [ $SECONDS -lt 3 ]; do :; done\necho '{\"title\":\"Rain\",\"formats\":[\(formats)]}'\n"
-        XCTAssertTrue(FileManager.default.createFile(atPath: engine.appendingPathComponent("yt-dlp_macos").path, contents: Data(script.utf8), attributes: [.posixPermissions: 0o755]))
-        let before = ProcessInfo.processInfo.environment["DOWNPOUR_HOME"]
-        setenv("DOWNPOUR_HOME", home.appendingPathComponent("engine").path, 1); setenv("DOWNPOUR_FENCE_ALSO", "/bin", 1)
-        defer { if let before { setenv("DOWNPOUR_HOME", before, 1) } else { unsetenv("DOWNPOUR_HOME") }; unsetenv("DOWNPOUR_FENCE_ALSO") }
+        try pretend("SECONDS=0; while [ $SECONDS -lt 3 ]; do :; done\necho '{\"title\":\"Rain\",\"formats\":[\(formats)]}'")
 
         let c = center(), list = ["a", "b"].map { id in c.add(.init(request: RequestSpec(url: page), name: id + ".m4a", source: .tool(page: page, format: id, quality: "audio", ext: "m4a"), page: page)) }
         c.begin(list[0])
-        try await see("the question") { (try? String(contentsOf: notes, encoding: .utf8)) != nil }
+        try await see("the question") { asked > 0 }
         c.begin(list[1])
         try await Task.sleep(for: .milliseconds(300))
         c.pause(list[0])
@@ -201,7 +208,32 @@ final class StreamTests: XCTestCase {
         try await see("the other one") { list[1].status == .finished && list[1].record.ready == nil }
         XCTAssertEqual(try Data(contentsOf: list[1].record.file), sound)
         XCTAssertEqual(list[0].status, .paused)
-        XCTAssertEqual(try String(contentsOf: notes, encoding: .utf8), "x\n", "asked more than once")
+        XCTAssertEqual(asked, 1)
+    }
+
+    /// For a video that was found on a page, "1080p" is what the user would like. What it has is only known now.
+    func testLessThanChosen() async throws {
+        let film = Reel.both(Reel.picture(count: 60), Reel.sound(count: 90)), server = try PageServer(["/360.mp4": .init(type: "video/mp4", body: film), "/1080.mp4": .init(type: "video/mp4", body: film)]), c = center()
+        func answer(_ heights: Int...) -> String { "echo '{\"formats\":[\(heights.map { "{\"format_id\":\"\($0)\",\"ext\":\"mp4\",\"height\":\($0),\"protocol\":\"http\",\"url\":\"\(server.base)/\($0).mp4\"}" }.joined(separator: ","))]}'" }
+        func fetch(_ page: String) async throws -> Download {
+            let page = URL(string: page)!, choice = try XCTUnwrap(MediaInspector.standardChoices(for: page, seconds: nil, soundOnly: false).first { $0.label == "1080p" })
+            let d = c.add(.init(request: RequestSpec(url: page), name: "Rain.mp4", source: choice.source, page: page))
+            c.begin(d)
+            try await see("the film") { d.status == .finished && d.record.ready == nil }
+            return d
+        }
+        // YouTube sometimes offers less than it has.
+        try pretend("if [ $n = 1 ]; then \(answer(360)); else \(answer(360, 1080)); fi")
+        let full = try await fetch("https://site.example/moody")
+        XCTAssertNil(full.record.note)
+        XCTAssertEqual(Set(server.requests), ["/1080.mp4"])
+        XCTAssertEqual(asked, 2)
+        // And some videos don't have more. Then the user gets to know, also tomorrow.
+        try pretend(answer(360))
+        let small = try await fetch("https://site.example/old")
+        XCTAssertEqual(asked, 2)
+        c.save()
+        XCTAssertEqual(DownloadCenter(home: home.appendingPathComponent("support"), startsWorking: false)[small.id]?.record.note, "1080p wasn’t on offer, so this is 360p.")
     }
 
     func testPausingWhileNobodyAnswers() async throws {

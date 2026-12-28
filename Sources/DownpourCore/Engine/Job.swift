@@ -44,6 +44,8 @@ public struct JobSnapshot: Equatable, Sendable {
     public var resumable: Bool?
     public var spans: [Stretch] = []
     public var connections: [ConnectionInfo] = []
+    /// What the user should know about the result, in a sentence.
+    public var note: String?
 
     public init() {}
 
