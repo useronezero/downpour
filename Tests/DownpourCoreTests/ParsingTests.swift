@@ -126,8 +126,10 @@ final class ParsingTests: XCTestCase {
     }
 
     func testToolErrorsAreReadable() {
-        XCTAssertEqual(ToolDownload.explain("WARNING: x\nERROR: [youtube] dQw4w9WgXcQ: Private video. Sign in"), "yt-dlp says: Private video. Sign in")
-        XCTAssertEqual(ToolDownload.explain("ERROR: Unsupported URL: https://x"), "No downloadable video was found on this page.")
+        XCTAssertEqual(EngineRoom.explain("WARNING: x\nERROR: [youtube] dQw4w9WgXcQ: Private video. Sign in").text, "The site says: Private video. Sign in")
+        XCTAssertEqual(EngineRoom.explain("ERROR: Unsupported URL: https://x").text, "No downloadable video was found on this page.")
+        XCTAssertTrue(EngineRoom.explain("ERROR: Unsupported URL: https://x").isUnknownPage)
+        XCTAssertEqual(EngineRoom.explain("ERROR: [youtube] abc: Sign in to confirm your age. Use --cookies-from-browser or --cookies. See  https://x").text, "The site says: Sign in to confirm your age")
     }
 
     func testReadingWhatYtDlpFound() throws {
@@ -135,12 +137,41 @@ final class ParsingTests: XCTestCase {
         func offer(_ json: String) throws -> MediaOffer { MediaInspector.offer(try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]), page: page) }
         // A plain file: nothing is known about it, which JSON writes as null.
         XCTAssertEqual(try offer(#"{"title":"Clip","formats":[{"format_id":"0","ext":"mp4","height":null,"vcodec":null,"acodec":null}]}"#).choices.map(\.label), ["Best quality"])
-        let full = try offer(#"{"title":"Film","duration":125,"formats":[{"vcodec":"none","acodec":"mp4a","filesize":1000},{"vcodec":"avc1.4d","acodec":"none","height":720,"fps":30,"filesize":5000},{"vcodec":"vp9","acodec":"none","height":1080,"fps":60,"filesize":9000},{"vcodec":"none","acodec":"none","height":90,"ext":"mhtml"}]}"#)
+        let full = try offer(#"{"title":"Film","duration":125,"formats":[{"format_id":"a","ext":"m4a","vcodec":"none","acodec":"mp4a","filesize":1000},{"format_id":"v","ext":"mp4","vcodec":"avc1.4d","acodec":"none","height":720,"fps":30,"filesize":5000},{"format_id":"w","ext":"mp4","vcodec":"avc1.64","acodec":"none","height":1080,"fps":60,"filesize":9000},{"vcodec":"none","acodec":"none","height":90,"ext":"mhtml"}]}"#)
         XCTAssertEqual(full.choices.map(\.label), ["1080p60", "720p", "Audio only"])
         XCTAssertEqual(full.choices.map(\.size), [10000, 6000, 1000])
         XCTAssertEqual(full.choices[0].detail, "2:05")
         XCTAssertNotNil(try offer(#"{"title":"Live","is_live":true,"formats":[{"vcodec":"avc1","height":720}]}"#).problem)
         XCTAssertNotNil(try offer(#"{"formats":[]}"#).problem)
+    }
+
+    func testChoosingFormatsAsYouTubeHasThem() throws {
+        func f(_ id: String, _ ext: String, _ v: String?, _ a: String?, _ height: Int? = nil, fps: Int? = nil, way: String = "https", size: Int? = nil, channels: Int? = nil) -> [String: Any] {
+            ["format_id": id, "ext": ext, "vcodec": v as Any? ?? NSNull(), "acodec": a as Any? ?? NSNull(), "height": height as Any? ?? NSNull(), "fps": fps as Any? ?? NSNull(), "protocol": way, "filesize": size as Any? ?? NSNull(), "audio_channels": channels as Any? ?? NSNull()]
+        }
+        let formats = [f("sb0", "mhtml", "none", "none", 180), f("234", "mp4", "none", nil, way: "m3u8_native"), f("251-drc", "webm", "none", "opus", size: 99, channels: 2), f("140-drc", "m4a", "none", "mp4a.40.2", size: 99, channels: 2),
+                       f("140", "m4a", "none", "mp4a.40.2", size: 100, channels: 2), f("251", "webm", "none", "opus", size: 90, channels: 2), f("258", "m4a", "none", "mp4a.40.2", size: 300, channels: 6),
+                       f("18", "mp4", "avc1.42", "mp4a.40.2", 360, size: 500), f("312", "mp4", "avc1.64", "none", 1080, fps: 60, way: "m3u8_native"), f("299", "mp4", "avc1.64", "none", 1080, fps: 60, size: 3000), f("303", "webm", "vp9", "none", 1080, fps: 60, size: 2800), f("399", "mp4", "av01.0", "none", 1080, fps: 60, size: 1400),
+                       f("308", "webm", "vp9", "none", 1440, fps: 60, size: 5000), f("628", "mp4", "vp09.00", "none", 2160, fps: 60, way: "m3u8_native"), f("315", "webm", "vp9", "none", 2160, fps: 60, size: 9000)]
+        let offer = MediaInspector.offer(["title": "Film", "duration": 60, "formats": formats], page: URL(string: "https://www.youtube.com/watch?v=1")!)
+        XCTAssertEqual(offer.choices.map(\.label), ["4K60", "1440p60", "1080p60", "360p", "Audio only"])
+        let asked = offer.choices.map { c -> String in if case .tool(_, let format, _, _) = c.source { return String(format.prefix { $0 != "/" }) } else { return "" } }
+        // H.264 where there is any, because it plays everywhere. Stereo rather than surround, and never without sound.
+        XCTAssertEqual(asked, ["315+251", "308+251", "299+140", "18", "140"])
+        XCTAssertEqual(offer.choices.map(\.ext), ["webm", "webm", "mp4", "mp4", "m4a"])
+        XCTAssertEqual(offer.choices.map(\.size), [9090, 5090, 3100, 500, 100])
+        XCTAssertEqual(offer.note, "4K60 and 1440p60 need a player such as IINA or VLC.")
+        // Protected, or only pictures.
+        XCTAssertEqual(MediaInspector.offer(["formats": [["format_id": "1", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 720, "has_drm": true]]], page: URL(string: "https://x.com/")!).problem, DownloadError.protected.message)
+    }
+
+    func testCookiesForAndFromTheEngine() {
+        let list = StreamPlan.cookies(#"a=1; Domain=.example.com; Path=/v; Secure; Expires=99; b="x y"; Domain=cdn.example.com; Path=/"#)
+        XCTAssertEqual(list, [BrowserCookie(name: "a", value: "1", domain: ".example.com", path: "/v", secure: true, hostOnly: false), BrowserCookie(name: "b", value: "x y", domain: "cdn.example.com", path: "/")])
+        let file = EngineRoom.cookieFile(list + [BrowserCookie(name: "evil", value: "x\n.bank.example\tTRUE\t/\tFALSE\t9\tb\tc", domain: "example.com")])
+        let lines = file.split(separator: "\n")
+        XCTAssertEqual(lines.count, 3, "a cookie can't add a line of its own")
+        XCTAssertTrue(lines[1].hasPrefix(".example.com\tTRUE\t/v\tTRUE\t") && lines[1].hasSuffix("\ta\t1"))
     }
 
     func testOldSettingsFilesStillLoad() throws {

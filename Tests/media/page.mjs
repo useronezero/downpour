@@ -1,0 +1,127 @@
+// Videos that only the engine can find: Downpour asks yt-dlp what is behind a page, and fetches it itself.
+// A stand-in for yt-dlp answers whatever each test wants. Usage: node page.mjs <fixtures folder>
+import { execFile, execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { promisify } from 'node:util';
+
+const sh = promisify(execFile), root = path.resolve(process.argv[2]), cli = path.resolve(import.meta.dirname, '../../.build/debug/downpour-cli');
+const dir = fs.mkdtempSync(path.join(process.env.TEST_TMP ?? os.tmpdir(), 'page-')), check = (ok, why) => { if (!ok) throw new Error(why); }, page = 'https://video.example/watch?v=1';
+const G = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y'];
+execFileSync('ffmpeg', [...G, '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=30:duration=24', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=24:sample_rate=48000', '-map', '0:v', '-c:v', 'libvpx-vp9', '-deadline', 'realtime', '-cpu-used', '8', '-b:v', '1M', '-g', '60', path.join(dir, 'picture.webm'), '-map', '1:a', '-c:a', 'libopus', path.join(dir, 'sound.webm')]);
+
+/** Serves the files and plays yt-dlp. `answer(call)` gets { args, jar, n } and returns { info }, { error } or { files }. */
+async function world(name, answer, o = {}) {
+  const calls = [], asked = [], home = path.join(dir, name + '-home'); let active = 0, peak = 0;
+  const server = http.createServer(async (q, r) => {
+    const u = new URL(q.url, 'http://x');
+    if (u.pathname === '/engine') { let b = ''; for await (const c of q) b += c; const call = { ...JSON.parse(b), n: calls.length + 1 }; calls.push(call); return r.end(JSON.stringify(answer(call))); }
+    asked.push({ path: u.pathname, query: u.search, headers: q.headers });
+    active++; peak = Math.max(peak, active); await new Promise(f => setTimeout(f, o.latency ?? 0)); active--;
+    const refuse = o.refuse?.(u, q, asked.length); if (refuse) { r.writeHead(refuse); return r.end(); }
+    const file = [dir, root].map(d => path.join(d, u.pathname)).find(f => fs.existsSync(f)); if (!file) { r.writeHead(404); return r.end(); }
+    const data = fs.readFileSync(file), m = /bytes=(\d+)-(\d+)/.exec(q.headers.range ?? '');
+    if (m && !o.noRange) { const a = +m[1], b = Math.min(+m[2], data.length - 1); r.writeHead(206, { 'content-range': `bytes ${a}-${b}/${data.length}`, 'content-length': b - a + 1 }); return r.end(data.subarray(a, b + 1)); }
+    r.writeHead(200, { 'content-length': data.length }); r.end(data);
+  });
+  await new Promise(f => server.listen(0, '127.0.0.1', f));
+  const url = `http://127.0.0.1:${server.address().port}`, tool = path.join(home, 'Tools/yt-dlp/yt-dlp_macos');
+  const w = { url, home, calls, asked, peak: () => peak, close: () => { server.closeAllConnections(); server.close(); }, tool: engine(url),
+    run: async (args, env = {}) => { try { return (await sh(cli, [o.page ?? page, '--page', ...args], { timeout: 50000, env: { ...process.env, DOWNPOUR_HOME: home, DOWNPOUR_NO_TOOLS: '1', ...env } })).stdout.trim(); } catch (e) { return (e.stdout ?? '').trim() || String(e) + e.signal + e.code + (e.stderr ?? "").slice(0, 900); } } };
+  if (!o.isBare) { fs.mkdirSync(path.dirname(tool), { recursive: true }); fs.writeFileSync(tool, w.tool, { mode: 0o755 }); fs.writeFileSync(path.join(home, 'Tools/qjs'), '', { mode: 0o755 }); }
+  return w;
+}
+const engine = url => `#!${process.execPath}
+const fs = require('fs'), args = process.argv.slice(2), after = n => args[args.indexOf(n) + 1], jar = args.includes('--cookies') ? after('--cookies') : null;
+if (args[0] === '--version') { console.log('1'); process.exit(); }
+fetch('${url}/engine', { method: 'POST', body: JSON.stringify({ args, jar: jar && { file: jar, mode: (fs.statSync(jar).mode & 0o777).toString(8), text: fs.readFileSync(jar, 'utf8') } }) }).then(r => r.json()).then(a => {
+  if (a.error) { console.error('ERROR: ' + a.error); process.exit(1); }
+  for (const [id, ext, from] of a.files ?? []) { fs.copyFileSync(from, after('-o').replace('%(format_id)s', id).replace('%(ext)s', ext)); console.log('DP|finished|100|100|NA|50'); }
+  if (a.info) console.log(JSON.stringify(a.info));
+});
+`;
+const headers = { 'User-Agent': 'Engine/1', Referer: page, 'Accept-Language': 'en-us' };
+const picture = (url, more = {}) => ({ format_id: '137', ext: 'mp4', vcodec: 'avc1.64', acodec: 'none', height: 720, filesize: 9e6, protocol: 'https', url: url + '/picture.mp4', http_headers: headers, ...more });
+const sound = (url, more = {}) => ({ format_id: '140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a.40.2', filesize: 4e5, protocol: 'https', url: url + '/sound.m4a', http_headers: headers, ...more });
+const info = (...formats) => ({ info: { title: 'Rain', duration: 24, formats } });
+const out = n => path.join(dir, n);
+
+async function good(file, { height = 720, video = true, audio = true, codec = 'h264' } = {}) {
+  const j = JSON.parse((await sh('ffprobe', ['-v', 'error', '-count_packets', '-show_entries', 'stream=codec_type,codec_name,height,nb_read_packets:format=duration,format_name', '-of', 'json', file])).stdout), of = t => j.streams.find(s => s.codec_type === t);
+  const damage = (await sh('ffmpeg', ['-v', 'warning', '-i', file, '-f', 'null', '-'])).stderr.trim();
+  check(!damage, 'damaged: ' + damage.slice(0, 200)); check(Math.abs(+j.format.duration - 24) < 0.5, `lasts ${j.format.duration}s`); check(!!of('audio') === audio && !!of('video') === video, 'tracks: ' + JSON.stringify(j.streams));
+  if (video) check(of('video').height === height && +of('video').nb_read_packets === 720 && of('video').codec_name === codec, JSON.stringify(of('video')));
+  return j.format.format_name.split(',').includes('mp4') ? 'mp4' : j.format.format_name;
+}
+
+const tests = {
+  async 'Downpour fetches it itself'() {
+    let w; w = await world('own', () => info(sound(w.url, { cookies: 'pass=yes; Domain=127.0.0.1; Path=/; Expires=1' }), picture(w.url, { cookies: 'pass=yes; Domain=127.0.0.1; Path=/; Expires=1' })), { latency: 250 });
+    const list = await w.run(['--inspect']); check(/^720p \| 0:24 \| 9400000\nAudio only \| 0:24 \| 400000$/.test(list), list);
+    const r = await w.run(['--pick', '720p', '-o', out('own.mp4')]); check(r.includes('"finished"'), r);
+    check(w.calls.length === 2, `asked yt-dlp ${w.calls.length} times`); check(w.peak() >= 4, `only ${w.peak()} connections`);
+    const h = w.asked.at(-1).headers; check(h['user-agent'] === 'Engine/1' && h.referer === page && h.cookie === 'pass=yes' && h['accept-language'] === 'en-us', JSON.stringify(h));
+    check(w.calls[0].args.join(' ').includes('--js-runtimes quickjs:') && w.calls[0].args.slice(-2).join() === '--,' + page, w.calls[0].args.join(' ')); w.close();
+    return `${await good(out('own.mp4'))}, ${w.peak()} connections`;
+  },
+  async 'addresses that expire'() {
+    let w, now = 0, n = 0; w = await world('expired', () => { now++; return info(sound(`${w.url}`, { url: `${w.url}/sound.m4a?t=${now}` }), picture(w.url, { url: `${w.url}/picture.mp4?t=${now}` })); }, { latency: 30, refuse: u => { if (++n === 3) now++; return u.search !== '?t=' + now ? 403 : 0; } });
+    const r = await w.run(['--pick', '720p', '-n', '2', '-o', out('exp.mp4')]); check(r.includes('"finished"'), r); check(w.calls.length === 2, `asked ${w.calls.length} times`); w.close(); return good(out('exp.mp4'));
+  },
+  async 'a protocol that only yt-dlp knows'() {
+    let w; w = await world('odd', c => c.args.includes('-J') ? info(sound(w.url, { protocol: 'mms' }), picture(w.url, { protocol: 'mms' })) : { files: [['137', 'mp4', path.join(root, 'picture.mp4')], ['140', 'm4a', path.join(root, 'sound.m4a')]] });
+    const r = await w.run(['--pick', '720p', '-o', out('odd.mp4')]); check(r.includes('"finished"'), r); const last = w.calls.at(-1).args; check(last[last.indexOf('-f') + 1].startsWith('137,140/'), last.join(' ')); w.close(); return good(out('odd.mp4'));
+  },
+  async 'a server that only talks to yt-dlp'() {
+    let w; w = await world('shy', c => c.args.includes('-J') ? info(sound(w.url), picture(w.url)) : { files: [['137', 'mp4', path.join(root, 'picture.mp4')], ['140', 'm4a', path.join(root, 'sound.m4a')]] }, { refuse: (u, q) => q.headers.range === 'bytes=0-0' ? 0 : 403 });
+    const r = await w.run(['--pick', '720p', '-o', out('shy.mp4')]); check(r.includes('"finished"'), r); w.close(); return good(out('shy.mp4'));
+  },
+  async 'HLS behind a page'() {
+    let w; w = await world('hls', () => info(sound(w.url, { protocol: 'm3u8_native', ext: 'mp4', acodec: null, url: w.url + '/fmp4/a.m3u8' }), picture(w.url, { protocol: 'm3u8_native', url: w.url + '/fmp4/v.m3u8' })));
+    const r = await w.run(['--pick', '720p', '-o', out('hls.mp4')]); check(r.includes('"finished"'), r); check(w.calls.length === 1, 'asked twice'); w.close(); return good(out('hls.mp4'));
+  },
+  async '4K, which only exists as WebM'() {
+    let w; w = await world('webm', () => info(sound(w.url), { ...sound(w.url), format_id: '251', ext: 'webm', acodec: 'opus', url: w.url + '/sound.webm' }, picture(w.url), picture(w.url, { format_id: '315', ext: 'webm', vcodec: 'vp9', height: 2160, url: w.url + '/picture.webm' })));
+    const list = await w.run(['--inspect']); check(/^4K[^\n]*\n720p[^\n]*\nAudio only[^\n]*\nnote: 4K needs a player such as IINA or VLC\.$/.test(list), list);
+    const r = await w.run(['--pick', '4K', '-o', out('4k.webm')]); check(r.includes('"finished"'), r); w.close(); return good(out('4k.webm'), { height: 360, codec: 'vp9' });
+  },
+  async 'a server without ranges'() {
+    let w; w = await world('whole', () => info(picture(w.url, { url: w.url + '/src720.mp4', acodec: 'mp4a' })), { noRange: true });
+    const r = await w.run(['--pick', '720p', '-o', out('whole.mp4')]); check(r.includes('"finished"') && r.includes(`"total":${fs.statSync(path.join(root, 'src720.mp4')).size}`), r); w.close(); return good(out('whole.mp4'));
+  },
+  async 'stop and resume'() {
+    let w; w = await world('resume', () => info(sound(w.url), picture(w.url)), { latency: 200 });
+    const a = ['--pick', '720p', '-n', '1', '-o', out('res.mp4')], r = await w.run([...a, '--stop-after', '4500000']); check(r.includes('stopped'), r); const before = w.asked.length;
+    await w.run(a); const twice = w.asked.filter(q => q.headers.range !== 'bytes=0-0').map(q => q.path + q.headers.range), again = twice.length - new Set(twice).size; check(again <= 1, `${again} pieces fetched again`); w.close(); return good(out('res.mp4'));
+  },
+  async 'sound only'() { let w; w = await world('sound', () => info(sound(w.url), picture(w.url))); const r = await w.run(['--pick', 'Audio only', '-o', out('s.m4a')]); check(r.includes('"finished"'), r); w.close(); return good(out('s.m4a'), { video: false }); },
+  async 'cookies'() {
+    const cookie = ['--cookie', 'login=abc@.video.example', '--cookie', 'other=1@else.example'];
+    let w; w = await world('cookies', () => info(sound(w.url), picture(w.url))); await w.run(['--inspect', ...cookie]);
+    const jar = w.calls[0].jar; check(jar?.mode === '600' && /^\.?video\.example\t(TRUE|FALSE)\t\/\t\w+\t\d+\tlogin\tabc$/m.test(jar.text), JSON.stringify(jar)); check(!fs.existsSync(jar.file), 'the cookies are still on disk'); w.close();
+    // YouTube is asked as a stranger first, and as the visitor only if that isn't enough.
+    w = await world('tube', c => c.jar ? info(sound(w.url), picture(w.url)) : { error: '[youtube] 1: Sign in to confirm your age' }, { page: 'https://www.youtube.com/watch?v=1' });
+    const r = await w.run(['--inspect', ...cookie]); check(r.startsWith('720p') && w.calls.length === 2 && !w.calls[0].jar && w.calls[1].jar, r + JSON.stringify(w.calls)); w.close();
+  },
+  async 'what went wrong, in words'() {
+    let w; w = await world('wrong', () => ({ error: 'Unsupported URL: ' + page })); let r = await w.run(['--inspect']); check(r === 'problem: No downloadable video was found on this page.', r); w.close();
+    w = await world('wrong2', () => ({ error: '[x] 12: This video is private; please report this issue on https://github.com' })); r = await w.run(['--inspect']); check(r === 'problem: The site says: This video is private', r); w.close();
+  },
+  async 'the copy inside the app'() {
+    const w = await world('bundle', () => info(sound('http://127.0.0.1:9'), picture('http://127.0.0.1:9')), { isBare: true }), tools = path.join(w.home, 'Tools');
+    const pack = v => { const d = out('bundle' + v), s = path.join(d, 'src'); fs.mkdirSync(s, { recursive: true }); fs.writeFileSync(path.join(s, 'yt-dlp_macos'), w.tool + '// ' + v, { mode: 0o755 }); execFileSync('ditto', ['-c', '-k', s, path.join(d, 'yt-dlp.zip')]);
+      for (const a of ['arm64', 'x86_64']) fs.writeFileSync(path.join(d, 'qjs-' + a), v); fs.writeFileSync(path.join(d, 'versions.json'), JSON.stringify({ tool: v, engine: '1' })); for (const f of fs.readdirSync(d)) execFileSync('xattr', ['-w', 'com.apple.quarantine', '0081;0;Test;', path.join(d, f)]); return d; };
+    const is = () => fs.readFileSync(path.join(tools, 'yt-dlp/yt-dlp_macos'), 'utf8').split('// ').at(-1), use = async v => { const r = await w.run(['--inspect'], { DOWNPOUR_ENGINE: pack(v) }); check(r.startsWith('720p'), r); };
+    await use('2026.05.05'); check(is() === '2026.05.05', is()); check((fs.statSync(path.join(tools, 'qjs')).mode & 0o111) !== 0, 'the JavaScript engine can’t be started');
+    for (const f of ['qjs', 'yt-dlp', 'yt-dlp/yt-dlp_macos']) check(!execFileSync('xattr', [path.join(tools, f)], { encoding: 'utf8' }).includes('quarantine'), f + ' is quarantined');
+    await use('2026.06.01'); check(is() === '2026.06.01', 'a newer app brings a newer engine'); await use('2026.01.01'); check(is() === '2026.06.01', 'never an older one');
+    check(fs.readdirSync(tools).sort().join() === 'installed.json,qjs,yt-dlp', fs.readdirSync(tools).join()); w.close();
+  },
+};
+
+let failed = 0; const only = process.argv[3]; if (only) for (const n of Object.keys(tests)) if (!n.includes(only)) delete tests[n];
+await Promise.all(Object.entries(tests).map(async ([name, f]) => { try { const note = await f(); console.log(`  ok   ${name}${note ? ' — ' + note : ''}`); } catch (e) { failed++; console.log(`  FAIL ${name}: ${e.message.slice(0, 500)}`); } }));
+if (process.env.KEEP) console.log('kept', dir); else fs.rmSync(dir, { recursive: true, force: true });
+console.log(`${Object.keys(tests).length - failed}/${Object.keys(tests).length} passed`); process.exit(failed ? 1 : 0);

@@ -223,7 +223,8 @@ actor EngineRoom {
         var text = String(line)
         if let r = text.range(of: "ERROR: ") { text = String(text[r.upperBound...]) }
         if text.hasPrefix("["), let i = text.firstIndex(of: "]") { text = text[text.index(after: i)...].trimmingCharacters(in: .whitespaces) }
-        if let r = text.range(of: #"^[\w-]{6,}: "#, options: .regularExpression) { text.removeSubrange(r) }
+        // The site's own number for the video.
+        if let r = text.range(of: #"^([\w-]{6,}|\w*\d[\w-]*): "#, options: .regularExpression) { text.removeSubrange(r) }
         if text.contains("Unsupported URL") { return Problem(text: "No downloadable video was found on this page.", isUnknownPage: true) }
         if text.localizedCaseInsensitiveContains("drm") { return Problem(text: DownloadError.protected.message) }
         // Its advice is for people who use it in Terminal.

@@ -68,16 +68,13 @@ if inspecting || pick != nil {
     if inspecting || offer.choices.isEmpty {
         for c in offer.choices { print("\(c.label) | \(c.detail ?? "-") | \(c.size ?? 0)") }
         if let problem = offer.problem { print("problem: \(problem)") }
+        if let note = offer.note { print("note: \(note)") }
         exit(0)
     }
     guard let choice = offer.choices.first(where: { $0.label == pick }), let source = choice.source else { print("no such choice"); exit(1) }
     let work = output.appendingPathExtension("work")
     let limiters = [RateLimiter(bytesPerSecond: limit)]
-    if case .tool(let page, let format, let sort, let ext) = source {
-        job = ToolDownload(page: page, as: spec, format: format, sort: sort, ext: ext, work: work, estimate: choice.size, options: options, limiters: limiters)
-    } else {
-        job = StreamDownload(spec: spec, source: source, work: work, options: options, limiters: limiters)
-    }
+    job = StreamDownload(spec: spec, source: source, work: work, options: options, limiters: limiters)
 }
 let started = Date()
 var name = ""

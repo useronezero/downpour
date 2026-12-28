@@ -48,3 +48,4 @@ while read -r name version url sum; do
     mv "$OUT/$name.part" "$OUT/$name"
   fi
 done < "$LIST"
+awk '$1=="yt-dlp.zip"{t=$2} $1=="qjs-arm64"{e=$2} END{printf "{\"tool\":\"%s\",\"engine\":\"%s\"}\n", t, e}' "$LIST" > "$OUT/versions.json"

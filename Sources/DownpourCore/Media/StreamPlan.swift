@@ -5,7 +5,7 @@ import Foundation
 public enum MediaSource: Codable, Equatable, Sendable {
     case hls(playlist: URL, audio: URL?)
     case dash(manifest: URL, video: String?, audio: String?)
-    /// Handled by the separately installed yt-dlp.
+    /// A page that the video engine can read. `format` is what to ask for, in yt-dlp's own words.
     case tool(page: URL, format: String, sort: String?, ext: String)
     /// Some of the files in a ZIP archive.
     case zip(entries: [ZipIndex.Entry])
@@ -23,6 +23,8 @@ struct StreamPlan: Equatable {
         var range: Range<Int64>?
         var key: Key?
         var duration: Double = 0
+        /// For one that can only be fetched whole.
+        var size: Int64?
     }
     struct Track: Equatable {
         var isVideo: Bool
@@ -31,10 +33,14 @@ struct StreamPlan: Equatable {
         var container: String
         /// For a stretch of a ZIP archive: what to take out of it.
         var entries: [ZipIndex.Entry] = []
+        /// Tells this version of the video from others.
+        var id = ""
     }
 
     var tracks: [Track]
     var duration: Double
+    /// Who to be when fetching these, if not the one who asked for the page.
+    var visitor: RequestSpec?
     var count: Int { tracks.reduce(0) { $0 + $1.parts.count } }
 }
 
@@ -144,7 +150,7 @@ extension StreamPlan {
         return StreamPlan(tracks: tracks, duration: 0)
     }
 
-    private static func hlsTrack(_ url: URL, isVideo: Bool, _ fetcher: Fetcher) async throws -> (Track, Double) {
+    static func hlsTrack(_ url: URL, isVideo: Bool, _ fetcher: Fetcher) async throws -> (Track, Double) {
         let (text, base) = try await fetcher.text(url)
         var list = try HLSPlaylist(text, base: base)
         if list.isMaster, let best = list.variants.max(by: { $0.bandwidth < $1.bandwidth }) {
@@ -175,9 +181,11 @@ extension StreamPlan {
     }
 
     /// Cuts a single large file into pieces, so it can be fetched over several connections.
-    private static func slices(of url: URL, _ fetcher: Fetcher) async throws -> [Part] {
-        let (_, http) = try await fetcher.get(url, range: 0..<1)
-        guard http.statusCode == 206, let total = ContentRange(http.value(forHTTPHeaderField: "Content-Range"))?.total else { return [Part(url: url)] }
+    static func slices(of url: URL, _ fetcher: Fetcher) async throws -> [Part] {
+        let (_, http) = try await fetcher.piece(of: url, 0..<1)
+        guard http.statusCode == 206, let total = ContentRange(http.value(forHTTPHeaderField: "Content-Range"))?.total else {
+            return [Part(url: url, size: http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init).flatMap { $0 > 0 ? $0 : nil })]
+        }
         return slices(0..<total, of: url)
     }
 
