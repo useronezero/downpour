@@ -37,12 +37,24 @@ public enum MediaInspector {
     ///   - page: what has named it. A page on the internet can't have this look at anything in the user's own network.
     ///   - leavesOutYouTube: for the extension from Google's store, which must have nothing to do with it.
     public static func inspect(_ spec: RequestSpec, on page: URL?, proxy: ProxySettings? = nil, leavesOutYouTube: Bool = false) async -> MediaOffer {
-        await inspect(spec, proxy: proxy, border: Border(around: page, proxy: proxy, avoiding: leavesOutYouTube ? Border.youTube : []))
+        await inspect(spec, proxy: proxy, border: Border(around: page, proxy: proxy, leavesOutYouTube: leavesOutYouTube))
     }
     public static func inspect(_ spec: RequestSpec, proxy: ProxySettings? = nil) async -> MediaOffer { await inspect(spec, proxy: proxy, border: nil) }
 
     private static func inspect(_ spec: RequestSpec, proxy: ProxySettings?, border: Border?) async -> MediaOffer {
-        do { return try await stream(spec, proxy: proxy, border: border).offer } catch { return MediaOffer(choices: [], problem: DownloadError(error).message) }
+        do {
+            var offer = try await stream(spec, proxy: proxy, border: border).offer
+            if let border { offer.choices = await open(offer.choices, border) }
+            return offer
+        } catch { return MediaOffer(choices: [], problem: DownloadError(error).message) }
+    }
+
+    /// Without those that lead somewhere they mustn't. A page can name any number of servers in a playlist, and all of them
+    /// have to be looked up, so there is an end to it.
+    static func open(_ choices: [MediaChoice], _ border: Border) async -> [MediaChoice] {
+        var open: [MediaChoice] = []
+        for c in choices.prefix(12) { if await border.mayPass(c.source) { open.append(c) } }
+        return open
     }
 
     /// What a playlist has to offer, and what it takes to recognise it.
@@ -64,10 +76,12 @@ public enum MediaInspector {
             data = answer.0
             base = answer.1.url ?? base
         }
-        let text = String(decoding: data.prefix(4096), as: UTF8.self)
-        if text.contains("#EXTM3U") { return try await hls(String(decoding: data, as: UTF8.self), base: base, fetcher) }
-        if text.contains("<MPD") || text.contains("\"clip_id\"") { return try dash(data, base: base) }
-        throw DownloadError.unsupported("This isn't a video Downpour understands.")
+        let text = String(decoding: data.prefix(4096), as: UTF8.self), stream: Stream
+        if text.contains("#EXTM3U") { stream = try await hls(String(decoding: data, as: UTF8.self), base: base, fetcher) }
+        else if text.contains("<MPD") || text.contains("\"clip_id\"") { stream = try dash(data, base: base) }
+        else { throw DownloadError.unsupported("This isn't a video Downpour understands.") }
+        guard border.map({ b in stream.pieces.allSatisfy { b.isOpen($0) } }) ?? true else { throw DownloadError.unsupported("This leads to a place where the page has no business.") }
+        return stream
     }
 
     // MARK: HLS
@@ -165,14 +179,15 @@ public enum MediaInspector {
     ///   - leavesOutYouTube: for the extension from Google's store, which must have nothing to do with it.
     ///   - renew: gets a newer engine, and says whether there was one.
     public static func inspectPage(_ page: URL, as visitor: RequestSpec? = nil, leavesOutYouTube: Bool = false, proxy: ProxySettings? = nil, renew: (@Sendable () async -> Bool)? = nil) async -> MediaOffer {
-        if leavesOutYouTube {
-            // The engine follows whatever is built into a page, so it doesn't get to see one that has something from there.
-            let border = Border(around: page, proxy: proxy, avoiding: Border.youTube), text = try? await Fetcher((visitor ?? RequestSpec(url: page)).aimed(at: page), proxy: proxy, border: border).text(page)
-            guard let text, !border.isIn(text.0, at: text.1) else { return MediaOffer(choices: [], problem: "No downloadable video was found on this page.") }
-        }
+        let border = Border(around: page, proxy: proxy, leavesOutYouTube: leavesOutYouTube), isRead = leavesOutYouTube && !isVideoPage(page)
+        // The engine doesn't get to see a page that has something from there.
+        if isRead {
+            let text = try? await Fetcher((visitor ?? RequestSpec(url: page)).aimed(at: page), proxy: proxy, border: border).text(page)
+            guard let text, !Border.hasYouTube(text.0, at: text.1) else { return MediaOffer(choices: [], problem: "No downloadable video was found on this page.") }
+        } else if leavesOutYouTube, Border.isYouTube(page) { return MediaOffer(choices: [], problem: "This extension can’t save videos from this site.") }
         for attempt in 0... {
             do {
-                var info = try await EngineRoom.shared.read(page, as: visitor, ["--no-playlist", "--playlist-items", "1"] + (leavesOutYouTube ? ["--use-extractors", "default,-youtube.*"] : []))
+                var info = try await EngineRoom.shared.read(page, as: visitor, ["--no-playlist", "--playlist-items", "1"] + border.options(isRead: isRead))
                 if let first = (info["entries"] as? [[String: Any]])?.first { info = first }
                 return offer(info, page: page)
             } catch let problem as EngineRoom.Problem {

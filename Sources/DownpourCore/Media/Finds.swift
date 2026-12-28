@@ -48,6 +48,8 @@ struct Finds {
         /// By these it is recognised on another server: some of its pieces, and the ends of those playlists' addresses.
         var marks: Set<String> = []
         var doors: Set<String> = []
+        /// Where its pieces come from, for the cookies.
+        var sources: [URL] = []
         /// From the engine: for each of its files, the addresses it can have. The best comes last.
         var files: [[String]] = []
         /// The engine has found no other video on that page.
@@ -61,7 +63,9 @@ struct Finds {
         fileprivate(set) var name = ""
         /// The server doesn't have it. `isRefused` if it wouldn't say, which can change.
         fileprivate(set) var isMissing = false
-        var isRefused = false
+        fileprivate(set) var isRefused = false
+        /// Of a picture: the smaller ones that it has taken the place of. They have to do if it isn't there.
+        fileprivate(set) var smaller: [URL] = []
         /// The find that leads to the very same file, and the one that offers the same and more.
         fileprivate(set) var twin: Int?
         fileprivate(set) var keeper: Int?
@@ -86,6 +90,7 @@ struct Finds {
     private var pictures: [String: Int] = [:]
     private var links: [String: [Int]] = [:]
     private var stands: [String: Int] = [:]
+    private var smalls: [Int: Set<String>] = [:]
     /// Who has which name, in the order in which they were found.
     private var seats: [String: [Int]] = [:]
     private var untidy = Set<String>()
@@ -95,6 +100,7 @@ struct Finds {
     init(most: Int) { self.most = most }
 
     var isEmpty: Bool { list.allSatisfy(\.isGone) }
+    var isFull: Bool { list.count >= most }
     func place(of key: String) -> Int? { places[key] }
     /// Whether this is the playlist of one quality of a stream that is in here.
     func isInner(_ key: String) -> Bool { inner.contains(key) }
@@ -106,7 +112,7 @@ struct Finds {
     @discardableResult
     mutating func add(_ find: Found, _ note: Note, or other: String? = nil) -> Int? {
         let key = ContentFinder.key(find.url), id = list.count
-        guard places[key] == nil, id < most else { return nil }
+        guard places[key] == nil, !isFull else { return nil }
         var find = find, note = note
         find.id = id
         if let other, seats[find.name]?.isEmpty == false, seats[other]?.isEmpty != false { find.name = other }
@@ -130,8 +136,11 @@ struct Finds {
     mutating func alias(_ key: String, of id: Int) { if places[key] == nil { places[key] = id; if parts.contains(key) { isUnsettled = true } } }
 
     mutating func change(_ id: Int, _ body: (inout Found) -> Void) {
+        let hadNumber = isNumbered(id)
         body(&list[id])
         changed.insert(id)
+        // It has turned out to be a video, for instance.
+        if !hadNumber, isNumbered(id), !list[id].isGone { sit(id) }
     }
     mutating func note(_ id: Int, _ body: (inout Note) -> Void) { body(&notes[id]) }
 
@@ -154,6 +163,7 @@ struct Finds {
             $0.picture = old.picture ?? old.url
             $0.title = old.title ?? find.title
         }
+        notes[id].smaller += [notes[id].tip.spare, old.url].compactMap { $0 }
         notes[id].tip = note.tip
         notes[id].version = note.version
         notes[id].isAsked = false
@@ -161,12 +171,21 @@ struct Finds {
         settle(picture: id)
     }
 
+    /// Where else to look for a picture that isn't where it should be.
+    mutating func takeSpare(_ id: Int) -> URL? {
+        defer { notes[id].tip.spare = nil }
+        return notes[id].tip.spare ?? notes[id].smaller.popLast()
+    }
+
     /// The page has a link to it as well, so it counts for itself.
-    mutating func offer(_ id: Int) {
-        guard notes[id].tip.way != .link else { return }
-        notes[id].tip.way = .link
-        if list[id].kind == .picture { notes[id].keeper = nil; place(picture: id); update(id) }
-        if parts.contains(ContentFinder.key(list[id].url)) { isUnsettled = true }
+    /// - Parameter small: the picture on that link.
+    mutating func offer(_ id: Int, _ small: URL?) {
+        if notes[id].tip.way != .link {
+            notes[id].tip.way = .link
+            if list[id].kind == .picture { notes[id].keeper = nil; place(picture: id); update(id) }
+            if parts.contains(ContentFinder.key(list[id].url)) { isUnsettled = true }
+        }
+        if list[id].kind == .picture, let small { place(small, on: id) }
     }
 
     // MARK: Coming and going
@@ -194,15 +213,16 @@ struct Finds {
         guard id != other, notes[other].twin == nil, !notes[other].isMissing else { return }
         notes[id].twin = other
         twins[other, default: []].append(id)
+        if notes[id].tip.way == .link { offer(other, nil) }
         update(id)
     }
 
     private mutating func followUp(_ id: Int) {
         update(id)
         twins[id]?.forEach { update($0) }
-        let isLink = notes[id].tip.way == .link && list[id].kind == .picture
-        if isLink { for (key, p) in pictures where stands[ContentFinder.key(list[p].url)] == id || links[key]?.contains(id) == true { settle(picture: p) } }
-        if clips.contains(id) || kept.contains(id) || parts.contains(ContentFinder.key(list[id].url)) { isUnsettled = true }
+        if list[id].kind == .picture {
+            if notes[id].tip.way == .link { for p in [pictures[same(id)]] + (smalls[id] ?? []).map({ places[$0] }) { if let p, p != id { settle(picture: p) } } }
+        } else if notes[id].origin != .file || kept.contains(id) || parts.contains(ContentFinder.key(list[id].url)) { isUnsettled = true }
     }
 
     /// Whether it is in the list follows from what is known about it and about its like.
@@ -223,19 +243,27 @@ struct Finds {
     /// A link to a picture counts for itself. What the page only shows is the same picture if it is the small one on such a
     /// link, or another size of it.
     private mutating func place(picture id: Int) {
-        let same = notes[id].version?.same ?? ContentFinder.version(of: list[id].url).same
+        let same = same(id)
         if notes[id].tip.way == .link {
             links[same, default: []].append(id)
-            if let small = notes[id].tip.picture.map(ContentFinder.key) {
-                stands[small] = stands[small] ?? id
-                if let p = places[small], p != id { settle(picture: p) }
-            }
+            if let small = notes[id].tip.picture { place(small, on: id) }
             if let p = pictures[same], p != id { settle(picture: p) }
         } else {
             if pictures[same].map({ notes[$0].isMissing }) ?? true { pictures[same] = id }
             settle(picture: id)
         }
     }
+
+    private mutating func place(_ small: URL, on link: Int) {
+        let key = ContentFinder.key(small)
+        guard stands[key] == nil else { return }
+        stands[key] = link
+        smalls[link, default: []].insert(key)
+        if let p = places[key], p != link { settle(picture: p) }
+    }
+
+    /// What a picture shows, whatever its size.
+    private func same(_ id: Int) -> String { (notes[id].version ?? ContentFinder.version(of: list[id].url)).same }
 
     private mutating func settle(picture id: Int) {
         guard list[id].kind == .picture, notes[id].tip.way != .link else { return }
@@ -257,28 +285,37 @@ struct Finds {
         guard isUnsettled else { return }
         isUnsettled = false
         var keepers: [Int: Int] = [:]
-        func isThere(_ id: Int) -> Bool { !notes[id].isMissing }
         func top(_ id: Int) -> Int { var id = id; while let next = keepers[id] { id = next }; return id }
-        let streams = clips.filter { notes[$0].origin == .stream && isThere($0) }, videos = clips.filter { notes[$0].origin == .engine && isThere($0) }
+        /// The file or stream with this address, or the one that stands for it.
+        func holder(_ key: String) -> Int? {
+            guard var x = places[key] else { return nil }
+            while let twin = notes[x].twin, !notes[twin].isMissing { x = twin }
+            return notes[x].origin == .engine || notes[x].isMissing || list[x].kind == .picture ? nil : x
+        }
+        let streams = clips.filter { notes[$0].origin == .stream && !notes[$0].isMissing }, videos = clips.filter { notes[$0].origin == .engine && !notes[$0].isMissing }
 
         // A player loads the overview, and then the playlist of one quality.
-        for s in streams { for key in notes[s].inner { if let x = places[key], x != s, notes[x].origin != .engine, notes[x].inner.isEmpty, keepers[x] == nil { keepers[x] = s } } }
+        var overviews: [String: Int] = [:]
+        for s in streams { for key in notes[s].inner {
+            overviews[key] = overviews[key] ?? s
+            if let x = holder(key), x != s, notes[x].inner.isEmpty, keepers[x] == nil { keepers[x] = s }
+        } }
         // One video on several servers.
         for (i, a) in streams.enumerated() { for b in streams.dropFirst(i + 1) where keepers[a] == nil && keepers[b] == nil && isSame(a, b) {
             if list[b].choices.count > list[a].choices.count { keepers[a] = b } else { keepers[b] = a }
         } }
 
-        /// What else in here has this file.
-        func holder(_ file: [String]) -> Int? {
-            for key in file { if let x = places[key], notes[x].origin != .engine, isThere(x) { return x } }
-            return streams.first { s in file.contains(where: notes[s].inner.contains) }
-        }
-        for (i, v) in videos.enumerated() {
-            if let other = videos.prefix(i).first(where: { keepers[$0] == nil && !Set(notes[$0].files.joined()).isDisjoint(with: notes[v].files.joined()) }) { keepers[v] = other; continue }
-            let holders = notes[v].files.map(holder), others = Set(holders.compactMap { $0.map(top) }).union(streams.filter { keepers[$0] == nil && isAsLong($0, v) })
+        var owners: [String: Int] = [:]
+        for v in videos {
+            let files = notes[v].files
+            if let key = files.joined().first(where: { owners[$0] != nil }) { keepers[v] = owners[key]; continue }
+            // What else in here has its files.
+            let holders = files.map { file in file.compactMap { holder($0) }.first ?? file.compactMap { overviews[$0] }.first }
+            let others = Set(holders.compactMap { $0.map(top) }).union(streams.filter { keepers[$0] == nil && isAsLong($0, v) })
             // The engine's find goes only if everything it has is here already. Plain files are quicker to have, and don't run out.
             if !holders.contains(where: { $0 == nil }), let best = holders.last.flatMap({ $0 }) { keepers[v] = top(best) }
             else {
+                for key in files.joined() { owners[key] = v }
                 // What the page has a link to is a download of its own, even if it is also one of the qualities of a video.
                 for x in others where keepers[x] == nil && !(notes[x].origin == .file && notes[x].tip.way == .link) && height(x) <= height(v) { keepers[x] = v }
             }
@@ -287,7 +324,7 @@ struct Finds {
 
         let all = kept.union(keepers.keys)
         kept = Set(keepers.keys)
-        for id in all where notes[id].keeper != keepers[id] && !(list[id].kind == .picture && keepers[id] == nil) {
+        for id in all where notes[id].keeper != keepers[id] {
             notes[id].keeper = keepers[id]
             update(id)
         }

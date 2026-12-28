@@ -16,6 +16,11 @@ enum Probe {
         request.timeoutInterval = timeout
         let (body, response) = try await session.bytes(for: request)
         guard let http = response as? HTTPURLResponse else { throw DownloadError.network("Unexpected answer.") }
+        return try await read(body, http)
+    }
+
+    /// What the answer to a request for the first byte says about the file.
+    static func read(_ body: URLSession.AsyncBytes, _ http: HTTPURLResponse) async throws -> ResourceInfo {
         if http.statusCode == 206, http.value(forHTTPHeaderField: "Content-Length") == "1" {
             // Taking the byte leaves the connection free for the next question.
             for try await _ in body { break }
