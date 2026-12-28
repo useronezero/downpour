@@ -1,5 +1,5 @@
 import { dig, digPlayers, wake } from './dig.js';
-import { classify, cleanTitle, defaults, extensionOf, hostOf, isSamePage, isWeb, leadsFrom, mayMention, merge, nameOf, nameOfFile, needsTool, newestFirst, onHost, remember, shouldTake, storeForbids, summary, tally, willBeSaved } from './rules.js';
+import { classify, cleanTitle, defaults, hostOf, isSamePage, isWeb, leadsFrom, mayMention, merge, nameOf, nameOfFile, needsTool, newestFirst, onHost, remember, shouldTake, storeForbids, summary, tally, willBeSaved } from './rules.js';
 
 // Firefox calls it "browser", and has the same functions there.
 const chrome = globalThis.browser ?? globalThis.chrome;
@@ -314,20 +314,27 @@ function inspect(kind, item, tab, open) {
 
 /**
  * Finds out what can be downloaded on a tab. Calls `show` with what is known so far, and again whenever there is more.
- * @param {object} from the player it is for: its { source, duration }, the address of the `frame` it is in, and of
- *   the `post` it belongs to, on pages with many of them
+ * @param {object} from the player it is for: its { source, duration }, the `versions` that the page names, the address
+ *   of the `frame` it is in, and of the `post` it belongs to, on pages with many of them
  */
 async function offers(tab, from, open, show) {
   if (isFromStore && (storeForbids(tab.url) || storeForbids(from.frame))) return show({ groups: [], problem: 'The Chrome Web Store doesn’t allow this extension to save videos from this site.' });
-  const list = newestFirst(caught.get(tab.id)?.finds ?? []), title = cleanTitle(tab.title, tab.url);
-  if (isWeb(from.source) && !list.some(i => i.key === from.source.split('#')[0])) list.unshift({ kind: 'file', url: from.source, ext: extensionOf(new URL(from.source).pathname) || 'mp4' });
+  const list = newestFirst(caught.get(tab.id)?.finds ?? []).map(i => ({ ...i })), title = cleanTitle(tab.title, tab.url);
+  // What the page says about the player itself. The browser may not have asked for that yet, or only in another version.
+  for (const { url, type, height } of [{ url: from.source }, ...from.versions ?? []].reverse()) {
+    if (!isWeb(url) || !hostOf(url)) continue;
+    const key = url.split('#')[0], known = list.find(i => i.key === key);
+    if (known) known.height ??= height;
+    else list.unshift({ kind: 'file', ext: 'mp4', ...classify({ url, type: 'media', statusCode: 200, header: n => n === 'content-type' ? type : undefined }), key, url, height });
+  }
   const files = list.filter(i => i.kind === 'file').map((f, _, all) => {
     const name = all.length > 1 ? nameOfFile(f) : '';
-    return { url: f.url, item: f, title: name.replace(/\.\w{1,5}$/, ''), choices: [{ id: f.url, label: name || `${f.ext.toUpperCase()} file`, size: f.size, ext: f.ext, url: f.url }] };
+    return { url: f.url, item: f, title: name.replace(/\.\w{1,5}$/, ''), choices: [{ id: f.url, label: f.height ? `${f.height}p` : name || `${f.ext.toUpperCase()} file`, detail: f.height ? f.ext.toUpperCase() : undefined, size: f.size, ext: f.ext, url: f.url }] };
   });
 
   // Among other posts, and in a player from another site, the address of the page says little about the video.
-  const places = needsTool(from.post) ? [from.post] : needsTool(from.frame) ? [from.frame, tab.url] : [tab.url, from.frame];
+  const hasPost = needsTool(from.post) && needsTool(from.frame ?? tab.url);
+  const places = hasPost ? [from.post] : needsTool(from.frame) ? [from.frame, tab.url] : [tab.url, from.frame];
   const read = async () => {
     let last;
     for (const url of places.filter(isWeb)) { last = await inspect('page', { url }, tab, open) ?? last; if (last?.choices.length) break; }
@@ -346,7 +353,7 @@ async function offers(tab, from, open, show) {
       if (!rows.has(o)) rows.set(o, group(o, o.title || title, tab));
       // Files are one line each, so they form a group together.
       if (n && files.includes(o) && files.includes(found[n - 1])) groups.at(-1).rows.push(...rows.get(o));
-      else groups.push({ rows: [...rows.get(o)], note: o.note, heading: found.length > 1 && o === page && page.title !== title ? page.title : undefined });
+      else groups.push({ rows: [...rows.get(o)], note: o.note, heading: o === page && page.title !== title && (found.length > 1 || hasPost) ? page.title : undefined });
     }
     show({ title, groups, isLooking: left > 0, pageFirst, problem: groups.length || left ? undefined : whyNot(streams, page) });
   };
@@ -489,7 +496,7 @@ const isPopup = sender => !!sender.url?.startsWith(chrome.runtime.getURL(''));
 const tabFor = async (sender, m) => !isPopup(sender) ? sender.tab : m.tabId != null ? chrome.tabs.get(m.tabId) : null;
 const frameOf = sender => sender.frameId ? sender.url : undefined;
 /** What a page says about the player that the button is on. */
-const playerIn = (m, sender) => ({ source: m.source, duration: m.duration, post: m.post, frame: frameOf(sender) });
+const playerIn = ({ source, duration, versions, post }, sender) => ({ source, duration, versions, post, frame: frameOf(sender) });
 
 function keepQuiet(host, on) {
   const others = settings.quietHosts.filter(h => !onHost(host, [h]));
@@ -506,7 +513,7 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
         // In Chrome, Option-click saves a link. In Firefox it does nothing, so do it here.
         if (isFirefox && isWeb(m.url)) await chrome.downloads.download({ url: m.url, incognito: tab.incognito, headers: [{ name: 'Referer', value: tab.url }] });
         return true;
-      case 'may-show': return mayShow(tab, frameOf(sender));
+      case 'may-show': return mayShow(tab, frameOf(sender)) && { hasPosts: needsTool(frameOf(sender) ?? tab.url) };
       case 'moved':
         if (!m.on) tellPage(tab.id, 1000);
         else arrived.set(tab.id, Date.now()), chrome.tabs.sendMessage(tab.id, { type: 'bar', text: '' }, { frameId: 0 }).catch(() => {});

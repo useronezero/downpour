@@ -26,6 +26,7 @@ fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify(quiet));
 function pretendEngine(base) {
   const at = path.join(home, 'Tools/yt-dlp'); fs.mkdirSync(at, { recursive: true });
   const known = { more: { title: 'Behind the page', duration: 31, formats: [{ format_id: '1', ext: 'webm', vcodec: 'vp9', acodec: 'opus', height: 1440, filesize: 5e6, url: base + '/video/other.webm' }] },
+    4: { title: 'The fourth post', formats: [{ format_id: '0', ext: 'mp4', url: base + '/video/post.mp4', height: 1080, vcodec: 'avc1', acodec: 'mp4a' }] },
     same: { title: 'The same', formats: [{ format_id: '0', ext: 'mp4', url: base + '/video/src720.mp4?key=2' }] },
     // As YouTube has them.
     ten: { title: 'Ten', duration: 635, formats: [{ format_id: 'a', ext: 'm4a', vcodec: 'none', acodec: 'mp4a', filesize: 1e7 }, { format_id: 'b', ext: 'webm', vcodec: 'none', acodec: 'opus', filesize: 1e7 }, ...[2160, 1440, 1080, 720, 480, 360, 240, 144].map(h => ({ format_id: 'v' + h, ext: h > 1080 ? 'webm' : 'mp4', vcodec: h > 1080 ? 'vp9' : 'avc1', acodec: 'none', height: h, fps: h > 480 ? 60 : 30, filesize: h * 3e5 }))] } };
@@ -36,8 +37,10 @@ const digger = `
 export function dig() { return { items: [...document.querySelectorAll('a[href]')].map(a => ({ url: a.href, way: 'link', text: a.textContent })), frames: [...document.querySelectorAll('iframe')].map(f => f.src), title: document.title }; }
 export function digPlayers() { return (window.setup ?? []).map(url => ({ url, way: 'media', text: 'from the player' })); }
 export async function wake() { document.body.insertAdjacentHTML('beforeend', '<a href="/files/woken.zip">woken</a>'); await new Promise(r => setTimeout(r, 300)); }`;
-const extension = path.join(dir, 'Extension');
-fs.cpSync(path.resolve(import.meta.dirname, '../../Extension'), extension, { recursive: true }); fs.writeFileSync(path.join(extension, 'dig.js'), digger);
+const extension = path.join(dir, 'Extension'), source = path.resolve(import.meta.dirname, '../../Extension');
+// One of the sites with posts below each other, which are asked about one by one.
+const rules = fs.readFileSync(path.join(source, 'rules.js'), 'utf8').replace("'youtube.com', 'youtu.be', 'vimeo.com'", "'feed.localhost', $&");
+fs.cpSync(source, extension, { recursive: true }); for (const [n, text] of [['dig.js', digger], ['rules.js', rules]]) fs.writeFileSync(path.join(extension, n), text);
 // Everything the browser tells the app is noted on its way.
 const notes = path.join(dir, 'told'), helper = path.join(dir, 'helper.sh');
 fs.writeFileSync(notes, ''); fs.writeFileSync(helper, `#!/bin/bash\ntee -a "${notes}" | "${path.join(home, 'downpour-host')}"\n`, { mode: 0o755 });
@@ -103,6 +106,8 @@ const site = http.createServer(async (req, res) => {
     case '/radio': return html(page(`<h2>Radio</h2><script>const a = new Audio('/video/sound.m4a'); a.play()</script>`, 'Radio'));
     case '/podcast': return html(page(`<audio id=a controls src=/video/sound.m4a></audio>`, 'Podcast'));
     case '/more': case '/same': return html(page(`<video id=v width=640 height=360 autoplay muted controls src=/video/src720.mp4?key=1></video><script>fetch('/video/ts/master.m3u8')</script>`));
+    case '/feed': return html(page([3, 4, 5].map(n => `<article><p><a href=/someone>Someone</a> <a href=/someone/status/${n}>yesterday</a></p><video id=v${n} width=400 height=225 ${n === 4 ? 'autoplay' : 'preload=none'} muted controls src=/video/src360.mp4?range=${n}></video></article>`).join(''), 'Home'));
+    case '/versions': return html(page(`<video id=v width=640 height=360 preload=none controls><source src=/video/src720.mp4 type=video/mp4 size=720><source src=/video/src360.mp4 type=video/mp4 size=360></video><video id=w width=400 height=225 poster=/photo.png></video>`, 'Versions'));
     case '/ten': return html(page(`<video id=v width=640 height=360 autoplay muted></video><script>fetch('/video/src360.mp4?range=all').then(r => r.blob()).then(b => { v.src = URL.createObjectURL(b); })</script>`, 'Ten'));
     case '/many': return html(page(`<h2>Songs</h2><script>window.songs = ['Mist', 'Drizzle', 'Shower', 'Hail', 'Sleet', 'Snow', 'Thunder', 'Fog', 'Frost', 'Dew'].map((n, i) => { const a = new Audio('/song/' + (i + 1) + ' ' + n + '.m4a'); a.preload = 'metadata'; a.load(); return a; }); fetch('/odd?list=film.m3u8')</script>`, 'Songs'));
     case '/odd': res.writeHead(200, { 'content-type': 'text/plain' }); return res.end(`#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4200000,RESOLUTION=1280x720\n/video/ts/720.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=640x360\n/video/ts/360.m3u8\n`);
@@ -143,7 +148,7 @@ const tellApp = m => new Promise((resolve, reject) => { const s = net.connect(pa
 process.on('exit', () => { try { execFileSync('pkill', ['-KILL', '-f', path.join(app, 'Contents/MacOS/Downpour')]); } catch {} });
 await startApp();
 const isFirefox = /firefox/i.test(binary);
-const browser = await (isFirefox ? firefox : chromium).launch({ binary, profile: path.join(dir, 'profile'), env: { DOWNPOUR_HOME: home }, host: helper, downloads: theirs, replace: { 'dig.js': digger } });
+const browser = await (isFirefox ? firefox : chromium).launch({ binary, profile: path.join(dir, 'profile'), env: { DOWNPOUR_HOME: home }, host: helper, downloads: theirs, replace: { 'dig.js': digger, 'rules.js': rules } });
 const id = await browser.load(extension);
 const worker = await browser.worker();
 await until('the browser to connect', () => fs.existsSync(path.join(home, 'browser-connected')));
@@ -260,6 +265,17 @@ const tests = {
     const q = await front(base + '/same'); await see(q, 'the button', s => s.kind === 'button'); await choose(q, '.main'); const same = await see(q, 'the menu', s => s.rows.length > 1 && !/Looking/.test(s.menu));
     check(same.rows.length === 3 && !/Best quality/.test(same.menu), 'the same file twice: ' + same.rows.join('|')); await q.close();
   },
+  async 'pointing at a video that hasn’t started, and all of its versions'() {
+    const p = await front(base + '/versions'), [v, w] = [await boxOf(p, 'v'), await boxOf(p, 'w')]; await sleep(1200); check(!await look(p), 'a button on a video that isn’t ready');
+    await p.move(w.left + 50, w.top + 60); await see(p, 'the button on an empty one', s => isOn(s.at, w)); await p.move(v.left + 50, v.top + 60); await see(p, 'the button', s => isOn(s.at, v)); await choose(p, '.main');
+    const s = await see(p, 'the menu', s => s.rows.length > 1 && !/Looking/.test(s.menu)); check(s.rows.join('|') === '720p MP4|360p MP4', s.rows.join('|')); await sleep(400);
+    await choose(p, '.row', '360p'); const small = fs.readFileSync(path.join(fixtures, 'src360.mp4')); await landed(ours, 'src360.mp4', { sha: () => sha(small) }); await p.close();
+  },
+  async 'in a feed, the menu is about the post'() {
+    const p = await front(`http://feed.localhost:${port}/feed`), s = await see(p, 'the button', s => s.kind === 'button'); check(isOn(s.at, await boxOf(p, 'v4')), 'not on the one that plays'); await choose(p, '.main');
+    const m = await see(p, 'the menu', s => s.rows.length && !/Looking/.test(s.menu)); check(m.rows[0] === '1080p' && /The fourth post/.test(m.menu) && m.rows[1]?.startsWith('MP4 file'), m.menu);
+    check(told('inspect').some(m => m.kind === 'page' && m.url === `http://feed.localhost:${port}/someone/status/4`), 'asked about something else'); await p.close();
+  },
   async 'a player in a closed corner gets the button too'() {
     const p = await front(base + '/closed'), s = await see(p, 'the button', s => s.kind === 'button'); check(isOn(s.at, await boxOf(p, 'corner')), JSON.stringify(s.at)); await p.close();
     const q = await front(base + '/podcast'), a = await boxOf(q, 'a'), t = await see(q, 'the button', s => s.kind === 'button'); check(t.at.left >= a.right && t.at.top > a.top && t.at.bottom < a.bottom, 'not beside the audio player: ' + JSON.stringify([a, t.at])); await shot(q, 'audio'); await q.close();
@@ -268,7 +284,8 @@ const tests = {
     const p = await front(base + '/radio'), s = await see(p, 'the bar', s => s.kind === 'bar'); check(s.says === '1 audio file found' && !s.small && s.at.bottom > 500, JSON.stringify(s)); await sleep(300); await shot(p, 'bar');
     await choose(p, '.main'); await see(p, 'the menu', s => /M4A file/.test(s.rows)); await choose(p, '.row', 'M4A file');
     const sound = fs.readFileSync(path.join(fixtures, 'sound.m4a')); await landed(ours, 'Radio.m4a', { sha: () => sha(sound) });
-    await see(p, 'the menu to close', s => !s.menu); await see(p, 'the bar to shrink', s => s.small, 8); await sleep(300); await shot(p, 'bar-small'); await p.close();
+    await see(p, 'the menu to close', s => !s.menu); await see(p, 'the bar to shrink', s => s.small, 8); await sleep(300); await shot(p, 'bar-small');
+    await choose(p, '.main'); await sleep(400); check((await look(p))?.menu, 'a quick click on the small one doesn’t open it'); await p.close();
     const q = await front(base + '/app'); await see(q, 'the bar', s => s.says === '1 video found'); await choose(q, '.close'); await goes(q); await q.evaluate(`fetch('/video/enc/index.m3u8').then(r => r.status)`); await sleep(2500); check(!await look(q), 'it came back after it was sent away'); await q.close();
   },
   async 'many files, and a playlist with an odd name'() {

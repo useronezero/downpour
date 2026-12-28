@@ -35,13 +35,11 @@
     .small .text { grid-template-columns: 0fr; opacity: 0; }
     .small .pill:not(:hover) { opacity: .86; }
 
-    .close { display: none; visibility: hidden; width: 30px; margin-left: -6px; border-radius: 0 16px 16px 0; color: rgba(255, 255, 255, .62); }
-    .close:hover { color: #fff; }
-    .close svg { display: block; width: 9px; height: 9px; margin: auto; }
-    .bar .close { display: block; }
-    .bar.small .close { width: 0; margin: 0; }
-    .bar:not(.small) .close { visibility: visible; transition: visibility 0s .27s; }
-    .count { visibility: hidden; position: absolute; top: -5px; right: -5px; min-width: 17px; height: 17px; padding: 0 4.5px; border-radius: 9px; background: #0E7C96; font-size: 10.5px; font-weight: 650; line-height: 17px; text-align: center;
+    .close { display: none; position: absolute; top: -9px; left: -8px; width: 19px; height: 19px; border-radius: 10px; background: #45565F; box-shadow: 0 0 0 1px rgba(255, 255, 255, .22), 0 1px 4px rgba(0, 0, 0, .4); }
+    .close:hover { background: #5E717B; }
+    .close svg { display: block; width: 7px; height: 7px; margin: auto; }
+    .bar:not(.small) .close { display: block; } /* away from where the pointer is when it grows */
+    .count { visibility: hidden; position: absolute; top: -7px; right: -7px; min-width: 17px; height: 17px; padding: 0 4.5px; border-radius: 9px; background: #0E7C96; font-size: 10.5px; font-weight: 650; line-height: 17px; text-align: center;
              box-shadow: 0 0 0 1.5px rgba(255, 255, 255, .85); pointer-events: none; }
     .bar.small .count { visibility: visible; transition: visibility 0s .27s; }
 
@@ -132,11 +130,11 @@
   const unwanted = new WeakSet(), greeted = new WeakSet(); // where the button is hidden, and where it has been in full
   let player = null, pointed = null; // the one that has the button, and the last one the pointer was on
   let bar = null, dismissed = ''; // what to show at the bottom of the page instead, and the page where that isn't wanted
-  let allowed, asking = false; // whether there may be a button here
+  let allowed, asking = false; // whether there may be a button here, and what kind of site this is
 
-  /** Worth a button: not tiny, not a camera, and not a small clip that moves for decoration. */
-  function fits(m) {
-    if (!m.isConnected || unwanted.has(m) || !(m.currentSrc || m.srcObject || m.readyState) || m.srcObject && 'getTracks' in m.srcObject) return false;
+  /** Worth a button: not tiny, not a camera, and not a small clip that moves for decoration. Pointing at one that is still empty will do. */
+  function fits(m, isPointed = false) {
+    if (!m.isConnected || unwanted.has(m) || !(isPointed || m.currentSrc || m.srcObject || m.readyState) || m.srcObject && 'getTracks' in m.srcObject) return false;
     const { width, height } = m.getBoundingClientRect();
     if (m.localName === 'audio') return m.controls && width >= 100;
     return width >= 220 && height >= 120 && !(m.muted && m.loop && !m.controls && width * height < 130000);
@@ -184,24 +182,30 @@
     for (const n of path) { if (n instanceof ShadowRoot) places.add(n); enter(n); }
     for (const p of places) for (const m of p.querySelectorAll('video, audio')) {
       const b = m.getBoundingClientRect();
-      if (x >= b.left && x <= b.right && y >= b.top && y <= b.bottom && fits(m)) return m;
+      if (x >= b.left && x <= b.right && y >= b.top && y <= b.bottom && fits(m, true)) return m;
     }
     return null;
   }
 
-  let last = 0;
+  let last = 0, later;
   addEventListener('pointermove', e => {
     // Only the user's own mouse counts.
-    if (!e.isTrusted || e.timeStamp - last < 100 || document.fullscreenElement) return;
-    last = e.timeStamp;
-    if (host && e.composedPath().includes(host)) return;
-    const m = playerAt(e.clientX, e.clientY, e.composedPath());
+    if (!e.isTrusted || document.fullscreenElement) return;
+    clearTimeout(later);
+    const path = e.composedPath(), wait = last + 100 - performance.now();
+    if (host && path.includes(host)) return;
+    if (wait > 0) later = setTimeout(follow, wait, e.clientX, e.clientY, path); else follow(e.clientX, e.clientY, path);
+  }, { capture: true, passive: true });
+
+  function follow(x, y, path) {
+    last = performance.now();
+    const m = playerAt(x, y, path);
     if (m && m !== pointed) { pointed = m; meet(m); players.set(m, players.get(m) || 1); choose(); }
     if (!host?.isConnected) return;
     place(); // the page could have moved it
     const b = pill.getBoundingClientRect(), near = 90;
-    if (e.clientX > b.left - near && e.clientX < b.right + near && e.clientY > b.top - near && e.clientY < b.bottom + near) shrinkSoon();
-  }, { capture: true, passive: true });
+    if (x > b.left - near && x < b.right + near && y > b.top - near && y < b.bottom + near) shrinkSoon();
+  }
 
   for (const type of ['scroll', 'resize', 'load']) addEventListener(type, () => { if (host?.isConnected) place(); }, { capture: true, passive: true });
   document.addEventListener('fullscreenchange', () => { if (document.fullscreenElement) hide(); else choose(); });
@@ -214,7 +218,7 @@
     if (menu) return;
     if (document.fullscreenElement) return hide();
     const worth = m => players.get(m) * (m.paused ? 1 : 1000) * (m === player ? 1.2 : 1);
-    let best = players.get(pointed) && fits(pointed) ? pointed : null;
+    let best = players.get(pointed) && fits(pointed, true) ? pointed : null;
     if (!best) for (const [m, area] of players) if (area && fits(m) && (!best || worth(m) > worth(best))) best = m;
     if (best || bar) {
       if (allowed === undefined) return ask();
@@ -228,7 +232,7 @@
   async function ask() {
     if (asking) return;
     asking = true;
-    allowed = await send({ type: 'may-show' }) === true;
+    allowed = await send({ type: 'may-show' }) ?? false;
     asking = false;
     choose();
   }
@@ -295,7 +299,23 @@
   // ------------------------------------------------------------ Choosing a quality
 
   /** What the menu is for. Streams don't say where they come from, but their running time gives them away. */
-  const playing = () => ({ source: /^https?:/.test(player?.currentSrc ?? '') ? player.currentSrc : undefined, duration: Number.isFinite(player?.duration) ? player.duration : undefined });
+  const playing = () => ({
+    source: /^https?:/.test(player?.currentSrc ?? '') ? player.currentSrc : undefined, duration: Number.isFinite(player?.duration) ? player.duration : undefined,
+    versions: [...player?.querySelectorAll('source[src]') ?? []].slice(0, 20).map(s => ({ url: s.src, type: s.type, height: +/\d{3,4}/.exec(s.getAttribute('size') ?? s.getAttribute('res') ?? s.getAttribute('label') ?? s.title) || undefined })),
+    post: player && allowed.hasPosts ? postOf(player) : undefined,
+  });
+
+  const POST = /\/(watch\/?\?(.*&)?v=|shorts\/\w|status\/\d|(p|reels?|tv|pin|posts?)\/[\w-]+|(videos?|clips?)[/-][\w.-]*\d|comments\/\w|permalink)/;
+  /** The address of the post that a player belongs to. Where there are many below each other, that of the page doesn't help. */
+  function postOf(m) {
+    const isOne = POST.test(location.href); // then the links next to it lead to others
+    for (let n = isOne ? m.closest('article, [role=article]') : m, i = 0; n && n !== document.body && i < 25; n = n.parentElement ?? n.getRootNode().host, i++) {
+      const isPost = n.matches('article, [role=article]');
+      if (!isPost && n.querySelectorAll('video').length > 1) return;
+      const link = [...n.querySelectorAll('a[href]')].find(a => a.href.length < 2000 && POST.test(a.href));
+      if (link || isPost) return link?.href;
+    }
+  }
   const lost = 'Downpour can’t be reached. Reload this page and try again.', failed = 'That didn’t work. Reload this page and try again.';
 
   let line; // to the background, while the menu is open
