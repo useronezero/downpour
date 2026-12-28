@@ -126,8 +126,8 @@ final class ParsingTests: XCTestCase {
     }
 
     func testToolErrorsAreReadable() {
-        XCTAssertEqual(ToolDownload.explain("WARNING: x\nERROR: [youtube] dQw4w9WgXcQ: Private video. Sign in"), "yt-dlp says: Private video. Sign in")
-        XCTAssertEqual(ToolDownload.explain("ERROR: Unsupported URL: https://x"), "No downloadable video was found on this page.")
+        XCTAssertEqual(EngineRoom.explain("WARNING: x\nERROR: [youtube] dQw4w9WgXcQ: Private video. Sign in").text, "The site says: Private video. Sign in")
+        XCTAssertEqual(EngineRoom.explain("ERROR: Unsupported URL: https://x").text, "No downloadable video was found on this page.")
     }
 
     func testReadingWhatYtDlpFound() throws {
