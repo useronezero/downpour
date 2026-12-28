@@ -12,6 +12,8 @@ final class PageServer: @unchecked Sendable {
     private let login: String?
     /// Cookies without which a page isn't shown.
     private let needs: [String: String]
+    /// How many requests it takes before it has time for them, not counting the first page.
+    private var busyFor: Int
     private var log: [String] = [], keys: [String] = [], pages: [String: String] = [:]
     var requests: [String] { lock.withLock { log } }
     /// The user names and passwords that were sent here.
@@ -20,9 +22,10 @@ final class PageServer: @unchecked Sendable {
     var referrers: [String: String] { lock.withLock { pages } }
     var base: URL { URL(string: "http://127.0.0.1:\(listener.port!.rawValue)")! }
 
-    init(_ replies: [String: Reply], login: String? = nil, needs: [String: String] = [:]) throws {
+    init(_ replies: [String: Reply], login: String? = nil, needs: [String: String] = [:], busyFor: Int = 0) throws {
         self.replies = replies
         self.needs = needs
+        self.busyFor = busyFor
         self.login = login
         listener = try NWListener(using: .tcp, on: .any)
         let ready = DispatchSemaphore(value: 0)
@@ -44,6 +47,7 @@ final class PageServer: @unchecked Sendable {
             self.lock.withLock { self.log.append(path); if let key { self.keys.append(key) }; self.pages[path] = header("referer") ?? "" }
             var r = self.replies[path] ?? Reply(body: Data("gone".utf8), status: 404)
             if let need = self.needs[path], header("cookie")?.contains(need) != true { r = Reply(body: Data("no".utf8), status: 403) }
+            if self.busyFor > 0, path != "/" { self.busyFor -= 1; r = Reply(body: Data(), headers: ["Retry-After": "1"], status: 429) }
             if let login = self.login, key != login { r = Reply(body: Data("who are you".utf8), headers: ["WWW-Authenticate": "Basic realm=\"x\""], status: 401) }
             var body = r.body, extra = "", status = r.status
             if status == 200, let m = head.range(of: #"bytes=\d+-\d*"#, options: .regularExpression) {

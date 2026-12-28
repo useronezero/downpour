@@ -82,7 +82,7 @@ public final class ContentFinder: @unchecked Sendable {
     ///   - leavesOutYouTube: for the extension from Google's store, which must have nothing to do with it.
     ///   - renew: gets a newer video engine, and says whether there was one.
     public convenience init(page: URL, title: String? = nil, leads: [Lead] = [], visitor: RequestSpec? = nil, proxy: ProxySettings? = nil, leavesOutYouTube: Bool = false, renew: (@Sendable () async -> Bool)? = nil) {
-        self.init(page: page, title: title, leads: leads, visitor: visitor, proxy: proxy, renew: renew, border: Border(around: page, proxy: proxy, avoiding: leavesOutYouTube ? Border.youTube : [])) { try await EngineRoom.shared.read($0, as: $1, $2) }
+        self.init(page: page, title: title, leads: leads, visitor: visitor, proxy: proxy, renew: renew, border: Border(around: page, proxy: proxy, leavesOutYouTube: leavesOutYouTube)) { try await EngineRoom.shared.read($0, as: $1, $2) }
     }
 
     /// Asks the video engine about a page, as somebody, with these options.

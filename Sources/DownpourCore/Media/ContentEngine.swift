@@ -24,7 +24,7 @@ extension ContentSearch {
         guard await border.mayPass(q.address), !Task.isCancelled else { return giveBack() }
         // The endless list that YouTube makes up around a video isn't on the page.
         let isMix = q.address.query?.contains("list=RD") == true
-        let options = ["--flat-playlist", "--playlist-end", "\(Most.videos)"] + (q.isOnlyVideo || isMix ? ["--no-playlist"] : []) + (border.isPicky ? ["--use-extractors", "default,-youtube.*"] : [])
+        let options = ["--flat-playlist", "--playlist-end", "\(Most.videos)"] + (q.isOnlyVideo || isMix ? ["--no-playlist"] : []) + border.options(isRead: q.isRead)
         for attempt in 0..<2 {
             do {
                 let reply = try await within(q.isMain ? 120 : 60) { [reader, visitor] in Reply(info: try await reader(q.address, visitor.aimed(at: q.address), options)) }

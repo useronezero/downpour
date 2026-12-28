@@ -4,7 +4,8 @@ import Foundation
 /// network, such as a router, a printer, or a program on this Mac. A page that is there itself may.
 final class Border: @unchecked Sendable {
     private let home: String?
-    private let avoided: Set<String>
+    /// Google's store doesn't accept extensions that have to do with YouTube. What comes from that one must leave it alone.
+    let leavesOutYouTube: Bool
     private let isLocal: @Sendable (String) -> Bool
     private let leadsHome: @Sendable (String) async -> Bool
     private let lock = NSLock()
@@ -12,21 +13,18 @@ final class Border: @unchecked Sendable {
     private var lookups: [String: Task<Bool, Never>] = [:]
 
     static let web: Set<String> = ["http", "https"]
-    /// Google's store doesn't accept extensions that have to do with these.
-    static let youTube: Set<String> = ["youtube.com", "youtu.be", "youtube-nocookie.com", "googlevideo.com"]
 
     /// - Parameters:
     ///   - page: nil if nobody knows. Then it could be anywhere.
-    ///   - avoided: websites to leave alone altogether.
     ///   - isLocal: whether a name or number belongs to the user's own network. Tests see that differently.
     ///   - leadsHome: the same for what a name stands for.
-    init(around page: URL?, avoiding avoided: Set<String> = [], isLocal: @escaping @Sendable (String) -> Bool = { ContentFinder.isLocal($0) }, leadsHome: @escaping @Sendable (String) async -> Bool = { await ContentFinder.leadsHome($0) }) {
-        home = page?.host?.lowercased(); self.avoided = avoided; self.isLocal = isLocal; self.leadsHome = leadsHome
+    init(around page: URL?, leavesOutYouTube: Bool = false, isLocal: @escaping @Sendable (String) -> Bool = { ContentFinder.isLocal($0) }, leadsHome: @escaping @Sendable (String) async -> Bool = { await ContentFinder.leadsHome($0) }) {
+        home = page?.host?.lowercased(); self.leavesOutYouTube = leavesOutYouTube; self.isLocal = isLocal; self.leadsHome = leadsHome
     }
 
     /// Behind a proxy, names are looked up there, and must not leak out here.
-    convenience init(around page: URL?, proxy: ProxySettings?, avoiding avoided: Set<String> = []) {
-        if proxy == nil { self.init(around: page, avoiding: avoided) } else { self.init(around: page, avoiding: avoided, leadsHome: { _ in false }) }
+    convenience init(around page: URL?, proxy: ProxySettings?, leavesOutYouTube: Bool = false) {
+        if proxy == nil { self.init(around: page, leavesOutYouTube: leavesOutYouTube) } else { self.init(around: page, leavesOutYouTube: leavesOutYouTube, leadsHome: { _ in false }) }
     }
 
     func prepare() async {
@@ -36,20 +34,28 @@ final class Border: @unchecked Sendable {
         lock.withLock { isHomeInside = inside }
     }
 
-    /// There are websites to leave alone.
-    var isPicky: Bool { !avoided.isEmpty }
-    /// Whether something of theirs is built into a page. A link to them is no more than that.
-    func isIn(_ text: String, at page: URL) -> Bool {
-        guard isPicky else { return false }
-        let links = Set(PageScan.html(text, at: page).references.lazy.filter { $0.kind == .link }.map(\.url.absoluteString))
-        return PageScan.html(text, at: page).extras.contains { avoids($0.url) } || PageScan.addresses(in: text, at: page).contains { avoids($0.url) && !links.contains($0.url.absoluteString) }
+    // MARK: YouTube
+
+    private func avoids(_ url: URL) -> Bool { leavesOutYouTube && Self.isYouTube(url) }
+
+    static func isYouTube(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        return ["youtube.com", "youtu.be", "youtube-nocookie.com", "googlevideo.com"].contains { host == $0 || host.hasSuffix("." + $0) }
     }
 
-    /// Whether this is on one of the websites to leave alone.
-    func avoids(_ url: URL) -> Bool {
-        guard !avoided.isEmpty, let host = url.host?.lowercased() else { return false }
-        return avoided.contains { host == $0 || host.hasSuffix("." + $0) }
+    /// Whether a page has a video from there built into it. A link to one, or to somebody's channel, is no more than that.
+    static func hasYouTube(_ text: String, at page: URL) -> Bool {
+        let scan = PageScan.html(text, at: page), links = Set(scan.references.lazy.filter { $0.kind == .link }.map { ContentFinder.key($0.url) })
+        func isVideo(_ url: URL) -> Bool { isYouTube(url) && (ContentFinder.video(at: url) != nil || url.path.contains("/embed") || url.host?.lowercased().hasSuffix("googlevideo.com") == true) }
+        return scan.references.contains { $0.kind != .link && isYouTube($0.url) } || (scan.extras.map(\.url) + PageScan.addresses(in: text, at: page).map(\.url)).contains { isVideo($0) && !links.contains(ContentFinder.key($0)) }
     }
+
+    /// What to tell the video engine, which follows whatever it finds on a page.
+    /// - Parameter isRead: somebody has read the page, and there is nothing of theirs on it. Otherwise, the engine may only do
+    ///   what it does for certain websites, and not go wherever a page or a post leads.
+    func options(isRead: Bool) -> [String] { leavesOutYouTube ? ["--use-extractors", "default,-youtube.*" + (isRead ? "" : ",-generic")] : [] }
+
+    // MARK: The user's own network
 
     /// Going by the address as it is written.
     func isOpen(_ url: URL, _ schemes: Set<String> = web) -> Bool {
@@ -63,6 +69,15 @@ final class Border: @unchecked Sendable {
         guard isOpen(url), let host = url.host?.lowercased() else { return false }
         if host == home || lock.withLock({ isHomeInside == true }) { return true }
         return await !lookUp(host)
+    }
+
+    /// Whether a quality that a playlist names may be offered. The download itself doesn't ask any more.
+    func mayPass(_ source: MediaSource?) async -> Bool {
+        guard case .hls(let playlist, let audio)? = source else { return true }
+        for url in [playlist, audio].compactMap({ $0 }) {
+            guard !Task.isCancelled, await mayPass(url) else { return false }
+        }
+        return true
     }
 
     private func lookUp(_ host: String) async -> Bool {

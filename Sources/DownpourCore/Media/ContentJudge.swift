@@ -333,6 +333,13 @@ extension ContentFinder {
     mc.yandex.ru top-fwz1.mail.ru cdnjs.cloudflare.com code.jquery.com polyfill.io accounts.google.com apis.google.com translate.google.com
     """)
 
+    /// What programs mention without having a use for it: their license, their manual, the source of other programs, and
+    /// the buttons they draw.
+    static func isRemark(_ url: URL) -> Bool {
+        guard let kind = kind(of: url) else { return url.path.contains("/blob/") }
+        return kind == .picture || kind == .other || ["txt", "md"].contains(url.pathExtension.lowercased())
+    }
+
     /// The well-known parts that many pages are built from.
     static func isLibrary(_ script: URL) -> Bool {
         let name = script.lastPathComponent.lowercased()
@@ -347,6 +354,12 @@ extension ContentFinder {
     /// The way to a file, possibly with a page in between.
     static func saysDownload(_ url: URL, _ text: String?) -> Bool {
         !spoken(url.path + " " + (url.query ?? "")).isDisjoint(with: ["download", "downloads", "dl"]) || text.map { t in ["download", "herunterladen", "télécharger", "descargar", "scarica", "baixar", "скачать", "下载", "下載", "ダウンロード", "다운로드", "indir", "pobierz"].contains { t.lowercased().contains($0) } } == true
+    }
+
+    /// Whether this ends like a file of a kind that nobody has heard of.
+    static func isUnusual(_ url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        return !GrabPlan.isPage(url) && ext.utf8.count < 10 && !["js", "css", "map", "com", "org", "net"].contains(ext)
     }
 
     /// Whether there could be a file behind a link that doesn't name one.
@@ -367,15 +380,16 @@ extension ContentFinder {
 
     /// Whether looking could already be too much: the link may only work once, or fetching from it may cost something.
     static func isPrecious(_ url: URL, _ text: String?) -> Bool {
-        let host = url.host?.lowercased() ?? "", path = url.path.lowercased(), items = URLComponents(url: url, resolvingAgainstBaseURL: true)?.queryItems ?? []
+        let host = url.host?.lowercased() ?? "", path = url.path.lowercased(), steps = steps(url), items = URLComponents(url: url, resolvingAgainstBaseURL: true)?.queryItems ?? []
         if let text, !spoken(text).isDisjoint(with: ["credit", "credits", "coin", "coins", "points", "premium", "costs", "buy", "purchase"]) || text.contains(where: { "€$£".contains($0) }) { return true }
         if host.hasSuffix("google.com") || host.hasSuffix("googleusercontent.com") || host.hasSuffix("dropbox.com") { return false }
-        if items.contains(where: { ["confirm", "pay", "price", "credits"].contains($0.name.lowercased()) }) || steps(url).contains(where: { $0.lowercased() == "premium" }) { return true }
-        // What is there for everybody, or for some time, can be asked about.
+        if items.contains(where: { ["confirm", "pay", "price", "credits"].contains($0.name.lowercased()) }) || steps.contains(where: { $0.lowercased() == "premium" }) { return true }
+        // What is there for everybody, or for some time, can be asked about. So can every version of a program's source.
         if ["cdn", "static", "assets", "media", "images", "img", "storage", "uploads", "s3"].contains(where: { host.hasPrefix($0) }) || ["amazonaws.com", "cloudfront.net", "githubusercontent.com", "akamaized.net", "fastly.net", "website-files.com", "shopify.com"].contains(where: { host.hasSuffix($0) }) { return false }
-        if ["/wp-content/", "/uploads/", "/assets/", "/static/", "/releases/download/"].contains(where: path.contains) { return false }
-        let signature = signature(in: items), secrets = steps(url).dropLast(kind(of: url) == nil ? 0 : 1) + items.filter { !signature.contains($0.name) }.compactMap(\.value)
-        let isDoor = !spoken(url.path + " " + items.map(\.name).joined(separator: " ")).isDisjoint(with: ["download", "downloads", "dl", "get", "token", "ticket", "order", "orders", "link", "access", "secure", "protected", "claim", "once", "temp", "tmp", "key", "code", "d", "t"])
+        if ["/wp-content/", "/uploads/", "/assets/", "/static/", "/releases/download/", "/commit/", "/commits/", "/tree/", "/blob/", "/raw/"].contains(where: path.contains) { return false }
+        let signature = signature(in: items), secrets = steps.dropLast(kind(of: url) == nil ? 0 : 1) + items.filter { !signature.contains($0.name) }.compactMap(\.value)
+        let isDoor = !spoken(url.path + " " + items.map(\.name).joined(separator: " ")).isDisjoint(with: ["download", "downloads", "dl", "get", "token", "ticket", "order", "orders", "link", "access", "secure", "protected", "claim", "once", "temp", "tmp", "key", "code"])
+            || (steps + items.map(\.name)).contains { ["d", "t"].contains($0.lowercased()) }
         return secrets.contains { isRandom($0, isDoor ? 6 : 16) }
     }
 
