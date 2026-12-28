@@ -23,9 +23,11 @@ public struct MediaOffer: Codable, Equatable, Sendable {
     public var problem: String?
     /// Something worth knowing before choosing.
     public var note: String?
+    /// The files and playlists behind a page. By these, the browser knows what it has shown already.
+    public var addresses: [String]?
 
-    public init(title: String? = nil, choices: [MediaChoice], problem: String? = nil, note: String? = nil) {
-        self.title = title; self.choices = choices; self.problem = problem; self.note = note
+    public init(title: String? = nil, choices: [MediaChoice], problem: String? = nil, note: String? = nil, addresses: [String]? = nil) {
+        self.title = title; self.choices = choices; self.problem = problem; self.note = note; self.addresses = addresses
     }
 }
 
@@ -148,7 +150,7 @@ public enum MediaInspector {
     static func label(height: Int?, width: Int?, fps: Double?) -> String? {
         guard let height else { return nil }
         let h = lines(height: height, width: width), rate = (fps ?? 0).within(0...1000)
-        let name = h >= 4320 ? "8K" : h >= 2880 ? "5K" : h >= 2160 ? "4K" : "\(h)p"
+        let name = h >= 4320 ? "8K" : (2160..<2880).contains(h) ? "4K" : "\(h)p"
         return rate > 40 ? name + "\(Int(rate.rounded()))" : name
     }
 

@@ -192,6 +192,7 @@ struct MainView: View {
                 HStack {
                     Button("Add link") { windows.showAdd() }.buttonStyle(.borderedProminent)
                     if windows.browser?.names.isEmpty == true { Button("Connect a browser") { windows.showBrowserSetup() } }
+                    else { Button("Find downloadable content") { windows.showFinder() } }
                 }
                 .controlSize(.large)
             }
@@ -239,6 +240,7 @@ struct MainView: View {
         ToolbarItemGroup(placement: .primaryAction) {
             Menu {
                 Button("Add links…") { windows.showAdd() }
+                Button("Find downloadable content…") { windows.showFinder() }
                 Button("Grab a website…") { windows.showGrab() }
                 Button("Import a list…") { windows.importList() }
             } label: { Label("Add", systemImage: "plus") } primaryAction: { windows.showAdd() }.help("Add links. Hold for more")

@@ -13,6 +13,7 @@ struct VideoPageView: View {
 
     @State private var isLooking = false
     @State private var offer: MediaOffer?
+    @State private var question: Task<Void, Never>?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -27,7 +28,11 @@ struct VideoPageView: View {
             else if let problem = offer?.problem { Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Palette.lightning).fixedSize(horizontal: false, vertical: true) }
             else if isLooking { ProgressView { Text("Looking for the video").foregroundStyle(.secondary) }.frame(maxWidth: .infinity) }
             HStack {
-                Button("Save the page itself") { close(); windows.showNew(for: .init(request: RequestSpec(url: page), name: (page.host ?? "page") + ".html")) }
+                // There may be more than the one video. And now and then, somebody does want the page.
+                Menu("Find everything on this page") {
+                    Button("Save the page itself") { close(); windows.showNew(for: .init(request: RequestSpec(url: page), name: (page.host ?? "page") + ".html")) }
+                } primaryAction: { close(); windows.showFinder(on: page, title: offer?.title) }
+                .fixedSize()
                 Spacer()
                 Button("Close", action: close).keyboardShortcut(.cancelAction)
                 if !isLooking, offer?.choices.isEmpty != false { Button(offer == nil ? "Find the video" : "Try again", action: look).primary() }
@@ -37,6 +42,7 @@ struct VideoPageView: View {
         .frame(width: 440)
         .tint(Palette.water)
         .onAppear { if startsAtOnce { look() } }
+        .onDisappear { question?.cancel() }
     }
 
     private func choices(_ offer: MediaOffer) -> some View {
@@ -55,8 +61,10 @@ struct VideoPageView: View {
         isLooking = true
         offer = nil
         let engine = windows.engine
-        Task {
-            offer = await MediaInspector.inspectPage(page) { await engine.renew() }
+        question = Task {
+            let answer = await MediaInspector.inspectPage(page) { await engine.renew() }
+            guard !Task.isCancelled else { return }
+            offer = answer
             isLooking = false
         }
     }

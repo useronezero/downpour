@@ -76,7 +76,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // The sound of a batch finishing should be one sound, not fifty.
         if center.settings.playSound, !d.record.inQueue { NSSound(named: "Glass")?.play() }
         // Nobody is there to see it if the Mac is about to go to sleep.
-        if center.settings.showCompleteWindow, !d.record.inQueue, d.record.after == .nothing { return windows.showComplete(d) }
+        if center.settings.showCompleteWindow, !d.record.inQueue, d.record.after == .nothing, !windows.isInFinder(d) { return windows.showComplete(d) }
         windows.closeCard(d)
         guard !NSApp.isActive, Bundle.main.bundleIdentifier != nil else { return }
         let content = UNMutableNotificationContent()
@@ -126,6 +126,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func showSettings() { windows.showSettings() }
     @objc func connectBrowser() { windows.showBrowserSetup() }
     @objc func checkForUpdates() { windows.showUpdate(); updater.check() }
+    @objc func findContent() { windows.showFinder() }
     @objc func grabSite() { windows.showGrab() }
     @objc func importList() { windows.importList() }
     @objc func exportList() { windows.export(center.visible.map(\.record)) }
@@ -137,6 +138,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         else { center.runningQueues.forEach { center.stopQueue($0) } }
     }
     @objc func toggleLimit() { center.settings.limitOn.toggle() }
+    @objc func showAcknowledgements() { if let file = Bundle.main.url(forResource: "Acknowledgements", withExtension: "txt") { NSWorkspace.shared.open(file) } }
     @objc func showAbout() {
         NSApp.activate()
         NSApp.orderFrontStandardAboutPanel(options: [.credits: NSAttributedString(string: "Downloads files over many connections at once.", attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor])])
@@ -185,7 +187,7 @@ enum MainMenu {
         services.submenu = NSMenu()
         NSApp.servicesMenu = services.submenu
         _ = menu("Downpour", [
-            item("About Downpour", #selector(AppDelegate.showAbout)), item("Check for updates…", #selector(AppDelegate.checkForUpdates)), .separator(),
+            item("About Downpour", #selector(AppDelegate.showAbout)), item("Acknowledgements", #selector(AppDelegate.showAcknowledgements)), item("Check for updates…", #selector(AppDelegate.checkForUpdates)), .separator(),
             item("Settings…", #selector(AppDelegate.showSettings), ","), item("Connect a browser…", #selector(AppDelegate.connectBrowser)), .separator(),
             services, .separator(),
             item("Hide Downpour", #selector(NSApplication.hide(_:)), "h", mine: false),
@@ -194,7 +196,7 @@ enum MainMenu {
             item("Quit Downpour", #selector(NSApplication.terminate(_:)), "q", mine: false),
         ])
         _ = menu("File", [
-            item("Add links…", #selector(AppDelegate.addLink), "n"), item("Grab a website…", #selector(AppDelegate.grabSite), "n", [.command, .shift]), .separator(),
+            item("Add links…", #selector(AppDelegate.addLink), "n"), item("Find downloadable content…", #selector(AppDelegate.findContent), "f", [.command, .shift]), item("Grab a website…", #selector(AppDelegate.grabSite), "n", [.command, .shift]), .separator(),
             item("Import a list…", #selector(AppDelegate.importList), "o"), item("Export links…", #selector(AppDelegate.exportList), "e", [.command, .shift]), .separator(),
             item("Close window", #selector(NSWindow.performClose(_:)), "w", mine: false),
         ])

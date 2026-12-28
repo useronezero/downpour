@@ -156,7 +156,9 @@ extension MediaInspector {
             return MediaChoice(id: o.id, label: o.label, detail: time, size: size.flatMap { Int64(checked: $0) }, ext: ext, source: .tool(page: page, format: o.files.map(\.id).joined(separator: "+"), quality: o.id, ext: ext), url: page)
         }
         let isProtected = Self.formats(info).isEmpty && (info["formats"] as? [Any])?.isEmpty == false
-        return MediaOffer(title: title, choices: choices, problem: !choices.isEmpty ? nil : isProtected ? DownloadError.protected.message : "No downloadable video was found on this page.", note: note(options))
+        let addresses = (info["formats"] as? [[String: Any]] ?? []).flatMap { [$0["url"], $0["manifest_url"]] }.compactMap { $0 as? String }.filter { $0.utf8.count <= 4096 }
+        return MediaOffer(title: title, choices: choices, problem: !choices.isEmpty ? nil : isProtected ? DownloadError.protected.message : "No downloadable video was found on this page.", note: note(options),
+                          addresses: Array(Set(addresses).prefix(100)))
     }
 
     /// The usual qualities, for a video that nobody has asked about yet. If it doesn't have one of them, the next best is taken.

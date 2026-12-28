@@ -51,7 +51,6 @@ struct GrabView: View {
     let close: () -> Void
 
     private enum Goal { case files, site }
-    private enum SaveIn: Hashable { case site, types, other(URL) }
 
     @State private var model = GrabModel()
     @State private var goal = Goal.files
@@ -69,11 +68,7 @@ struct GrabView: View {
         _address = State(initialValue: start)
     }
 
-    private var url: URL? {
-        let text = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return nil }
-        return Links.find(in: text.contains("://") ? text : "https://" + text).first.flatMap { $0.host?.contains(".") == true || $0.host == "localhost" ? $0 : nil }
-    }
+    private var url: URL? { Links.typed(address) }
 
     private var plan: GrabPlan? {
         guard let url else { return nil }
@@ -204,29 +199,13 @@ struct GrabView: View {
 
     // MARK: Where to put it
 
-    private var folder: URL? {
-        switch saveIn {
-        case .types: nil
-        case .other(let u): u
-        case .site: center.settings.folder(for: .other).appendingPathComponent(FileNaming.sanitize(url?.host ?? "Website"), isDirectory: true)
-        }
-    }
-
     private var bottom: some View {
         HStack(spacing: 12) {
             if goal == .files {
-                Menu(title) {
-                    Picker("Save in", selection: $saveIn) {
-                        Text("A folder for this website").tag(SaveIn.site)
-                        Text("The folder for each type").tag(SaveIn.types)
-                        if case .other(let u) = saveIn { Text(u.lastPathComponent).tag(saveIn) }
-                    }
-                    .pickerStyle(.inline)
-                    Button("Choose…", action: choose)
+                SaveInMenu(place: $saveIn, host: url?.host) {
                     Divider()
                     Toggle("Keep the website’s own folders", isOn: $keepsFolders).disabled(saveIn == .types)
                 }
-                .fixedSize()
                 if !shown.isEmpty { Button(picked.count == shown.count ? "Select none" : "Select all") { if picked.count == shown.count { model.chosen = [] } else { model.chosen.formUnion(shown.map(\.id)) } } }
             }
             Text(status).foregroundStyle(.secondary).lineLimit(1).monospacedDigit()
@@ -240,10 +219,6 @@ struct GrabView: View {
         }
     }
 
-    private var title: String {
-        switch saveIn { case .site: "Save in “\(FileNaming.sanitize(url?.host ?? "Website"))”"; case .types: "Save by type"; case .other(let u): "Save in “\(u.lastPathComponent)”" }
-    }
-
     private var status: String {
         guard goal == .files, let p = model.progress else { return "" }
         if model.isLooking, p.pagesRead < p.pagesKnown { return "Read \(p.pagesRead) of \(p.pagesKnown) pages" }
@@ -251,19 +226,10 @@ struct GrabView: View {
         return p.hitLimit ? "Stopped after \(p.pagesRead) pages" : p.pagesRead == 1 ? "Read 1 page" : "Read \(p.pagesRead) pages"
     }
 
-    private func choose() {
-        let p = NSOpenPanel()
-        p.canChooseDirectories = true
-        p.canChooseFiles = false
-        p.canCreateDirectories = true
-        p.prompt = "Save here"
-        if p.runModal() == .OK, let u = p.url { saveIn = .other(u) }
-    }
-
     private func take(startNow: Bool) {
         let list = center.add(picked.map { r -> DownloadCenter.Offer in
             let request = (spec ?? RequestSpec(url: r.found.url)).aimed(at: r.found.url, from: r.found.page)
-            var target = folder
+            var target = saveIn.folder(for: url?.host, center)
             if keepsFolders, let base = target { target = r.found.url.deletingLastPathComponent().path.split(separator: "/").reduce(base) { $0.appendingPathComponent(FileNaming.sanitize(String($1)), isDirectory: true) } }
             return .init(request: request, name: r.found.name, size: r.found.size, page: r.found.page, folder: target)
         })

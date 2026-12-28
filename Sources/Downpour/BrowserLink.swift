@@ -164,6 +164,10 @@ final class BrowserLink {
     @ObservationIgnored private var questions: [UUID: Question] = [:]
     /// What to do with a link that was tried for an old download, if it doesn't lead to the same file.
     @ObservationIgnored private var otherwise: [UUID: () -> Void] = [:]
+    /// The browser sends what it comes across on a page in several messages, which have a key in common. These are the
+    /// windows they are for. One that has been closed isn't opened again.
+    private struct Search { weak var model: FinderModel? }
+    @ObservationIgnored private var searches: [String: Search] = [:]
 
     init(center: DownloadCenter, windows: WindowManager) { self.center = center; self.windows = windows }
 
@@ -212,11 +216,13 @@ final class BrowserLink {
             let updater = windows.updater
             updater.check()
             Task { while updater.state == .looking { try? await Task.sleep(for: .milliseconds(50)) }; updater.install(); while updater.state != .ready, !updater.isFailed { try? await Task.sleep(for: .milliseconds(50)) }; Trace.note("update \(updater.state)") }
+        case "test-finder": return client.send(["type": "answer", "id": m["id"] ?? NSNull()].merging(windows.tryFinder(on: m["page"] as? String, m["do"] as? String)) { $1 })
         case "test-await": center.downloads.filter { $0.record.error?.needsFreshLink == true }.forEach(center.awaitLink)
         case "test-engine":
             let engine = windows.engine
             Task { let new = await engine.update(); Trace.note("engine \(engine.version ?? "-") \(new)") }
         #endif
+        case "find": if !find(m) { return client.send(["type": "answer", "id": m["id"] ?? NSNull(), "taken": false]) }
         case "site": if let request = request(m) { windows.showGrab(start: request.url.absoluteString, spec: request) }
         case "grab": grab(m)
         case "links": chooseLinks(m)
@@ -245,7 +251,11 @@ final class BrowserLink {
         return RequestSpec(url: url, referrer: referrer, userAgent: m["userAgent"] as? String, headers: m["headers"] as? [String: String] ?? [:], cookies: cookies)
     }
 
-    private func page(_ m: [String: Any]) -> URL? { (m["page"] as? String).flatMap(URL.init(string:)).flatMap { ["http", "https"].contains($0.scheme ?? "") ? $0 : nil } }
+    private func page(_ m: [String: Any]) -> URL? { web(m["page"]) }
+    private func web(_ v: Any?) -> URL? {
+        guard let text = v as? String, text.utf8.count <= 16_384, let url = URL(string: text), ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else { return nil }
+        return url
+    }
     private func number(_ v: Any?) -> Int64? { (v as? NSNumber).map(\.int64Value).flatMap { $0 > 0 ? $0 : nil } }
 
     // MARK: Taking over a download
@@ -306,7 +316,7 @@ final class BrowserLink {
         Task {
             let offer = isPage ? await MediaInspector.inspectPage(request.url, as: request) { await engine.renew() } : await MediaInspector.inspect(request, proxy: proxy)
             let choices = (try? JSONEncoder().encode(offer.choices)).flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? []
-            client.send(["type": "offer", "id": id, "title": offer.title ?? NSNull(), "choices": choices, "problem": offer.problem ?? NSNull(), "note": offer.note ?? NSNull()])
+            client.send(["type": "offer", "id": id, "title": offer.title ?? NSNull(), "choices": choices, "problem": offer.problem ?? NSNull(), "note": offer.note ?? NSNull(), "addresses": offer.addresses ?? NSNull()])
         }
     }
 
@@ -331,6 +341,25 @@ final class BrowserLink {
         // If it turns out to be something else, that something is what the user wanted.
         otherwise[old.id] = fetch
         windows.showProgress(old)
+    }
+
+    /// Everything on a page. Returns false if there is no window for it, so the browser needn't go on.
+    private func find(_ m: [String: Any]) -> Bool {
+        guard let key = m["key"] as? String, !key.isEmpty, key.count <= 100, let request = request(m), web(m["url"]) != nil else { return false }
+        let leads = (m["leads"] as? [Any] ?? []).prefix(5000).compactMap { ($0 as? [String: Any]).flatMap(lead) }, isAll = m["done"] as? Bool ?? true
+        if let known = searches[key] {
+            guard let model = known.model, windows.isOpen(model) else { return false }
+            model.add(leads, isAll: isAll)
+            return true
+        }
+        searches[key] = Search(model: windows.showFinder(on: request.url, title: (m["title"] as? String).map { String($0.prefix(300)) }, leads: leads, visitor: request, isAll: isAll))
+        return true
+    }
+
+    private func lead(_ l: [String: Any]) -> ContentFinder.Lead? {
+        guard let url = web(l["url"]), let way = (l["way"] as? String).flatMap(ContentFinder.Lead.Way.init) else { return nil }
+        let headers = (l["headers"] as? [String: Any] ?? [:]).compactMapValues { $0 as? String }.filter { $0.key.utf8.count + $0.value.utf8.count <= 8192 }.prefix(50)
+        return .init(url: url, way: way, text: (l["text"] as? String).map { String($0.prefix(300)) }, headers: Dictionary(uniqueKeysWithValues: headers.map { ($0.key, $0.value) }), page: web(l["page"]), picture: web(l["picture"]))
     }
 
     private func chooseLinks(_ m: [String: Any]) {

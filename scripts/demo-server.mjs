@@ -1,6 +1,7 @@
 // Serves made-up downloads at realistic speeds, for taking pictures of the app. Usage: node demo-server.mjs [port]
 import crypto from 'node:crypto';
 import http from 'node:http';
+import zlib from 'node:zlib';
 
 const block = Buffer.alloc(1 << 20, 5);
 
@@ -21,6 +22,26 @@ function zip(files) {
 }
 const photos = zip([...Array(9).keys()].map(i => [`Lisbon/DSC_${1040 + i * 3}.jpg`, 5_300_000 + i * 412_000]).concat([['Lisbon/map.pdf', 840_000], ['notes.txt', 2100]]));
 
+/** A landscape that doesn't exist, as a PNG: sky, sun, and hills that get darker towards the front. */
+function landscape(seed, w = 480, h = 320) {
+  const skies = [[[250, 214, 165], [92, 132, 168]], [[255, 188, 150], [84, 84, 140]], [[214, 236, 240], [70, 140, 184]], [[246, 226, 190], [130, 160, 150]], [[232, 200, 214], [60, 72, 118]], [[240, 240, 226], [116, 164, 180]]];
+  const land = [[46, 82, 92], [52, 74, 58], [70, 58, 92], [38, 76, 104], [92, 66, 58]], [low, high] = skies[seed % skies.length], front = land[(seed * 3 + 1) % land.length];
+  const mix = (a, b, t) => a.map((v, i) => v + (b[i] - v) * t), sun = [w * (0.2 + 0.6 * ((seed * 37 % 100) / 100)), h * (0.24 + 0.2 * ((seed * 53 % 100) / 100)), h * 0.06];
+  const hills = [...Array(4)].map((_, n) => Array.from({ length: w }, (_, x) => { const t = x / w * 6.28, p = seed * 1.7 + n * 2.3; return h * (0.5 + n * 0.12 + 0.05 * Math.sin(t * (1 + n * 0.7) + p) + 0.028 * Math.sin(t * (2.7 + n) + p * 2) + 0.008 * Math.sin(t * 11 + p * 5)); }));
+  const rows = Buffer.alloc((w * 3 + 1) * h);
+  for (let y = 0, i = 0; y < h; y++) {
+    i++;
+    for (let x = 0; x < w; x++) {
+      const n = hills.findLastIndex(l => y > l[x]), glow = Math.hypot(x - sun[0], y - sun[1]);
+      const c = n >= 0 ? mix(low, front, 0.35 + n * 0.21) : glow < sun[2] ? [255, 250, 232] : mix(mix(high, low, Math.min(1, y / h * 1.7)), [255, 246, 222], Math.max(0, 0.5 - glow / w));
+      for (const v of c) rows[i++] = v;
+    }
+  }
+  const part = (type, data) => { const b = Buffer.concat([Buffer.from(type), data]), size = Buffer.alloc(4), sum = Buffer.alloc(4); size.writeUInt32BE(data.length); sum.writeUInt32BE(zlib.crc32(b)); return Buffer.concat([size, b, sum]); };
+  const head = Buffer.alloc(13); head.writeUInt32BE(w); head.writeUInt32BE(h, 4); head.set([8, 2, 0, 0, 0], 8);
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), part('IHDR', head), part('IDAT', zlib.deflateSync(rows, { level: 1 })), part('IEND', Buffer.alloc(0))]);
+}
+
 const pages = {
   '/site/': `<title>Field Guide</title><a href=walks.html>Walks</a><a href=birds.html>Birds</a><a href=/site/files/checklist.pdf>Checklist</a><img src=/site/img/marsh.jpg alt="The marsh at dawn">`,
   '/site/walks.html': `<a href=/site/files/north-loop.pdf>North loop</a><a href=/site/files/river-path.pdf>River path</a><img src=/site/img/bridge.jpg alt="Footbridge">`,
@@ -29,6 +50,7 @@ const pages = {
 
 http.createServer((q, r) => {
   const u = new URL(q.url, 'http://x');
+  if (u.pathname.startsWith('/landscape/')) { const b = landscape(parseInt(u.pathname.slice(11)) || 0); r.writeHead(200, { 'content-type': 'image/png', 'content-length': b.length }); return r.end(b); }
   if (pages[u.pathname]) { r.writeHead(200, { 'content-type': 'text/html' }); return r.end(pages[u.pathname]); }
   if (u.pathname === '/dies' && (globalThis.t0 ??= Date.now()) + 3500 < Date.now()) { r.writeHead(403); return r.end(); }
   const whole = u.pathname === '/bundle.zip' ? photos : null, made = u.pathname.startsWith('/site/') ? 400_000 + u.pathname.length * 97_311 : 5e6;

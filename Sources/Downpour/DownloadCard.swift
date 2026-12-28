@@ -233,9 +233,10 @@ struct DownloadCard: View {
     private var webPage: some View {
         Panel {
             Text("This address leads to a web page. Are you looking for something on it?").fixedSize(horizontal: false, vertical: true)
-            HStack {
-                Button("Find a video") { windows.closeCard(d); windows.showVideo(on: d.record.request.url) }
-                Button("Find files") { windows.closeCard(d); windows.showGrab(start: d.record.request.url.absoluteString) }
+            Button("Find downloadable content") {
+                let page = d.record.request
+                windows.closeCard(d)
+                windows.showFinder(on: page.url, visitor: page)
             }
         }
     }

@@ -145,6 +145,9 @@ final class ParsingTests: XCTestCase {
         XCTAssertNotNil(try offer(#"{"title":"Live","is_live":true,"formats":[{"vcodec":"avc1","height":720}]}"#).problem)
         XCTAssertEqual(full.choices.map(\.source), [.tool(page: page, format: "w+a", quality: "p1080", ext: "mp4"), .tool(page: page, format: "v+a", quality: "p720", ext: "mp4"), .tool(page: page, format: "a", quality: "audio", ext: "m4a")])
         XCTAssertNotNil(try offer(#"{"formats":[]}"#).problem)
+        // The browser compares these with what it has seen itself.
+        let behind = try offer(#"{"formats":[{"format_id":"0","ext":"mp4","url":"https://x/720.m3u8","manifest_url":"https://x/all.m3u8"},{"format_id":"1","ext":"mp4","url":"https://x/a.mp4"}]}"#).addresses
+        XCTAssertEqual(behind.map(Set.init), ["https://x/720.m3u8", "https://x/all.m3u8", "https://x/a.mp4"])
     }
 
     /// One of the files on a page, as yt-dlp describes it.

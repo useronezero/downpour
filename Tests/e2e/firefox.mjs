@@ -33,7 +33,8 @@ async function install(port, file, log) {
   s.destroy();
 }
 
-export async function launch({ binary, profile, env, host, downloads, headless = true }) {
+/** @param {object} replace other contents for files of the extension: { name: text } */
+export async function launch({ binary, profile, env, host, downloads, replace = {}, headless = true }) {
   // Firefox looks for helpers in the home folder, so it gets a pretend one.
   const home = path.join(profile, '../pretend-home'), helpers = path.join(home, 'Library/Application Support/Mozilla/NativeMessagingHosts');
   for (const d of [helpers, profile]) fs.mkdirSync(d, { recursive: true });
@@ -46,6 +47,10 @@ export async function launch({ binary, profile, env, host, downloads, headless =
     const T = path.join(profile, '../old'); fs.mkdirSync(T); execFileSync('unzip', ['-q', xpi, 'manifest.json', '-d', T]);
     const m = JSON.parse(fs.readFileSync(path.join(T, 'manifest.json'))); m.browser_specific_settings.gecko = { id: addOn };
     fs.writeFileSync(path.join(T, 'manifest.json'), JSON.stringify(m)); execFileSync('zip', ['-q', xpi, 'manifest.json'], { cwd: T });
+  }
+  if (Object.keys(replace).length) {
+    const T = path.join(profile, '../replace'); fs.mkdirSync(T); for (const [n, text] of Object.entries(replace)) fs.writeFileSync(path.join(T, n), text);
+    execFileSync('zip', ['-q', xpi, ...Object.keys(replace)], { cwd: T });
   }
   const prefs = {
     'marionette.port': controlPort, 'xpinstall.signatures.required': false, 'extensions.webextensions.uuids': JSON.stringify({ [addOn]: uuid }),
@@ -79,8 +84,9 @@ export async function launch({ binary, profile, env, host, downloads, headless =
   return {
     isFirefox: true, call, log: () => log, onEvent() {},
     async load() { return uuid; },
-    async page(url) {
-      const { context } = await call('browsingContext.create', { type: 'tab' });
+    /** @param {boolean} inFront in a window of its own, because pages behind another one stand still */
+    async page(url, { inFront = false } = {}) {
+      const { context } = await call('browsingContext.create', { type: inFront ? 'window' : 'tab' });
       await call('browsingContext.navigate', { context, url, wait: 'complete' });
       return {
         context, evaluate: e => evaluate(context, e),
@@ -91,6 +97,14 @@ export async function launch({ binary, profile, env, host, downloads, headless =
         },
         move: (x, y) => pointer(context, [{ type: 'pointerMove', x: Math.round(x), y: Math.round(y) }]),
         press: (x, y) => pointer(context, [{ type: 'pointerMove', x: Math.round(x), y: Math.round(y) }, { type: 'pointerDown', button: 0 }, { type: 'pointerUp', button: 0 }]),
+        /** Runs `(root, ...args) => …` in the closed corner where the extension draws. */
+        async inside(f, ...args) {
+          const r = await call('script.evaluate', { target: { context }, awaitPromise: false, expression: `document.querySelector('downpour-button')`, serializationOptions: { maxDomDepth: 1, includeShadowTree: 'all' } });
+          const sharedId = r.result?.value?.shadowRoot?.sharedId; if (!sharedId) return null;
+          const a = await call('script.callFunction', { target: { context }, awaitPromise: true, functionDeclaration: `async (root, json) => JSON.stringify(await (${f})(root, ...JSON.parse(json)))`, arguments: [{ sharedId }, { type: 'string', value: JSON.stringify(args) }] });
+          if (a.type === 'exception') throw new Error(a.exceptionDetails.text);
+          return a.result.value === undefined ? undefined : JSON.parse(a.result.value);
+        },
         async screenshot(file) { const r = await call('browsingContext.captureScreenshot', { context }); fs.writeFileSync(file, Buffer.from(r.data, 'base64')); },
         close: () => call('browsingContext.close', { context }),
       };

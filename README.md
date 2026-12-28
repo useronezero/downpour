@@ -12,7 +12,7 @@
 2. Open Downpour. The first time, macOS says that it can't check the app. Click **Done**, go to **System Settings > Privacy & Security**, scroll down, and click **Open Anyway**.
 3. Downpour shows you how to [connect your browser](#connect-your-browser).
 
-Step 2 is needed because Apple only vouches for apps from developers who pay for that. If you'd rather not take our word for it, all of the source is here, and every release is [built from it in public](.github/workflows/release.yml).
+Step 2 is needed because Apple only vouches for apps from developers who pay for that. If you'd rather not take our word for it, all of the source is here, and every release is [built from it in public](.github/workflows/release.yml). Only yt-dlp, the part that understands sites like YouTube, comes ready-made from [its own project](https://github.com/yt-dlp/yt-dlp).
 
 If you use Terminal, this does steps 1 and 2 for you:
 
@@ -53,10 +53,12 @@ If another download manager's extension is on, turn it off. Otherwise both grab 
 
 **Videos and music**
 - A **Download** button appears on every video by itself. Click it and pick a quality, up to 8K, or only the sound.
-- YouTube and more than 1,000 other sites are understood directly. The engine for that, [yt-dlp](https://github.com/yt-dlp/yt-dlp), is built in and keeps itself up to date, so there is nothing else to install.
+- YouTube and more than 1,000 other sites are understood directly. The engine for that, [yt-dlp](https://github.com/yt-dlp/yt-dlp), is built in and keeps itself up to date (you can turn that off), so there is nothing else to install.
 - Elsewhere, whatever a player fetches is caught as it plays.
 - **Find downloadable content** goes through a whole page, with its players, scripts, data and embedded pages, and lists every video, song, picture, document and archive it can find.
 - No extension? Paste the address of a page into Downpour.
+
+<p align="center"><img src="docs/videos.png" width="49%" alt="The button on a video, opened: qualities with running times and sizes, songs from the same page, and “Find downloadable content” at the bottom"> <img src="docs/finder.png" width="49%" alt="Everything found on a page: videos with a choice of quality, music, pictures, documents and more"></p>
 
 **Many files at once**
 - Choose from all the links on a page, or search a whole website for pictures, music or documents.
@@ -94,11 +96,11 @@ What IDM has and Downpour doesn't: about 30 languages (Downpour is in English), 
 
 ## Privacy
 
-Downpour has no accounts and collects nothing. It talks to the servers you download from, and to GitHub to look for new versions of itself (once a day, and you can turn that off) and of its video engine. [The details](PRIVACY.md).
+Downpour has no accounts and collects nothing. It talks to the servers you download from, and to GitHub to look for new versions of itself and of its video engine. You can turn both off. [The details](PRIVACY.md).
 
 ## Build it yourself
 
-You need Xcode 27 or its command line tools. To build Downpour and put it in your Applications folder:
+You need Xcode 27 or its command line tools. To build Downpour (which fetches 56 MB for the video engine) and put it in your Applications folder:
 
 ```bash
 scripts/install.sh
@@ -110,12 +112,13 @@ scripts/install.sh
 | `Sources/Downpour` | The app |
 | `Sources/DownpourHost` | The helper that browsers start to reach the app |
 | `Extension`, `Extension-Firefox` | The browser extension |
+| `Vendor/quickjs` | A small JavaScript engine that the video engine needs for YouTube |
 | `Tests` | Unit tests, badly behaved servers, and tests that click links in a real browser |
 
 `scripts/test.sh` runs every test. It needs Node and ffmpeg. [Publishing a new version](docs/publishing.md) is described separately.
 
 ## License
 
-[MIT](LICENSE). The app also contains two separate programs, unchanged: [yt-dlp](https://github.com/yt-dlp/yt-dlp), whose Mac version is under the GNU General Public License 3 or later as a whole, and [QuickJS-ng](https://github.com/quickjs-ng/quickjs) (MIT). Their licenses, and where to get their source, are in [Acknowledgements](Assets/Engine/Acknowledgements.txt).
+Downpour's own code is under the [MIT license](LICENSE), and so is [QuickJS-ng](https://github.com/quickjs-ng/quickjs), whose source is in `Vendor`. The app also contains [yt-dlp](https://github.com/yt-dlp/yt-dlp), a separate program whose Mac version is under the GNU General Public License, version 3 or later, as a whole. Its source is next to the app on the [release page](https://github.com/useronezero/downpour/releases). All licenses are in the [Acknowledgements](Assets/Engine/Acknowledgements.txt).
 
 Downpour has nothing to do with Tonec, the makers of Internet Download Manager.

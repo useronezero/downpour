@@ -118,7 +118,7 @@ extension ContentFinder {
     private static let phrases = words("click here to this the a now link links free watch listen read more open show see pdf doc zip kb mb gb size of for in and or your our as save save as click tap version direct mirror herunterladen hier télécharger ici descargar aquí scarica baixar скачать download")
 
     /// "1080p60" → 1080
-    static func height(_ label: String) -> Int? { label.hasPrefix("4K") ? 2160 : label.hasPrefix("5K") ? 2880 : label.hasPrefix("8K") ? 4320 : label.contains("p") ? Int(label.prefix { $0.isNumber }) : nil }
+    static func height(_ label: String) -> Int? { label.hasPrefix("4K") ? 2160 : label.hasPrefix("8K") ? 4320 : label.contains("p") ? Int(label.prefix { $0.isNumber }) : nil }
 
     /// "(3) Some film - SiteName" → "Some film"
     static func clean(_ title: String, on page: URL) -> String {
