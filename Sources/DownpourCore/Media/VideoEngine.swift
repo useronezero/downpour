@@ -154,7 +154,8 @@ actor EngineRoom {
     ///   - visitor: the browser's cookies, for videos that not everybody gets to see.
     ///   - isFresh: don't settle for what it said a moment ago.
     func read(_ page: URL, as visitor: RequestSpec?, _ options: [String], isFresh: Bool = false) async throws -> [String: Any] {
-        let key = page.absoluteString + options.joined(separator: " ")
+        // Somebody who is signed in may get to see something else.
+        let key = page.absoluteString + options.joined(separator: " ") + (visitor?.cookies.map { "\($0.domain)\($0.name)=\($0.value)" }.sorted().joined() ?? "")
         var data: Data
         if !isFresh, let known = recent[key], Date().timeIntervalSince(known.time) < 900 { data = known.answer }
         else if !isFresh, let task = asking[key] { data = try await task.value }
