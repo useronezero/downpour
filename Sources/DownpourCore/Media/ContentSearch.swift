@@ -43,7 +43,7 @@ final class ContentSearch: @unchecked Sendable {
         }
     }
     /// A page can name as much as it likes. This is as far as it gets.
-    enum Most { static let finds = 5000, addresses = 30_000, reads = 200, scripts = 40, frames = 20, landings = 10, playlists = 60, questions = 12, videos = 500, looks = 2000, trials = 400, behindALink = 100 }
+    enum Most { static let finds = 5000, addresses = 30_000, reads = 200, scripts = 40, frames = 20, landings = 10, playlists = 60, questions = 12, names = 40, videos = 500, looks = 2000, trials = 400, behindALink = 100 }
 
     let page: URL
     let border: Border
@@ -101,7 +101,8 @@ final class ContentSearch: @unchecked Sendable {
     private var refused: [Tip] = []
     /// Why the page itself couldn't be read.
     private var problem: String?
-    /// Videos that are in the list, or that the engine is being asked about, such as "youtube:dQw4w9WgXcQ".
+    /// Videos that are in the list, or that the engine is being asked about, such as "youtube:dQw4w9WgXcQ". Also the addresses
+    /// of players with a video that nobody can have.
     var videos = Set<String>()
     /// Links to videos, which wait until the page's own is in the list. Nil once it is.
     var others: [Tip]? = []
@@ -110,6 +111,8 @@ final class ContentSearch: @unchecked Sendable {
     /// Players that the engine is being asked about right now, and what to do if that gets nowhere. What it says about the page
     /// names the same ones.
     var players: [String: () -> Void] = [:]
+    /// The engine has been turned away for the moment. It isn't sent again just for a name.
+    var isEngineBusy = false
 
     init(page: URL, title: String?, leads: [ContentFinder.Lead], visitor: RequestSpec?, proxy: ProxySettings?, renew: (@Sendable () async -> Bool)?, border: Border, reader: @escaping ContentFinder.Reader) {
         self.page = page
@@ -557,6 +560,7 @@ final class ContentSearch: @unchecked Sendable {
         // "https://name:password@example.com/a.zip". Both are for that server only, and nobody needs to see them.
         address.separateLogin()
         (tip.url, tip.login) = (address.url, address.login)
+        tip.text = tip.text.map(FileNaming.visible)
         if let file = ContentFinder.file(behind: tip.url) { tip.url = file; tip.isDoubtful = true; tip.way = .link }
         guard border.isOpen(tip.url, tip.way == .link ? Links.schemes : Border.web), tip.url.absoluteString.utf8.count < 4096 else { return }
         tip.isForeign = tip.isForeign || !isInside(tip.page)
