@@ -80,6 +80,10 @@ const tests = {
     const s = await serve({ size: 20 * MB, once: 'page', perConn: 10 * MB, cutAt: 5 * MB }), r = await run('oncecut', [s.url + '/f.bin']);
     check(/linkExpired/.test(r.result) && r.received > 4 * MB, `${r.result}, ${r.received}`);
   },
+  async 'a server that is busy for a while, and says so with a page'() {
+    const s = await serve({ size: 40 * MB, perConn: 1 * MB, busy: { after: 1200, until: 4500 }, drop: { chance: 1, within: 1.5 * MB } }), r = await run('busy', [s.url + '/f.bin']);
+    same(r, s.sha()); check(s.stats.refused > 0, 'it never said that'); return `${r.seconds.toFixed(1)}s, ${s.stats.refused} pages`;
+  },
   async 'server allows 4, answers 503 to the rest'() {
     const s = await serve({ size: 24 * MB, perConn: 1.5 * MB, maxConn: 4, refuse: 503 });
     const r = await run('max503', [s.url + '/f.bin']);

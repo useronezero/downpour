@@ -9,7 +9,7 @@ globalThis.downpourFiles = (() => {
   const PLAYED = words('mp3 m4a m4b m4r aac flac wav ogg oga opus wma aif aiff ape mka caf mp4 m4v mov webm mkv flv f4v avi wmv mpg mpeg ogv 3gp 3g2 mts m2ts vob rm rmvb asf divx');
   /** And these it shows. Whoever wants to read one shouldn't have to save it, so the link has to say that it is a download. */
   const SHOWN = words('pdf txt md csv tsv json xml log srt vtt jpg jpeg png gif webp avif svg bmp tif tiff heic');
-  const SAYS = /download|descarg|télécharg|herunterlad|baixar|scaric|pobierz|indir|unduh|ladda ner|скача|завантаж|下载|下載|ダウンロード|다운로드|تحميل|डाउनलोड/i;
+  const SAYS = new RegExp('(?<![\\p{L}\\p{N}]|\\d\\s)(?:download(?:en)?|descarg(?:a|ar|ue)|baixar|descarregar|télécharge[rz]?|téléchargement|herunterladen|scarica(?:re)?|pobierz|indir(?:in)?|unduh|ladda ner|last ned|скачать|завантажити)(?!\\p{L})|下载|下載|ダウンロード|다운로드|تحميل|डाउनलोड', 'iu');
   /** "/wiki/File:Rain.ogg" and "/blob/main/rain.zip" are pages about a file. */
   const ABOUT = /\/[^/\d:.]{2,30}:[^/]+$|\/blob\//;
   const isWithin = (host, list) => !!list?.some(h => host === h || host.endsWith('.' + h));
@@ -17,7 +17,8 @@ globalThis.downpourFiles = (() => {
   /** The ending of what is there, or nothing if it is none of Downpour's business. */
   function endingOf(url, settings) {
     let u; try { u = new URL(url); } catch { return; }
-    if (!settings || settings.captureOn === false || !/^https?:$/.test(u.protocol) || isWithin(u.hostname, settings.skipHosts) || ABOUT.test(u.pathname)) return;
+    // Nobody knows beforehand how large a file is. Whoever wants to leave small ones to the browser needs it to look first.
+    if (!settings || settings.captureOn === false || settings.captureMinimum > 0 || !/^https?:$/.test(u.protocol) || isWithin(u.hostname, settings.skipHosts) || ABOUT.test(u.pathname)) return;
     const ending = /\.([a-z0-9]{1,10})$/i.exec(u.pathname)?.[1].toLowerCase() ?? '';
     return settings.skipExtensions?.includes(ending) ? undefined : ending;
   }

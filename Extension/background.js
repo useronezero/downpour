@@ -124,6 +124,7 @@ chrome.webRequest.onSendHeaders.addListener(d => {
   // Of the cookies, only a mark of each is kept, to tell later which ones the browser has sent.
   for (const h of d.requestHeaders ?? []) if (h.name.toLowerCase() === 'cookie') seen.cookies = marksIn(h.value ?? new TextDecoder().decode(new Uint8Array(h.binaryValue ?? []))); else headers[h.name] = h.value;
   sent.set(d.requestId, seen);
+  if (d.type === 'main_frame' && headers['Sec-Fetch-User']) eager.delete(d.tabId); // the user has clicked to get there
   if (d.type === 'main_frame' && d.documentLifecycle !== 'prerender' && !isPrefetch(headers)) coming.set(d.tabId, { id: d.requestId, url: d.url, isPosted: d.method !== 'GET', known: nothing() });
   if (d.type === 'main_frame' || d.type === 'sub_frame' || d.type === 'other') {
     recent.delete(d.url);
@@ -208,12 +209,17 @@ function isBypassed(tabId, time = now()) {
 const declined = new Map(); // address → until when
 const isDeclined = (...urls) => urls.some(u => declined.get(u) > Date.now());
 
+/** Tabs in which a page has started a download without a click. As in the browser, once is enough until the user does something. */
+const eager = new Set();
+
 /**
  * A click on a file, which the browser hasn't asked for yet, see catch.js. Resolves with whether that is taken care of.
  * @param isFar it would have opened in a window of its own, so it doesn't belong to the frame it was in
  */
-async function catchFirst({ url, name, isQuiet, isFar }, tab, sender) {
+async function catchFirst({ url, name, isQuiet, isFar, isClick }, tab, sender) {
   const frame = frameOf(sender), page = pages.get(tab.id);
+  if (isClick) eager.delete(tab.id); else if (eager.has(tab.id)) return false; else eager.add(tab.id);
+  if (isDeclined(url)) return false;
   if (!shouldTake({ url, filename: name ?? '' }, { method: 'GET', type: 'main_frame' }, tab.url, settings)) return false;
   const answer = await ask({
     type: 'download', open: true, isFirst: true, url, name: extensionOf(name) ? name : undefined, page: frame ?? tab.url, title: tab.title,
@@ -285,8 +291,9 @@ if (isFirefox) chrome.webRequest.onHeadersReceived.addListener(async d => {
 // versions. Only for what the browser would save anyway: an address of a film could also have been opened to watch it.
 if (isFirefox) chrome.webRequest.onBeforeRequest.addListener(async d => {
   if (d.method !== 'GET' || !globalThis.downpourFiles.isSaved(d.url, settings) || isDeclined(d.url) || bypass?.tabId === d.tabId && now() < bypass.time + 4000) return {};
-  const tab = await chrome.tabs.get(d.tabId).catch(() => null), page = await pageOf(d.tabId);
-  if (!tab || !await catchFirst({ url: d.url, isFar: d.type === 'main_frame' }, { ...tab, url: page.url, title: page.title }, { frameId: d.type === 'main_frame' ? 0 : 1, url: d.originUrl }).catch(() => false)) return {};
+  // An address that somebody has typed has nothing to do with the page that is there.
+  const tab = await chrome.tabs.get(d.tabId).catch(() => null), page = isWeb(d.originUrl) ? await pageOf(d.tabId) : { url: '', title: '' };
+  if (!tab || !await catchFirst({ url: d.url, isFar: d.type === 'main_frame', isClick: true }, { ...tab, ...page }, { frameId: d.type === 'main_frame' ? 0 : 1, url: d.originUrl }).catch(() => false)) return {};
   closeEmpty(d.tabId);
   return { cancel: true };
 }, { urls: WEB, types: ['main_frame', 'sub_frame'] }, ['blocking']);
@@ -403,7 +410,7 @@ async function tabOf(site) {
   return open.sort((a, b) => b.active - a.active || (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0))[0]?.id ?? -1;
 }
 
-chrome.tabs.onRemoved.addListener(tabId => { pages.get(tabId)?.leave(); for (const map of [caught, pages, coming, arrived, hushed]) map.delete(tabId); });
+chrome.tabs.onRemoved.addListener(tabId => { pages.get(tabId)?.leave(); for (const map of [caught, pages, coming, arrived, hushed, eager]) map.delete(tabId); });
 // Sites like YouTube go from page to page without loading one, and browsers bring back earlier pages as they were.
 chrome.tabs.onUpdated.addListener(async (tabId, { status, url }) => {
   if (!url && status !== 'loading') return;

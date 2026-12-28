@@ -160,8 +160,10 @@ final class BrowserLink {
     @ObservationIgnored private let marker = DownloadCenter.defaultHome.appendingPathComponent("browser-connected")
 
     /// The browser keeps its own copy of a download going until we confirm that ours works.
-    private struct Question { var client: SocketServer.Client; var id: Any; var mime: String?; var size: Int64?; var isFreshLink = false, isFirst = false }
+    private struct Question { var client: SocketServer.Client; var id: Any; var url: URL; var mime: String?; var size: Int64?; var isFreshLink = false, isFirst = false }
     @ObservationIgnored private var questions: [UUID: Question] = [:]
+    /// Links that turned out not to be for the download that waits for a new one.
+    @ObservationIgnored private var strangers: Set<URL> = []
     /// What to do with a link that was tried for an old download, if it doesn't lead to the same file.
     @ObservationIgnored private var otherwise: [UUID: () -> Void] = [:]
     /// The browser sends what it comes across on a page in several messages, which have a key in common. These are the
@@ -265,9 +267,9 @@ final class BrowserLink {
         // the browser knows how to deal with those.
         guard let id = m["id"], let request = request(m), center.downloads.filter(\.isProvisional).count < 15 else { return client.send(["type": "answer", "id": m["id"] ?? NSNull(), "taken": false]) }
         let offer = DownloadCenter.Offer(request: request, name: m["name"] as? String, size: number(m["size"]), page: page(m))
-        let fresh = center.claimFreshLink(offer), d = fresh ?? center.add(offer, provisional: true)
+        let fresh = strangers.contains(request.url) ? nil : center.claimFreshLink(offer), d = fresh ?? center.add(offer, provisional: true)
         let isFirst = m["isFirst"] as? Bool == true
-        questions[d.id] = Question(client: client, id: id, mime: m["mime"] as? String, size: offer.size, isFreshLink: fresh != nil, isFirst: isFirst)
+        questions[d.id] = Question(client: client, id: id, url: request.url, mime: m["mime"] as? String, size: offer.size, isFreshLink: fresh != nil, isFirst: isFirst)
         if fresh != nil { windows.showProgress(d) } else { center.begin(d) }
         // The browser won't wait for ever before asking its own questions. If it hasn't started yet, there is more time.
         DispatchQueue.main.asyncAfter(deadline: .now() + (isFirst ? 15 : 11)) { [weak self] in MainActor.assumeIsolated { self?.decline(d, "The server didn't answer in time.", .late) } }
@@ -283,7 +285,6 @@ final class BrowserLink {
         if q.isFirst {
             // Nobody has seen the answer yet. A page is something for the browser, and so are a few words in place of a file.
             if got == 2 || got == 1 && isShort && !Self.texts.contains(d.record.request.url.pathExtension.lowercased()) { return decline(d, "The server sent a page instead of a file.", .page) }
-            if let total = info.total, total < center.settings.captureMinimum { return decline(d, "The file is smaller than you want them.") }
         } else if got > Self.vagueness(of: q.mime) || got > 0 && q.size == nil && isShort {
             // Links that work once, or only with a login we don't have, usually lead to a web page or a message. Next to a
             // text of unknown size, only its length gives a message away.
@@ -318,7 +319,10 @@ final class BrowserLink {
         guard let q = questions.removeValue(forKey: d.id) else { return }
         q.client.send(["type": "answer", "id": q.id, "taken": false, "why": why, "kind": kind.rawValue])
         // One that was waiting for a new link keeps what it has.
-        if !q.isFreshLink { center.remove([d], deleteFiles: false) }
+        if !q.isFreshLink { return center.remove([d], deleteFiles: false) }
+        // That was another file. The right link can still come, and this one is a download of its own if it is offered again.
+        center.awaitLink(for: d)
+        strangers.insert(q.url)
     }
 
     private func present(_ d: Download) {

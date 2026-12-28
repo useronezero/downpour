@@ -15,10 +15,12 @@
   // ------------------------------------------------------------ Clicks, and what scripts do after one
 
   let clicked = { time: -1e6 };
-  // One for every click, and one without. A page that starts any more has to go through the browser, which asks the user.
+  // One for every click, and one without, which the background counts. Whatever else a page starts has to go through the
+  // browser, which asks the user.
   let left = window === top ? 1 : 0;
-  let asked, passing; // addresses: { url, until }
-  const isStill = (a, url) => a?.url === url && performance.now() < a.until;
+  let visit = 0; // changes when the user comes back to a page that has been put aside
+  const asked = new Map(), passing = new Map(); // address → until when
+  const isStill = (map, url) => performance.now() < map.get(url);
 
   addEventListener('click', e => {
     if (!e.isTrusted) return;
@@ -28,7 +30,7 @@
     removeEventListener('click', atLast);
     // Where a link goes in this window is known below. This one opens another, or can't be seen there. It is looked at
     // after everybody on the page has had their say.
-    if (link && clicked.isPlain && (!globalThis.navigation || isElsewhere(link))) addEventListener('click', atLast);
+    if (link && clicked.isPlain && !link.isContentEditable && (!globalThis.navigation || isElsewhere(link))) addEventListener('click', atLast);
   }, true);
 
   function atLast(e) {
@@ -46,38 +48,48 @@
 
   /** Whether the app is to have this. The browser then has to be stopped at once, although nobody knows yet how it ends. */
   function isTaken(url, name) {
-    if (isStill(passing, url)) { passing = undefined; return false; }
+    if (isStill(passing, url)) { passing.delete(url); return false; }
     if (isStill(asked, url)) return true; // a double click
-    const isNow = performance.now() - clicked.time < 4000, link = isNow && clicked.link?.href === url ? clicked.link : undefined;
-    if (!left || isNow && !clicked.isPlain || isWithin(location.hostname, settings?.skipHosts) || !isFile(url, settings, name, link ? [link.textContent.slice(0, 300), link.title, link.ariaLabel, link.getAttribute('class'), link.id].join(' ') : '')) return false;
+    const isClick = performance.now() - clicked.time < 4000, link = isClick && clicked.link?.href === url ? clicked.link : undefined;
+    if (!left || isClick && !clicked.isPlain || isWithin(location.hostname, settings?.skipHosts) || !isFile(url, settings, name, link ? [link.textContent.slice(0, 300), link.title, link.ariaLabel].join('\n') : '')) return false;
     left = 0;
-    hand(url, name, link, isNow);
+    hand(url, name, link, isClick);
     return true;
   }
 
-  async function hand(url, name, link, isNow) {
-    asked = { url, until: Infinity };
-    const wait = setTimeout(show, 400, url, isNow ? clicked : { x: innerWidth, y: innerHeight - 80 });
-    const isQuiet = !!link && (link.referrerPolicy === 'no-referrer' || link.relList.contains('noreferrer')), isFar = !!link && isElsewhere(link);
-    const taken = await send({ type: 'catch', url, name, isQuiet, isFar });
+  async function hand(url, name, link, isClick) {
+    asked.set(url, Infinity);
+    const mine = visit, at = isClick ? clicked : { x: innerWidth, y: innerHeight - 80 }, isQuiet = !!link && (link.referrerPolicy === 'no-referrer' || link.relList.contains('noreferrer')), isFar = !!link && isElsewhere(link);
+    let note; const wait = setTimeout(() => { note = show(url, at); }, 400);
+    // As in the browser, a page can't choose a name for what is on another site.
+    const message = { type: 'catch', url, name: name && new URL(url).origin !== location.origin ? '' : name, isQuiet, isFar, isClick };
+    const isDone = await Promise.race([send(message), new Promise(r => setTimeout(r, 25000))]);
     clearTimeout(wait);
     note?.remove();
-    asked = { url, until: performance.now() + 1000 };
-    if (taken) return;
-    asked = undefined;
+    if (mine !== visit) return;
+    asked.set(url, performance.now() + 1000);
+    if (isDone) return;
+    asked.delete(url);
     // A window that opens long after the click looks like an advert to the browser. The background may do it all the same.
     if (isFar && navigator.userActivation?.isActive === false) return void send({ type: 'open', url });
     const a = document.createElement('a');
     a.href = url;
     if (name != null) a.download = name;
     if (link) { a.target = link.target; a.rel = link.rel; a.referrerPolicy = link.referrerPolicy; }
-    passing = { url, until: performance.now() + 2000 };
+    passing.set(url, performance.now() + 2000);
     a.click();
   }
 
+  // Browsers put a page aside when the user leaves, and an answer that was on its way never gets there.
+  addEventListener('pageshow', e => {
+    if (!e.persisted) return;
+    visit++;
+    asked.clear();
+    document.querySelectorAll('downpour-note').forEach(n => n.remove());
+  });
+
   // ------------------------------------------------------------ A word while the server thinks
 
-  let note;
   const css = `
     :host { all: initial !important; position: fixed !important; z-index: 2147483647 !important; top: 0 !important; left: 0 !important; pointer-events: none !important; }
     p { position: absolute; margin: 0; height: 32px; padding: 0 14px; border-radius: 16px; color: #fff; background: rgba(18, 34, 44, .94); font: 600 13px/32px system-ui, -apple-system, sans-serif; white-space: nowrap;
@@ -89,12 +101,13 @@
   function show(url, { x, y }) {
     const { make } = downpourList, host = new URL(url).hostname.replace(/^www\./, '');
     const text = make('p', { role: 'status' }, `Downpour is waiting for ${host.length > 40 ? '…' + host.slice(-40) : host}`);
-    note = document.createElement('downpour-note');
+    const note = document.createElement('downpour-note');
     const root = note.attachShadow({ mode: 'closed' });
     try { const sheet = new CSSStyleSheet(); sheet.replaceSync(css); root.adoptedStyleSheets = [sheet]; } catch { root.append(make('style', {}, css)); }
     root.append(text);
     document.documentElement.append(note);
     const { width } = text.getBoundingClientRect();
     text.style.transform = `translate(${Math.round(Math.max(8, Math.min(x + 12, innerWidth - width - 8)))}px, ${Math.round(Math.max(8, Math.min(y + 18, innerHeight - 40)))}px)`;
+    return note;
   }
 })();
