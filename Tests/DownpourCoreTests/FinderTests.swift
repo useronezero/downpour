@@ -964,6 +964,12 @@ final class FinderTests: XCTestCase {
         }
         let (_, best, _) = try await finish(finder(at("/"), larger + [small, medium]))
         XCTAssertEqual(best.map(\.url.lastPathComponent), ["cat-600x400.jpg"], "the largest of those that are there")
+        // The same if the better one only turns up when the others have been tried.
+        let f = finder(at("/"), larger + [small]), before = try await finish(f)
+        XCTAssertEqual(before.left.map(\.url.lastPathComponent), ["cat-300x200.jpg"])
+        f.add([medium])
+        let after = try await finish(f)
+        XCTAssertEqual(after.left.map(\.url.lastPathComponent), ["cat-600x400.jpg"])
         let (_, late, _) = try await finish(finder(at("shown"), larger))
         XCTAssertEqual(late.map(\.url.lastPathComponent), ["cat-300x200.jpg"])
     }

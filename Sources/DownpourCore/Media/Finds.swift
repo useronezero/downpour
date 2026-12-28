@@ -180,10 +180,13 @@ struct Finds {
         notes[id].smaller.insert((rank, url), at: notes[id].smaller.firstIndex { $0.rank > rank } ?? notes[id].smaller.count)
     }
 
-    /// Where else to look for a picture that isn't where it should be.
-    mutating func takeSpare(_ id: Int) -> URL? {
-        defer { notes[id].tip.spare = nil }
-        return notes[id].tip.spare ?? notes[id].smaller.popLast()?.url
+    /// Goes back to another address for a picture that isn't where it should be. From then on, it is no larger than that.
+    mutating func fallBack(_ id: Int) -> URL? {
+        guard let url = notes[id].tip.spare ?? notes[id].smaller.popLast()?.url else { return nil }
+        notes[id].tip.spare = nil
+        notes[id].tip.url = url
+        notes[id].version = ContentFinder.version(of: url)
+        return url
     }
 
     /// The page has a link to it as well, so it counts for itself.

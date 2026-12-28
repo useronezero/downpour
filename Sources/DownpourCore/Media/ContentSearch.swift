@@ -827,9 +827,8 @@ final class ContentSearch: @unchecked Sendable {
                 if let other = finds.place(of: key), other != id { finds.join(id, to: other) } else { finds.alias(key, of: id) }
             case .playlist(let answer): finds.lose(id); put(.inspect(tip, answer), .playlists)
             case .gone, .page, .refused:
-                guard let spare = finds.takeSpare(id) else { if case .refused = outcome { finds.lose(id, isRefused: true) } else { finds.lose(id) }; return }
+                guard let spare = finds.fallBack(id) else { if case .refused = outcome { finds.lose(id, isRefused: true) } else { finds.lose(id) }; return }
                 // The original isn't where it should be, so the version on the page has to do.
-                finds.note(id) { $0.tip.url = spare }
                 finds.alias(ContentFinder.key(spare), of: id)
                 let request = spec(for: finds.notes[id].tip)
                 finds.change(id) { $0.url = spare; $0.request = request }
