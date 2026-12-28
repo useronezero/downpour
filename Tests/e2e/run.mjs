@@ -257,6 +257,7 @@ const tests = {
     await pick('other', 360); await landed(ours, 'Brief film.mp4'); check(height('Brief film.mp4') === '360', 'another quality is another download'); await until('the first to be left alone', () => saved()[0].status === 'failed');
     await pick('second', 720); await landed(ours, 'Brief film (1).mp4'); check(height('Brief film (1).mp4') === '720', 'the wrong one');
     const n = seen.filter(q => q.path.startsWith('/brief/second/') && q.path.endsWith('.ts')).length; check(n === 7, `${n} of 12 pieces`); return 'six pieces kept';
+  },
   async 'a button on the video that plays, which makes itself small'() {
     const p = await front(base + '/plays'), first = await see(p, 'the button', s => s.kind === 'button' && !s.small), [v, w] = [await boxOf(p, 'v'), await boxOf(p, 'w')];
     check(first.says === 'Download' && isOn(first.at, v), 'not on the video: ' + JSON.stringify(first)); await sleep(300); await shot(p, 'button');
@@ -294,7 +295,7 @@ const tests = {
   },
   async 'in a feed, the menu is about the post'() {
     const p = await front(`http://feed.localhost:${port}/feed`), s = await see(p, 'the button', s => s.kind === 'button'); check(isOn(s.at, await boxOf(p, 'v4')), 'not on the one that plays'); await choose(p, '.main');
-    const m = await see(p, 'the menu', s => s.rows.length && !/Looking/.test(s.menu)); check(m.rows[0] === '1080p' && /The fourth post/.test(m.menu) && m.rows[1]?.startsWith('MP4 file'), m.menu);
+    const m = await see(p, 'the menu', s => s.rows.length && !/Looking/.test(s.menu)); check(m.rows[0] === '1080p' && /The fourth post/.test(m.menu) && m.rows[1] === 'Audio only' && m.rows[2]?.startsWith('MP4 file'), m.menu);
     check(told('inspect').some(m => m.kind === 'page' && m.url === `http://feed.localhost:${port}/someone/status/4`), 'asked about something else'); await p.close();
   },
   async 'a player in a closed corner gets the button too'() {

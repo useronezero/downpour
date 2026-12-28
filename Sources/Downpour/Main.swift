@@ -8,6 +8,9 @@ struct Main {
 
     @MainActor static func main() {
         if CommandLine.arguments.contains(trial) { exit(0) }
+        // Downpour opens its windows itself. After a crash, macOS would first ask whether to open them again, and until somebody
+        // answers, nothing would be downloaded.
+        UserDefaults.standard.register(defaults: ["ApplePersistenceIgnoreState": true])
         let app = NSApplication.shared
         app.delegate = delegate
         app.setActivationPolicy(Snapshots.isRunning ? .accessory : .regular)
