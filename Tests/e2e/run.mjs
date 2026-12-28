@@ -29,7 +29,7 @@ function pretendEngine(base) {
     4: { title: 'The fourth post', formats: [{ format_id: '0', ext: 'mp4', url: base + '/video/post.mp4', height: 1080, vcodec: 'avc1', acodec: 'mp4a' }] },
     same: { title: 'The same', formats: [{ format_id: '0', ext: 'mp4', url: base + '/video/src720.mp4?key=2' }] },
     // As YouTube has them.
-    ten: { title: 'Ten', duration: 635, formats: [{ format_id: 'a', ext: 'm4a', vcodec: 'none', acodec: 'mp4a', filesize: 1e7 }, { format_id: 'b', ext: 'webm', vcodec: 'none', acodec: 'opus', filesize: 1e7 }, ...[2160, 1440, 1080, 720, 480, 360, 240, 144].map(h => ({ format_id: 'v' + h, ext: h > 1080 ? 'webm' : 'mp4', vcodec: h > 1080 ? 'vp9' : 'avc1', acodec: 'none', height: h, fps: h > 480 ? 60 : 30, filesize: h * 3e5 }))] } };
+    ten: { title: 'Ten', duration: 24, formats: [{ format_id: 'a', ext: 'm4a', vcodec: 'none', acodec: 'mp4a', filesize: 1e7 }, { format_id: 'b', ext: 'webm', vcodec: 'none', acodec: 'opus', filesize: 1e7 }, ...[2160, 1440, 1080, 720, 480, 360, 240, 144].map(h => ({ format_id: 'v' + h, ext: h > 1080 ? 'webm' : 'mp4', vcodec: h > 1080 ? 'vp9' : 'avc1', acodec: 'none', height: h, fps: h > 480 ? 60 : 30, filesize: h * 3e5 }))] } };
   fs.writeFileSync(path.join(at, 'yt-dlp_macos'), `#!/bin/bash\nread page; sleep 1.5\ncase "$page" in ${Object.entries(known).map(([n, a]) => `*/${n}) echo '${JSON.stringify(a)}';;`).join(' ')} *) echo "ERROR: Unsupported URL: $page" >&2; exit 1;; esac\n`, { mode: 0o755 });
 }
 // The extension, with one more site that has posts below each other. Those are asked about one by one.
@@ -52,6 +52,7 @@ const [helper, told] = noting('told');
 const MB = 1e6, sha = b => crypto.createHash('sha256').update(b).digest('hex');
 const files = {}; // name → content
 const file = (name, size, seed) => (files[name] ??= new Content(size, seed ?? name.length * 7919 + size));
+const words = Buffer.alloc(0.3 * MB, 'It rained all day.\n');
 const seen = []; const used = new Set();
 
 function sendFile(req, res, content, name, extra = {}) {
@@ -60,6 +61,15 @@ function sendFile(req, res, content, name, extra = {}) {
   res.writeHead(m ? 206 : 200, { 'content-type': 'application/octet-stream', 'content-length': b - a + 1, 'content-range': `bytes ${a}-${b}/${content.size}`, 'accept-ranges': 'bytes', etag: `"${name}"`,
     ...(name ? { 'content-disposition': `attachment; filename="${name}"` } : {}), ...extra });
   let p = a; const go = () => { while (p <= b) { const n = Math.min(1 << 18, b - p + 1); const ok = res.write(content.slice(p, p + n)); p += n; if (!ok) return res.once('drain', go); } res.end(); }; go();
+}
+/** A player as most sites have one: a script fetches a playlist, or only its pieces, and feeds them to it. The films last 6, 10 and 16 seconds. */
+const player = `<script>async function load(v, n, list = '/film/' + n + '/i.m3u8') {
+  const pieces = list ? (await (await fetch(list)).text()).match(/v[\\w-]+[.]m(p4|4s)/g) : ['v-init.mp4', ...Array.from({ length: [3, 5, 8][n - 1] }, (_, i) => 'v00' + i + '.m4s')], source = new MediaSource(); v.src = URL.createObjectURL(source); await new Promise(r => source.onsourceopen = r);
+  const b = source.addSourceBuffer('video/mp4; codecs="avc1.4d401f"'); for (const p of pieces) { b.appendBuffer(await (await fetch('/film/' + n + '/' + p)).arrayBuffer()); await new Promise(r => b.onupdateend = r); } source.endOfStream(); }</script>`;
+/** The beginning of a video file, which says how long it lasts, and nothing more. */
+function clip(seconds) {
+  const be = n => { const b = Buffer.alloc(4); b.writeUInt32BE(n); return b; }, box = (type, ...parts) => { const b = Buffer.concat(parts); return Buffer.concat([be(b.length + 8), Buffer.from(type), b]); };
+  return Buffer.concat([box('ftyp', Buffer.from('isom'), be(0)), box('moov', box('mvhd', Buffer.alloc(12), be(1000), be(seconds * 1000), Buffer.alloc(80)), box('trak', box('tkhd', Buffer.alloc(76), be(720 << 16), be(1280 << 16)))), box('mdat', Buffer.alloc(3e5))]);
 }
 const page = (body, title = 'Test page') => `<!doctype html><meta charset=utf-8><title>${title}</title><style>body{font:16px system-ui;margin:40px}a,button{display:inline-block;margin:8px}</style>${body}`;
 const site = http.createServer(async (req, res) => {
@@ -71,6 +81,7 @@ const site = http.createServer(async (req, res) => {
       <form method=post action=/export><button id=form>export</button></form><a id=blob>blob</a><a id=tab target=_blank href=/files/newtab.dmg>tab</a><a id=slow href=/slow/slow.7z>slow</a><a id=option href=/files/option.zip>option</a>
       <a id=other href=/secret/other.zip>other</a><a id=renewed href=/renewed/big.zip>renewed</a><a id=expired href=/expired.zip>expired</a>
       <a id=closed href=/files/closed.zip>closed</a><a id=gone href=/files/gone.zip>gone</a><a id=named href="/get?id=9">named</a><a id=picture download href=/photo.png>picture</a><a id=late href=/late/late.zip>late</a>
+      <a id=json href=/export/data.json>json</a><a id=text href=/export/log.txt>text</a><a id=notes href=/export/notes.txt>notes</a>
       <script>const b=new Blob([new Uint8Array(3e6)]);const a=document.getElementById('blob');a.href=URL.createObjectURL(b);a.download='made-here.bin'</script>`), { 'set-cookie': ['session=s3cret; HttpOnly; Path=/private', 'theme=dark; Path=/'] });
     // Every way to start a download that people put on a page, and things that only look like one.
     case '/buttons': return html(page(`<button id=script onclick="location.href='/files/script.zip'">script</button><button id=popup onclick="window.open('/files/popup.zip')">popup</button><form action=/files/form.zip><button id=form>form</button></form>
@@ -109,6 +120,12 @@ const site = http.createServer(async (req, res) => {
     case '/secret/other.zip': { const c = file('other.zip', 1 * MB, 78); res.writeHead(200, { 'content-type': 'application/zip', 'content-disposition': 'attachment; filename="other.zip"' }); return res.end(c.slice(0, c.size)); }
     // Works once, and after that answers politely, with 200.
     case '/expired.zip': if (used.has('expired')) { res.writeHead(200, { 'content-type': 'application/json' }); return res.end('{"error":"expired"}'); } used.add('expired'); { const c = file('expired.zip', 1 * MB, 79); res.writeHead(200, { 'content-type': 'application/zip', 'content-disposition': 'attachment; filename="expired.zip"' }); return res.end(c.slice(0, c.size)); }
+    // Texts, of which the first two can be fetched once. After that there is a page without a length, or a message.
+    case '/export/data.json': case '/export/log.txt': case '/export/notes.txt': {
+      const name = path.basename(u.pathname), isAgain = used.has(name), type = name === 'data.json' ? 'application/json' : 'text/plain'; used.add(name);
+      if (isAgain && name === 'data.json') return html('<title>Sign in</title><h1>Sign in to see this</h1>');
+      res.writeHead(200, { 'content-type': type, ...(name === 'log.txt' ? {} : { 'content-length': words.length }), 'content-disposition': `attachment; filename="${name}"` }); return res.end(isAgain && name === 'log.txt' ? 'expired' : words);
+    }
     case '/late/late.zip': if (!req.headers['sec-fetch-mode']) return; return sendFile(req, res, file('late.zip', 1 * MB), 'late.zip'); // only answers browsers
     case '/watch': return html(page(`<h2>A stream</h2><video id=v width=720 height=405 autoplay muted loop src=/video/src360.mp4></video><script>fetch('/video/ts/master.m3u8').then(()=>fetch('/video/ts/720.m3u8'))</script>`, 'Rainy day - 127'));
     case '/clip': return html(page(`<video id=v width=720 height=405 autoplay muted loop src=/video/src720.mp4></video>`));
@@ -131,6 +148,15 @@ const site = http.createServer(async (req, res) => {
     case '/one': return html(page(`<h2>One</h2><a href=/files/of-one.zip>The first archive</a><a id=go href=/two>on</a><script>fetch('/video/ts/master.m3u8?one')</script><div style="height:9000px"></div>`, 'One'));
     case '/two': return html(page(`<h2>Two</h2><a href=/files/of-two.zip>The second archive</a><button id=mine>Mine</button><script>window.moves = 0; addEventListener('scroll', () => moves++); fetch('/video/ts/master.m3u8?two')</script><div style="height:9000px"></div>`, 'Two'));
     case '/decoration': return html(page(`<video id=v width=300 height=168 autoplay muted loop src=/video/src360.mp4?decoration></video>`));
+    // A feed whose address follows the videos, and that makes the next one ready. And one that fetches whole files, as TikTok does.
+    case '/reel/1': return html(page(`${player}${[1, 2, 3].map(n => `<section style="height:100vh"><video id=v${n} width=640 height=360 muted controls></video></section>`).join('')}<script>load(v1, 1).then(() => v1.play()).then(() => load(v2, 2));
+      window.swipe = async () => { v1.pause(); history.pushState({}, '', '/reel/2'); document.title = 'Two'; v2.scrollIntoView({ behavior: 'instant' }); await v2.play(); await load(v3, 3); }</script>`, 'One'));
+    case '/clips': return html(page(`${player}${[1, 2, 3].map(n => `<video id=v${n} width=420 height=220 muted controls></video>`).join(' ')}<script>fetch('/clip/6'); fetch('/clip/10'); load(v1, 1, '').then(() => v1.play()); load(v2, 2, '')</script>`, 'Clips'));
+    // Places where a button is easily lost: in a dialog around a player that keeps to itself, under a picture that has faded away, on a page that is drawn larger, and in a box that closes.
+    case '/hard': { const film = `<video id=v width=600 height=340 muted controls autoplay src="/video/src360.mp4?hard${u.search.slice(1)}"></video>`; return html({
+      '?dialog': page(`<dialog id=d><my-player></my-player></dialog><script>customElements.define('my-player', class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = '${film}'; } }); d.showModal()</script>`),
+      '?cover': page(`<div id=box style="position:relative;width:600px;height:340px">${film}<div id=cover style="position:absolute;inset:0"><div style="height:100%;background:#000"></div></div></div>`),
+      '?zoom': page(`<style>html{zoom:1.5}</style>${film}`), '?box': page(`<style>#box{position:fixed;inset:0;background:#eee;transition:opacity .3s,visibility .3s}.closed{opacity:0;visibility:hidden}</style>Words<div id=box>${film}</div>`) }[u.search]); }
     case '/closed': return html(page(`<div id=corner></div><script>corner.attachShadow({ mode: 'closed' }).innerHTML = '<video width=640 height=360 autoplay muted controls src=/video/src720.mp4></video>'</script>`));
     case '/radio': return html(page(`<h2>Radio</h2><script>const a = new Audio('/video/sound.m4a?radio'); a.play()</script>`, 'Radio'));
     case '/podcast': return html(page(`<audio id=a controls src=/video/sound.m4a></audio>`, 'Podcast'));
@@ -166,9 +192,13 @@ const site = http.createServer(async (req, res) => {
     res.writeHead(200, name.endsWith('.ts') ? { 'content-type': 'video/mp2t' } : { 'content-type': 'application/vnd.apple.mpegurl', 'set-cookie': 'pass=1; Path=/guarded' }); return res.end(fs.readFileSync(path.join(fixtures, 'ts', name)));
   }
   if (u.pathname.startsWith('/files/')) { const n = path.basename(u.pathname); return sendFile(req, res, file(n, n === 'plain.zip' ? 30 * MB : 3 * MB), n); }
-  if (u.pathname.startsWith('/video/') || u.pathname.startsWith('/song/')) {
-    let data; try { data = fs.readFileSync(path.join(fixtures, u.pathname.startsWith('/song/') ? 'sound.m4a' : u.pathname.slice(7))); } catch { res.writeHead(404); return res.end(); }
-    const type = { '.m3u8': 'application/vnd.apple.mpegurl', '.ts': 'video/mp2t', '.mp4': 'video/mp4', '.m4a': 'audio/mp4' }[path.extname(u.pathname)];
+  if (u.pathname.startsWith('/film/')) {
+    const [, , n, name] = u.pathname.split('/'), data = name === 'i.m3u8' ? Buffer.from(`#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI="v-init.mp4"\n${Array.from({ length: [3, 5, 8][n - 1] }, (_, i) => `#EXTINF:2,\nv00${i}.m4s\n`).join('')}#EXT-X-ENDLIST\n`) : fs.readFileSync(path.join(fixtures, 'fmp4', path.basename(name)));
+    res.writeHead(200, { 'content-type': name === 'i.m3u8' ? 'application/vnd.apple.mpegurl' : 'video/mp4', 'content-length': data.length }); return res.end(data);
+  }
+  if (u.pathname.startsWith('/video/') || u.pathname.startsWith('/song/') || u.pathname.startsWith('/clip/')) {
+    let data; try { data = u.pathname.startsWith('/clip/') ? clip(+u.pathname.slice(6)) : fs.readFileSync(path.join(fixtures, u.pathname.startsWith('/song/') ? 'sound.m4a' : u.pathname.slice(7))); } catch { res.writeHead(404); return res.end(); }
+    const type = { '.m3u8': 'application/vnd.apple.mpegurl', '.ts': 'video/mp2t', '.mp4': 'video/mp4', '.m4a': 'audio/mp4' }[path.extname(u.pathname)] ?? 'video/mp4';
     const m = /bytes=(\d+)-(\d*)/.exec(req.headers.range ?? ''), a = m ? +m[1] : 0, b = m?.[2] ? +m[2] : data.length - 1;
     res.writeHead(m ? 206 : 200, { 'content-type': type, 'content-length': b - a + 1, 'accept-ranges': 'bytes', ...(m ? { 'content-range': `bytes ${a}-${b}/${data.length}` } : {}) }); return res.end(data.subarray(a, b + 1));
   }
@@ -281,11 +311,18 @@ const tests = {
   async 'a link that only works once'() { await click('#once'); await goesToDownpour('ticket.zip', file('ticket.zip', 2 * MB)); },
   async 'a link that expires politely'() { await click('#expired'); await goesToDownpour('expired.zip', file('expired.zip', 1 * MB, 79)); },
   async 'a link that only works once, and doesn’t say what it is, stays in the browser'() { const p = await browser.page(base + '/buttons?once'); await p.click('#once'); await staysInBrowser('once.zip', file('once.zip', 1 * MB)); },
+  async 'a text behind a link that works once stays in the browser'() {
+    const all = { sha: () => sha(words) }; await click('#json'); await staysInBrowser('data.json', all); await click('#text'); await staysInBrowser('log.txt', all); await click('#notes'); await goesToDownpour('notes.txt', all);
+  },
+  async 'the helper answers even to what it can’t read'() {
+    const p = spawn(path.join(home, 'downpour-host'), [], { env: { ...process.env, DOWNPOUR_HOME: home } }), text = Buffer.from('{"type":"find","title":"half of \\ud83d","id":"17-3"}'), size = Buffer.alloc(4); size.writeUInt32LE(text.length);
+    let said = ''; p.stdout.on('data', d => said += d); p.stdin.write(Buffer.concat([size, text])); await until('an answer', () => /"id":"17-3"/.test(said) && /"taken":false/.test(said), 4).finally(() => p.kill());
+  },
   async 'a new link from the browser continues an old download'() {
     await tellApp({ type: 'add', url: `${base}/dying/big.zip` }); const saved = () => JSON.parse(fs.readFileSync(path.join(home, 'downloads.json'))).find(d => d.name === 'big.zip');
     await until('the link to expire', () => saved()?.status === 'failed' && saved().received > 1e6, 25); await sleep(300); const had = saved().received;
     await tellApp({ type: 'test-await' });
-    await click('#other'); await staysInBrowser('other.zip', file('other.zip', 1 * MB, 78)); // a different file, though nobody knows its size
+    await click('#other'); await goesToDownpour('other.zip', file('other.zip', 1 * MB, 78)); // a different file, though nobody knows its size, becomes a download of its own
     await tellApp({ type: 'test-await' });
     await tellApp({ type: 'add', url: `${base}/files/beside.zip` }); await landed(ours, 'beside.zip', file('beside.zip', 3 * MB)); // asked for by hand, and also something else
     await tellApp({ type: 'test-await' });
@@ -357,6 +394,20 @@ const tests = {
     const p = await front(`http://feed.localhost:${port}/feed`), s = await see(p, 'the button', s => s.kind === 'button'); check(isOn(s.at, await boxOf(p, 'v4')), 'not on the one that plays'); await choose(p, '.main');
     const m = await see(p, 'the menu', s => s.rows.length && !/Looking/.test(s.menu)); check(m.rows[0] === '1080p' && /The fourth post/.test(m.menu) && m.rows[1] === 'Audio only' && m.rows[2]?.startsWith('MP4 file'), m.menu);
     check(told('inspect').some(m => m.kind === 'page' && m.url === `http://feed.localhost:${port}/someone/status/4`), 'asked about something else'); await p.close();
+  },
+  async 'in a feed that loads the next video ahead, the button has the one that plays'() {
+    const p = await front(base + '/reel/1'); await see(p, 'the button', s => s.kind === 'button'); await until('the next one', () => p.evaluate('v2.readyState > 2')); await p.evaluate('swipe()'); const v2 = await boxOf(p, 'v2'); await see(p, 'the button on that', s => s.kind === 'button' && isOn(s.at, v2));
+    await until('the one after it', () => p.evaluate('v3.readyState > 2')); await choose(p, '.main'); const s = await see(p, 'the menu', s => s.rows.length > 1 && !/Looking/.test(s.menu)); check(/^Video0:10Elsewhere on this pageVideo0:16/.test(s.menu), s.menu); await shot(p, 'feed');
+    await choose(p, '.row', '0:10'); await landed(ours, 'Two.mp4'); const { duration } = sheet(path.join(ours, 'Two.mp4')).format; check(Math.abs(duration - 10) < .5, `the film lasts 10 s, and the file ${duration}`); await p.close();
+    const q = await front(base + '/clips'); await see(q, 'the button', s => s.kind === 'button'); await until('both', () => q.evaluate('v2.readyState > 0')); await choose(q, '.main'); const t = await see(q, 'the menu', s => s.rows.length > 1 && !/Looking/.test(s.menu)); check(/^720p0:06300 KBElsewhere on this page720p0:10300 KB/.test(t.menu), t.menu); await press(q, 5, 5);
+    const v3 = await boxOf(q, 'v3'); await q.move(v3.left + 200, v3.top + 150); await see(q, 'the button on an empty player', s => !s.menu && isOn(s.at, v3)); await choose(q, '.main'); const e = await see(q, 'the menu', s => s.rows.length > 1 && !/Looking/.test(s.menu)); check(/^No video found yet.*try again.Elsewhere/.test(e.menu), e.menu); await q.close();
+  },
+  async 'the button finds its place in a dialog, under a faded cover, on a larger page, and goes with its box'() {
+    const [d, c, z, b] = await Promise.all(['dialog', 'cover', 'zoom', 'box'].map(n => front(`${base}/hard?${n}`))), button = p => see(p, 'the button', s => s.kind === 'button');
+    const { at } = await button(d), x = (at.left + at.right) / 2, y = (at.top + at.bottom) / 2; check(isOn(at, await boxOf(d, 'd')) && await d.evaluate(`document.elementFromPoint(${x}, ${y}).localName`) === 'downpour-button', 'behind the dialog'); await press(d, x, y); await see(d, 'the menu', s => s.menu); await d.close();
+    await sleep(500); check((await look(c))?.kind !== 'button', 'on top of a black box'); await c.evaluate(`cover.style.opacity = 0`); await button(c); await c.close();
+    check(isOn((await button(z)).at, await boxOf(z, 'v')), 'not on the video'); await z.close();
+    await button(b); await b.evaluate(`(() => { v.pause(); box.className = 'closed'; })()`); await until('it to go', async () => (await look(b))?.kind !== 'button', 5); await b.close();
   },
   async 'a player in a closed corner gets the button too'() {
     const p = await front(base + '/closed'), s = await see(p, 'the button', s => s.kind === 'button'); check(isOn(s.at, await boxOf(p, 'corner')), JSON.stringify(s.at)); await p.close();

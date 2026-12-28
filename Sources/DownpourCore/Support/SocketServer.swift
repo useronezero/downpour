@@ -91,12 +91,15 @@ public final class SocketServer: @unchecked Sendable {
         let n = Darwin.read(c.fd, &chunk, chunk.count)
         if n < 0, errno == EINTR || errno == EAGAIN { return }
         guard n > 0, c.buffer.count < Self.longest else { return drop(c) }
-        c.buffer.append(contentsOf: chunk[0..<n])
-        while let i = c.buffer.firstIndex(of: 10) {
-            let line = c.buffer[c.buffer.startIndex..<i]
-            if let message = try? JSONSerialization.jsonObject(with: line) as? [String: Any] { onMessage(c, message) }
-            c.buffer = Data(c.buffer[c.buffer.index(after: i)...])
+        // A long message comes in thousands of pieces, so only the new one is searched for its end.
+        var rest = chunk[0..<n]
+        while let i = rest.firstIndex(of: 10) {
+            c.buffer.append(contentsOf: rest[..<i])
+            if let message = try? JSONSerialization.jsonObject(with: c.buffer) as? [String: Any] { onMessage(c, message) }
+            c.buffer = Data()
+            rest = rest[(i + 1)...]
         }
+        c.buffer.append(contentsOf: rest)
     }
 
     private func drop(_ c: Client) {
