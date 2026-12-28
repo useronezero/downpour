@@ -27,11 +27,7 @@ enum Muxer {
             } catch { try? FileManager.default.removeItem(at: mp4) }
         }
 
-        if inputs.count > 1, inputs.allSatisfy({ $0.container == "webm" }) {
-            let webm = work.appendingPathComponent("output.webm")
-            try WebMJoiner.join(inputs.map(\.url), to: webm)
-            return webm
-        }
+        if inputs.allSatisfy({ $0.container == "webm" }) { return try WebMJoiner.join(inputs.map(\.url), in: work) }
 
         guard inputs.count == 1 else {
             throw DownloadError.unsupported("The sound and picture of this video don’t fit together. Try another quality.")
