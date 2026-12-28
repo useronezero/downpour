@@ -77,6 +77,8 @@ final class ContentSearch: @unchecked Sendable {
     var title: String?
     private var isOn = false
     private var hasBegun = false
+    /// The engine will be asked about the page once that has been read. Until then, one place is kept for this.
+    private var isPageDue = false
     private var firstLeads: [ContentFinder.Lead]
     private var lines = Lane.allCases.map { _ in Line() }
     private var running: [Int: (lane: Lane, chore: Chore, task: Task<Void, Never>)] = [:]
@@ -136,7 +138,7 @@ final class ContentSearch: @unchecked Sendable {
             seen.insert(ContentFinder.key(page))
             if isSafe {
                 put(.read(Tip(url: page, way: .link, page: page), .page), .reading)
-                if isAtVideoSite { askAboutPage(isRead: false) }
+                if isAtVideoSite { askAboutPage(isRead: false) } else { isPageDue = true }
             } else { others = nil }
             firstLeads = []
         }
@@ -214,7 +216,7 @@ final class ContentSearch: @unchecked Sendable {
             finds.settle()
             finds.takeBack().forEach(check)
             for lane in Lane.allCases {
-                var free = lane.width - running.values.lazy.filter { $0.lane == lane }.count
+                var free = lane.width - running.values.lazy.filter { $0.lane == lane }.count - (lane == .asking && isPageDue ? 1 : 0)
                 while free > 0, let chore = lines[lane.rawValue].next() {
                     free -= 1
                     lastNumber += 1
@@ -468,6 +470,7 @@ final class ContentSearch: @unchecked Sendable {
         lock.withLock {
             if paper == .frame { return isFine && ContentFinder.mayPlay(tip.url) ? put(.ask(Question(address: tip.url, page: tip.page, isRead: answer != nil, isForeign: tip.isForeign)), .asking, 2) : () }
             guard !isAtVideoSite else { return }
+            isPageDue = false
             if isFine { return askAboutPage(isRead: answer != nil) }
             if let others, !others.isEmpty { put(.offer(others), .sorting) }
             others = nil
