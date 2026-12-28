@@ -952,12 +952,20 @@ final class FinderTests: XCTestCase {
         XCTAssertNil(progress.note)
     }
 
-    /// The larger version is written in the page, but it isn't on the server any more.
+    /// Larger versions are written in the page, but they aren't on the server any more. Whichever turns up first, the one that
+    /// is there stays.
     func testALargerPictureThatIsNotThere() async throws {
-        let photo = file("image/jpeg", 50_000), site = try PageServer(["/": html("<title>P</title><img src=/p/cat-300x200.jpg><script>var a = '/p/cat-1200x800.jpg', b = '/p/cat-2400x1600.jpg'</script>"), "/p/cat-300x200.jpg": photo])
-        let (_, left, _) = try await finish(finder(site.base.appendingPathComponent("/")))
-        XCTAssertEqual(left.map(\.url.lastPathComponent), ["cat-300x200.jpg"])
-        XCTAssertEqual(left.first?.size, 50_000)
+        let photo = file("image/jpeg", 50_000), site = try PageServer(["/": html("<title>P</title>"), "/shown": html("<title>P</title><img src=/p/cat-300x200.jpg>"), "/p/cat-300x200.jpg": photo, "/p/cat-600x400.jpg": photo])
+        func at(_ path: String) -> URL { site.base.appendingPathComponent(path) }
+        let small = Lead(url: at("p/cat-300x200.jpg"), way: .picture), medium = Lead(url: at("p/cat-600x400.jpg"), way: .mention), larger = ["1200x800", "2400x1600"].map { Lead(url: at("p/cat-\($0).jpg"), way: .mention) }
+        for (n, leads) in [[small] + larger, larger + [small], [larger[1], small, larger[0]]].enumerated() {
+            let (_, left, _) = try await finish(finder(at("/"), leads))
+            XCTAssertEqual(left.map { [$0.url.lastPathComponent, "\($0.size ?? 0)"] }, [["cat-300x200.jpg", "50000"]], "order \(n)")
+        }
+        let (_, best, _) = try await finish(finder(at("/"), larger + [small, medium]))
+        XCTAssertEqual(best.map(\.url.lastPathComponent), ["cat-600x400.jpg"], "the largest of those that are there")
+        let (_, late, _) = try await finish(finder(at("shown"), larger))
+        XCTAssertEqual(late.map(\.url.lastPathComponent), ["cat-300x200.jpg"])
     }
 
     func testASmallPictureOnALinkThatIsKnownAlready() async throws {
@@ -1132,21 +1140,21 @@ final class FinderTests: XCTestCase {
     /// An advert in a frame can name addresses on the page's own website. In a browser, the user's login doesn't go there either.
     func testOthersDoNotGetTheUsersLogin() async throws {
         let zip = file("application/zip"), list = "application/vnd.apple.mpegurl"
-        let site = try PageServer(["/own.zip": zip, "/lead.zip": zip, "/frame.zip": zip, "/inner": html("<a href=/inner.zip>x</a>"), "/inner.zip": zip, "/both.zip": zip, "/landed.zip": zip, "/v.m3u8": text(Self.inner, list), "/": html("<title>Shop</title><a href=/own.zip>x</a>")], needs: ["/both.zip": "login=x"])
+        let site = try PageServer(["/own.zip": zip, "/lead.zip": zip, "/frame.zip": zip, "/inner": html("<a href=/inner.zip>x</a>"), "/inner.zip": zip, "/both.zip": zip, "/landed.zip": zip, "/v.m3u8": text(Self.inner, list), "/": html("<title>Shop</title><a href=/own.zip>x</a>"), "/files/7": zip], needs: ["/both.zip": "login=x", "/files/7": "login=x"])
         let home = site.base.absoluteString
         let ad = try PageServer(["/ad": html("<a href=\(home)/frame.zip>x</a><iframe src=\(home)/inner></iframe><video src=\(home)/v.m3u8></video><a href=/jump.zip>x</a>"), "/jump.zip": .init(body: Data(), headers: ["Location": home + "/landed.zip"], status: 302)])
         let page = site.base.appendingPathComponent("/"), frame = URL(string: "http://localhost:\(ad.base.port!)/ad")!
         func at(_ path: String) -> URL { site.base.appendingPathComponent(path) }
         let engine = Engine { _, _ in throw Engine.nothing }
         nonisolated(unsafe) var visitors: [String: [String]] = [:]
-        let leads = [Lead(url: frame, way: .frame), Lead(url: at("lead.zip"), way: .link, page: frame), Lead(url: at("both.zip"), way: .link, page: frame), Lead(url: at("embed/7"), way: .frame, page: frame)]
+        let leads = [Lead(url: frame, way: .frame), Lead(url: at("lead.zip"), way: .link, page: frame), Lead(url: at("both.zip"), way: .link, page: frame), Lead(url: at("embed/7"), way: .frame, page: frame), Lead(url: at("files/7"), way: .link, page: frame)]
         let f = ContentFinder(page: page, leads: leads, visitor: RequestSpec(url: page, cookies: [.init(name: "login", value: "x", domain: "127.0.0.1"), .init(name: "ad", value: "1", domain: "localhost")]), border: Border(around: page, isLocal: { _ in false }, leadsHome: { _ in false })) { p, who, o in
             visitors[p.path] = who?.cookies.map(\.name)
             return try await engine.read(p, o)
         }
         let first = try await finish(f)
         XCTAssertEqual(site.cookies["/own.zip"], ["login=x"])
-        for path in ["/lead.zip", "/frame.zip", "/inner", "/inner.zip", "/landed.zip", "/v.m3u8", "/both.zip"] { XCTAssertEqual(site.cookies[path].map(Set.init), [""], path) }
+        for path in ["/lead.zip", "/frame.zip", "/inner", "/inner.zip", "/landed.zip", "/v.m3u8", "/both.zip", "/files/7"] { XCTAssertEqual(site.cookies[path].map(Set.init), [""], path) }
         XCTAssertEqual(ad.cookies["/ad"], ["ad=1"], "its own cookies are another matter")
         XCTAssertEqual(visitors["/embed/7"], ["ad"])
         XCTAssertEqual(visitors["/"], ["login", "ad"])
@@ -1154,12 +1162,12 @@ final class FinderTests: XCTestCase {
         XCTAssertTrue(first.left.allSatisfy { $0.request.cookies.contains { $0.name == "login" } == ($0.url.path == "/own.zip") }, "the download would do the same")
 
         // Once the page names it itself, it counts for real. New cookies don't change anything for the others.
-        f.add([Lead(url: at("both.zip"), way: .link, page: page), Lead(url: at("v.m3u8"), way: .stream, page: page)], cookies: [.init(name: "login", value: "x2", domain: "127.0.0.1"), .init(name: "pass", value: "login=x", domain: "127.0.0.1")])
+        f.add([Lead(url: at("both.zip"), way: .link, page: page), Lead(url: at("v.m3u8"), way: .stream, page: page), Lead(url: at("files/7"), way: .link, page: page)], cookies: [.init(name: "login", value: "x2", domain: "127.0.0.1"), .init(name: "pass", value: "login=x", domain: "127.0.0.1")])
         var all = Dictionary(uniqueKeysWithValues: (first.left + first.gone).map { ($0.id, $0) })
         while true { let (p, n) = f.news(); n.forEach { all[$0.id] = $0 }; if p.isDone { break }; try await Task.sleep(for: .milliseconds(10)) }
         let left = all.values.filter { !$0.isGone }
-        XCTAssertEqual(Set(left.filter { $0.request.cookies.contains { $0.value == "x2" } }.map(\.url.path)), ["/own.zip", "/both.zip", "/v.m3u8"])
-        XCTAssertEqual(left.count, 7)
+        XCTAssertEqual(Set(left.filter { $0.request.cookies.contains { $0.value == "x2" } }.map(\.url.path)), ["/own.zip", "/both.zip", "/v.m3u8", "/files/7"])
+        XCTAssertEqual(left.count, 8)
     }
 
     /// Names alone don't tell whose a server is.

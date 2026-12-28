@@ -67,8 +67,8 @@ struct Finds {
         /// The server doesn't have it. `isRefused` if it wouldn't say, which can change.
         fileprivate(set) var isMissing = false
         fileprivate(set) var isRefused = false
-        /// Of a picture: the smaller ones that it has taken the place of. They have to do if it isn't there.
-        fileprivate(set) var smaller: [URL] = []
+        /// Of a picture: the smaller ones that it stands for, the largest last. They have to do if it isn't there.
+        fileprivate(set) var smaller: [(rank: Int, url: URL)] = []
         /// The find that leads to the very same file, and the one that offers the same and more.
         fileprivate(set) var twin: Int?
         fileprivate(set) var keeper: Int?
@@ -166,7 +166,7 @@ struct Finds {
             $0.picture = old.picture ?? old.url
             $0.title = old.title ?? find.title
         }
-        notes[id].smaller += [notes[id].tip.spare, old.url].compactMap { $0 }
+        for url in [notes[id].tip.spare, old.url] { if let url { keep(url, rank: notes[id].version?.rank ?? 0, behind: id) } }
         notes[id].tip = note.tip
         notes[id].version = note.version
         notes[id].isAsked = false
@@ -174,10 +174,16 @@ struct Finds {
         settle(picture: id)
     }
 
+    /// A smaller version of a picture that is in here. With twenty of them, one will be there.
+    mutating func keep(_ url: URL, rank: Int, behind id: Int) {
+        guard notes[id].smaller.count < 20 else { return }
+        notes[id].smaller.insert((rank, url), at: notes[id].smaller.firstIndex { $0.rank > rank } ?? notes[id].smaller.count)
+    }
+
     /// Where else to look for a picture that isn't where it should be.
     mutating func takeSpare(_ id: Int) -> URL? {
         defer { notes[id].tip.spare = nil }
-        return notes[id].tip.spare ?? notes[id].smaller.popLast()
+        return notes[id].tip.spare ?? notes[id].smaller.popLast()?.url
     }
 
     /// The page has a link to it as well, so it counts for itself.

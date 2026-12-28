@@ -663,7 +663,9 @@ final class ContentSearch: @unchecked Sendable {
         lock.withLock {
             // Of several sizes that the page shows, the largest is enough. Links are there to be chosen from.
             if tip.way != .link, verdict.kind == .picture, finds.place(of: ContentFinder.key(tip.url)) == nil, let version = note.version, let id = finds.picture(like: version) {
-                if version.rank > finds.notes[id].version?.rank ?? 0 { finds.replace(id, with: find, note); if !finds.list[id].isGone { check(id) } }
+                guard version.rank > finds.notes[id].version?.rank ?? 0 else { return finds.keep(tip.spare ?? tip.url, rank: version.rank, behind: id) }
+                finds.replace(id, with: find, note)
+                if !finds.list[id].isGone { check(id) }
                 return
             }
             if let id = add(find, note, or: verdict.kind == .video || verdict.kind == .audio ? ownName(find) : nil), !finds.notes[id].isAsked, !finds.list[id].isGone { check(id) }
