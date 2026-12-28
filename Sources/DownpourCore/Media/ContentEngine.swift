@@ -27,7 +27,7 @@ extension ContentSearch {
         let options = ["--flat-playlist", "--playlist-end", "\(Most.videos)"] + (q.isOnlyVideo || isMix ? ["--no-playlist"] : []) + border.options(isRead: q.isRead)
         for attempt in 0..<2 {
             do {
-                let reply = try await within(q.isMain ? 120 : 60) { [reader, visitor] in Reply(info: try await reader(q.address, visitor.aimed(at: q.address), options)) }
+                let reply = try await within(q.isMain ? 120 : 60) { [reader, who = visitor(isForeign: q.isForeign)] in Reply(info: try await reader(q.address, who.aimed(at: q.address), options)) }
                 return Task.isCancelled ? giveBack() : take(reply.info, q)
             } catch let problem as EngineRoom.Problem {
                 guard !Task.isCancelled else { return giveBack() }
@@ -45,6 +45,9 @@ extension ContentSearch {
 
     /// Lists what the engine has found on a page.
     private func take(_ info: [String: Any], _ q: Question) {
+        var q = q
+        // It is that page's word, and not the searched one's.
+        q.isForeign = q.isForeign || !isInside(q.address)
         var entries = Self.entries(info)
         let isList = info["entries"] != nil, watched = ContentFinder.video(at: q.address)
         if let watched, isList, let i = entries.firstIndex(where: { $0.id == watched }) {
@@ -61,12 +64,12 @@ extension ContentSearch {
             if e.hasFormats {
                 let offer = MediaInspector.offer(e.info, page: address)
                 if offer.choices.isEmpty { lock.withLock { remark(offer.problem) } } else { list(e, offer.choices, address, q, isOnly: !isList) }
-            } else if e.isList { lock.withLock { put(.ask(Question(address: address, page: q.page)), .asking, 1) } }
-            else if e.isGuess { consider(Tip(url: Self.plain(address), way: .media, text: e.title, page: q.page, picture: e.picture)) }
+            } else if e.isList { lock.withLock { put(.ask(Question(address: address, page: q.page, isForeign: q.isForeign)), .asking, 1) } }
+            else if e.isGuess { consider(Tip(url: Self.plain(address), way: .media, text: e.title, page: q.page, picture: e.picture, isForeign: q.isForeign)) }
             else {
                 let id = list(e, MediaInspector.standardChoices(for: address, seconds: e.seconds, soundOnly: e.isMusic), address, q)
                 // A few can be asked about one by one. For the rest of a long list, that would take minutes.
-                if let id, entries.count <= 6 || e.id != nil && e.id == watched || e.title == nil { lock.withLock { put(.ask(Question(address: address, page: q.page, isOnlyVideo: true, find: id)), .asking, 1) } }
+                if let id, entries.count <= 6 || e.id != nil && e.id == watched || e.title == nil { lock.withLock { put(.ask(Question(address: address, page: q.page, isOnlyVideo: true, find: id, isForeign: q.isForeign)), .asking, 1) } }
             }
         }
     }
@@ -78,9 +81,9 @@ extension ContentSearch {
             spares[id] = spares[id] ?? tip
             return false
         }) else { return }
-        let e = Entry(info: ["title": name(for: tip) as Any, "thumbnail": tip.picture?.absoluteString as Any]), q = Question(address: tip.url, page: tip.page)
+        let e = Entry(info: ["title": name(for: tip) as Any, "thumbnail": tip.picture?.absoluteString as Any]), q = Question(address: tip.url, page: tip.page, isForeign: tip.isForeign)
         // Without a title it needs one, and before anybody asks about players that may have nothing to play.
-        if let find = list(e, MediaInspector.standardChoices(for: tip.url, seconds: e.seconds, soundOnly: e.isMusic), tip.url, q, named: id.replacingOccurrences(of: ":", with: " ")), e.title == nil { lock.withLock { put(.ask(Question(address: tip.url, page: tip.page, isOnlyVideo: true, find: find)), .asking, 1) } }
+        if let find = list(e, MediaInspector.standardChoices(for: tip.url, seconds: e.seconds, soundOnly: e.isMusic), tip.url, q, named: id.replacingOccurrences(of: ":", with: " ")), e.title == nil { lock.withLock { put(.ask(Question(address: tip.url, page: tip.page, isOnlyVideo: true, find: find, isForeign: tip.isForeign)), .asking, 1) } }
     }
 
     /// A video as yt-dlp describes it, briefly in a list or with everything about it.
@@ -127,8 +130,8 @@ extension ContentSearch {
         // The page's title belongs to the page's own video, not to one that it has a link to.
         let title = e.title ?? (named == nil ? lock.withLock { self.title } : nil), ext = choices.first?.ext ?? "mp4"
         let find = Found(id: 0, kind: choices.allSatisfy { $0.id == "audio" || $0.ext == "m4a" || $0.ext == "mp3" } ? .audio : .video, name: ContentFinder.file(title ?? named ?? own.host ?? "Video", ext), title: title, url: own, page: q.page,
-                         size: choices.first?.size, detail: e.seconds.flatMap(MediaInspector.clock), picture: e.picture.flatMap { border.isOpen($0) ? $0 : nil }, choices: choices, request: visitor.aimed(at: own, from: q.page))
-        var note = Finds.Note(tip: Tip(url: own, way: .media, page: q.page), origin: .engine, files: e.files, isOnly: isOnly)
+                         size: choices.first?.size, detail: e.seconds.flatMap(MediaInspector.clock), picture: e.picture.flatMap { border.isOpen($0) ? $0 : nil }, choices: choices, request: visitor(isForeign: q.isForeign).aimed(at: own, from: q.page))
+        var note = Finds.Note(tip: Tip(url: own, way: .media, page: q.page, isForeign: q.isForeign), origin: .engine, files: e.files, isOnly: isOnly)
         note.isAsked = true
         return lock.withLock { spend("videos", Most.videos) ? finds.add(find, note) : nil }
     }
@@ -156,8 +159,8 @@ extension ContentSearch {
             let how = f["protocol"] as? String ?? ""
             return how.contains("m3u8") || how.contains("dash") ? address(f["manifest_url"]) ?? (how.contains("m3u8") ? address(f["url"]) : nil) : nil
         })
-        for url in streams { consider(Tip(url: url, way: .stream, text: e.title, page: q.page, picture: e.picture, seconds: e.seconds)) }
+        for url in streams { consider(Tip(url: url, way: .stream, text: e.title, page: q.page, picture: e.picture, seconds: e.seconds, isForeign: q.isForeign)) }
         // The last is the best.
-        if streams.isEmpty, let url = e.formats.last.flatMap({ address($0["url"]) }) { consider(Tip(url: url, way: .media, text: e.title, page: q.page, picture: e.picture, seconds: e.seconds)) }
+        if streams.isEmpty, let url = e.formats.last.flatMap({ address($0["url"]) }) { consider(Tip(url: url, way: .media, text: e.title, page: q.page, picture: e.picture, seconds: e.seconds, isForeign: q.isForeign)) }
     }
 }

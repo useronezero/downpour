@@ -18,6 +18,8 @@ final class ContentSearch: @unchecked Sendable {
         var find: Int?
         /// Somebody has read it, and there is nothing in it that is to be left alone.
         var isRead = false
+        /// See `Tip`.
+        var isForeign = false
     }
     enum Chore: Sendable { case sort([Tip]), read(Tip, Paper), inspect(Tip, Answer?), look(Int), tryOut(Tip), ask(Question), offer([Tip]), renew([BrowserCookie]) }
     enum Lane: Int, CaseIterable {
@@ -48,13 +50,25 @@ final class ContentSearch: @unchecked Sendable {
     let proxy: ProxySettings?
     let renew: (@Sendable () async -> Bool)?
     let reader: ContentFinder.Reader
-    private let jar = URLSessionConfiguration.ephemeral.httpCookieStorage
-    private let session: URLSession
+    /// Cookies, and the connections that send them. Every redirect gets those that belong there.
+    private struct Desk {
+        let jar = URLSessionConfiguration.ephemeral.httpCookieStorage
+        let session: URLSession
+        init(_ visitor: RequestSpec, _ proxy: ProxySettings?, _ border: Border) {
+            visitor.fill(jar)
+            // As many connections as there can be requests, so that none of them runs out of time while it waits for one.
+            session = URLSession(configuration: .download(jar: jar, proxy: proxy, perHost: 16), delegate: Guide(visitor, border), delegateQueue: nil)
+        }
+    }
+    /// For what the page itself names, and for what others do. The second one has nothing that belongs to the page's website.
+    private let inside: Desk, outside: Desk
 
     /// Who to be. The browser can add to that at any time. It has a lock of its own, because it is needed with the other one.
-    var visitor: RequestSpec { visitorLock.withLock { me } }
-    private var me: RequestSpec
+    func visitor(isForeign: Bool) -> RequestSpec { visitorLock.withLock { isForeign ? stranger : me } }
+    private var me: RequestSpec, stranger: RequestSpec
     private let visitorLock = NSLock()
+    /// Whether the pages on a server belong to the searched website.
+    private var insiders: [String: Bool] = [:]
 
     let lock = NSLock()
     // Guarded by `lock`.
@@ -67,8 +81,9 @@ final class ContentSearch: @unchecked Sendable {
     private var lines = Lane.allCases.map { _ in Line() }
     private var running: [Int: (lane: Lane, chore: Chore, task: Task<Void, Never>)] = [:]
     private var lastNumber = 0
-    /// Every address that has turned up.
+    /// Every address that has turned up, and those on the page's website that only others have named so far.
     private var seen = Set<String>()
+    private var hearsay = Set<String>()
     /// Playlists of a single quality. They wait here until it is clear that there is no overview with them in it.
     private var singles: [(Found, Finds.Note)] = []
     /// How often something was done, and how often it will have been in the end.
@@ -95,12 +110,12 @@ final class ContentSearch: @unchecked Sendable {
         me = (visitor ?? RequestSpec(url: page)).aimed(at: page)
         self.proxy = proxy; self.renew = renew; self.border = border; self.reader = reader
         firstLeads = leads
-        me.fill(jar)
-        // As many connections as there can be requests, so that none of them runs out of time while it waits for one.
-        session = URLSession(configuration: .download(jar: jar, proxy: proxy, perHost: 16), delegate: Guide(me, border), delegateQueue: nil)
+        stranger = Self.stranger(me, at: page)
+        inside = Desk(me, proxy, border)
+        outside = Desk(stranger, proxy, border)
     }
 
-    deinit { session.invalidateAndCancel() }
+    deinit { inside.session.invalidateAndCancel(); outside.session.invalidateAndCancel() }
 
     // MARK: - Dividing the work
 
@@ -143,9 +158,13 @@ final class ContentSearch: @unchecked Sendable {
             let new = cookies.filter { !me.cookies.contains($0) }
             me.cookies.removeAll { old in new.contains { $0.name == old.name && $0.domain == old.domain && $0.path == old.path } }
             me.cookies += new
+            stranger = Self.stranger(me, at: self.page)
+            insiders = [:]
             return new
         }
-        RequestSpec(url: page, cookies: new).fill(jar)
+        let fresh = RequestSpec(url: page, cookies: new)
+        fresh.fill(inside.jar)
+        Self.stranger(fresh, at: page).fill(outside.jar)
         lock.withLock {
             if !new.isEmpty, hasBegun { put(.renew(new), .sorting) }
             guard !leads.isEmpty else { return }
@@ -186,7 +205,7 @@ final class ContentSearch: @unchecked Sendable {
         lock.withLock {
             guard isOn else { return }
             if lines[Lane.playlists.rawValue].isEmpty, !running.values.contains(where: { $0.lane == .playlists }) {
-                for (find, note) in singles { finds.add(find, note, or: ownName(find)) }
+                for (find, note) in singles { add(find, note, or: ownName(find)) }
                 singles = []
             }
             finds.settle()
@@ -236,13 +255,47 @@ final class ContentSearch: @unchecked Sendable {
         return lanes.contains(.looking) ? "Trying the links" : "Looking for videos"
     }
 
+    // MARK: - Whose word it is
+
+    private static func isUnder(_ host: String, _ parent: String) -> Bool { host == parent || parent.contains(".") && host.hasSuffix("." + parent) }
+    private static func bare(_ host: String) -> String { host.hasPrefix("www.") ? String(host.dropFirst(4)) : host }
+    private static func areRelated(_ a: String, _ b: String) -> Bool { isUnder(a, bare(b)) || isUnder(b, bare(a)) }
+
+    /// The visitor without anything that belongs to a page's website. If in doubt, it does.
+    private static func stranger(_ visitor: RequestSpec, at page: URL) -> RequestSpec {
+        let home = page.host?.lowercased() ?? ""
+        var r = visitor
+        r.cookies.removeAll { c in
+            let domain = c.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            return areRelated(domain, home) || GrabPlan.domain(domain) == GrabPlan.domain(home)
+        }
+        r.logins = []
+        return r
+    }
+
+    /// Whether a page certainly belongs to the searched website. "a.github.io" and "b.github.io" look as if they were one, but
+    /// they are different people's. Browsers don't accept a cookie for all of "github.io", so one that is for both is proof.
+    func isInside(_ other: URL) -> Bool {
+        guard let host = other.host?.lowercased(), let home = page.host?.lowercased() else { return false }
+        return host == home || visitorLock.withLock {
+            if let known = insiders[host] { return known }
+            let isIn = Self.areRelated(host, home) || me.cookies.contains { c in
+                let domain = c.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+                return !c.hostOnly && Self.isUnder(host, domain) && Self.isUnder(home, domain)
+            }
+            insiders[host] = isIn
+            return isIn
+        }
+    }
+
     // MARK: - Asking servers
 
     /// How to ask for something: as the browser would, or exactly as it has done.
     /// - Parameter all: what comes with it is on other servers, such as the key to a video on the page's own. Everybody who
     ///   could be meant keeps their cookies. Each of them only ever goes where it belongs.
     func spec(for tip: Tip, led to: URL? = nil, all: [URL]? = nil) -> RequestSpec {
-        var r = visitor.aimed(at: tip.url, from: tip.page)
+        let jar = (tip.isForeign ? outside : inside).jar
+        var r = visitor(isForeign: tip.isForeign).aimed(at: tip.url, from: tip.page)
         if !tip.headers.isEmpty {
             func said(_ name: String) -> String? { tip.headers.first { $0.key.lowercased() == name }?.value }
             r.headers = tip.headers.filter { !["referer", "user-agent", "cookie"].contains($0.key.lowercased()) }
@@ -302,8 +355,8 @@ final class ContentSearch: @unchecked Sendable {
         }
     }
 
-    private func send(_ request: URLRequest) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
-        let (body, response) = try await session.bytes(for: request)
+    private func send(_ request: URLRequest, for tip: Tip) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
+        let (body, response) = try await (tip.isForeign ? outside : inside).session.bytes(for: request)
         guard let http = response as? HTTPURLResponse else { throw DownloadError.network("Unexpected answer.") }
         if [429, 503].contains(http.statusCode), let wish = http.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init), let host = request.url?.host?.lowercased() { lock.withLock { breaks[host, default: Break()].wish = wish } }
         return (body, http)
@@ -318,12 +371,12 @@ final class ContentSearch: @unchecked Sendable {
 
     /// Reads something that may turn out to be anything. After the first few KB, `most` says how much of that type is
     /// wanted. When the time is up, what has arrived has to do.
-    private func open(_ request: URLRequest, seconds: Double, most: @escaping @Sendable (String) -> Int) async throws -> Answer {
+    private func open(_ request: URLRequest, for tip: Tip, seconds: Double, most: @escaping @Sendable (String) -> Int) async throws -> Answer {
         var request = request
         request.timeoutInterval = seconds
         guard let url = request.url else { throw DownloadError.http(400) }
         return try await asking(url) { [request] in try await within(seconds) { [self] in
-            let (body, http) = try await send(request)
+            let (body, http) = try await send(request, for: tip)
             defer { body.task.cancel() }
             guard (200..<300).contains(http.statusCode) else { throw http.statusCode == 401 ? DownloadError.authRequired(nil) : .http(http.statusCode) }
             var info = ResourceInfo(http), data = [UInt8](), type = "", limit = Int.max
@@ -385,7 +438,7 @@ final class ContentSearch: @unchecked Sendable {
         if isPage { request.setValue("text/html,application/xhtml+xml,*/*;q=0.8", forHTTPHeaderField: "Accept") }
         // Everything else depends on the page itself, so that one gets another chance.
         for attempt in 0..<(paper == .page ? 2 : 1) where answer == nil {
-            do { answer = try await open(request, seconds: paper == .page ? 20 : 12) { !Self.isReadable($0) ? 0 : isPage || paper == .feed ? 8 << 20 : 3 << 20 } } catch {
+            do { answer = try await open(request, for: tip, seconds: paper == .page ? 20 : 12) { !Self.isReadable($0) ? 0 : isPage || paper == .feed ? 8 << 20 : 3 << 20 } } catch {
                 if Task.isCancelled { return }
                 if let spare = tip.spare { var other = tip; other.url = spare; other.spare = nil; return await read(other, paper) }
                 let e = DownloadError(error)
@@ -406,7 +459,7 @@ final class ContentSearch: @unchecked Sendable {
     private func decideAboutEngine(_ answer: Answer?, _ tip: Tip, _ paper: Paper) {
         let isFine = answer.map { !Border.hasYouTube(PageScan.text(of: $0.data, contentType: $0.info.mime), at: $0.info.finalURL) } ?? false
         lock.withLock {
-            if paper == .frame { return isFine && ContentFinder.mayPlay(tip.url) ? put(.ask(Question(address: tip.url, page: tip.page, isRead: true)), .asking, 2) : () }
+            if paper == .frame { return isFine && ContentFinder.mayPlay(tip.url) ? put(.ask(Question(address: tip.url, page: tip.page, isRead: true, isForeign: tip.isForeign)), .asking, 2) : () }
             guard !isAtVideoSite else { return }
             if isFine { return askAboutPage(isRead: true) }
             if let others, !others.isEmpty { put(.offer(others), .sorting) }
@@ -416,11 +469,13 @@ final class ContentSearch: @unchecked Sendable {
 
     private func scan(_ answer: Answer, _ from: Tip, _ paper: Paper) {
         let text = PageScan.text(of: answer.data, contentType: answer.info.mime), address = answer.info.finalURL, start = text.prefix(1000).lowercased()
+        // What the page's own scripts say and fetch is its own word, wherever it comes from.
+        let isForeign = from.isForeign || from.way == .link && !isInside(address)
         var tips: [Tip] = []
         if start.contains("<rss") || start.contains("<feed") || start.contains("<rdf:rdf") {
             for e in PageScan.feed(text, at: address) {
                 let ext = ContentFinder.kind(of: e.url) != nil ? e.url.pathExtension.lowercased() : FileNaming.preferredExtension(ContentFinder.bare(e.type)) ?? ""
-                tips.append(Tip(url: e.url, way: .link, text: e.title, page: from.page, picture: e.picture, name: e.title.map { ContentFinder.file($0, ext) }, type: e.type, size: e.size.flatMap { $0 > 10_000 ? $0 : nil }, seconds: e.seconds))
+                tips.append(Tip(url: e.url, way: .link, text: e.title, page: from.page, picture: e.picture, name: e.title.map { ContentFinder.file($0, ext) }, type: e.type, size: e.size.flatMap { $0 > 10_000 ? $0 : nil }, seconds: e.seconds, isForeign: isForeign || !isInside(address)))
             }
             // News come with a picture for every entry, and those are on other pages.
             tips.removeAll { ContentFinder.judge($0.url, type: $0.type)?.kind == .picture }
@@ -436,12 +491,12 @@ final class ContentSearch: @unchecked Sendable {
             lock.withLock { seen.formUnion(lesser.subtracting(better)) }
             for r in page.references + page.extras where !r.isMinor && r.instead == nil && !r.isAlternative && r.kind != .style {
                 let way: ContentFinder.Lead.Way = switch r.kind { case .link: .link; case .frame: .frame; case .picture: .picture; case .media: .media; default: .mention }
-                tips.append(Tip(url: r.url, way: way, text: r.text, page: place, base: page.base, picture: r.picture, name: r.name, type: r.type, width: r.width, height: r.height, full: r.full, depth: from.depth))
+                tips.append(Tip(url: r.url, way: way, text: r.text, page: place, base: page.base, picture: r.picture, name: r.name, type: r.type, width: r.width, height: r.height, full: r.full, depth: from.depth, isForeign: isForeign))
             }
-            tips += page.feeds.map { Tip(url: $0, way: .mention, page: address, type: "application/rss+xml") }
-            tips += mentions(in: text, at: page.base ?? address, from, isDoubtful: false, on: place)
+            tips += page.feeds.map { Tip(url: $0, way: .mention, page: address, type: "application/rss+xml", isForeign: isForeign) }
+            tips += mentions(in: text, at: page.base ?? address, from, isDoubtful: false, on: place, isForeign: isForeign)
         } else {
-            tips = mentions(in: text, at: from.base ?? from.page, from, isDoubtful: true, also: address)
+            tips = mentions(in: text, at: from.base ?? from.page, from, isDoubtful: true, also: address, isForeign: isForeign)
             if paper == .script { tips.removeAll { ContentFinder.isRemark($0.url) } }
             // The page has a link to this, so it is a file of its own as well. Lists of a site's pages are for search engines.
             else if from.way == .link, !start.contains("<urlset"), !start.contains("<sitemapindex") { settle(from, answer.info, answer.type) }
@@ -456,16 +511,16 @@ final class ContentSearch: @unchecked Sendable {
         for r in page.references + page.extras where r.kind == .link || r.kind == .frame {
             guard !Task.isCancelled else { return }
             guard let kind = ContentFinder.kind(of: r.url), kind != .picture || r.url.path.hasPrefix(folder) else { continue }
-            consider(Tip(url: r.url, way: .link, text: r.text, page: address, name: r.name, type: r.type, distance: 2))
+            consider(Tip(url: r.url, way: .link, text: r.text, page: address, name: r.name, type: r.type, distance: 2, isForeign: from.isForeign))
         }
-        for tip in mentions(in: text, at: page.base ?? address, from, isDoubtful: true) where ContentFinder.kind(of: tip.url).map({ $0 != .picture }) ?? false { consider(tip) }
+        for tip in mentions(in: text, at: page.base ?? address, from, isDoubtful: true, isForeign: from.isForeign || !isInside(address)) where ContentFinder.kind(of: tip.url).map({ $0 != .picture }) ?? false { consider(tip) }
     }
 
     /// - Parameter other: "video/1.mp4" in a file of data can mean next to the page, or next to that file.
-    private func mentions(in text: String, at base: URL, _ from: Tip, isDoubtful: Bool, on page: URL? = nil, also other: URL? = nil) -> [Tip] {
+    private func mentions(in text: String, at base: URL, _ from: Tip, isDoubtful: Bool, on page: URL? = nil, also other: URL? = nil, isForeign: Bool) -> [Tip] {
         PageScan.addresses(in: text, at: base).map { m in
             Tip(url: m.url, way: .mention, page: page ?? from.page, base: isDoubtful ? from.base : base, isDoubtful: isDoubtful || !m.isWhole, distance: from.distance + (isDoubtful ? 1 : 0), depth: from.depth,
-                spare: m.isWhole ? nil : other.flatMap { PageScan.resolve(m.text, $0) }.flatMap { $0 == m.url ? nil : $0 })
+                spare: m.isWhole ? nil : other.flatMap { PageScan.resolve(m.text, $0) }.flatMap { $0 == m.url ? nil : $0 }, isForeign: isForeign)
         }
     }
 
@@ -477,9 +532,12 @@ final class ContentSearch: @unchecked Sendable {
         tip.url = tip.url.separated.url
         if let file = ContentFinder.file(behind: tip.url) { tip.url = file; tip.isDoubtful = true; tip.way = .link }
         guard border.isOpen(tip.url, tip.way == .link ? Links.schemes : Border.web), tip.url.absoluteString.utf8.count < 4096 else { return }
-        let key = ContentFinder.key(tip.url), isNew = lock.withLock { () -> Bool in
+        tip.isForeign = tip.isForeign || !isInside(tip.page)
+        let key = ContentFinder.key(tip.url), isHearsay = tip.isForeign && isAtHome(tip.url), isNew = lock.withLock { () -> Bool in
             if let id = finds.place(of: key) { learn(tip, about: id); return false }
-            return seen.count < Most.addresses && !finds.isInner(key) && seen.insert(key).inserted
+            guard seen.count + hearsay.count < Most.addresses, !finds.isInner(key), !seen.contains(key) else { return false }
+            // Without the user's login, it may not have been there. So if the page names it as well, that counts once more.
+            return isHearsay ? hearsay.insert(key).inserted : seen.insert(key).inserted
         }
         guard isNew else { return }
 
@@ -552,7 +610,7 @@ final class ContentSearch: @unchecked Sendable {
         guard !ContentFinder.isNoise(tip.url), !SiteGrabber.isRisky(tip.url), tip.depth < 2 else { return }
         if let verdict = ContentFinder.judge(tip.url, title: name(for: tip)) { return list(tip, verdict) } // a document, for instance
         let isKnown = ContentFinder.video(at: tip.url) != nil || MediaInspector.isVideoPage(tip.url), mayPlay = ContentFinder.mayPlay(tip.url)
-        if isKnown || mayPlay && !border.leavesOutYouTube { lock.withLock { put(.ask(Question(address: tip.url, page: tip.page)), .asking, isKnown ? 1 : 2) } }
+        if isKnown || mayPlay && !border.leavesOutYouTube { lock.withLock { put(.ask(Question(address: tip.url, page: tip.page, isForeign: tip.isForeign)), .asking, isKnown ? 1 : 2) } }
         guard !isKnown, tip.way == .frame || mayPlay && border.leavesOutYouTube else { return }
         var tip = tip
         tip.depth += 1
@@ -604,16 +662,20 @@ final class ContentSearch: @unchecked Sendable {
         note.hasTitle = verdict.hasTitle
         lock.withLock {
             // Of several sizes that the page shows, the largest is enough. Links are there to be chosen from.
-            if tip.way != .link, verdict.kind == .picture, let version = note.version, let id = finds.picture(like: version) {
+            if tip.way != .link, verdict.kind == .picture, finds.place(of: ContentFinder.key(tip.url)) == nil, let version = note.version, let id = finds.picture(like: version) {
                 if version.rank > finds.notes[id].version?.rank ?? 0 { finds.replace(id, with: find, note); if !finds.list[id].isGone { check(id) } }
                 return
             }
-            guard let id = finds.add(find, note, or: verdict.kind == .video || verdict.kind == .audio ? ownName(find) : nil) else {
-                if finds.isFull, progress.note == nil { progress.note = "There is more on this page than fits into this list." }
-                return
-            }
-            if !finds.notes[id].isAsked, !finds.list[id].isGone { check(id) }
+            if let id = add(find, note, or: verdict.kind == .video || verdict.kind == .audio ? ownName(find) : nil), !finds.notes[id].isAsked, !finds.list[id].isGone { check(id) }
         }
+    }
+
+    /// With the lock.
+    @discardableResult
+    private func add(_ find: Found, _ note: Finds.Note, or other: String?) -> Int? {
+        if let id = finds.place(of: ContentFinder.key(find.url)) { learn(note.tip, about: id); return nil }
+        if finds.isFull, progress.note == nil { progress.note = "There is more on this page than fits into this list." }
+        return finds.add(find, note, or: other)
     }
 
     /// With the lock.
@@ -636,12 +698,22 @@ final class ContentSearch: @unchecked Sendable {
         if find.picture == nil, let picture = tip.picture, border.isOpen(picture), picture != find.url { finds.change(id) { $0.picture = picture } }
         if find.detail == nil, let length = tip.seconds.flatMap(MediaInspector.clock) { finds.change(id) { $0.detail = length } }
         if tip.way == .link, note.origin == .file { finds.offer(id, tip.picture) }
-        // If the browser got it, then the server wants to be asked the way the browser does it.
-        if note.isMissing, !tip.headers.isEmpty, note.tip.headers.isEmpty, note.origin == .file {
-            finds.note(id) { $0.tip.headers = tip.headers; $0.tip.page = tip.page; $0.isAsked = false }
-            let request = spec(for: finds.notes[id].tip)
-            finds.change(id) { $0.request = request }
-            finds.regain(id)
+        // If the browser got it, then the server wants to be asked the way the browser does it. And what the page names itself is
+        // asked for with the user's login.
+        let isOwn = note.tip.isForeign && !tip.isForeign, isExact = note.isMissing && !tip.headers.isEmpty && note.tip.headers.isEmpty && note.origin == .file
+        guard isOwn || isExact else { return }
+        finds.note(id) { $0.tip.page = tip.page; $0.tip.isForeign = $0.tip.isForeign && tip.isForeign; if isExact { $0.tip.headers = tip.headers } }
+        let request = request(for: finds.notes[id])
+        finds.change(id) { $0.request = request }
+        if note.isMissing { finds.note(id) { $0.isAsked = false }; finds.regain(id) }
+    }
+
+    /// How to ask for something that is in the list.
+    private func request(for note: Finds.Note) -> RequestSpec {
+        switch note.origin {
+        case .file: spec(for: note.tip)
+        case .stream: spec(for: note.tip, all: note.sources)
+        case .engine: visitor(isForeign: note.tip.isForeign).aimed(at: note.tip.url, from: note.tip.page)
         }
     }
 
@@ -656,11 +728,7 @@ final class ContentSearch: @unchecked Sendable {
         for (id, note) in lock.withLock({ Array(finds.notes.enumerated()) }) {
             if Task.isCancelled { return }
             guard ([note.tip.url, note.tip.page] + note.sources).contains(where: fits) else { continue }
-            let request = switch note.origin {
-            case .file: spec(for: note.tip)
-            case .stream: spec(for: note.tip, all: note.sources)
-            case .engine: visitor.aimed(at: note.tip.url, from: note.tip.page)
-            }
+            let request = request(for: note)
             lock.withLock {
                 guard finds.notes[id].tip.url == note.tip.url else { return }
                 if finds.list[id].request.cookies != request.cookies { finds.change(id) { $0.request.cookies = request.cookies } }
@@ -689,10 +757,10 @@ final class ContentSearch: @unchecked Sendable {
                 if isKnown {
                     var request = spec.urlRequest(range: "bytes=0-0")
                     request.timeoutInterval = 12
-                    let info = try await asking(tip.url) { [request] in let (body, http) = try await send(request); return try await Probe.read(body, http) }
+                    let info = try await asking(tip.url) { [request] in let (body, http) = try await send(request, for: tip); return try await Probe.read(body, http) }
                     return verdict(tip, info, ContentFinder.bare(info.mime))
                 }
-                let answer = try await open(spec.urlRequest(), seconds: 12) { type in isDoor && ContentFinder.isPage(type) || Self.isPlaylist(type) ? 8 << 20 : 0 }
+                let answer = try await open(spec.urlRequest(), for: tip, seconds: 12) { type in isDoor && ContentFinder.isPage(type) || Self.isPlaylist(type) ? 8 << 20 : 0 }
                 if Self.isPlaylist(answer.type) { return .playlist(answer) }
                 if case .page = verdict(tip, answer.info, answer.type) { return .page(answer) }
                 return verdict(tip, answer.info, answer.type)
@@ -745,8 +813,10 @@ final class ContentSearch: @unchecked Sendable {
         let request = if case .file(_, let info) = outcome { spec(for: tip, led: info.finalURL) } else { spec(for: tip) }
         let before = ContentFinder.judge(tip.url, type: tip.type, wanted: tip.name, title: name(for: tip), isOffered: tip.way == .link)
         lock.withLock {
-            // A larger version may have taken its place in the meantime.
+            // A larger version may have taken its place in the meantime. Or the page itself has named it as well, and what a
+            // stranger was told doesn't count any more.
             guard finds.notes[id].tip.url == tip.url else { return }
+            if tip.isForeign, !finds.notes[id].tip.isForeign { return check(id) }
             switch outcome {
             case .file(let verdict, let info):
                 if verdict.name != before?.name, finds.notes[id].tip.name == tip.name { finds.note(id) { $0.hasTitle = verdict.hasTitle }; finds.rename(id, verdict.name) }
@@ -829,7 +899,7 @@ final class ContentSearch: @unchecked Sendable {
             var request = spec(for: tip).urlRequest()
             request.setValue("gzip, deflate, br", forHTTPHeaderField: "Accept-Encoding")
             for attempt in 0..<3 where answer == nil {
-                do { answer = try await open(request, seconds: 15) { Self.isPlaylist($0) ? 8 << 20 : 0 } } catch {
+                do { answer = try await open(request, for: tip, seconds: 15) { Self.isPlaylist($0) ? 8 << 20 : 0 } } catch {
                     guard !Task.isCancelled else { return }
                     let e = DownloadError(error)
                     guard attempt == 2 || e.isPermanent || error is Declined else { continue }
@@ -844,7 +914,7 @@ final class ContentSearch: @unchecked Sendable {
         let address = answer.info.finalURL
         // Old players and radio stations use the same format for a plain list of files.
         if answer.type != ContentFinder.manifest, !answer.data.contains(Data("#EXT-X-".utf8)) {
-            for t in mentions(in: String(decoding: answer.data, as: UTF8.self), at: address, tip, isDoubtful: true) { if Task.isCancelled { return }; consider(t) }
+            for t in mentions(in: String(decoding: answer.data, as: UTF8.self), at: address, tip, isDoubtful: true, isForeign: tip.isForeign || !isInside(address)) { if Task.isCancelled { return }; consider(t) }
             return
         }
         // The first is the page's own, for a key that is kept there. The others come with the pieces.
@@ -863,7 +933,7 @@ final class ContentSearch: @unchecked Sendable {
         var note = Finds.Note(tip: tip, origin: .stream, inner: Set(stream.inner.prefix(500).map(ContentFinder.key)), marks: Set(stream.pieces.map(ContentFinder.trail)), doors: Set(stream.inner.prefix(200).map(ContentFinder.trail)), sources: sources)
         note.isAsked = true
         lock.withLock {
-            if stream.inner.isEmpty { singles.append((find, note)) } else if let id = finds.add(find, note, or: ownName(find)) { finds.alias(ContentFinder.key(address), of: id) }
+            if stream.inner.isEmpty { singles.append((find, note)) } else if let id = add(find, note, or: ownName(find)) { finds.alias(ContentFinder.key(address), of: id) }
         }
     }
 

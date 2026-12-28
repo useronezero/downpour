@@ -20,6 +20,9 @@ final class PageServer: @unchecked Sendable {
     var logins: [String] { lock.withLock { keys } }
     /// What each request said about the page it came from.
     var referrers: [String: String] { lock.withLock { pages } }
+    /// All that came with the requests for a page.
+    var cookies: [String: [String]] { lock.withLock { jars } }
+    private var jars: [String: [String]] = [:]
     var base: URL { URL(string: "http://127.0.0.1:\(listener.port!.rawValue)")! }
 
     init(_ replies: [String: Reply], login: String? = nil, needs: [String: String] = [:], busyFor: Int = 0) throws {
@@ -44,7 +47,7 @@ final class PageServer: @unchecked Sendable {
             let head = String(decoding: all[..<stop.lowerBound], as: UTF8.self), path = String(head.split(separator: " ")[1])
             func header(_ name: String) -> String? { head.split(separator: "\r\n").first { $0.lowercased().hasPrefix(name + ":") }.map { $0.dropFirst(name.count + 1).trimmingCharacters(in: .whitespaces) } }
             let key = header("authorization").flatMap { Data(base64Encoded: String($0.dropFirst(6))) }.map { String(decoding: $0, as: UTF8.self) }
-            self.lock.withLock { self.log.append(path); if let key { self.keys.append(key) }; self.pages[path] = header("referer") ?? "" }
+            self.lock.withLock { self.log.append(path); if let key { self.keys.append(key) }; self.pages[path] = header("referer") ?? ""; self.jars[path, default: []].append(header("cookie") ?? "") }
             var r = self.replies[path] ?? Reply(body: Data("gone".utf8), status: 404)
             if let need = self.needs[path], header("cookie")?.contains(need) != true { r = Reply(body: Data("no".utf8), status: 403) }
             if self.busyFor > 0, path != "/" { self.busyFor -= 1; r = Reply(body: Data(), headers: ["Retry-After": "1"], status: 429) }
