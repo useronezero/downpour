@@ -404,7 +404,10 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             begin(on: c)
             return true
         }
-        if validated, ranges == .yes {
+        func isPage(_ mime: String?) -> Bool { mime?.lowercased().contains("html") == true }
+        if isPage(candidate.mime), !isPage(info?.mime), !spec.url.pathExtension.lowercased().hasPrefix("htm"), validated ? ranges == .yes : saved != nil {
+            c.failure = .http(403) // a page in place of the rest: that's how a link says politely that it has been used
+        } else if validated, ranges == .yes {
             c.failure = .http(503) // it does support ranges, just not on this connection
         } else if saved != nil {
             c.failure = .cannotResume
@@ -490,13 +493,17 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
 
         let position = start + Int64(skip)
         var count = 0
-        if let wanted = map!.reserve(position, count: data.count - skip, for: c.index) {
+        while let wanted = map!.reserve(position + Int64(count), count: data.count - skip - count, for: c.index) {
             lock.unlock()
-            guard write(data, skip: skip, count: wanted, at: position, to: file) else { return }
+            guard write(data, skip: skip + count, count: wanted, at: position + Int64(count), to: file) else { return }
             lock.lock()
+            guard map != nil else { lock.unlock(); return }
             map!.commit(for: c.index)
             c.bytes += Int64(wanted)
-            count = wanted
+            count += wanted
+            // There is more to come, and nobody else has any of it yet. So don't stop here.
+            guard let end = map!.segment(ownedBy: c.index)?.end, c.to ?? .max > end + Self.overlap, let more = map!.extend(c.index) else { break }
+            if let evicted = more.evicted { queue.async { self.connections.first { $0.index == evicted }?.cancel(.evicted) } }
         }
 
         guard let now = map!.segment(ownedBy: c.index), now.isDone else {

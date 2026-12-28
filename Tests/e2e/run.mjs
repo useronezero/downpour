@@ -83,6 +83,17 @@ const site = http.createServer(async (req, res) => {
       <a id=closed href=/files/closed.zip>closed</a><a id=gone href=/files/gone.zip>gone</a><a id=named href="/get?id=9">named</a><a id=picture download href=/photo.png>picture</a><a id=late href=/late/late.zip>late</a>
       <a id=json href=/export/data.json>json</a><a id=text href=/export/log.txt>text</a><a id=notes href=/export/notes.txt>notes</a>
       <script>const b=new Blob([new Uint8Array(3e6)]);const a=document.getElementById('blob');a.href=URL.createObjectURL(b);a.download='made-here.bin'</script>`), { 'set-cookie': ['session=s3cret; HttpOnly; Path=/private', 'theme=dark; Path=/'] });
+    // Every way to start a download that people put on a page, and things that only look like one.
+    case '/buttons': return html(page(`<button id=script onclick="location.href='/files/script.zip'">script</button><button id=popup onclick="window.open('/files/popup.zip')">popup</button><form action=/files/form.zip><button id=form>form</button></form>
+      <button id=frame onclick="document.body.append(Object.assign(document.createElement('iframe'), { src: '/files/frame.zip' }))">frame</button><a id=twice href=/files/twice.zip>twice</a><a id=named download="My rain.png" href=/photo.png?named>picture</a>
+      <a id=read href=/leaflet.pdf>Leaflet</a><a id=keep href=/leaflet.pdf?keep>Download the leaflet</a><a id=page href=/pages/setup.exe>about</a><a id=tab target=_blank href=/pages/tab.exe>about, in a tab</a><a id=once href=/ticket?id=1>ticket</a>
+      <a id=handled href=/files/handled.zip onclick="event.preventDefault(); window.handled = true">handled</a><iframe id=inner src="http://localhost:${port}/inner" width=300 height=120></iframe>`, 'Buttons'));
+    case '/countdown': return html(page(`<p>Your download will start soon.</p><script>onload = () => setTimeout(() => { location.href = '/files/countdown.zip'; }, 500)</script>`));
+    case '/greedy': return html(page(`<script>let n = 0; const timer = setInterval(() => { if (++n > 3) return clearInterval(timer); location.href = '/files/greedy' + n + '.zip'; }, 700)</script>`));
+    case '/pages/setup.exe': case '/pages/tab.exe': return html(page('<p>All about it</p>'));
+    case '/leaflet.pdf': return sendFile(req, res, file('leaflet.pdf', 1 * MB), '', { 'content-type': 'application/pdf' });
+    // Works once as well, and nothing says beforehand that it is a file.
+    case '/ticket': if (used.has('/ticket')) return html('<h1>This link has already been used</h1>'); used.add('/ticket'); return sendFile(req, res, file('once.zip', 1 * MB), 'once.zip');
     case '/private/report.pkg':
       if (!cookies.includes('session=s3cret') || !req.headers.referer?.startsWith(`http://127.0.0.1:${port}/`)) { res.writeHead(403, { 'content-type': 'text/html' }); return res.end('<h1>Log in</h1>'); }
       return sendFile(req, res, file('report.pkg', 4 * MB), 'report.pkg');
@@ -112,7 +123,7 @@ const site = http.createServer(async (req, res) => {
       if (isAgain && name === 'data.json') return html('<title>Sign in</title><h1>Sign in to see this</h1>');
       res.writeHead(200, { 'content-type': type, ...(name === 'log.txt' ? {} : { 'content-length': words.length }), 'content-disposition': `attachment; filename="${name}"` }); return res.end(isAgain && name === 'log.txt' ? 'expired' : words);
     }
-    case '/late/late.zip': if (used.has('late')) return; used.add('late'); return sendFile(req, res, file('late.zip', 1 * MB), 'late.zip');
+    case '/late/late.zip': if (!req.headers['sec-fetch-mode']) return; return sendFile(req, res, file('late.zip', 1 * MB), 'late.zip'); // only answers browsers
     case '/watch': return html(page(`<h2>A stream</h2><video id=v width=720 height=405 autoplay muted loop src=/video/src360.mp4></video><script>fetch('/video/ts/master.m3u8').then(()=>fetch('/video/ts/720.m3u8'))</script>`, 'Rainy day - 127'));
     case '/clip': return html(page(`<video id=v width=720 height=405 autoplay muted loop src=/video/src720.mp4></video>`));
     // A clip that is only decoration, one that plays, and one that waits.
@@ -218,6 +229,9 @@ await until('the browser to connect', () => fs.existsSync(path.join(home, 'brows
 
 const check = (ok, why) => { if (!ok) throw new Error(why); };
 const inBrowser = async () => isFirefox ? [] : JSON.parse(await worker.evaluate('chrome.downloads.search({}).then(l => JSON.stringify(l.map(d => ({ state: d.state, name: d.filename.split("/").pop() }))))'));
+const tabs = async () => isFirefox ? browser.tabs() : JSON.parse(await worker.evaluate('chrome.tabs.query({}).then(l => JSON.stringify(l.map(t => t.url)))'));
+/** Whether the browser has asked for something. It says how, which the app doesn't. */
+const byBrowser = path => seen.some(s => s.path === path && s.headers['sec-fetch-mode']);
 const landed = (folder, name, content) => until(`${name} in ${path.basename(folder)}`, () => { const f = path.join(folder, name); return fs.existsSync(f) && (!content || sha(fs.readFileSync(f)) === content.sha()); }, 20);
 async function goesToDownpour(name, content) {
   await landed(ours, name, content);
@@ -270,10 +284,29 @@ const shot = async (p, name) => { if (process.env.SHOTS) await p.screenshot(path
 const sheet = f => JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_type,height:format=duration', '-of', 'json', f]));
 
 const tests = {
-  async 'a click on a download'() { await click('#plain'); await goesToDownpour('plain.zip', file('plain.zip', 30 * MB)); return `${seen.filter(s => s.path === '/files/plain.zip').length} requests`; },
+  async 'a click on a download'() { await click('#plain'); await goesToDownpour('plain.zip', file('plain.zip', 30 * MB)); check(!byBrowser('/files/plain.zip'), 'the browser was first'); return `${seen.filter(s => s.path === '/files/plain.zip').length} requests`; },
+  async 'every other kind of download button'() {
+    await Promise.all(['script', 'popup', 'form', 'frame', 'named', 'keep'].map(async id => (await browser.page(base + '/buttons?' + id)).click('#' + id)));
+    for (const n of ['script', 'popup', 'form', 'frame']) await goesToDownpour(n + '.zip', file(n + '.zip', 3 * MB));
+    await goesToDownpour('My rain.png', file('photo.png', 0.5 * MB)); await goesToDownpour('leaflet.pdf', file('leaflet.pdf', 1 * MB)); check(!['/files/script.zip', '/files/form.zip'].some(byBrowser), 'the browser was first');
+    await browser.page(base + '/countdown'); await goesToDownpour('countdown.zip', file('countdown.zip', 3 * MB)); check(!byBrowser('/files/countdown.zip'), 'the browser was first after the countdown');
+    if (isFirefox) return 'not in a frame of another site, which these clicks don’t reach';
+    const p = await front(base + '/buttons?inner'), b = await boxOf(p, 'inner'); await press(p, b.left + 90, b.top + 58); await goesToDownpour('inner.zip', file('inner.zip', 3 * MB)); check(!byBrowser('/files/inner.zip'), 'the browser was first in the frame');
+  },
+  async 'a double click is one download'() { const p = await browser.page(base + '/buttons?twice'); await p.click('#twice'); await p.click('#twice'); await goesToDownpour('twice.zip', file('twice.zip', 3 * MB)); await sleep(1500); check(!fs.readdirSync(ours).some(n => /^twice.+zip$/.test(n) && n !== 'twice.zip'), 'saved it twice'); },
+  async 'a page with the name of a file opens as usual'() {
+    const p = await browser.page(base + '/buttons?page'); await p.click('#tab'); await until('the new tab', async () => (await tabs()).includes(base + '/pages/tab.exe'));
+    await p.click('#page'); await until('the page', () => p.evaluate(`location.pathname === '/pages/setup.exe' && /All about it/.test(document.body.innerText)`)); check(!fs.readdirSync(ours).some(n => /\.exe/.test(n)), 'saved a page');
+  },
+  async 'what the page does with a click itself is up to the page'() {
+    const p = await browser.page(base + '/buttons?handled'); await p.click('#handled'); await sleep(1200); check(await p.evaluate('window.handled') && !seen.some(s => s.path === '/files/handled.zip'), 'fetched it all the same');
+    await p.click('#read'); await until('the browser to open the leaflet', () => seen.some(s => s.url === '/leaflet.pdf')); check(byBrowser('/leaflet.pdf'), 'saved what was only to be read');
+  },
+  async 'a page that starts one download after another has to ask the browser'() { if (isFirefox) return 'only Chrome asks'; await browser.page(base + '/greedy'); await until('the second', () => byBrowser('/files/greedy2.zip')); check(!byBrowser('/files/greedy1.zip'), 'the browser was first'); },
   async 'a file that needs a login and the right page'() { await click('#private'); await goesToDownpour('report.pkg', file('report.pkg', 4 * MB)); },
-  async 'a link that only works once stays in the browser'() { await click('#once'); await staysInBrowser('ticket.zip', file('ticket.zip', 2 * MB)); },
-  async 'a link that expires politely stays in the browser'() { await click('#expired'); await staysInBrowser('expired.zip', file('expired.zip', 1 * MB, 79)); },
+  async 'a link that only works once'() { await click('#once'); await goesToDownpour('ticket.zip', file('ticket.zip', 2 * MB)); },
+  async 'a link that expires politely'() { await click('#expired'); await goesToDownpour('expired.zip', file('expired.zip', 1 * MB, 79)); },
+  async 'a link that only works once, and doesn’t say what it is, stays in the browser'() { const p = await browser.page(base + '/buttons?once'); await p.click('#once'); await staysInBrowser('once.zip', file('once.zip', 1 * MB)); },
   async 'a text behind a link that works once stays in the browser'() {
     const all = { sha: () => sha(words) }; await click('#json'); await staysInBrowser('data.json', all); await click('#text'); await staysInBrowser('log.txt', all); await click('#notes'); await goesToDownpour('notes.txt', all);
   },
@@ -303,10 +336,12 @@ const tests = {
     await click('#tab'); await goesToDownpour('newtab.dmg', file('newtab.dmg', 3 * MB));
     if (isFirefox) await until('the empty tab to close', async () => (await browser.tabs()).filter(u => u === 'about:blank').length <= 1);
   },
-  async 'a server that thinks for 3 seconds'() { await click('#slow'); await goesToDownpour('slow.7z', file('slow.7z', 2 * MB)); },
+  async 'a server that thinks for 3 seconds'() {
+    const p = await browser.page(base + '/'), isTold = () => p.evaluate(`!!document.querySelector('downpour-note')`); await p.click('#slow'); await until('a word about it', isTold); await goesToDownpour('slow.7z', file('slow.7z', 2 * MB)); check(!await isTold(), 'still says that it waits');
+  },
   async 'Option-click uses the browser'() { await click('#option', { modifiers: 1 }); await staysInBrowser('option.zip', file('option.zip', 3 * MB)); },
   async 'names with accents'() { await click('#named'); await goesToDownpour('naïve résumé.zip', file('naïve résumé.zip', 1 * MB)); },
-  async 'pictures stay in the browser'() { await click('#picture'); await staysInBrowser('photo.png', file('photo.png', 0.5 * MB)); },
+  async 'a picture that is offered as a download'() { await click('#picture'); await goesToDownpour('photo.png', file('photo.png', 0.5 * MB)); },
   async 'a server that never answers us'() { const t = Date.now(); await click('#late'); await staysInBrowser('late.zip', file('late.zip', 1 * MB)); return `browser finished it after ${((Date.now() - t) / 1000).toFixed(0)}s`; },
   async 'a button on the video that plays, which makes itself small'() {
     const p = await front(base + '/plays'), first = await see(p, 'the button', s => s.kind === 'button' && !s.small), [v, w] = [await boxOf(p, 'v'), await boxOf(p, 'w')];

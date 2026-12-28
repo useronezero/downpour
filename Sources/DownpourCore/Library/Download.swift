@@ -50,6 +50,8 @@ public struct Record: Codable, Identifiable, Equatable, Sendable {
     /// What was used before the link was updated, until the new one has proved to be the same file.
     public var previousRequest: RequestSpec?
     public var previousSource: MediaSource?
+    /// What the user should know about it, such as that it has another quality than they had chosen.
+    public var note: String?
 
     public var file: URL { folder.appendingPathComponent(name) }
 
@@ -81,6 +83,7 @@ public struct Record: Codable, Identifiable, Equatable, Sendable {
         savedAs = try? c.decodeIfPresent(SavedFile.self, forKey: .savedAs)
         previousRequest = try? c.decodeIfPresent(RequestSpec.self, forKey: .previousRequest)
         previousSource = try? c.decodeIfPresent(MediaSource.self, forKey: .previousSource)
+        note = try? c.decodeIfPresent(String.self, forKey: .note)
     }
 }
 

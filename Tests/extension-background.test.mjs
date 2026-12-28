@@ -29,14 +29,14 @@ async function start({ isFirefox, manifest, saved = {}, session = {}, slow = 0, 
           told.push(m);
           if (!browser.app) return say({ type: 'offline', id: m.id ?? null });
           if (m.type === 'hello') say({ type: 'welcome', captureOn: true, captureVideo: true, captureMinimum: 0, skipHosts: [], skipExtensions: [], extensionVersion: '1.0.0', ...welcome });
-          if (m.id) say({ type: 'answer', id: m.id, ...browser.app(m) });
+          if (m.id) Promise.resolve(browser.app(m)).then(a => say({ type: 'answer', id: m.id, ...a }));
         } };
       },
     },
     downloads: { onDeterminingFilename: isFirefox ? undefined : event('naming'), download: call('download', 1), cancel: call('cancel'), erase: call('erase') },
     storage: { local: store(saved, slow), session: store(session, 0) },
     action: { setIcon() {}, setTitle() {}, setBadgeBackgroundColor() {}, async setBadgeText() {} },
-    webRequest: Object.fromEntries(['onSendHeaders', 'onHeadersReceived', 'onResponseStarted', 'onCompleted', 'onErrorOccurred'].map(n => [n, event(n)])),
+    webRequest: Object.fromEntries(['onBeforeRequest', 'onSendHeaders', 'onHeadersReceived', 'onResponseStarted', 'onCompleted', 'onErrorOccurred'].map(n => [n, event(n)])),
     tabs: { async get(id) { return tabs.find(t => t.id === id) ?? Promise.reject(new Error('gone')); }, async query(q) { return tabs.filter(t => !q.muted || t.mutedInfo?.muted); }, async sendMessage(id, m) { return hears(m, id); }, create: call('create'), update: call('update'), remove: call('remove'), onRemoved: event('removed'), onUpdated: event('updated') },
     cookies: { async getAll({ url }) { return cookies.filter(c => new URL(url).hostname === c.domain); }, async getPartitionKey() { return { partitionKey: { topLevelSite: 'https://site.test' } }; } },
     contextMenus: { removeAll(f) { f(); }, create() {}, onClicked: event('menu') },
@@ -47,7 +47,7 @@ async function start({ isFirefox, manifest, saved = {}, session = {}, slow = 0, 
   await sleep(slow + 5);
   const fire = async (name, ...args) => { for (const f of heard[name] ?? []) f(...args); await sleep(15); };
   return Object.assign(browser, {
-    told, calls, saved, filters, fire,
+    told, calls, saved, filters, fire, heard,
     ask: (message, sender = { url: page, frameId: 0, tab: tabs[0] }) => new Promise(r => heard.message[0](message, sender, r)),
     /** Opens the menu, or the popup. Returns what that gets to show, one after another. */
     async connect(message, sender) {
@@ -125,6 +125,36 @@ test('a link that is followed takes the cookies that a click would', async () =>
   const cookies = [cookie('strict', 'strict', 'files.test'), cookie('lax', 'lax', 'files.test')], b = await start({ cookies }), tab = { id: 1, url: page, windowId: 1 };
   await b.fire('menu', { menuItemId: 'link', linkUrl: 'https://files.test/a.zip' }, tab); await b.fire('menu', { menuItemId: 'media', srcUrl: 'https://files.test/a.mp4' }, tab);
   assert.deepEqual(b.told.filter(m => m.type === 'add').map(names), ['lax', '']);
+});
+
+test('a click on a file is asked for as the browser would, and only once', async () => {
+  let taken = true; const cookies = ['strict', 'lax', 'no_restriction'].map(s => cookie(s, s, 'files.test')), b = await start({ cookies, app: m => ({ taken: m.type !== 'download' || taken }) });
+  const url = 'https://files.test/a.zip', tab = { id: 1, url: page, title: 'A film', windowId: 1 }, advert = { url: 'https://ads.test/1', frameId: 3, tab };
+  assert.equal(await b.ask({ type: 'catch', url }), true); await b.ask({ type: 'catch', url, name: 'b.zip', isQuiet: true }); await b.ask({ type: 'catch', url, name: '' }, advert); await b.ask({ type: 'catch', url, isFar: true }, advert);
+  const asked = () => b.told.filter(m => m.type === 'download'); assert.ok(asked().every(m => m.isFirst && m.url === url));
+  assert.deepEqual(asked().map(m => [names(m), m.referrer, m.name]), [['lax no_restriction', page, undefined], ['lax no_restriction', '', 'b.zip'], ['no_restriction', advert.url, undefined], ['lax no_restriction', advert.url, undefined]]);
+  // What the app can't get is on its way in the browser now, which doesn't ask the app once more. Another file is another matter.
+  taken = false; assert.equal(await b.ask({ type: 'catch', url: url + '?used' }), false);
+  const names_ = []; for (const u of ['?used', '?new']) await b.fire('naming', { id: 7, url: url + u, finalUrl: url + u, filename: 'a.zip' }, () => names_.push(u));
+  assert.deepEqual([names_, asked().slice(4).map(m => m.url.split('?')[1]), b.calls], [['?used', '?new'], ['used', 'new'], []]);
+});
+
+test('a click isn’t lost if the page has moved on in the meantime', async () => {
+  const click = async (answer, movesOn) => {
+    let done; const b = await start({ app: m => m.type === 'download' ? sleep(80).then(() => answer) : {} }), url = 'https://files.test/a.zip'; await b.load({ url: page, type: 'main_frame' });
+    const waits = b.ask({ type: 'catch', url }).then(v => { done = v; }); if (movesOn) b[movesOn](...movesOn === 'load' ? [{ url: 'https://site.test/thanks', type: 'main_frame' }] : ['updated', 1, { status: 'loading', url: 'https://site.test/thanks' }]); await waits; return [done, b.calls];
+  };
+  // If only the address has changed, the page is still there. It must not do that once more.
+  for (const movesOn of ['load', 'fire']) assert.deepEqual(await click({ taken: false }, movesOn), [true, [['download', { url: 'https://files.test/a.zip' }]]]);
+  assert.deepEqual(await click({ taken: false }), [false, []]);
+  assert.deepEqual(await click({ taken: false, isPage: true }, 'load'), [false, []]); assert.deepEqual(await click({ taken: true }, 'load'), [true, []]);
+});
+
+test('in Firefox, a script is stopped before its request is sent', async () => {
+  let taken = true; const b = await start({ isFirefox: true, app: m => ({ taken: m.type !== 'download' || taken }) }), said = [];
+  const go = async (path, more) => { let r; b.heard.onBeforeRequest[0]({ url: 'https://files.test' + path, method: 'GET', type: 'main_frame', tabId: 1, originUrl: page, ...more }).then(v => { r = v; }); await sleep(20); said.push(!!r?.cancel); };
+  await go('/a.zip'); await go('/film.mp4'); await go('/'); await go('/b.zip', { method: 'POST' }); await go('/c.zip', { type: 'sub_frame' }); taken = false; await go('/d.zip'); await go('/d.zip');
+  assert.deepEqual([said, b.told.filter(m => m.type === 'download').map(m => m.url.slice(18))], [[true, false, false, false, true, false, false], ['/a.zip', '/c.zip', '/d.zip']]);
 });
 
 test('without the app, a private window’s download stays private', async () => {
@@ -224,10 +254,11 @@ test('a text that was cut inside an emoji doesn’t spoil a message', async () =
 });
 
 test('Option counts however long the server thinks, and only for the next download', async () => {
-  const real = performance.now.bind(performance), url = n => `https://site.test/${n}.zip`, b = await start(), ask = n => b.fire('onSendHeaders', { requestId: `${n}`, url: url(n), method: 'GET', tabId: 1, type: 'main_frame', requestHeaders: [] }), wait = ms => { const from = real(); performance.now = () => real() + ms + 0 * from; };
+  const real = performance.now.bind(performance), url = n => `https://site.test/${n}.zip`, b = await start(), ask = n => b.fire('onSendHeaders', { requestId: `${n}`, url: url(n), method: 'GET', tabId: 1, type: 'main_frame', requestHeaders: [] }), later = ms => { performance.now = () => real() + ms; };
   const answer = async n => { await b.fire('naming', { id: n, url: url(n), filename: `${n}.zip`, totalBytes: 5e6 }, () => {}); await sleep(20); return b.told.some(m => m.type === 'download' && m.url === url(n)); };
   try {
-    await ask(1); wait(2000); await b.ask({ type: 'bypass' }); await ask(2); wait(9000); await ask(3);
+    // The page was busy, and says it a second after the click.
+    await ask(1); later(2000); const at = Date.now(); await ask(2); later(3000); await b.ask({ type: 'bypass', at: at - 1000 }); later(9000); await ask(3);
     assert.deepEqual([await answer(1), await answer(2), await answer(3)], [true, false, true]);
   } finally { performance.now = real; }
 });

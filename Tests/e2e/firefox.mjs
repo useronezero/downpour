@@ -87,7 +87,8 @@ export async function launch({ binary, profile, env, host, downloads, replace = 
     /** @param {boolean} inFront in a window of its own, because pages behind another one stand still */
     async page(url, { inFront = false } = {}) {
       const { context } = await call('browsingContext.create', { type: inFront ? 'window' : 'tab' });
-      await call('browsingContext.navigate', { context, url, wait: 'complete' });
+      // On a busy Mac, a new tab can still be on its way to its first page, which then gets in the way of this.
+      await call('browsingContext.navigate', { context, url, wait: 'complete' }).catch(e => { if (!/BINDING_ABORTED/.test(e.message)) throw e; return call('browsingContext.navigate', { context, url, wait: 'complete' }); });
       return {
         context, evaluate: e => evaluate(context, e),
         async click(selector, { modifiers = 0 } = {}) {

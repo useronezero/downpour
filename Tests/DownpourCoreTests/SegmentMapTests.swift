@@ -57,7 +57,13 @@ final class SegmentMapTests: XCTestCase {
                         let other = (me + 1) % 8
                         if map.segment(ownedBy: other) == nil { _ = map.claim(by: other, minSplit: 16384, speedOf: { speedsKnown ? speeds[$0] : nil }) }
                     }
-                    if map.commit(for: me) { map.release(me) }
+                    if map.commit(for: me) {
+                        // Its stream may bring what comes next as well.
+                        if Bool.random(using: &random), let more = map.extend(me) {
+                            if let e = more.evicted { XCTAssertNil(map.segment(ownedBy: e)) }
+                            assertSound(map)
+                        } else { map.release(me) }
+                    }
                 }
                 if steps % 50 == 0 { assertSound(map) }
             }
@@ -75,6 +81,22 @@ final class SegmentMapTests: XCTestCase {
         XCTAssertNil(map.reserve(500, count: 100, for: 0), "would leave a hole")
         XCTAssertNil(map.reserve(100, count: 100, for: 1), "not the owner")
         XCTAssertEqual(map.received, 100)
+    }
+
+    func testAStreamGoesOnWhereNobodyHasBegun() {
+        var map = SegmentMap(total: 1_000_000)
+        for owner in 0...2 { _ = map.claim(by: owner, minSplit: 1024) { _ in nil } }
+        let first = map.segment(ownedBy: 0)!, second = map.segments[1], third = map.segments[2]
+        XCTAssertNil(map.extend(0), "it isn't at the end of its own yet")
+        _ = map.reserve(0, count: Int(first.end), for: 0); map.commit(for: 0)
+        XCTAssertEqual(map.extend(0)?.evicted, second.owner)
+        XCTAssertEqual(map.segment(ownedBy: 0)?.end, second.end)
+        XCTAssertNil(map.segment(ownedBy: second.owner!))
+        _ = map.reserve(first.end, count: Int(second.end - second.start), for: 0); map.commit(for: 0)
+        _ = map.reserve(third.start, count: 1, for: third.owner!)
+        XCTAssertNil(map.extend(0), "something of the next one is on its way into the file")
+        map.commit(for: third.owner!)
+        XCTAssertNil(map.extend(0), "somebody has begun with the next one")
     }
 
     func testKnowingWhatIsThere() {

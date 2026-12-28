@@ -5,7 +5,7 @@ export const defaults = {
   // Unlike the others, these are only known to this browser.
   quietHosts: [], // no button on videos there
   unsent: [], // what the user has switched while the app was closed
-  skipExtensions: ['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'svg', 'ico', 'htm', 'html', 'mhtml'],
+  skipExtensions: ['htm', 'html', 'mhtml'],
 };
 
 /** The settings after a change, which is written the way the app hears of it: { captureOn }, { captureVideo }, { skipHost } or { unskipHost }. */
@@ -25,6 +25,8 @@ export function shouldTake(item, seen, page, settings) {
   if ([url, item.url, page].some(u => onHost(hostOf(u), settings.skipHosts))) return false;
   const ext = extensionOf(item.filename) || extensionOf(new URL(url).pathname);
   if (settings.skipExtensions.includes(ext)) return false;
+  // "Save image as…" asks where to put it, and that is the end of it. A site that sends a picture as a download is something else.
+  if (/^(jpe?g|png|gif|webp|avif|svg|ico|bmp|tiff?|heic)$/.test(ext) && !/_frame$/.test(seen?.type)) return false;
   const size = Math.max(item.totalBytes ?? 0, item.fileSize ?? 0);
   return !(size > 0 && size < settings.captureMinimum);
 }

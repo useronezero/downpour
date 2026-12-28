@@ -10,6 +10,8 @@ import Foundation
 final class PieceDownload: PartJob, @unchecked Sendable {
     private enum Piece: Equatable { case waiting, active, here(Int64), added(Int64), missing }
     private struct Place: Hashable { var track: Int, index: Int }
+    /// How often a piece has been tried in vain, how often of that it did come but was no good, and when to try again.
+    private struct Trouble { var tries = 0, spoiled = 0, again = 0.0, print: SHA256.Digest? }
 
     /// So little that nobody minds fetching it again.
     static let little: Int64 = 1 << 20
@@ -35,9 +37,10 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     private var left = 0
     private var received: Int64 = 0
     private var meter = SpeedMeter()
-    /// What didn't come, how often, and when to try again.
-    private var trouble: [Place: (tries: Int, again: Double)] = [:]
-    /// When something last came, from anywhere.
+    private var trouble: [Place: Trouble] = [:]
+    /// What looks like damage, but is how this site makes its pieces.
+    private var habits = Set<PieceCheck.Flaw>()
+    /// When something useful last came, from anywhere.
     private var alive: Double?
     /// How many connections the server puts up with, as far as we know. The first one has to work before others join.
     private var allowed = 1, proven = 1, growAt = 0.0
@@ -164,23 +167,30 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     /// What is continued has to be the same video in the same quality. Neither the number of its pieces nor their names tell,
     /// so one of them is fetched once more. An archive has checksums for that.
     private func compare(using worker: Worker) async throws {
-        for t in tracks.indices where tracks[t].entries.isEmpty {
-            guard let place = sample(of: t) else { continue }
-            var tries = 0, fresh: Data?
-            while fresh == nil {
-                do { fresh = try await again(place, using: worker) } catch {
-                    try Task.checkCancellation()
-                    if Reachability.shared.isOnline { tries += 1 }
-                    let e = DownloadError(error)
-                    guard !e.isPermanent, tries < 6 else { throw e }
-                    try await Task.sleep(for: .seconds(0.5 * pow(2, Double(tries))))
-                }
-            }
-            let isAdded = place.index < added[t], old = try PartFile(url: isAdded ? file(t) : file(place), size: nil, startOver: false)
-            if let fresh, Int64(fresh.count) == Self.sum([pieces[t][place.index]]), old.matches(fresh, at: isAdded ? Self.sum(pieces[t][..<place.index]) : 0) { continue }
+        for t in tracks.indices where tracks[t].entries.isEmpty && Self.sum(pieces[t]) > 0 {
+            // The opening alone doesn't tell, and that of another quality would spoil everything that follows.
+            if let place = sample(of: t), try await isSame(place, using: worker) { continue }
             try clear(t)
             added = []
             try restore()
+        }
+    }
+
+    /// Whether the server still has the same piece.
+    private func isSame(_ place: Place, using worker: Worker) async throws -> Bool {
+        var tries = 0
+        while true {
+            do {
+                let fresh = try await again(place, using: worker), list = pieces[place.track], isAdded = place.index < added[place.track]
+                let old = try PartFile(url: isAdded ? file(place.track) : file(place), size: nil, startOver: false)
+                return Int64(fresh.count) == Self.sum([list[place.index]]) && old.matches(fresh, at: isAdded ? Self.sum(list[..<place.index]) : 0)
+            } catch {
+                try Task.checkCancellation()
+                if Reachability.shared.isOnline { tries += 1 }
+                let e = DownloadError(error)
+                guard !e.isPermanent, tries < 6 else { throw e }
+                try await Task.sleep(for: .seconds(0.5 * pow(2, Double(tries))))
+            }
         }
     }
 
@@ -192,7 +202,8 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     private func again(_ place: Place, using worker: Worker) async throws -> Data {
         let copy = work.appendingPathComponent(tracks[place.track].name + ".again-\(worker.index)")
         defer { try? FileManager.default.removeItem(at: copy) }
-        _ = try await load(place, to: copy, using: worker) { [self] _ in lock.withLock(hear) }
+        _ = try await load(place, to: copy, using: worker) { _ in }
+        lock.withLock { trouble[place] = nil; hear() }
         return try Data(contentsOf: copy)
     }
 
@@ -241,20 +252,28 @@ final class PieceDownload: PartJob, @unchecked Sendable {
                 let size = try await load(place, to: file(place), using: worker) { [self] n in
                     lock.withLock {
                         received += Int64(n); counted += Int64(n)
-                        hear()
+                        // So little could be a message, or the opening of the video, which many servers give to everybody.
+                        if counted > 1 << 16 { hear() }
                     }
                 }
-                lock.withLock { pieces[place.track][place.index] = .here(size); trouble[place] = nil; left -= 1 }
+                lock.withLock {
+                    pieces[place.track][place.index] = .here(size); trouble[place] = nil; left -= 1
+                    if !parts[place.track][place.index].isHead { hear() }
+                }
             } catch {
-                guard try lock.withLock({ received -= counted; return try failed(place, error) }) else { continue }
+                guard try lock.withLock({ received -= counted; return try failed(place, error, came: counted > 0) }) else { continue }
                 guard let sample = lock.withLock({ sample(of: place.track) }) else { throw error }
-                do { _ = try await again(sample, using: worker) } catch { if DownloadError(error).isPermanent { throw error }; continue }
-                try lock.withLock { try goWithout(place) }
+                do { _ = try await again(sample, using: worker) } catch {
+                    // For a while, that can be the network. After that, nothing works any more.
+                    if DownloadError(error).isPermanent || lock.withLock({ trouble[place]?.tries ?? 0 }) > 20 { throw error }
+                    continue
+                }
+                try lock.withLock { try goWithout(place, or: error) }
             }
         }
     }
 
-    /// Something has come, so the others can join. With the lock.
+    /// The server gives out pieces, so the others can join. With the lock.
     private func hear() {
         if alive == nil { allowed = Self.most }
         alive = monotonicNow()
@@ -285,36 +304,43 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     }
 
     /// Decides what a failure means. Throws if there is no point in going on. With the lock.
+    /// - Parameter came: whether any of it did.
     /// - Returns: true if the piece may be lost. Then again, some servers answer like that when an address has expired. If one
     ///   of the pieces that are there can still be had, it isn't that.
-    private func failed(_ place: Place, _ error: Error) throws -> Bool {
+    private func failed(_ place: Place, _ error: Error, came: Bool) throws -> Bool {
         pieces[place.track][place.index] = .waiting
         if Task.isCancelled { throw CancellationError() }
         guard Reachability.shared.isOnline else { return false }
-        let e = DownloadError(error), now = monotonicNow(), tries = (trouble[place]?.tries ?? 0) + 1
-        trouble[place] = (tries, now + min(10, 0.25 * pow(2, Double(tries))))
+        let e = DownloadError(error), now = monotonicNow()
+        var t = trouble[place] ?? Trouble()
+        t.tries += 1
+        if came { t.spoiled += 1 }
+        t.again = now + min(10, 0.25 * pow(2, Double(t.tries)))
+        trouble[place] = t
         // Others are getting through, so it isn't the address, and the server just has a limit.
         let othersWork = alive.map { now - $0 < 3 } ?? false
         switch e {
-        case .http(404) where canDoWithout(place): return tries > 3
+        case .http(404) where canDoWithout(place): return t.tries > 3
         case .http:
             proven = max(proven, workers.count { $0.isReceiving })
             allowed = max(1, othersWork ? min(allowed, proven) : allowed / 2)
             growAt = now + 8
-            if othersWork, tries < 8 { return false }
-        case .network, .sizeMismatch: break
+            if othersWork, t.tries < 8 { return false }
+        case .network, .sizeMismatch:
+            // For about a minute, it has come every time and was never any good. It would go on like that for ever.
+            if t.spoiled > 9 { if canDoWithout(place) { return true }; throw e }
         default: throw e
         }
         // As long as the regular engine would keep trying. Nobody wants to wait minutes for a server that doesn't exist.
-        if e.isPermanent || tries > 3 && now - (alive ?? began) > (received > 0 ? 180 : 10) { throw e }
+        if e.isPermanent || t.tries > 3 && now - (alive ?? began) > (received > 0 ? 180 : 10) { throw e }
         return false
     }
 
     /// One lost piece is a small jump in the picture. Many means something is wrong. With the lock.
-    private func goWithout(_ place: Place) throws {
+    private func goWithout(_ place: Place, or error: Error) throws {
         let list = pieces[place.track]
         guard list[place.index] == .waiting else { return } // somebody else has it by now
-        guard list.count(where: { $0 == .missing }) < max(1, list.count / 100) else { throw DownloadError.http(404) }
+        guard list.count(where: { $0 == .missing }) < max(1, list.count / 100) else { throw error }
         pieces[place.track][place.index] = .missing
         trouble[place] = nil
         left -= 1
@@ -335,34 +361,61 @@ final class PieceDownload: PartJob, @unchecked Sendable {
         }
         let scratch = target.appendingPathExtension("tmp")
         defer { try? fm.removeItem(at: scratch) }
+        // The key comes first. Without it, the piece would be fetched for nothing.
+        var key: Data?
+        if let k = part.key { key = try await keys.key(k.url) }
         let request = tracks[0].request.urlRequest(to: part.url, range: part.range.map { "bytes=\($0.lowerBound)-\($0.upperBound - 1)" })
         try await worker.fetch(request, to: scratch, range: part.range, most: Self.largest, onBytes: onBytes)
-        // Some sites send a page when they have had enough.
-        if Muxer.isWebPage(scratch) { throw DownloadError.http(403) }
-        if let key = part.key { try decrypt(scratch, key: try await keys.key(key.url), iv: key.iv) }
-        try? fm.removeItem(at: target)
-        try fm.moveItem(at: scratch, to: target)
+        let raw = try Data(contentsOf: scratch, options: .mappedIfSafe)
+        // A range of a file is what it says. Any other answer can be anything, and still be called a success.
+        if part.range == nil {
+            if raw.isEmpty { throw DownloadError.http(404) }
+            if PieceCheck.isMessage(raw), tracks[place.track].container != "vtt" { throw DownloadError.http(403) }
+        }
+        var flaws = Set<PieceCheck.Flaw>(), plain: Data?
+        if PieceCheck.isRepeated(raw) { flaws.insert(.repeated) }
+        if let key, let iv = part.key?.iv {
+            let (data, isWhole) = try decrypt(raw, key: key, iv: iv)
+            plain = data
+            if !isWhole { flaws.insert(.unpadded) }
+        }
+        // In an archive, there can be anything.
+        if tracks[place.track].entries.isEmpty, PieceCheck.isUneven(plain ?? raw) { flaws.insert(.uneven) }
+        if !flaws.isEmpty { try makeSure(of: place, flaws, raw) }
+        if let plain { try plain.write(to: target, options: .atomic) } else {
+            try? fm.removeItem(at: target)
+            try fm.moveItem(at: scratch, to: target)
+        }
         return Self.size(target) ?? 0
     }
 
-    /// The standard's own encryption, whose key is served next to the video.
-    private func decrypt(_ file: URL, key: Data, iv: Data) throws {
-        let input = try Data(contentsOf: file)
-        guard key.count == kCCKeySizeAES128, iv.count == kCCBlockSizeAES128 else { throw DownloadError.protected }
-        for padding in [CCOptions(kCCOptionPKCS7Padding), 0] {
-            var output = Data(count: input.count + kCCBlockSizeAES128)
-            var size = 0
-            let capacity = output.count
-            let status = output.withUnsafeMutableBytes { o in input.withUnsafeBytes { i in key.withUnsafeBytes { k in iv.withUnsafeBytes { v in
-                CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES), padding, k.baseAddress, key.count, v.baseAddress,
-                        i.baseAddress, input.count / 16 * 16, o.baseAddress, capacity, &size)
-            } } } }
-            if status == kCCSuccess {
-                try output.prefix(size).write(to: file, options: .atomic)
-                return
+    /// Something may have happened to it on its way. So it is fetched again, and only believed if it comes just like that once more.
+    private func makeSure(of place: Place, _ flaws: Set<PieceCheck.Flaw>, _ data: Data) throws {
+        if lock.withLock({ flaws.isSubset(of: habits) }) { return }
+        let print = SHA256.hash(data: data)
+        try lock.withLock {
+            guard trouble[place]?.print == print else {
+                trouble[place, default: Trouble()].print = print
+                throw DownloadError.network(DownloadError.damaged.message)
             }
+            habits.formUnion(flaws.subtracting([.repeated]))
         }
-        throw DownloadError.unsupported("Couldn't decrypt part of the video.")
+    }
+
+    /// The standard's own encryption, whose key is served next to the video.
+    /// - Returns: also whether it ends as it should. It is filled up with bytes that all say how many they are.
+    private func decrypt(_ input: Data, key: Data, iv: Data) throws -> (Data, isWhole: Bool) {
+        guard key.count == kCCKeySizeAES128, iv.count == kCCBlockSizeAES128 else { throw DownloadError.protected }
+        var output = Data(count: input.count + kCCBlockSizeAES128), size = 0
+        let capacity = output.count
+        let status = output.withUnsafeMutableBytes { o in input.withUnsafeBytes { i in key.withUnsafeBytes { k in iv.withUnsafeBytes { v in
+            CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES), 0, k.baseAddress, key.count, v.baseAddress,
+                    i.baseAddress, input.count / 16 * 16, o.baseAddress, capacity, &size)
+        } } } }
+        guard status == kCCSuccess else { throw DownloadError.unsupported("Couldn't decrypt part of the video.") }
+        output = output.prefix(size)
+        let n = output.last ?? 0, isWhole = input.count % 16 == 0 && (1...16).contains(n) && output.suffix(Int(n)).allSatisfy { $0 == n }
+        return (isWhole ? output.dropLast(Int(n)) : output, isWhole)
     }
 
     // MARK: - Progress
