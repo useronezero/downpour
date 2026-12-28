@@ -286,7 +286,9 @@ final class TransportTests: XCTestCase {
 
     /// What can happen to a packet on its way. One bad one must not cost more than the picture it belongs to.
     func testDamagedPackets() throws {
-        let clip = Clip(), file = clip.packed(), packets = stride(from: 0, to: file.count, by: 188).map { file[$0..<$0 + 188] }
+        var clip = Clip()
+        clip.pictures[70].units = [Data([0x41, 0x9A]) + Data(repeating: 7, count: 900)] // several packets with the same in them
+        let file = clip.packed(), packets = stride(from: 0, to: file.count, by: 188).map { file[$0..<$0 + 188] }
         func number(_ p: Data) -> Int { Int(p[p.startIndex + 1] & 31) << 8 | Int(p[p.startIndex + 2]) }
         /// One in the middle of a large packet, and which one that is.
         func victim(_ stream: Int, _ from: Int) throws -> (packet: Int, large: Int) {
@@ -369,7 +371,8 @@ final class TransportTests: XCTestCase {
 
     /// Interlaced pictures can come as two fields, one with the odd lines and one with the even ones. An MP4 has both in one sample.
     func testPicturesOfTwoFields() throws {
-        for (name, isApart, hasTime) in [("one packet", false, false), ("two packets", true, true), ("two packets, one time", true, false)] {
+        // When the first group is open, three pictures come after the key picture but are shown before it. Without the group before, both halves are useless.
+        for (name, isApart, hasTime, isOpen) in [false, true].flatMap({ [("one packet", false, false, $0), ("two packets", true, true, $0), ("two packets, one time", true, false, $0)] }) {
             var stream = Packer(), expected: [Data] = [], clip = Clip(seconds: 4)
             clip.sounds.removeAll { $0.time > 90_000 * 4 }
             stream.tables(map: 0x1000, [(0x1B, 0x100, Data()), (0x0F, 0x101, Data())])
@@ -377,11 +380,16 @@ final class TransportTests: XCTestCase {
                 let isKey = i % 25 == 0, time = Int64(i) * 3600, noise = { (seed: Int) in Data((0..<60).map { UInt8(truncatingIfNeeded: $0 * seed + i) | 1 }) }
                 let a = Clip.field(isBottom: false, isKey: isKey, number: i % 25) + noise(3), b = Clip.field(isBottom: true, isKey: false, number: i % 25) + noise(5), mark = Data([0, 0, 0, 1])
                 let one = mark + [9, 0xF0] + (isKey ? mark + Clip.interlaced[0] + mark + Clip.interlaced[1] : Data()) + mark + a, two = mark + [9, 0xF0] + mark + b
-                if isApart { stream.packet(of: 0x100, 0xE0, one, shown: time); stream.packet(of: 0x100, 0xE0, two, shown: hasTime ? time + 1800 : nil) } else { stream.packet(of: 0x100, 0xE0, one + two, shown: time) }
+                let shown = isOpen ? time + (i == 0 ? 4 : i < 4 ? 0 : 1) * 3600 : time
+                if isApart { stream.packet(of: 0x100, 0xE0, one, shown: shown, decoded: time); stream.packet(of: 0x100, 0xE0, two, shown: hasTime ? shown + 1800 : nil, decoded: hasTime ? time + 1800 : nil) } else { stream.packet(of: 0x100, 0xE0, one + two, shown: shown, decoded: time) }
                 expected.append([a, b].reduce(Data()) { d, u in d + withUnsafeBytes(of: UInt32(u.count).bigEndian) { Data($0) } + u })
             }
             for m in clip.sounds { stream.packet(of: 0x101, 0xC0, Clip.adts(m.data), shown: m.time) }
             let film = try joined(stream.data)
+            if isOpen {
+                XCTAssertEqual(film.tracks[0].data, [expected[0]] + expected[4...], "\(name), open")
+                continue
+            }
             XCTAssertEqual(film.tracks[0].data, expected, name)
             XCTAssertEqual(film.tracks[0].lengths.dropLast(), [Int64](repeating: 3600, count: 99)[...], name)
             XCTAssertEqual(film.tracks[0].isKey, (0..<100).map { $0 % 25 == 0 }, name)

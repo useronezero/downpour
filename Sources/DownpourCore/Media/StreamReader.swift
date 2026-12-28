@@ -46,8 +46,8 @@ final class StreamReader {
         fileprivate var sets: [[UInt8]] = []
         /// When the key picture is shown that everything begins with. Those that are shown before it need others that aren't there.
         fileprivate var first: Int64?
-        /// A picture of which only one half has come.
-        fileprivate var half: (moment: Moment, slice: Slice)?
+        /// A picture of which only one half has come. Nil if nobody needs it, and so not the other half either.
+        fileprivate var half: (moment: Moment?, slice: Slice, kind: Int)?
         /// Whether pictures are shown in another order than they come, and whether some didn't say when they are shown.
         fileprivate var isShuffled = false, isGuessed = false
         /// How many small packets there were, and how many of them are encrypted.
@@ -109,7 +109,7 @@ final class StreamReader {
             if isBare ? at < size : size - at >= 188 { try isBare ? readSound() : readPacket() } else {
                 isOver = true
                 try streams.sorted { $0.key < $1.key }.forEach { try finish($0.value) }
-                if let half = lanes[0].half { ready.append(half.moment) }
+                if let moment = lanes[0].half?.moment { ready.append(moment) }
             }
         }
         next += 1
@@ -148,9 +148,10 @@ final class StreamReader {
             if begins { try finish(s) } else { s.hasHole = true }
             return
         }
-        // They can be sent twice. When one is missing in between, there is a hole. But not every server counts.
+        // They can be sent twice. When one is missing in between, there is a hole. But not every server counts, and then two in a
+        // row can well be the same.
         let isNext = counter == (s.counter + 1) & 15
-        if counter == s.counter, body.elementsEqual(s.last) { return }
+        if counter == s.counter, begins || s.steps > 0, body.elementsEqual(s.last) { return }
         if !begins, !isNext, s.steps > 3 { s.hasHole = true }
         (s.counter, s.steps) = (counter, isNext ? s.steps + 1 : 0)
         s.last.removeAll(keepingCapacity: true)
@@ -313,11 +314,13 @@ final class StreamReader {
             // Without one of those in front, nobody can make sense of the others.
             guard let kind = l.kind, l.place.part >= 0 || isKey else { return }
             let slice = isHEVC || !l.kinds[kind].layout.canBeFields ? Slice() : Slice(head, l.kinds[kind].layout)
-            if var half = l.half {
+            if let half = l.half {
                 l.half = nil
-                let isRest = slice.field == 1 - (half.slice.field ?? 0) && slice.number == half.slice.number && half.moment.kind == kind
-                if isRest { half.moment.data += body }
-                ready.append(half.moment)
+                let isRest = slice.field == 1 - (half.slice.field ?? 0) && slice.number == half.slice.number && half.kind == kind
+                if var moment = half.moment {
+                    if isRest { moment.data += body }
+                    ready.append(moment)
+                }
                 if isRest { return }
             }
             // Without a time, it can only be guessed: right after the one before. But not if they are shown in another order.
@@ -326,7 +329,10 @@ final class StreamReader {
             // The film can begin with it, or it comes after an advert or a missing piece.
             if isKey { l.first = stamp.part != l.place.part || stamp.time > l.place.time + l.step + 45_000 ? stamp.time + stamp.shift : nil }
             else if let first = l.first {
-                if stamp.part == l.place.part, stamp.time + stamp.shift < first { return }
+                if stamp.part == l.place.part, stamp.time + stamp.shift < first {
+                    if slice.field != nil { l.half = (nil, slice, kind) }
+                    return
+                }
                 l.first = nil
             }
             // Pictures that all come at once have no times that anybody could use.
@@ -338,7 +344,7 @@ final class StreamReader {
             }
             l.place = stamp
             let moment = Moment(track: 0, data: body, time: stamp.time, length: l.step, shift: stamp.shift, kind: kind, part: stamp.part, isKey: isKey)
-            if slice.field != nil { l.half = (moment, slice) } else { ready.append(moment) }
+            if slice.field != nil { l.half = (moment, slice, kind) } else { ready.append(moment) }
         }
         try s.data.withUnsafeBytes { b in
             var start: Int?, i = 2
