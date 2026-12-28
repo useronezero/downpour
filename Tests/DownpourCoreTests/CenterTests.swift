@@ -198,6 +198,24 @@ final class CenterTests: XCTestCase {
         XCTAssertEqual(c.downloads.count, 1)
     }
 
+    /// A video that is fetched while the user is still being asked is in no list yet. If the app crashes then, nobody would ever find it.
+    func testLeftoversOfACrash() async throws {
+        let support = home.appendingPathComponent("support"), list = URL(string: "https://site.example/list.m3u8")!, offer = DownloadCenter.Offer(request: RequestSpec(url: list), name: "Film.mp4", source: .hls(playlist: list, audio: nil))
+        var c = center()
+        let mine = c.add(offer).record.part, asked = c.add(offer, provisional: true).record.part
+        func isThere(_ folder: URL) -> Bool { FileManager.default.fileExists(atPath: folder.appendingPathComponent("picture.part").path) }
+        for folder in [mine, asked] { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true); try Data(count: 1000).write(to: folder.appendingPathComponent("picture.part")) }
+        c.save()
+        c = DownloadCenter(home: support)
+        try await wait { !isThere(asked) }
+        XCTAssertTrue(isThere(mine))
+
+        // Without a list, there is no telling what is still wanted.
+        try Data("nonsense".utf8).write(to: support.appendingPathComponent("downloads.json"))
+        for _ in 0..<2 { c = DownloadCenter(home: support); try await Task.sleep(for: .milliseconds(300)); c.save() }
+        XCTAssertTrue(c.downloads.isEmpty && isThere(mine))
+    }
+
     func testSameNameFinishingTogether() async throws {
         let server = try MiniServer(size: 300_000)
         let c = center()

@@ -86,6 +86,7 @@ public final class DownloadCenter {
         let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.tick() } }
         RunLoop.main.add(t, forMode: .common) // keeps updating while a menu is open or a window is resized
         timer = t
+        clearStreams()
         // Complete, but the app was closed before they had been put in their place.
         downloads.filter { $0.status == .finished && $0.record.ready != nil }.forEach(settle)
         let list = interrupted
@@ -93,6 +94,16 @@ public final class DownloadCenter {
         guard settings.resumeAtLaunch else { return }
         list.filter { !$0.record.inQueue }.forEach(begin)
         Set(list.filter(\.record.inQueue).map(\.record.queue)).forEach { startQueue($0) }
+    }
+
+    /// Videos arrive in folders that nobody gets to see. After a crash, some of them belong to nothing in the list, such as a
+    /// video that the user was still being asked about.
+    private func clearStreams() {
+        let folder = home.appendingPathComponent("Streams"), known = Set(downloads.map(\.record.part.lastPathComponent))
+        // What was in a list that couldn't be read may still be wanted.
+        guard !FileManager.default.fileExists(atPath: home.appendingPathComponent("downloads-unreadable.json").path) else { return }
+        let lost = ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { !known.contains($0) }
+        DispatchQueue.global(qos: .utility).async { lost.forEach { try? FileManager.default.removeItem(at: folder.appendingPathComponent($0)) } }
     }
 
     /// Every connection and every unfinished file counts as an open file, and macOS allows an app only 256 of
