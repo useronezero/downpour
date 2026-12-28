@@ -112,13 +112,11 @@ public struct DASHManifest {
 
     var video: [Representation] { representations.filter { $0.kind == .video } }
 
-    /// The best audio to go with a video: same container family first, then quality.
+    /// The best audio to go with a video. Nil if there is none that could be joined with it: that takes the same kind of file,
+    /// or ffmpeg.
     func bestAudio(for v: Representation?) -> Representation? {
-        let family = v.map { $0.mime.contains("webm") ? "webm" : "mp4" }
-        return representations.filter { $0.kind == .audio }.max { a, b in
-            let fa = family == nil || a.mime.contains(family!), fb = family == nil || b.mime.contains(family!)
-            return fa != fb ? !fa : a.bandwidth < b.bandwidth
-        }
+        let all = representations.filter { $0.kind == .audio && !$0.isProtected }, fitting = all.filter { v == nil || $0.mime.contains("webm") == v!.mime.contains("webm") }
+        return (fitting.isEmpty && Tool.find("ffmpeg") != nil ? all : fitting).max { $0.bandwidth < $1.bandwidth }
     }
 
     // MARK: Segments

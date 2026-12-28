@@ -141,19 +141,21 @@ public enum MediaInspector {
         guard !usable.isEmpty else { throw DownloadError.protected }
 
         var best: [String: DASHManifest.Representation] = [:]
+        // A picture without its sound is worth little. MP4 plays everywhere on a Mac, so prefer it over WebM at the same size.
+        func rank(_ r: DASHManifest.Representation) -> (Int, Int, Int) { (mpd.bestAudio(for: r) != nil ? 1 : 0, r.mime.contains("mp4") ? 1 : 0, r.bandwidth) }
         for r in usable where r.kind == .video {
             let key = label(height: r.height, width: r.width, fps: r.frameRate) ?? r.id
-            // MP4 plays everywhere on a Mac, so prefer it over WebM at the same size.
-            if let old = best[key], (old.mime.contains("mp4") ? 1 : 0, old.bandwidth) >= (r.mime.contains("mp4") ? 1 : 0, r.bandwidth) { continue }
+            if let old = best[key], rank(old) >= rank(r) { continue }
             best[key] = r
         }
+        let hasSound = mpd.representations.contains { $0.kind == .audio }
         var choices = best.values.sorted { ($0.height ?? 0, $0.bandwidth) > ($1.height ?? 0, $1.bandwidth) }.map { v -> MediaChoice in
             let audio = mpd.bestAudio(for: v)
-            return MediaChoice(id: v.id, label: label(height: v.height, width: v.width, fps: v.frameRate) ?? "Video", detail: clock(mpd.duration),
+            return MediaChoice(id: v.id, label: (label(height: v.height, width: v.width, fps: v.frameRate) ?? "Video") + (hasSound && audio == nil ? ", no sound" : ""), detail: clock(mpd.duration),
                                size: Int64(checked: Double(v.bandwidth + (audio?.bandwidth ?? 0)) / 8 * mpd.duration), ext: "mp4",
                                source: .dash(manifest: base, video: v.id, audio: audio?.id), url: base)
         }
-        if let audio = mpd.bestAudio(for: nil), !audio.isProtected {
+        if let audio = mpd.bestAudio(for: nil) {
             choices.append(MediaChoice(id: "audio-" + audio.id, label: "Audio only", detail: clock(mpd.duration), size: Int64(checked: Double(audio.bandwidth) / 8 * mpd.duration),
                                        ext: "m4a", source: .dash(manifest: base, video: nil, audio: audio.id), url: base))
         }

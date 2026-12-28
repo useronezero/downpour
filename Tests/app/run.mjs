@@ -35,16 +35,16 @@ const github = http.createServer((q, r) => {
 await new Promise(r => github.listen(0, '127.0.0.1', r));
 
 let n = 0;
-/** A fresh copy of the app with a home of its own. */
-async function fresh() {
+/** A fresh copy of the app with a home of its own. `fill` puts something there before the app starts, and returns more settings. */
+async function fresh(fill) {
   const d = path.join(dir, 'run' + n++); fs.mkdirSync(path.join(d, 'home'), { recursive: true });
   fs.cpSync(process.argv[2], path.join(d, 'Downpour.app'), { recursive: true, verbatimSymlinks: true });
-  fs.writeFileSync(path.join(d, 'home/settings.json'), JSON.stringify({ folder: d, showMenuBarIcon: false }));
+  fs.writeFileSync(path.join(d, 'home/settings.json'), JSON.stringify({ folder: d, showMenuBarIcon: false, ...fill?.(path.join(d, 'home'), d) }));
   return again({ app: path.join(d, 'Downpour.app') });
 }
 async function again({ app }) {
   const d = path.dirname(app), home = path.join(d, 'home'), trace = path.join(d, 'trace.txt'); fs.rmSync(path.join(home, 'bridge.sock'), { force: true });
-  const p = spawn(path.join(app, 'Contents/MacOS/Downpour'), ['--background'], { env: { ...process.env, DOWNPOUR_HOME: home, DOWNPOUR_TRACE: trace, DOWNPOUR_GITHUB: `http://127.0.0.1:${github.address().port}`, DOWNPOUR_NO_TOOLS: '1' }, stdio: 'ignore' });
+  const p = spawn(path.join(app, 'Contents/MacOS/Downpour'), ['--background'], { env: { ...process.env, DOWNPOUR_HOME: home, DOWNPOUR_TRACE: trace, DOWNPOUR_GITHUB: `http://127.0.0.1:${github.address().port}`, DOWNPOUR_NO_TOOLS: '1', DOWNPOUR_FENCE_ALSO: '/bin' }, stdio: 'ignore' });
   const socket = path.join(home, 'bridge.sock'); await until('the app', () => fs.existsSync(socket));
   const kill = () => { try { execFileSync('pkill', ['-KILL', '-f', path.join(app, 'Contents/MacOS/Downpour')]); } catch {} }; process.on('exit', kill);
   const tell = m => new Promise((ok, no) => { const s = net.connect(socket, () => { s.write(JSON.stringify(m) + '\n'); setTimeout(() => { s.end(); ok(); }, 200); }); s.on('error', no); });
@@ -99,6 +99,19 @@ const tests = {
     const left = path.join(tools, 'yt-dlp-2026.12.12/left'); fs.copyFileSync('/bin/sleep', left); fs.chmodSync(left, 0o755); sh('codesign', '--force', '--sign', '-', left); execFileSync('/bin/sh', ['-c', `"${left}" 60 >/dev/null 2>&1 &`]);
     const b = await again(a); await until('the old things to go', () => !fs.existsSync(path.join(tools, 'yt-dlp-2026.12.12')) && !fs.existsSync(path.join(tools, 'Desks')));
     let runs = true; try { sh('pgrep', '-f', left); } catch { runs = false; } check(!runs, 'an engine without an app is still running'); check(sh(at).trim() === '2027.01.01', 'the current one is gone'); b.kill();
+  },
+  async 'goes on after a restart with a video that needs a login'() {
+    const box = (type, body) => { const n = Buffer.alloc(4); n.writeUInt32BE(8 + body.length); return Buffer.concat([n, Buffer.from(type), body]); }, film = Buffer.concat([box('ftyp', Buffer.from('isom0000')), box('moov', Buffer.alloc(0)), box('mdat', crypto.randomBytes(300_000))]);
+    releases['a/film'] = { files: { 'film.mp4': film } }; const info = JSON.stringify({ title: 'Rain', formats: [{ format_id: '22', ext: 'mp4', height: 720, protocol: 'http', url: `http://127.0.0.1:${github.address().port}/a/film/film.mp4` }] });
+    const a = await fresh((home, d) => {
+      // Like the real one, it takes a moment to start. Only then does it read the cookies.
+      fs.mkdirSync(path.join(home, 'Tools/yt-dlp'), { recursive: true }); fs.writeFileSync(path.join(home, 'Tools/yt-dlp/yt-dlp_macos'), `#!/bin/sh\nfor a; do [ "$last" = --cookies ] && jar=$a; last=$a; done; sleep 1\nif [ -r "$jar" ] && [ -d "$TMPDIR" ]; then echo '${info}'; else echo 'ERROR: [x] 1: This video is only for members' >&2; exit 1; fi\n`, { mode: 0o755 });
+      const id = crypto.randomUUID().toUpperCase(), page = 'https://video.example/1';
+      fs.writeFileSync(path.join(home, 'downloads.json'), JSON.stringify([{ id, status: 'running', name: 'Rain.mp4', folder: `file://${d}/`, part: `file://${home}/Streams/${id}/`, source: { tool: { page, format: '22', quality: 'p720', ext: 'mp4' } }, request: { url: page, cookies: [{ name: 'login', value: 'abc', domain: 'video.example' }] } }]));
+      return { playSound: false, updatesEngine: false };
+    });
+    const file = path.join(a.app, '../Rain.mp4'); await until('the video', () => { const [d] = JSON.parse(fs.readFileSync(path.join(a.home, 'downloads.json'))); check(d.status !== 'failed', JSON.stringify(d.error)); return fs.existsSync(file); }, 20);
+    check(fs.readFileSync(file).equals(film), 'not the same'); a.kill();
   },
 };
 let failed = 0; const only = (process.argv[3] ?? '').toLowerCase(), part = /^(\d+)\/(\d+)$/.exec(only);

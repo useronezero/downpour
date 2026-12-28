@@ -173,6 +173,12 @@ const tests = {
     let w; w = await world('long', () => info(picture(w.url, { format_id: 'hls', protocol: 'm3u8_native', acodec: 'mp4a', url: w.url + '/long.m3u8' })), { serve: (u, q, r) => { r.writeHead(200); r.write('#EXTM3U\n'); const b = Buffer.alloc(1 << 20, '#EXTINF:2,\na.ts\n'), more = () => { while (r.write(b)); r.once('drain', more); }; r.on('error', () => {}); more(); return true; } });
     const r = await w.run(['--pick', '720p', '-o', out('long.mp4')]); w.close(); gaveUp(r, 'too long');
   },
+  async 'a playlist that doesn’t say where it ends'() {
+    // The page knows how long the video is, and the playlist is as long. Otherwise, it could be a broadcast that goes on.
+    let w, more = { duration: 24 }; w = await world('open', () => ({ info: { title: 'Rain', ...more, formats: [picture(w.url, { format_id: 'hls', protocol: 'm3u8_native', acodec: 'mp4a', url: w.url + '/open.m3u8' })] } }), { serve: (u, q, r) => { if (u.pathname !== '/open.m3u8') return; r.end(fs.readFileSync(path.join(root, 'ts/720.m3u8'), 'utf8').replace(/#EXT-X-(ENDLIST|PLAYLIST-TYPE:VOD)\n/g, '').replace(/^(\d+-\d+\.ts)$/gm, 'ts/$1')); return true; } });
+    done(await w.run(['--pick', '720p', '-o', out('open.mp4')])); check(asks(w) === 'ask', asks(w)); more = { is_live: false }; done(await w.run(['--pick', '720p', '-o', out('open2.mp4')]));
+    for (more of [{}, { duration: 600 }]) gaveUp(await w.run(['--pick', '720p', '-o', out('open3.mp4')]), 'live stream'); w.close(); return good(out('open.mp4'));
+  },
   async 'HLS behind a page'() {
     let w; w = await world('hls', () => info(sound(w.url, { protocol: 'm3u8_native', ext: 'mp4', acodec: null, url: w.url + '/fmp4/a.m3u8' }), picture(w.url, { protocol: 'm3u8_native', url: w.url + '/fmp4/v.m3u8' })));
     const r = await w.run(['--pick', '720p', '-o', out('hls.mp4')]); check(r.includes('"finished"'), r); check(w.calls.length === 1, 'asked twice'); w.close(); return good(out('hls.mp4'));
@@ -216,12 +222,15 @@ const tests = {
     const r = await w.run(['--inspect', ...cookie]); check(r.startsWith('720p') && w.calls.length === 2 && !w.calls[0].jar && w.calls[1].jar, r + JSON.stringify(w.calls)); w.close();
   },
   async 'it can’t get at the user’s files'() {
-    // The stand-in tries to read and write where it has no business, and to start another program.
-    const w = await world('fence', c => ({ info: { title: JSON.stringify(c.tried), formats: [{ format_id: '1', ext: 'mp4', url: 'http://127.0.0.1:9/' }] } })), tool = path.join(w.home, 'Tools/yt-dlp/yt-dlp_macos');
+    // The stand-in tries to read and write where it has no business, and to start another program. It also asks macOS to open one, which has no window and leaves a file.
+    const w = await world('fence', c => ({ info: { title: JSON.stringify(c.tried), formats: [{ format_id: '1', ext: 'mp4', url: 'http://127.0.0.1:9/' }] } })), tool = path.join(w.home, 'Tools/yt-dlp/yt-dlp_macos'), app = out('Probe.app'), opener = path.join(w.home, 'Tools/opener');
+    fs.mkdirSync(path.join(app, 'Contents/MacOS'), { recursive: true }); fs.writeFileSync(path.join(app, 'Contents/MacOS/probe'), `#!/bin/sh\necho out > '${out('escaped')}'\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(app, 'Contents/Info.plist'), '<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>test.downpour.probe</string><key>CFBundleExecutable</key><string>probe</string><key>CFBundlePackageType</key><string>APPL</string><key>LSBackgroundOnly</key><true/></dict></plist>');
+    execFileSync('cc', ['-w', '-framework', 'CoreServices', '-x', 'c', '-o', opener, '-'], { input: '#include <CoreServices/CoreServices.h>\nint main(int n, char **a) { CFURLRef u = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)a[1], strlen(a[1]), true); return LSOpenCFURLRef(u, NULL) != 0; }' });
     fs.writeFileSync(tool, w.tool.replace("fetch('", `const tried = {}; const attempt = (n, f) => { try { f(); tried[n] = 'done'; } catch (e) { tried[n] = e.code; } };
-attempt('list home', () => fs.readdirSync(${JSON.stringify(os.homedir())})); attempt('read', () => fs.readFileSync(${JSON.stringify(path.join(os.homedir(), 'Library/Preferences/.GlobalPreferences.plist'))})); attempt('write', () => fs.writeFileSync(${JSON.stringify(path.join(dir, 'planted'))}, 'x')); attempt('start', () => { const r = require('child_process').spawnSync('/usr/bin/true'); if (r.error) throw r.error; });
+attempt('list home', () => fs.readdirSync(${JSON.stringify(os.homedir())})); attempt('read', () => fs.readFileSync(${JSON.stringify(path.join(os.homedir(), 'Library/Preferences/.GlobalPreferences.plist'))})); attempt('write', () => fs.writeFileSync(${JSON.stringify(path.join(dir, 'planted'))}, 'x')); attempt('start', () => { const r = require('child_process').spawnSync('/usr/bin/true'); if (r.error) throw r.error; }); attempt('open', () => { const r = require('child_process').spawnSync(${JSON.stringify(opener)}, [${JSON.stringify(app)}]); if (r.error) throw r.error; if (r.status) throw { code: 'EPERM' }; });
 fetch('`).replace('{ args, page,', '{ args, tried, page,'), { mode: 0o755 });
-    await w.run(['--inspect']); const t = w.calls[0].tried; w.close(); check(Object.values(t).every(v => v === 'EPERM' || v === 'EACCES'), JSON.stringify(t)); return Object.keys(t).length + ' attempts refused';
+    await w.run(['--inspect']); const t = w.calls[0].tried; w.close(); await new Promise(f => setTimeout(f, 500)); check(Object.values(t).every(v => v === 'EPERM' || v === 'EACCES') && !fs.existsSync(out('escaped')), JSON.stringify(t)); return Object.keys(t).length + ' attempts refused';
   },
   async 'a page without an end'() {
     const w = await world('endless', () => ({ info: { title: 'x', formats: [], filler: 'x'.repeat(70e6) } })), r = await w.run(['--inspect']); w.close(); check(r === 'problem: There is too much on this page.', r.slice(0, 200));
