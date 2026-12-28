@@ -253,7 +253,8 @@ actor EngineRoom {
     }
 
     /// yt-dlp reads whatever a website sends, and runs some of it. So macOS keeps it away from everything that is the
-    /// user's: it can't read their files, only write where it is told to, and start nothing but its own helpers.
+    /// user's: it can't read their files, only write where it is told to, and start nothing but its own helpers. Nor can it
+    /// get macOS or another app to do any of that.
     private static func fence(work: URL?, desk: URL, cache: URL) -> [String] {
         let guardian = "/usr/bin/sandbox-exec"
         guard FileManager.default.isExecutableFile(atPath: guardian) else { return [] }
@@ -267,6 +268,8 @@ actor EngineRoom {
         (allow file-read-data file-write* (subpath (param "DESK")) (subpath (param "CACHE")))
         (allow file-write* (literal "/dev/null"))
         (deny process-exec*)
+        (deny lsopen)
+        (deny appleevent-send)
         (allow process-exec* (subpath (param "TOOLS")))
         """
         var values = ["HOME": NSHomeDirectory(), "TOOLS": real(Tool.folder), "DESK": real(desk), "CACHE": real(cache)]
