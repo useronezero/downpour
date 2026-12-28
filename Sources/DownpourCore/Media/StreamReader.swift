@@ -646,9 +646,9 @@ final class StreamTrack: MP4Joiner.Track {
             if let l = MP4Joiner.language(lane.language) { t.language = l }
             t.kinds = try lane.kinds.map { kind in
                 guard let made = kind.format.isPicture ? kind.pictureEntry : kind.soundEntry.map({ ($0, .zero) }) else { throw DownloadError.unsupported("Downpour can’t join a video of this kind.") }
-                // The stream can claim any size.
-                func side(_ v: CGFloat) -> Data { MP4Joiner.be(UInt32(clamping: Int64(checked: v * 65536) ?? 0)) }
-                if t.look.suffix(8) == Data(count: 8), kind.format.isPicture { t.look = t.look.prefix(36) + side(made.1.width) + side(made.1.height) }
+                // Not turned, and as large as the stream says. That can be anything.
+                func side(_ v: CGFloat) -> Int32 { Int32(clamping: Int64(checked: v * 65536) ?? 0) }
+                t.looks.append([0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 1 << 30, side(made.1.width), side(made.1.height)].reduce(Data()) { $0 + MP4Joiner.be($1 as Int32) })
                 return made.0
             }
         }
@@ -688,7 +688,11 @@ private extension StreamReader.Kind {
         entry.withUnsafeMutableBytes { _ = CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: $0.count, destination: $0.baseAddress!) }
         // It leaves open which file the pictures are in: this one.
         entry.replaceSubrange(14..<16, with: [0, 1])
-        return (entry, CMVideoFormatDescriptionGetPresentationDimensions(made, usePixelAspectRatio: true, useCleanAperture: true))
+        let size = CMVideoFormatDescriptionGetPresentationDimensions(made, usePixelAspectRatio: true, useCleanAperture: true), square = CMVideoFormatDescriptionGetPresentationDimensions(made, usePixelAspectRatio: false, useCleanAperture: true)
+        if size.width * 10 >= square.width, size.width <= square.width * 10 { return (entry, size) }
+        // Nobody has pixels that are so wide or so narrow. The picture would be a thin line.
+        if let at = entry.range(of: Data("pasp".utf8), options: .backwards)?.upperBound, at + 8 <= entry.count { entry.replaceSubrange(at..<at + 8, with: [0, 0, 0, 1, 0, 0, 0, 1]) }
+        return (entry, square)
     }
 
     /// A moment of silence, if there is a simple one.

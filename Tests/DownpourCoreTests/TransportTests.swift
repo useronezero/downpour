@@ -102,6 +102,13 @@ final class TransportTests: XCTestCase {
                 XCTAssertEqual(result.tracks[0].kindOf, [Int](repeating: 0, count: 150) + [Int](repeating: 1, count: 90) + [Int](repeating: 0, count: 150), name)
             }
         }
+        // One in front of the film. macOS shows everything in the shape of the first kind.
+        var front = Packer()
+        advert.pack(.init(), into: &front); film.pack(.init(), into: &front)
+        let shaped = try joined(front.data).tracks[0]
+        XCTAssertEqual(shaped.kindOf, [Int](repeating: 1, count: 90) + [Int](repeating: 0, count: 300))
+        XCTAssertNotNil(shaped.kinds[0].range(of: Clip.usual[0]))
+        XCTAssertEqual([UInt8](shaped.look.suffix(8)), [2, 128, 0, 0, 1, 104, 0, 0], "640 by 360")
         // One without sound. After it, both go on together.
         var stream = Packer(), shape = Clip.Shape()
         film.cut(0..<5).pack(shape, into: &stream)
@@ -441,6 +448,11 @@ final class TransportTests: XCTestCase {
             if (try? joined(clip.packed())) != nil { whole += 1 }
         }
         XCTAssertGreaterThan(whole, 100)
+        // Pixels that are 65535 times as wide as they are high. They count as square, or there would be nothing to see.
+        clip = Clip(seconds: 1, settings: [Clip.wide, Data([0x68, 0xCE, 0x0F, 0xC8])])
+        let wide = try joined(clip.packed()).tracks[0]
+        XCTAssertEqual([UInt8](wide.look.suffix(8)), [1, 64, 0, 0, 0, 180, 0, 0], "320 by 180")
+        XCTAssertNotNil(wide.kinds[0].range(of: Data("pasp".utf8) + [0, 0, 0, 1, 0, 0, 0, 1]))
         // Settings that never get complete must not fill the memory.
         var stream = Packer()
         stream.tables(map: 0x1000, [(0x1B, 0x100, Data())])
@@ -463,6 +475,8 @@ final class TransportTests: XCTestCase {
         try stream.data.write(to: input)
         let result = try MP4Joiner.join([input], in: folder), (flashes, beeps, pictures) = try await Self.watch(result)
         XCTAssertEqual(pictures, advert.pictures.count + film.pictures.count { $0.piece != 4 })
+        let shown = try await AVAssetImageGenerator(asset: AVURLAsset(url: result)).image(at: .zero).image
+        XCTAssertEqual([shown.width, shown.height], [320, 180], "the shape of the film, not that of the advert")
         XCTAssertEqual(flashes.count, 11, "\(flashes)")
         for (n, second) in [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11].enumerated() where n < flashes.count {
             XCTAssertEqual(flashes[n], Double(second), accuracy: 0.08)
@@ -573,6 +587,8 @@ struct Clip {
 
     /// Made by a real encoder: 640 by 360, and 1280 by 720.
     static let usual = [hex("6764001eacd940a02ff970110000030001000003003c0f162d96"), hex("68e938f2c8b0")], large = [hex("6764001facd9405005bb0110000003001000000303c0f1831960"), hex("68ebe3cb22c0")]
+    /// 320 by 180, but nobody has seen such pixels.
+    static let wide = hex("674d400deca0a0cfcfffffff800088000003000800000301e078a14cb000")
     /// 320 by 384, whose pictures can come as two fields.
     static let interlaced = [hex("674d001ee560a0c284000003000400000300ca10"), hex("68ce3880")]
     /// The beginning of a slice that is a field. Those settings give its number four bits.

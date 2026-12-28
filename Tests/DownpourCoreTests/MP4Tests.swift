@@ -184,6 +184,12 @@ final class MP4Tests: XCTestCase {
         XCTAssertEqual(track.shown[360], 12, accuracy: 0.001)
         XCTAssertEqual(track.shown[410], 14, accuracy: 0.001)
         XCTAssertEqual(track.shown[411] - track.shown[410], 1.0 / 30, accuracy: 0.001)
+        // An advert in front of it. Everything is shown in the shape of the first kind, so that has to be the film's.
+        advert.size = (640, 480)
+        let late = try joined(advert.inPieces + film.inPieces, Reel.sound().inPieces).tracks[0]
+        XCTAssertEqual(late.kinds, [film.kind, advert.kind])
+        XCTAssertEqual(late.kindOf, [Int](repeating: 1, count: 50) + [Int](repeating: 0, count: 360))
+        XCTAssertEqual(late.look.suffix(8), be([1920 << 16, 1080 << 16] as [UInt32]))
         // Pieces that overlap a little: time never goes backwards, and what follows is in its place.
         var second = Reel.picture(count: 60, seed: 9)
         second.start = 15360 * 12 - 1024
