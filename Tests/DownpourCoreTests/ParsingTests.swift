@@ -119,6 +119,22 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(MediaInspector.label(height: 2160, width: 3840, fps: nil), "4K")
     }
 
+    /// Without ffmpeg, a WebM picture and MP4 sound can't be joined. That must be clear before everything has been fetched.
+    func testSoundThatDoesntFit() async throws {
+        setenv("DOWNPOUR_NO_TOOLS", "1", 1)
+        defer { unsetenv("DOWNPOUR_NO_TOOLS") }
+        func menu(_ list: (String, Int)...) async throws -> [MediaChoice] {
+            let sets = list.enumerated().map { n, r in "<AdaptationSet mimeType='\(r.0)'><Representation id='\(n)' bandwidth='1000' \(r.1 > 0 ? "height='\(r.1)'" : "")><BaseURL>\(n)</BaseURL></Representation></AdaptationSet>" }, base = URL(string: "https://x.com/a.mpd")!
+            return try await MediaInspector.stream(RequestSpec(url: base), proxy: nil, border: nil, known: (Data("<MPD mediaPresentationDuration='PT60S'><Period>\(sets.joined())</Period></MPD>".utf8), base)).offer.choices
+        }
+        let mixed = try await menu(("video/webm", 1080), ("video/mp4", 720), ("audio/mp4", 0)), twice = try await menu(("video/mp4", 720), ("video/webm", 720), ("audio/webm", 0)), inside = try await menu(("video/mp4", 720))
+        XCTAssertEqual(mixed.map(\.label), ["1080p, no sound", "720p", "Audio only"])
+        XCTAssertEqual(mixed.map(\.source), [("0", nil), ("1", "2"), (nil, "2")].map { .dash(manifest: mixed[0].url, video: $0, audio: $1) })
+        XCTAssertEqual(twice.map(\.label), ["720p", "Audio only"])
+        XCTAssertEqual(twice[0].source, .dash(manifest: twice[0].url, video: "1", audio: "2"))
+        XCTAssertEqual(inside.map(\.label), ["720p"], "the sound may be in the same file")
+    }
+
     func testLinks() {
         XCTAssertEqual(Links.expand("http://x/a[08-11].jpg").map(\.lastPathComponent), ["a08.jpg", "a09.jpg", "a10.jpg", "a11.jpg"])
         XCTAssertEqual(Links.expand("http://x/[a-c][1-2]").count, 6)
