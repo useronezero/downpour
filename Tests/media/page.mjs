@@ -103,7 +103,7 @@ const tests = {
     done(await w.run(['--pick', '720p', '-o', out('four.mp4')])); check(asks(w) === 'ask', asks(w)); w.close(); original('four.mp4', 'src720.mp4'); return `${no} turned away`;
   },
   async 'a file that is replaced half-way'() {
-    let w, first; const data = fs.readFileSync(path.join(root, 'src720.mp4')), other = Buffer.concat([data, Buffer.alloc(1000)]); w = await world('swap', () => one(w.url), { serve: (u, q, r) => { first ??= Date.now(); send(Date.now() - first > 700 ? other : data, q, r, { speed: 1 << 14, cut: 6e5 }); return true; } });
+    let w, n = 0; const data = fs.readFileSync(path.join(root, 'src720.mp4')), other = Buffer.concat([data, Buffer.alloc(1000)]); w = await world('swap', () => one(w.url), { serve: (u, q, r) => { send(++n > 6 ? other : data, q, r, { speed: 1 << 14, cut: 6e5 }); return true; } });
     gaveUp(await w.run(['--pick', '720p', '-n', '4', '-o', out('swap.mp4')]), 'fileChanged'); w.close();
   },
   async 'a size that makes no sense'() {
