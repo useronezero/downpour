@@ -15,10 +15,10 @@ public final class VideoEngine {
     public init() { version = EngineRoom.installed?.tool ?? EngineRoom.bundled?.tool }
 
     /// Puts it in place ahead of time, so that the first video doesn't have to wait for that. After that, looks for a
-    /// newer version every few days.
+    /// newer version every few days. To be called before anything can need the engine, because it clears up first.
     public func prepare() {
+        EngineRoom.tidy()
         Task(priority: .utility) {
-            await EngineRoom.shared.tidy()
             try? await EngineRoom.shared.ready()
             version = EngineRoom.installed?.tool ?? version
             // Some people never quit an app.
@@ -143,9 +143,9 @@ actor EngineRoom {
     }
 
     /// Clears away what an earlier run may have left behind: an engine that is still at work, what it was told, and
-    /// versions that have been replaced.
-    func tidy() {
-        let fm = FileManager.default, home = Self.real(Tool.folder)
+    /// versions that have been replaced. Once something has been started, this would take it for a leftover.
+    static func tidy() {
+        let fm = FileManager.default, home = real(Tool.folder)
         var pids = [pid_t](repeating: 0, count: 8192)
         let count = Int(proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size)))
         for pid in pids.prefix(max(0, count)) where pid > 1 {
@@ -155,7 +155,7 @@ actor EngineRoom {
                   proc_pidpath(pid, &path, UInt32(path.count)) > 0, String(cString: path).hasPrefix(home + "/yt-dlp") else { continue }
             kill(pid, SIGKILL)
         }
-        try? fm.removeItem(at: Self.desks)
+        try? fm.removeItem(at: desks)
         let current = try? fm.destinationOfSymbolicLink(atPath: Tool.folder.appendingPathComponent("yt-dlp").path)
         guard let current else { return }
         for name in (try? fm.contentsOfDirectory(atPath: Tool.folder.path)) ?? [] where name.hasPrefix("yt-dlp") && name != "yt-dlp" && name != current {

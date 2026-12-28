@@ -21,7 +21,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             exit(0)
         }
         windows.browser = browser
-        center.startWorking()
         NSApp.mainMenu = MainMenu.make(target: self)
         NSApp.servicesProvider = self
         center.credentials = Logins.find
@@ -32,6 +31,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         center.onOpen = { NSWorkspace.shared.open($0) }
         center.onSettings = { [unowned self] _ in applySettings() }
         applySettings()
+        engine.mayUpdate = { [unowned self] in center.settings.updatesEngine }
+        engine.prepare()
+        // Only now: what was under way when the app was closed needs the saved logins, and an engine that has been cleared up.
+        center.startWorking()
 
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             // Give the network a moment to come back.
@@ -39,8 +42,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.updateDock() } }
 
-        engine.mayUpdate = { [unowned self] in center.settings.updatesEngine }
-        engine.prepare()
         updater.start(center)
         browser.problems = Browsers.register()
         let quiet = CommandLine.arguments.contains("--background") || launchedAtLogin
