@@ -22,6 +22,29 @@ fs.cpSync(builtApp, app, { recursive: true, verbatimSymlinks: true });
 const quiet = { folder: ours, sortByCategory: false, askBeforeDownload: false, showProgressWindow: false, showCompleteWindow: false, playSound: false, showMenuBarIcon: false };
 fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify(quiet));
 
+/** Stands in for the video engine: it knows two pages, and takes its time. */
+function pretendEngine(base) {
+  const at = path.join(home, 'Tools/yt-dlp'); fs.mkdirSync(at, { recursive: true });
+  const known = { more: { title: 'Behind the page', duration: 31, formats: [{ format_id: '1', ext: 'webm', vcodec: 'vp9', acodec: 'opus', height: 1440, filesize: 5e6, url: base + '/video/other.webm' }] },
+    same: { title: 'The same', formats: [{ format_id: '0', ext: 'mp4', url: base + '/video/src720.mp4?key=2' }] } };
+  fs.writeFileSync(path.join(at, 'yt-dlp_macos'), `#!/bin/bash\nfor page; do :; done; sleep 1.5\ncase "$page" in ${Object.entries(known).map(([n, a]) => `*/${n}) echo '${JSON.stringify(a)}';;`).join(' ')} *) echo "ERROR: Unsupported URL: $page" >&2; exit 1;; esac\n`, { mode: 0o755 });
+}
+// What looks through pages is tested by itself, so simple stand-ins will do.
+const digger = `
+export function dig() { return { items: [...document.querySelectorAll('a[href]')].map(a => ({ url: a.href, way: 'link', text: a.textContent })), frames: [...document.querySelectorAll('iframe')].map(f => f.src), title: document.title }; }
+export function digPlayers() { return (window.setup ?? []).map(url => ({ url, way: 'media', text: 'from the player' })); }
+export async function wake() { document.body.insertAdjacentHTML('beforeend', '<a href="/files/woken.zip">woken</a>'); await new Promise(r => setTimeout(r, 300)); }`;
+const extension = path.join(dir, 'Extension');
+fs.cpSync(path.resolve(import.meta.dirname, '../../Extension'), extension, { recursive: true }); fs.writeFileSync(path.join(extension, 'dig.js'), digger);
+// Everything the browser tells the app is noted on its way.
+const notes = path.join(dir, 'told'), helper = path.join(dir, 'helper.sh');
+fs.writeFileSync(notes, ''); fs.writeFileSync(helper, `#!/bin/bash\ntee -a "${notes}" | "${path.join(home, 'downpour-host')}"\n`, { mode: 0o755 });
+function told(type) {
+  const all = fs.readFileSync(notes), list = [];
+  for (let i = 0, n; i + 4 <= all.length && i + 4 + (n = all.readUInt32LE(i)) <= all.length; i += 4 + n) list.push(JSON.parse(all.subarray(i + 4, i + 4 + n)));
+  return list.filter(m => m.type === type);
+}
+
 // ------------------------------------------------------------ A website
 const MB = 1e6, sha = b => crypto.createHash('sha256').update(b).digest('hex');
 const files = {}; // name → content
@@ -72,11 +95,25 @@ const site = http.createServer(async (req, res) => {
     case '/late/late.zip': if (used.has('late')) return; used.add('late'); return sendFile(req, res, file('late.zip', 1 * MB), 'late.zip');
     case '/watch': return html(page(`<h2>A stream</h2><video id=v width=720 height=405 autoplay muted loop src=/video/src360.mp4></video><script>fetch('/video/ts/master.m3u8').then(()=>fetch('/video/ts/720.m3u8'))</script>`, 'Rainy day - 127'));
     case '/clip': return html(page(`<video id=v width=720 height=405 autoplay muted loop src=/video/src720.mp4></video>`));
+    // A clip that is only decoration, one that plays, and one that waits.
+    case '/plays': return html(page(`<video width=300 height=168 autoplay muted loop src=/video/src360.mp4></video><br><video id=v width=640 height=360 autoplay muted controls src=/video/src720.mp4></video><video id=w width=320 height=180 preload=metadata controls src=/video/src360.mp4></video><a id=never href=/files/never.zip>zip</a>`, 'Two videos'));
+    case '/closed': return html(page(`<div id=corner></div><script>corner.attachShadow({ mode: 'closed' }).innerHTML = '<video width=640 height=360 autoplay muted controls src=/video/src720.mp4></video>'</script>`));
+    case '/radio': return html(page(`<h2>Radio</h2><script>const a = new Audio('/video/sound.m4a'); a.play()</script>`, 'Radio'));
+    case '/podcast': return html(page(`<audio id=a controls src=/video/sound.m4a></audio>`, 'Podcast'));
+    case '/more': case '/same': return html(page(`<video id=v width=640 height=360 autoplay muted controls src=/video/src720.mp4?key=1></video><script>fetch('/video/ts/master.m3u8')</script>`));
+    case '/many': return html(page(`<h2>Songs</h2><script>window.songs = ['Mist', 'Drizzle', 'Shower', 'Hail', 'Sleet', 'Snow', 'Thunder', 'Fog', 'Frost', 'Dew'].map((n, i) => { const a = new Audio('/song/' + (i + 1) + ' ' + n + '.m4a'); a.preload = 'metadata'; a.load(); return a; }); fetch('/odd?list=film.m3u8')</script>`, 'Songs'));
+    case '/odd': res.writeHead(200, { 'content-type': 'text/plain' }); return res.end(`#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4200000,RESOLUTION=1280x720\n/video/ts/720.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=640x360\n/video/ts/360.m3u8\n`);
+    case '/app': case '/app/2': return html(page(`<h2>An app</h2><a id=zip href=/files/app.zip>zip</a><script>fetch('/video/ts/master.m3u8')</script>`, 'App'));
+    case '/worker/': return html(page(`<h2>Worker</h2><script>navigator.serviceWorker.register('/worker/sw.js'); navigator.serviceWorker.oncontrollerchange = () => fetch('/video/ts/master.m3u8')</script>`));
+    case '/worker/sw.js': res.writeHead(200, { 'content-type': 'text/javascript' }); return res.end(`addEventListener('install', () => skipWaiting()); addEventListener('activate', e => e.waitUntil(clients.claim())); addEventListener('fetch', e => e.respondWith(fetch(e.request.url)))`);
+    case '/deep': return html(page(`<h2>Deep</h2><a href=/files/deep.zip>a link</a><iframe src="http://localhost:${port}/inner" width=300 height=100></iframe><script>window.setup = [location.origin + '/video/hidden.mp4']; const headers = { 'X-Key': '7' }; fetch('/video/ts/master.m3u8', { headers }); fetch('/films.json', { headers })</script>`, 'Deep'), { 'set-cookie': 'theme=dark; Path=/' });
+    case '/inner': return html(page(`<a href=/files/inner.zip>inside</a><script>fetch('/films.json?inner')</script>`));
+    case '/films.json': res.writeHead(200, { 'content-type': 'application/json' }); return res.end('{}');
   }
   if (u.pathname.startsWith('/files/')) { const n = path.basename(u.pathname); return sendFile(req, res, file(n, n === 'plain.zip' ? 30 * MB : 3 * MB), n); }
-  if (u.pathname.startsWith('/video/')) {
-    let data; try { data = fs.readFileSync(path.join(fixtures, u.pathname.slice(7))); } catch { res.writeHead(404); return res.end(); }
-    const type = { '.m3u8': 'application/vnd.apple.mpegurl', '.ts': 'video/mp2t', '.mp4': 'video/mp4' }[path.extname(u.pathname)];
+  if (u.pathname.startsWith('/video/') || u.pathname.startsWith('/song/')) {
+    let data; try { data = fs.readFileSync(path.join(fixtures, u.pathname.startsWith('/song/') ? 'sound.m4a' : u.pathname.slice(7))); } catch { res.writeHead(404); return res.end(); }
+    const type = { '.m3u8': 'application/vnd.apple.mpegurl', '.ts': 'video/mp2t', '.mp4': 'video/mp4', '.m4a': 'audio/mp4' }[path.extname(u.pathname)];
     const m = /bytes=(\d+)-(\d*)/.exec(req.headers.range ?? ''), a = m ? +m[1] : 0, b = m?.[2] ? +m[2] : data.length - 1;
     res.writeHead(m ? 206 : 200, { 'content-type': type, 'content-length': b - a + 1, 'accept-ranges': 'bytes', ...(m ? { 'content-range': `bytes ${a}-${b}/${data.length}` } : {}) }); return res.end(data.subarray(a, b + 1));
   }
@@ -84,6 +121,7 @@ const site = http.createServer(async (req, res) => {
 });
 await new Promise(r => site.listen(0, r));
 const port = site.address().port, base = `http://127.0.0.1:${port}`;
+pretendEngine(base);
 
 // ------------------------------------------------------------ The app and the browser
 let downpour;
@@ -102,8 +140,8 @@ const tellApp = m => new Promise((resolve, reject) => { const s = net.connect(pa
 process.on('exit', () => { try { execFileSync('pkill', ['-KILL', '-f', path.join(app, 'Contents/MacOS/Downpour')]); } catch {} });
 await startApp();
 const isFirefox = /firefox/i.test(binary);
-const browser = await (isFirefox ? firefox : chromium).launch({ binary, profile: path.join(dir, 'profile'), env: { DOWNPOUR_HOME: home }, host: path.join(home, 'downpour-host'), downloads: theirs });
-const id = await browser.load(path.resolve(import.meta.dirname, '../../Extension'));
+const browser = await (isFirefox ? firefox : chromium).launch({ binary, profile: path.join(dir, 'profile'), env: { DOWNPOUR_HOME: home }, host: helper, downloads: theirs, replace: { 'dig.js': digger } });
+const id = await browser.load(extension);
 const worker = await browser.worker();
 await until('the browser to connect', () => fs.existsSync(path.join(home, 'browser-connected')));
 
@@ -122,6 +160,41 @@ async function staysInBrowser(name, content) {
 }
 /** Each test gets its own tab, so one that is still loading can't hold up the next. */
 const click = async (selector, o) => (await browser.page(base + '/')).click(selector, o);
+
+/** A page that stays in front, whatever other tests open: browsers let everything behind another page stand still. */
+async function front(url) {
+  const p = await browser.page(url, { inFront: true });
+  if (!isFirefox) await p.run('Emulation.setFocusEmulationEnabled', { enabled: true });
+  return p;
+}
+/** Runs `(root, ...args) => …` in the closed corner where the extension draws. Null if it hasn't drawn anything. */
+const inside = async (p, f, ...args) => {
+  if (isFirefox) return p.inside(f, ...args);
+  const { result } = await p.run('Runtime.evaluate', { expression: `document.querySelector('downpour-button')` }); if (!result.objectId) return null;
+  const { node } = await p.run('DOM.describeNode', { objectId: result.objectId, depth: -1, pierce: true }); if (!node.shadowRoots) return null;
+  const { object } = await p.run('DOM.resolveNode', { backendNodeId: node.shadowRoots[0].backendNodeId });
+  const r = await p.run('Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: `function(...args) { return (${f})(this, ...args); }`, arguments: args.map(value => ({ value })), returnByValue: true });
+  if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description); return r.result.value;
+};
+/** What the user sees of it: { kind: 'button' | 'bar', small, says, rows, menu, at }, or null. */
+const look = p => inside(p, `root => {
+  const wrap = root.querySelector('.wrap'), b = root.querySelector('.pill').getBoundingClientRect(); if (!wrap.classList.contains('on')) return null;
+  return { kind: wrap.classList.contains('bar') ? 'bar' : 'button', small: wrap.classList.contains('small'), says: root.querySelector('.text').textContent, menu: root.querySelector('.menu')?.textContent ?? '',
+    rows: [...root.querySelectorAll('.row')].map(r => [...r.children].map(c => c.textContent).filter(Boolean).join(' ')), at: { left: b.left, right: b.right, top: b.top, bottom: b.bottom } };
+}`);
+const see = (p, what, test, seconds) => until(what, async () => { const s = await look(p); return s && test(s) && s; }, seconds);
+const goes = (p, what = 'it to go') => until(what, async () => !await look(p));
+const press = isFirefox ? (p, x, y) => p.press(x, y) : async (p, x, y) => { for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) await p.run('Input.dispatchMouseEvent', { type, x, y, button: type === 'mouseMoved' ? 'none' : 'left', clickCount: 1 }); };
+/** Clicks on something the extension has drawn, as a user would. */
+async function choose(p, selector, text = '') {
+  await press(p, ...await until(`${selector} ${text}`, () => inside(p, `(root, selector, text) => {
+    const e = [...root.querySelectorAll(selector)].find(e => e.textContent.includes(text)); e?.scrollIntoView({ block: 'nearest' }); const b = e?.getBoundingClientRect(); return b?.width ? [b.x + b.width / 2, b.y + b.height / 2] : null;
+  }`, selector, text)));
+}
+const boxOf = (p, id) => p.evaluate(`(() => { const b = document.getElementById('${id}').getBoundingClientRect(); return { left: b.left, right: b.right, top: b.top, bottom: b.bottom }; })()`);
+const isOn = (at, box) => at.left >= box.left && at.right <= box.right && at.top >= box.top && at.bottom <= box.bottom;
+const shot = async (p, name) => { if (process.env.SHOTS) await p.screenshot(path.join(process.env.SHOTS, name + '.png')); };
+const sheet = f => JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_type,height:format=duration', '-of', 'json', f]));
 
 const tests = {
   async 'a click on a download'() { await click('#plain'); await goesToDownpour('plain.zip', file('plain.zip', 30 * MB)); return `${seen.filter(s => s.path === '/files/plain.zip').length} requests`; },
@@ -155,32 +228,93 @@ const tests = {
   async 'names with accents'() { await click('#named'); await goesToDownpour('naïve résumé.zip', file('naïve résumé.zip', 1 * MB)); },
   async 'pictures stay in the browser'() { await click('#picture'); await staysInBrowser('photo.png', file('photo.png', 0.5 * MB)); },
   async 'a server that never answers us'() { const t = Date.now(); await click('#late'); await staysInBrowser('late.zip', file('late.zip', 1 * MB)); return `browser finished it after ${((Date.now() - t) / 1000).toFixed(0)}s`; },
+  async 'a button on the video that plays, which makes itself small'() {
+    const p = await front(base + '/plays'), first = await see(p, 'the button', s => s.kind === 'button' && !s.small), [v, w] = [await boxOf(p, 'v'), await boxOf(p, 'w')];
+    check(first.says === 'Download' && isOn(first.at, v), 'not on the video: ' + JSON.stringify(first)); await sleep(300); await shot(p, 'button');
+    const small = await see(p, 'it to shrink', s => s.small, 8); await sleep(400); const at = (await look(p)).at;
+    check(at.right - at.left < 36 && Math.abs(at.right - first.at.right) < 1 && isOn(at, v), 'not a small round one: ' + JSON.stringify([first.at, at])); await shot(p, 'small');
+    await p.move(v.left + 200, v.bottom - 60); await sleep(300); check((await look(p)).small, 'pointing at the video makes it big again');
+    await p.move(at.left + 16, at.top + 16); await see(p, 'it to grow', s => !s.small && s.at.right - s.at.left > 90);
+    await p.move(w.left + 100, w.top + 90); await see(p, 'it to move to the other video', s => isOn(s.at, w)); await p.move(5, 5); await see(p, 'it to go back to the one that plays', s => isOn(s.at, v), 8);
+    const listed = await p.evaluate(`document.body.querySelectorAll('downpour-button').length + ' ' + (document.querySelector('downpour-button').shadowRoot === null)`); check(listed === '0 true', listed);
+    if (!isFirefox) { await p.evaluate(`v.requestFullscreen()`); await goes(p, 'it to leave the full screen alone'); await p.evaluate(`document.exitFullscreen()`); await see(p, 'it to come back', s => s.kind === 'button'); }
+    await p.close();
+  },
   async 'video button: choose a quality'() {
-    const p = await browser.page(base + '/watch'); await sleep(900);
-    const [x, y, w] = await p.evaluate(`(() => { const b = v.getBoundingClientRect(); return [b.x, b.y, b.width]; })()`);
-    await p.move(x + 200, y + 150); await sleep(150); await p.move(x + 220, y + 160); await sleep(400);
-    if (process.env.SHOTS) await p.screenshot(path.join(process.env.SHOTS, 'button.png'));
-    const press = isFirefox ? p.press : async (cx, cy) => { for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) await p.run('Input.dispatchMouseEvent', { type, x: cx, y: cy, button: type === 'mouseMoved' ? 'none' : 'left', clickCount: 1 }); };
-    const looked = () => seen.filter(s => s.path === '/video/ts/720.m3u8').length, before = looked();
-    await press(x + w - 50, y + 28);
-    // The app reads the best quality's playlist to work out the running time. After that the menu fills.
-    await until('the app to look at the stream', () => looked() > before); await sleep(700);
-    if (process.env.SHOTS) await p.screenshot(path.join(process.env.SHOTS, 'menu.png'));
-    await press(x + w - 200, y + 12 + 32 + 6 + 5 + 17); // the first row: 720p
-    const f = path.join(ours, 'Rainy day.mp4');
-    await landed(ours, path.basename(f));
-    const info = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_type,height:format=duration', '-of', 'json', f]));
+    const p = await front(base + '/watch'); await see(p, 'the button', s => s.kind === 'button'); await choose(p, '.main');
+    const s = await see(p, 'the qualities', s => /720p/.test(s.rows) && !/Looking/.test(s.menu)); check(/^MP4 file 3 MB$/m.test(s.rows.join('\n')) && s.rows.filter(r => /^720p 0:24/.test(r)).length === 1 && s.rows.length === 3, s.rows.join('|')); await sleep(400);
+    await choose(p, '.row', '720p');
+    const f = path.join(ours, 'Rainy day.mp4'); await landed(ours, path.basename(f)); const info = sheet(f);
     check(info.streams.some(s => s.height === 720) && info.streams.some(s => s.codec_type === 'audio') && Math.abs(info.format.duration - 24) < 0.5, JSON.stringify(info));
     await p.close(); return '720p with sound';
+  },
+  async 'the menu fills in two steps, and says nothing twice'() {
+    const p = await front(base + '/more'); await see(p, 'the button', s => s.kind === 'button'); await choose(p, '.main');
+    const early = await see(p, 'what the browser has seen', s => /720p/.test(s.rows)); check(/Looking for more/.test(early.menu) && !/1440p/.test(early.rows), 'waited for the slowest: ' + early.menu); await shot(p, 'menu');
+    const all = await see(p, 'what the engine finds', s => /1440p/.test(s.rows) && !/Looking/.test(s.menu)); check(/Behind the page/.test(all.menu) && /needs a player/.test(all.menu) && all.rows.length === early.rows.length + 1 && all.rows.at(-1).startsWith('1440p'), all.menu); await shot(p, 'menu-full');
+    await p.move(5, 5); await press(p, 5, 5); await see(p, 'the menu to close', s => !s.menu); await choose(p, '.main'); const again = await see(p, 'the menu', s => s.rows.length > 1); check(again.rows.length === all.rows.length && !/Looking/.test(again.menu), 'had to ask again: ' + again.menu);
+    const asked = told('inspect').filter(m => m.kind === 'page' && m.url === base + '/more'); check(asked.length === 1, `asked ${asked.length} times`); await p.close();
+    const q = await front(base + '/same'); await see(q, 'the button', s => s.kind === 'button'); await choose(q, '.main'); const same = await see(q, 'the menu', s => s.rows.length > 1 && !/Looking/.test(s.menu));
+    check(same.rows.length === 3 && !/Best quality/.test(same.menu), 'the same file twice: ' + same.rows.join('|')); await q.close();
+  },
+  async 'a player in a closed corner gets the button too'() {
+    const p = await front(base + '/closed'), s = await see(p, 'the button', s => s.kind === 'button'); check(isOn(s.at, await boxOf(p, 'corner')), JSON.stringify(s.at)); await p.close();
+    const q = await front(base + '/podcast'), a = await boxOf(q, 'a'), t = await see(q, 'the button', s => s.kind === 'button'); check(t.at.left >= a.right && t.at.top > a.top && t.at.bottom < a.bottom, 'not beside the audio player: ' + JSON.stringify([a, t.at])); await shot(q, 'audio'); await q.close();
+  },
+  async 'a bar for what no player shows'() {
+    const p = await front(base + '/radio'), s = await see(p, 'the bar', s => s.kind === 'bar'); check(s.says === '1 audio file found' && !s.small && s.at.bottom > 500, JSON.stringify(s)); await sleep(300); await shot(p, 'bar');
+    await choose(p, '.main'); await see(p, 'the menu', s => /M4A file/.test(s.rows)); await choose(p, '.row', 'M4A file');
+    const sound = fs.readFileSync(path.join(fixtures, 'sound.m4a')); await landed(ours, 'Radio.m4a', { sha: () => sha(sound) });
+    await see(p, 'the menu to close', s => !s.menu); await see(p, 'the bar to shrink', s => s.small, 8); await sleep(300); await shot(p, 'bar-small'); await p.close();
+    const q = await front(base + '/app'); await see(q, 'the bar', s => s.says === '1 video found'); await choose(q, '.close'); await goes(q); await q.evaluate(`fetch('/video/enc/index.m3u8').then(r => r.status)`); await sleep(2500); check(!await look(q), 'it came back after it was sent away'); await q.close();
+  },
+  async 'many files, and a playlist with an odd name'() {
+    const p = await front(base + '/many'); await see(p, 'the bar', s => s.kind === 'bar' && s.says === '11 files found'); await choose(p, '.main');
+    const s = await see(p, 'all of them', s => s.rows.length === 12 && !/Looking/.test(s.menu)); check(/^720p/.test(s.rows[0]) && /^360p/.test(s.rows[1]) && s.rows[2] === '1 Mist.m4a 389 KB' && s.rows[11] === '10 Dew.m4a 389 KB', s.rows.join('|')); await shot(p, 'many');
+    const [all, seen] = await inside(p, `root => { const l = root.querySelector('.list'); return [l.scrollHeight, l.clientHeight]; }`); check(all > seen, 'does not scroll'); await sleep(400);
+    await choose(p, '.row', 'Frost'); await landed(ours, '9 Frost.m4a'); await p.close();
+  },
+  async 'never on this site'() {
+    const there = `http://localhost:${port}`, p = await front(there + '/plays'); await see(p, 'the button', s => s.kind === 'button'); await choose(p, '.main'); await choose(p, '.less button', 'Never on this site'); await goes(p); await p.close();
+    const q = await front(there + '/plays'); await sleep(2000); check(!await look(q), 'still there'); await q.click('#never'); await goesToDownpour('never.zip', file('never.zip', 3 * MB)); // downloads are another matter
+    if (!isFirefox) {
+      const tab = await worker.evaluate(`chrome.tabs.query({}).then(l => l.find(t => t.url === '${there}/plays').id)`), popup = await browser.page(`chrome-extension://${id}/popup.html?tab=${tab}`);
+      check(await until('the switches', () => popup.evaluate(`document.querySelector('.site').textContent && document.getElementById('onSite').checked + ' ' + document.getElementById('videoOnSite').checked`)) === 'true false', 'the popup says something else');
+      await popup.evaluate(`document.getElementById('videoOnSite').click()`); await see(q, 'the button', s => s.kind === 'button'); await popup.close();
+    }
+    await q.close();
+  },
+  async 'a page that changes without loading'() {
+    const p = await front(base + '/app'); await see(p, 'the bar', s => s.says === '1 video found');
+    await p.click('#zip'); await goesToDownpour('app.zip', file('app.zip', 3 * MB)); await sleep(1800); check((await look(p))?.says === '1 video found', 'a download emptied the list');
+    await p.evaluate(`history.pushState({}, '', '/app/2')`); await goes(p, 'the old videos to go'); await p.evaluate(`fetch('/video/enc/index.m3u8').then(r => r.status)`); await see(p, 'the new one', s => s.says === '1 video found');
+    await choose(p, '.main'); const s = await see(p, 'the menu', s => s.rows.length > 0 && !/Looking/.test(s.menu)); check(s.rows.length === 1, 'the old ones are still there: ' + s.rows.join('|')); await p.close();
+    const q = await front(`http://worker.localhost:${port}/worker/`); await see(q, 'what a service worker has fetched', s => s.says === '1 video found'); await q.close();
+  },
+  async 'the deep search tells the app everything'() {
+    const p = await front(base + '/deep'); await see(p, 'the bar', s => s.kind === 'bar'); await choose(p, '.main'); await choose(p, '.find');
+    const mine = () => told('find').filter(m => m.url === base + '/deep'); await until('both messages', () => mine().length === 2); await sleep(500);
+    const [a, b, ...more] = mine(), lead = (m, address) => m.leads.find(l => l.url === address), local = `http://localhost:${port}`;
+    check(!more.length && a.key.length > 20 && a.key === b.key && a.done === false && b.done === true && a.open === true && a.title === 'Deep' && a.referrer === base + '/deep' && a.userAgent.includes('Mozilla'), JSON.stringify({ ...a, leads: 0, cookies: 0 }));
+    const link = lead(a, base + '/files/deep.zip'), inner = lead(a, local + '/files/inner.zip'), stream = lead(a, base + '/video/ts/master.m3u8'), json = lead(a, base + '/films.json'), theirs = lead(a, local + '/films.json?inner'), hidden = lead(a, base + '/video/hidden.mp4');
+    check(link?.way === 'link' && link.text === 'a link' && !link.page && !link.headers, 'link: ' + JSON.stringify(link)); check(inner?.way === 'link' && inner.page === local + '/inner' && lead(a, local + '/inner')?.way === 'frame', 'in the frame: ' + JSON.stringify(inner));
+    const key = l => Object.entries(l?.headers ?? {}).find(([k]) => k.toLowerCase() === 'x-key')?.[1];
+    check(stream?.way === 'stream' && key(stream) === '7' && json?.way === 'request' && key(json) === '7' && theirs?.way === 'request' && theirs.page === local + '/inner', 'what was loaded: ' + JSON.stringify([stream, json, theirs]));
+    if (!isFirefox) check(hidden?.way === 'media' && hidden.text === 'from the player', 'what the player knows: ' + JSON.stringify(hidden)); // Firefox can do this since version 128
+    check(a.cookies.some(c => c.name === 'theme') && !/cookie|user-agent|"referer/i.test(JSON.stringify([a.leads, b.leads])), 'cookies');
+    check(b.leads.map(l => l.url).sort().join() === [base + '/files/woken.zip', local + '/files/woken.zip'].sort().join(), 'not only news: ' + JSON.stringify(b.leads)); await see(p, 'the menu to close', s => !s.menu); await p.close();
+    return `${a.leads.length} leads, then ${b.leads.length}`;
   },
   async 'popup lists what a page has'() {
     const p = await browser.page(base + '/clip'); await sleep(900);
     const tab = await worker.evaluate(`chrome.tabs.query({}).then(l => l.find(t => t.url?.endsWith('/clip')).id)`);
     const popup = await browser.page(`chrome-extension://${id}/popup.html?tab=${tab}`);
-    const text = await until('the list', async () => { const t = await popup.evaluate('document.body.innerText'); return /MP4 file/.test(t) && t; });
-    check(/Connected/.test(text), text);
-    if (process.env.SHOTS) await popup.screenshot(path.join(process.env.SHOTS, 'popup.png'), { x: 0, y: 0, width: 330, height: 360 });
-    await popup.evaluate(`document.getElementById('links').click()`); await sleep(500);
+    // At once, while the engine is still busy.
+    const text = await until('the list', async () => { const t = await popup.evaluate('document.body.innerText'); return /MP4 file/.test(t) && /Connected/.test(t) && t; }); check(/Looking for more/.test(text), text);
+    await until('the engine', async () => !/Looking/.test(await popup.evaluate('document.body.innerText')));
+    if (process.env.SHOTS) for (const mode of ['light', 'dark']) { await popup.run('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: mode }] }); await popup.screenshot(path.join(process.env.SHOTS, `popup-${mode}.png`), { x: 0, y: 0, width: 330, height: await popup.evaluate('document.body.scrollHeight') }); }
+    const finds = () => told('find').filter(m => m.url === base + '/clip'); await popup.evaluate(`document.getElementById('find').click()`); await until('the search', () => finds().length === 2);
+    await worker.evaluate(`chrome.tabs.get(${tab}).then(t => chrome.contextMenus.onClicked.dispatch({ menuItemId: 'find' }, t))`); await until('the same from the right-click menu', () => finds().length === 4 && new Set(finds().map(m => m.key)).size === 2);
     await p.close();
   },
   async 'links on a page open the chooser'() {
@@ -231,7 +365,7 @@ if (isFirefox) for (const n of ['popup lists what a page has', 'links on a page 
 
 let failed = 0; const shard = /^(\d+)\/(\d+)$/.exec(filter);
 const names = Object.keys(tests).filter((n, i) => shard ? i % +shard[2] === shard[1] - 1 : n.toLowerCase().includes(filter.toLowerCase()));
-// The page has one pointer, so clicks go one after another. Waiting for files happens side by side.
+// The browser has one pointer, so clicks go one after another. Waiting for files happens side by side.
 const running = [];
 for (const name of names) {
   // These stop the app, or have it wait for a link, so everything else has to be done with it first.

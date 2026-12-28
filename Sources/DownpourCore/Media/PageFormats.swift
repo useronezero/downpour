@@ -111,7 +111,8 @@ extension MediaInspector {
                                        source: .tool(page: page, format: a.id + "/ba[ext=m4a]/ba", sort: nil, ext: ext), url: page))
         }
         return MediaOffer(title: title, choices: choices, problem: choices.isEmpty ? formats.isEmpty && !listed.isEmpty ? DownloadError.protected.message : "No downloadable video was found on this page." : nil,
-                          note: note(needsPlayer, of: heights.count))
+                          note: note(needsPlayer, of: heights.count),
+                          addresses: Array(Set(listed.flatMap { [$0["url"], $0["manifest_url"]] }.compactMap { $0 as? String }.filter { $0.utf8.count <= 4096 }).prefix(100)))
     }
 
     /// What to ask for without knowing what there is: something that plays on every Mac if possible, and otherwise

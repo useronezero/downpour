@@ -255,11 +255,11 @@ chrome.webRequest.onResponseStarted.addListener(async d => {
   }
 }, { urls: WEB, types: ['main_frame', 'sub_frame', 'media', 'xmlhttprequest', 'object', 'other'] }, ['responseHeaders', ...EXTRA]);
 
-/** Some sites do their fetching in a service worker, which belongs to no tab. Then it is for the one where the site is open. */
+/** Some sites do their fetching in a service worker, which belongs to no tab. Then it is for the one where the site was used last. */
 async function tabOf(site) {
   if (!isWeb(site)) return -1;
   const open = (await chrome.tabs.query({})).filter(t => t.url?.startsWith(new URL(site).origin + '/'));
-  return (open.find(t => t.active) ?? open[0])?.id ?? -1;
+  return open.sort((a, b) => b.active - a.active || (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0))[0]?.id ?? -1;
 }
 
 chrome.tabs.onRemoved.addListener(tabId => { for (const map of [caught, pages, arrived]) map.delete(tabId); });

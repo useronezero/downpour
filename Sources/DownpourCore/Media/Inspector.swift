@@ -23,9 +23,11 @@ public struct MediaOffer: Codable, Equatable, Sendable {
     public var problem: String?
     /// Something worth knowing before choosing.
     public var note: String?
+    /// The files and playlists behind a page. By these, the browser knows what it has shown already.
+    public var addresses: [String]?
 
-    public init(title: String? = nil, choices: [MediaChoice], problem: String? = nil, note: String? = nil) {
-        self.title = title; self.choices = choices; self.problem = problem; self.note = note
+    public init(title: String? = nil, choices: [MediaChoice], problem: String? = nil, note: String? = nil, addresses: [String]? = nil) {
+        self.title = title; self.choices = choices; self.problem = problem; self.note = note; self.addresses = addresses
     }
 }
 
