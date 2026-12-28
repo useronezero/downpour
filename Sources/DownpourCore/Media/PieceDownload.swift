@@ -10,6 +10,8 @@ import Foundation
 final class PieceDownload: PartJob, @unchecked Sendable {
     private enum Piece: Equatable { case waiting, active, here(Int64), added(Int64), missing }
     private struct Place: Hashable { var track: Int, index: Int }
+    /// How often a piece has been tried in vain, how often of that it did come but was no good, and when to try again.
+    private struct Trouble { var tries = 0, spoiled = 0, again = 0.0 }
 
     /// So little that nobody minds fetching it again.
     static let little: Int64 = 1 << 20
@@ -35,8 +37,7 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     private var left = 0
     private var received: Int64 = 0
     private var meter = SpeedMeter()
-    /// What didn't come, how often, and when to try again.
-    private var trouble: [Place: (tries: Int, again: Double)] = [:]
+    private var trouble: [Place: Trouble] = [:]
     /// When something last came, from anywhere.
     private var alive: Double?
     /// How many connections the server puts up with, as far as we know. The first one has to work before others join.
@@ -246,10 +247,14 @@ final class PieceDownload: PartJob, @unchecked Sendable {
                 }
                 lock.withLock { pieces[place.track][place.index] = .here(size); trouble[place] = nil; left -= 1 }
             } catch {
-                guard try lock.withLock({ received -= counted; return try failed(place, error) }) else { continue }
+                guard try lock.withLock({ received -= counted; return try failed(place, error, came: counted > 0) }) else { continue }
                 guard let sample = lock.withLock({ sample(of: place.track) }) else { throw error }
-                do { _ = try await again(sample, using: worker) } catch { if DownloadError(error).isPermanent { throw error }; continue }
-                try lock.withLock { try goWithout(place) }
+                do { _ = try await again(sample, using: worker) } catch {
+                    // For a while, that can be the network. After that, nothing works any more.
+                    if DownloadError(error).isPermanent || lock.withLock({ trouble[place]?.tries ?? 0 }) > 20 { throw error }
+                    continue
+                }
+                try lock.withLock { try goWithout(place, or: error) }
             }
         }
     }
@@ -285,36 +290,43 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     }
 
     /// Decides what a failure means. Throws if there is no point in going on. With the lock.
+    /// - Parameter came: whether any of it did.
     /// - Returns: true if the piece may be lost. Then again, some servers answer like that when an address has expired. If one
     ///   of the pieces that are there can still be had, it isn't that.
-    private func failed(_ place: Place, _ error: Error) throws -> Bool {
+    private func failed(_ place: Place, _ error: Error, came: Bool) throws -> Bool {
         pieces[place.track][place.index] = .waiting
         if Task.isCancelled { throw CancellationError() }
         guard Reachability.shared.isOnline else { return false }
-        let e = DownloadError(error), now = monotonicNow(), tries = (trouble[place]?.tries ?? 0) + 1
-        trouble[place] = (tries, now + min(10, 0.25 * pow(2, Double(tries))))
+        let e = DownloadError(error), now = monotonicNow()
+        var t = trouble[place] ?? Trouble()
+        t.tries += 1
+        if came { t.spoiled += 1 }
+        t.again = now + min(10, 0.25 * pow(2, Double(t.tries)))
+        trouble[place] = t
         // Others are getting through, so it isn't the address, and the server just has a limit.
         let othersWork = alive.map { now - $0 < 3 } ?? false
         switch e {
-        case .http(404) where canDoWithout(place): return tries > 3
+        case .http(404) where canDoWithout(place): return t.tries > 3
         case .http:
             proven = max(proven, workers.count { $0.isReceiving })
             allowed = max(1, othersWork ? min(allowed, proven) : allowed / 2)
             growAt = now + 8
-            if othersWork, tries < 8 { return false }
-        case .network, .sizeMismatch: break
+            if othersWork, t.tries < 8 { return false }
+        case .network, .sizeMismatch:
+            // For about a minute, it has come every time and was never any good. It would go on like that for ever.
+            if t.spoiled > 9 { if canDoWithout(place) { return true }; throw e }
         default: throw e
         }
         // As long as the regular engine would keep trying. Nobody wants to wait minutes for a server that doesn't exist.
-        if e.isPermanent || tries > 3 && now - (alive ?? began) > (received > 0 ? 180 : 10) { throw e }
+        if e.isPermanent || t.tries > 3 && now - (alive ?? began) > (received > 0 ? 180 : 10) { throw e }
         return false
     }
 
     /// One lost piece is a small jump in the picture. Many means something is wrong. With the lock.
-    private func goWithout(_ place: Place) throws {
+    private func goWithout(_ place: Place, or error: Error) throws {
         let list = pieces[place.track]
         guard list[place.index] == .waiting else { return } // somebody else has it by now
-        guard list.count(where: { $0 == .missing }) < max(1, list.count / 100) else { throw DownloadError.http(404) }
+        guard list.count(where: { $0 == .missing }) < max(1, list.count / 100) else { throw error }
         pieces[place.track][place.index] = .missing
         trouble[place] = nil
         left -= 1
@@ -335,11 +347,14 @@ final class PieceDownload: PartJob, @unchecked Sendable {
         }
         let scratch = target.appendingPathExtension("tmp")
         defer { try? fm.removeItem(at: scratch) }
+        // The key comes first. Without it, the piece would be fetched for nothing.
+        var key: Data?
+        if let k = part.key { key = try await keys.key(k.url) }
         let request = tracks[0].request.urlRequest(to: part.url, range: part.range.map { "bytes=\($0.lowerBound)-\($0.upperBound - 1)" })
         try await worker.fetch(request, to: scratch, range: part.range, most: Self.largest, onBytes: onBytes)
         // Some sites send a page when they have had enough.
         if Muxer.isWebPage(scratch) { throw DownloadError.http(403) }
-        if let key = part.key { try decrypt(scratch, key: try await keys.key(key.url), iv: key.iv) }
+        if let key, let iv = part.key?.iv { try decrypt(scratch, key: key, iv: iv) }
         try? fm.removeItem(at: target)
         try fm.moveItem(at: scratch, to: target)
         return Self.size(target) ?? 0
