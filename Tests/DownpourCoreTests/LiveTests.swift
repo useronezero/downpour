@@ -11,16 +11,16 @@ final class LiveTests: XCTestCase {
         print("== \(address)\n   “\(offer.title ?? "")”, \(offer.choices.map(\.label).joined(separator: ", "))\(offer.problem.map { "PROBLEM: " + $0 } ?? "") (\(Int(Date().timeIntervalSince(began))) s)")
         guard let first = offer.choices.first else { return XCTFail(offer.problem ?? "nothing") }
         for c in [first, offer.choices.last!] {
-            guard case .tool(_, let format, let sort, _) = c.source else { return XCTFail() }
-            let plan: StreamPlan
-            do { plan = try await StreamPlan.page(page, format, sort, as: RequestSpec(url: page), isFresh: false, proxy: nil) } catch is StreamPlan.NotOurs { print("   \(c.label): left to yt-dlp"); continue }
+            guard case .tool(_, let format, let quality, _) = c.source else { return XCTFail() }
+            let plan = try await StreamPlan.page(page, format, quality ?? "", as: RequestSpec(url: page), isFresh: false, proxy: nil)
+            guard plan.isOurs else { print("   \(c.label): left to yt-dlp"); continue }
             for t in plan.tracks {
-                let who = Fetcher(plan.visitor!), size = t.parts.reduce(0) { $0 + Int64($1.range?.count ?? 0) }
-                for p in [t.parts.first!, t.parts.last!] {
+                let who = Fetcher(t.request), parts = t.parts.map { [$0.first!, $0.last!] } ?? [StreamPlan.Part(url: t.request.url, range: 0..<1)]
+                for p in parts where p.bytes == nil {
                     let at = p.range?.lowerBound ?? 0, (_, http) = try await who.piece(of: p.url, at..<at + 1)
                     XCTAssertTrue((200..<300).contains(http.statusCode), "\(http.statusCode)")
                 }
-                print("   \(c.label): \(t.isVideo ? "picture" : "sound") \(t.id), \(t.container), \(t.parts.count) pieces\(size > 0 ? ", \(size / 1_000_000) MB" : "") from \(t.parts.last!.url.host ?? "")")
+                print("   \(c.label): \(t.isVideo ? "picture" : "sound") \(t.id), \(t.container), \(t.parts.map { "\($0.count) pieces" } ?? "a file")\(t.size.map { ", \($0 / 1_000_000) MB" } ?? "") from \((t.parts?.last?.url ?? t.request.url).host ?? "")")
             }
         }
     }

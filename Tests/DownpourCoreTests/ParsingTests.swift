@@ -1,3 +1,4 @@
+import VideoToolbox
 import XCTest
 @testable import DownpourCore
 
@@ -142,33 +143,88 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(full.choices.map(\.size), [10000, 6000, 1000])
         XCTAssertEqual(full.choices[0].detail, "2:05")
         XCTAssertNotNil(try offer(#"{"title":"Live","is_live":true,"formats":[{"vcodec":"avc1","height":720}]}"#).problem)
+        XCTAssertEqual(full.choices.map(\.source), [.tool(page: page, format: "w+a", quality: "p1080", ext: "mp4"), .tool(page: page, format: "v+a", quality: "p720", ext: "mp4"), .tool(page: page, format: "a", quality: "audio", ext: "m4a")])
         XCTAssertNotNil(try offer(#"{"formats":[]}"#).problem)
         // The browser compares these with what it has seen itself.
         let behind = try offer(#"{"formats":[{"format_id":"0","ext":"mp4","url":"https://x/720.m3u8","manifest_url":"https://x/all.m3u8"},{"format_id":"1","ext":"mp4","url":"https://x/a.mp4"}]}"#).addresses
         XCTAssertEqual(behind.map(Set.init), ["https://x/720.m3u8", "https://x/all.m3u8", "https://x/a.mp4"])
     }
 
+    /// One of the files on a page, as yt-dlp describes it.
+    private func f(_ id: String, _ ext: String, _ v: String?, _ a: String?, _ height: Int? = nil, fps: Int? = nil, way: String = "https", size: Int? = nil, also more: [String: Any] = [:]) -> [String: Any] {
+        ["format_id": id, "ext": ext, "vcodec": v ?? NSNull(), "acodec": a ?? NSNull(), "height": height ?? NSNull(), "fps": fps ?? NSNull(), "protocol": way, "filesize": size ?? NSNull(), "url": "https://cdn.example/\(id)"].merging(more) { $1 }
+    }
+    private func asked(_ o: MediaOffer) -> [String] { o.choices.map { c in if case .tool(_, let format, _, _) = c.source { format } else { "" } } }
+    private func menu(_ formats: [[String: Any]]) -> MediaOffer { MediaInspector.offer(["title": "Film", "duration": 60, "formats": formats], page: URL(string: "https://www.youtube.com/watch?v=1")!) }
+
     func testChoosingFormatsAsYouTubeHasThem() throws {
-        func f(_ id: String, _ ext: String, _ v: String?, _ a: String?, _ height: Int? = nil, fps: Int? = nil, way: String = "https", size: Int? = nil, channels: Int? = nil) -> [String: Any] {
-            ["format_id": id, "ext": ext, "vcodec": v as Any? ?? NSNull(), "acodec": a as Any? ?? NSNull(), "height": height as Any? ?? NSNull(), "fps": fps as Any? ?? NSNull(), "protocol": way, "filesize": size as Any? ?? NSNull(), "audio_channels": channels as Any? ?? NSNull()]
-        }
-        let formats = [f("sb0", "mhtml", "none", "none", 180), f("234", "mp4", "none", nil, way: "m3u8_native"), f("251-drc", "webm", "none", "opus", size: 99, channels: 2), f("140-drc", "m4a", "none", "mp4a.40.2", size: 99, channels: 2),
-                       f("140", "m4a", "none", "mp4a.40.2", size: 100, channels: 2), f("251", "webm", "none", "opus", size: 90, channels: 2), f("258", "m4a", "none", "mp4a.40.2", size: 300, channels: 6),
-                       f("18", "mp4", "avc1.42", "mp4a.40.2", 360, size: 500), f("312", "mp4", "avc1.64", "none", 1080, fps: 60, way: "m3u8_native"), f("299", "mp4", "avc1.64", "none", 1080, fps: 60, size: 3000), f("303", "webm", "vp9", "none", 1080, fps: 60, size: 2800), f("399", "mp4", "av01.0", "none", 1080, fps: 60, size: 1400),
-                       f("308", "webm", "vp9", "none", 1440, fps: 60, size: 5000), f("628", "mp4", "vp09.00", "none", 2160, fps: 60, way: "m3u8_native"), f("315", "webm", "vp9", "none", 2160, fps: 60, size: 9000)]
-        let offer = MediaInspector.offer(["title": "Film", "duration": 60, "formats": formats], page: URL(string: "https://www.youtube.com/watch?v=1")!)
+        let stereo = ["audio_channels": 2], formats = [
+            f("sb0", "mhtml", "none", "none", 180), f("234", "mp4", "none", nil, way: "m3u8_native"), f("251-drc", "webm", "none", "opus", size: 99, also: stereo), f("140-drc", "m4a", "none", "mp4a.40.2", size: 99, also: stereo),
+            f("140", "m4a", "none", "mp4a.40.2", size: 100, also: stereo), f("251", "webm", "none", "opus", size: 90, also: stereo), f("258", "m4a", "none", "mp4a.40.2", size: 300, also: ["audio_channels": 6]), f("773", "m4a", nil, nil, size: 400),
+            f("18", "mp4", "avc1.42", "mp4a.40.2", 360, size: 500), f("312", "mp4", "avc1.64", "none", 1080, fps: 60, way: "m3u8_native"), f("299", "mp4", "avc1.64", "none", 1080, fps: 60, size: 3000), f("303", "webm", "vp9", "none", 1080, fps: 60, size: 2800), f("399", "mp4", "av01.0", "none", 1080, fps: 60, size: 1400),
+            f("308", "webm", "vp9", "none", 1440, fps: 60, size: 5000), f("628", "mp4", "vp09.00", "none", 2160, fps: 60, way: "m3u8_native"), f("315", "webm", "vp9", "none", 2160, fps: 60, size: 9000)]
+        let offer = menu(formats)
         XCTAssertEqual(offer.choices.map(\.label), ["4K60", "1440p60", "1080p60", "360p", "Audio only"])
-        let asked = offer.choices.map { c -> String in if case .tool(_, let format, _, _) = c.source { return String(format.prefix { $0 != "/" }) } else { return "" } }
         // H.264 where there is any, because it plays everywhere. Stereo rather than surround, and never without sound.
-        XCTAssertEqual(asked, ["315+251", "308+251", "299+140", "18", "140"])
+        XCTAssertEqual(asked(offer), ["315+251", "308+251", "299+140", "18", "140"])
         XCTAssertEqual(offer.choices.map(\.ext), ["webm", "webm", "mp4", "mp4", "m4a"])
         XCTAssertEqual(offer.choices.map(\.size), [9090, 5090, 3100, 500, 100])
         XCTAssertEqual(offer.note, "4K60 and 1440p60 need a player such as IINA or VLC.")
+        // Without a chip for AV1, a player has more trouble with that than with VP9.
+        let both = menu(formats + [f("401", "mp4", "av01.0", "none", 2160, fps: 60, size: 5000)])
+        XCTAssertTrue(["315+251", "401+140"].contains(asked(both)[0]))
+        XCTAssertEqual(asked(both)[0] == "401+140", VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1))
         // Sites that don't say what is in their files: MP4 rather than what only other players can show.
-        let plain = MediaInspector.offer(["formats": [["format_id": "0", "ext": "mp4"], ["format_id": "1", "ext": "webm"], ["format_id": "2", "ext": "ogv"]]], page: URL(string: "https://x.com/")!)
-        XCTAssertEqual(plain.choices.map(\.ext), ["mp4"])
+        XCTAssertEqual(menu([["format_id": "0", "ext": "mp4"], ["format_id": "1", "ext": "webm"], ["format_id": "2", "ext": "ogv"]]).choices.map(\.ext), ["mp4"])
         // Protected, or only pictures.
-        XCTAssertEqual(MediaInspector.offer(["formats": [["format_id": "1", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 720, "has_drm": true]]], page: URL(string: "https://x.com/")!).problem, DownloadError.protected.message)
+        XCTAssertEqual(menu([f("1", "mp4", "avc1", "mp4a", 720, also: ["has_drm": true])]).problem, DownloadError.protected.message)
+    }
+
+    func testChoosingFormatsElsewhere() {
+        // Neither heights nor bitrates: the engine puts the best last.
+        XCTAssertEqual(asked(menu([f("sd", "mp4", nil, nil), f("hd", "mp4", nil, nil)])), ["hd"])
+        // The original with six channels, and a translation with two.
+        let german = f("de", "m4a", "none", "mp4a", also: ["audio_channels": 2, "language_preference": -1]), english = f("en", "m4a", "none", "mp4a", also: ["audio_channels": 6, "language_preference": 10])
+        XCTAssertEqual(asked(menu([german, english, f("v", "mp4", "avc1", "none", 720), german.merging(["format_id": "fr"]) { $1 }])), ["v+en", "en"])
+        // Brighter colours only if there is nothing else, and then it says so.
+        let hdr = f("701", "mp4", "avc1", "mp4a", 2160, also: ["dynamic_range": "HDR10", "tbr": 9000]), sdr = f("401", "mp4", "avc1", "mp4a", 2160, also: ["dynamic_range": "SDR", "tbr": 5000])
+        XCTAssertEqual(asked(menu([sdr, hdr]))[0], "401")
+        XCTAssertEqual(menu([hdr]).choices.map(\.label), ["4K HDR", "Audio only"])
+        // Portrait and wide videos go by the standard they belong to, once each.
+        let tall = menu([f("a", "mp4", "avc1", "mp4a", 1280, also: ["width": 720]), f("b", "mp4", "avc1", "mp4a", 1920, also: ["width": 1080])]), wide = menu([f("a", "webm", "vp9", "opus", 804, also: ["width": 1920]), f("b", "mp4", "avc1", "mp4a", 800, also: ["width": 1920])])
+        XCTAssertEqual(tall.choices.map(\.label), ["1080p", "720p", "Audio only"])
+        XCTAssertEqual(asked(wide), ["b", "b"])
+        // What can't be joined isn't kept quiet. Matroska stays what it is.
+        XCTAssertEqual(menu([f("s", "ogg", "none", "vorbis"), f("v", "mp4", "avc1", "none", 720)]).choices.map(\.label), Tool.find("ffmpeg") == nil ? ["720p, no sound", "Audio only"] : ["720p", "Audio only"])
+        XCTAssertEqual(menu([f("v", "mkv", "h264", "aac", 720)]).choices.map(\.ext), ["mkv"])
+        // One that could be better than those with a height.
+        XCTAssertEqual(menu([f("source", "mp4", nil, nil, also: ["tbr": 9000]), f("preview", "mp4", "avc1", "mp4a", 180, also: ["tbr": 100])]).choices.map(\.label), ["Best quality", "180p", "Audio only"])
+    }
+
+    func testTheSameQualityAgain() {
+        func pick(_ ids: String, _ quality: String, _ formats: [[String: Any]]) -> String? { MediaInspector.option(ids.split(separator: "+").map(String.init), quality, in: ["formats": formats])?.files.map(\.id).joined(separator: "+") }
+        let sound = f("140", "m4a", "none", "mp4a"), film = [f("134", "mp4", "avc1", "none", 360), f("136", "mp4", "avc1", "none", 720), f("137", "mp4", "avc1", "none", 1080)]
+        XCTAssertEqual(pick("136+140", "p720", [sound] + film), "136+140")
+        // The sound has another name now.
+        XCTAssertEqual(pick("136+140", "p720", [sound.merging(["format_id": "140-1"]) { $1 }] + film), "136+140-1")
+        XCTAssertNil(pick("136+140", "p720", [sound, film[0], film[2]]), "never another quality")
+        XCTAssertNil(pick("1", "p720", [f("0", "mp4", nil, nil, 360), f("1", "mp4", nil, nil, 480)]), "the same number for something else")
+        XCTAssertEqual(pick("", "max", [sound] + film), "137+140")
+        XCTAssertEqual(pick("", "max720", [sound] + film), "136+140")
+        XCTAssertEqual(pick("", "max240", [sound] + film), "134+140", "the next best")
+        XCTAssertEqual(pick("", "audio", [sound] + film), "140")
+        XCTAssertEqual(pick("", "max", [sound]), "140", "there is nothing but sound")
+        XCTAssertEqual(MediaInspector.standardChoices(for: URL(string: "https://x.com/1")!, seconds: 61, soundOnly: false).map(\.label), ["Best quality", "1080p", "720p", "480p", "Audio only"])
+    }
+
+    func testDrawingSeveralAsOne() {
+        func part(_ received: Int64, _ total: Int64?, exact: Bool = true, _ spans: [Stretch] = []) -> JobSnapshot { var s = JobSnapshot(); s.received = received; s.total = total; s.totalIsExact = exact; s.spans = spans; return s }
+        let s = JobSnapshot.together([part(150, 300, [Stretch(start: 0, filled: 0.5, end: 1, active: true)]), part(100, 100)])
+        XCTAssertEqual(s.received, 250)
+        XCTAssertEqual(s.total, 400)
+        XCTAssertEqual(s.spans, [Stretch(start: 0, filled: 0.375, end: 0.75, active: true), Stretch(start: 0.75, filled: 1, end: 1, active: false)])
+        XCTAssertFalse(JobSnapshot.together([part(1, 2, exact: false), part(1, 2)]).totalIsExact)
+        XCTAssertNil(JobSnapshot.together([part(1, nil), part(1, 2)]).total)
     }
 
     func testVimeosOwnPlaylists() throws {
@@ -185,11 +241,11 @@ final class ParsingTests: XCTestCase {
     }
 
     func testCookiesForAndFromTheEngine() {
-        let list = StreamPlan.cookies(#"a=1; Domain=.example.com; Path=/v; Secure; Expires=99; b="x y"; Domain=cdn.example.com; Path=/"#)
-        XCTAssertEqual(list, [BrowserCookie(name: "a", value: "1", domain: ".example.com", path: "/v", secure: true, hostOnly: false), BrowserCookie(name: "b", value: "x y", domain: "cdn.example.com", path: "/")])
+        let list = StreamPlan.cookies(#"a=1; Domain=.example.com; Path=/v; Secure; Expires=99; b="x y"; Domain=cdn.example.com; Path=/; c="{\"n\":\"1\054\303\251\"}"; Domain=x.com; Path=/"#)
+        XCTAssertEqual(list, [BrowserCookie(name: "a", value: "1", domain: ".example.com", path: "/v", secure: true, hostOnly: false), BrowserCookie(name: "b", value: "x y", domain: "cdn.example.com", path: "/"), BrowserCookie(name: "c", value: #"{"n":"1,é"}"#, domain: "x.com", path: "/")])
         let file = EngineRoom.cookieFile(list + [BrowserCookie(name: "evil", value: "x\n.bank.example\tTRUE\t/\tFALSE\t9\tb\tc", domain: "example.com")])
         let lines = file.split(separator: "\n")
-        XCTAssertEqual(lines.count, 3, "a cookie can't add a line of its own")
+        XCTAssertEqual(lines.count, 4, "a cookie can't add a line of its own")
         XCTAssertTrue(lines[1].hasPrefix(".example.com\tTRUE\t/v\tTRUE\t") && lines[1].hasSuffix("\ta\t1"))
     }
 

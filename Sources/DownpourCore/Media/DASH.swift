@@ -89,8 +89,8 @@ public struct DASHManifest {
                 guard let id = t["id"] as? String, let segments = t["segments"] as? [[String: Any]] else { continue }
                 let folder = place(t["base_url"], root)
                 var parts: [StreamPlan.Part] = [], size = 0.0
-                if let start = (t["init_segment"] as? String).flatMap({ Data(base64Encoded: $0) }), !start.isEmpty { parts.append(.init(url: folder, bytes: start)) }
-                else if let start = t["init_segment_url"] as? String, !start.isEmpty { parts.append(.init(url: place(start, folder))) }
+                if let start = (t["init_segment"] as? String).flatMap({ Data(base64Encoded: $0) }), !start.isEmpty { parts.append(.init(url: folder, bytes: start, isHead: true)) }
+                else if let start = t["init_segment_url"] as? String, !start.isEmpty { parts.append(.init(url: place(start, folder), isHead: true)) }
                 for s in segments.prefix(200_000) {
                     guard let path = s["url"] as? String, !path.isEmpty else { continue }
                     let from = (s["start"] as? NSNumber)?.doubleValue ?? 0, to = (s["end"] as? NSNumber)?.doubleValue ?? 0
@@ -156,7 +156,7 @@ public struct DASHManifest {
         }
 
         var parts: [StreamPlan.Part] = []
-        if let start = attribute("initialization"), let url = expand(start, number: 0, time: 0) { parts.append(.init(url: url)) }
+        if let start = attribute("initialization"), let url = expand(start, number: 0, time: 0) { parts.append(.init(url: url, isHead: true)) }
 
         if let timeline = templates.reversed().compactMap({ $0.all("SegmentTimeline").first }).first {
             var now: Int64 = 0, number = first
@@ -193,7 +193,7 @@ public struct DASHManifest {
         var parts: [StreamPlan.Part] = []
         if let i = list.all("Initialization").first {
             let url = i.value("sourceURL").flatMap { URL(string: $0, relativeTo: base)?.absoluteURL } ?? base
-            parts.append(.init(url: url, range: range(i.value("range"))))
+            parts.append(.init(url: url, range: range(i.value("range")), isHead: true))
         }
         let length = ((Double(list.value("duration") ?? "") ?? 0) / (Double(list.value("timescale") ?? "") ?? 1)).within(0...longest)
         for s in list.all("SegmentURL") {

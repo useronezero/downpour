@@ -367,9 +367,9 @@ final class FinderTests: XCTestCase {
         XCTAssertEqual(long.left[0].picture?.lastPathComponent, "1.jpg")
         XCTAssertEqual(long.left[0].choices.map(\.label), ["Best quality", "1080p", "720p", "480p", "Audio only"])
         for c in long.left[0].choices {
-            guard case .tool(let page, let format, _, let ext)? = c.source else { return XCTFail("not for the engine") }
+            guard case .tool(let page, _, let quality, let ext)? = c.source else { return XCTFail("not for the engine") }
             XCTAssertEqual(page.absoluteString, "https://tube.example/watch/1")
-            XCTAssertFalse(format.isEmpty)
+            XCTAssertEqual(quality, ["Best quality": "max", "1080p": "max1080", "720p": "max720", "480p": "max480", "Audio only": "audio"][c.label])
             XCTAssertEqual(ext, c.ext)
         }
 
@@ -461,7 +461,7 @@ final class FinderTests: XCTestCase {
         setenv("DOWNPOUR_FENCE_ALSO", "/bin", 1)
         defer { if let before { setenv("DOWNPOUR_HOME", before, 1) } else { unsetenv("DOWNPOUR_HOME") }; unsetenv("DOWNPOUR_FENCE_ALSO"); try? FileManager.default.removeItem(at: home) }
         let notes = tools.deletingLastPathComponent().appendingPathComponent("cache") // the only place it may write to
-        let script = "#!/bin/bash\nread page\necho \"$@ $page\" >> '\(notes.path)/calls'\ncase \"$page\" in *slow*) echo $$ > '\(notes.path)/pid'; exec sleep 50;; esac\necho '{\"id\":\"1\",\"extractor_key\":\"Tube\",\"title\":\"Rain\",\"duration\":24,\"webpage_url\":\"https://tube.example/1\",\"formats\":[{\"vcodec\":\"avc1\",\"acodec\":\"mp4a\",\"height\":720,\"ext\":\"mp4\"}]}'\n"
+        let script = "#!/bin/bash\nread page\necho \"$@ $page\" >> '\(notes.path)/calls'\ncase \"$page\" in *slow*) echo $$ > '\(notes.path)/pid'; exec sleep 50;; esac\necho '{\"id\":\"1\",\"extractor_key\":\"Tube\",\"title\":\"Rain\",\"duration\":24,\"webpage_url\":\"https://tube.example/1\",\"formats\":[{\"format_id\":\"22\",\"url\":\"https://tube.example/1.mp4\",\"vcodec\":\"avc1\",\"acodec\":\"mp4a\",\"height\":720,\"ext\":\"mp4\"}]}'\n"
         FileManager.default.createFile(atPath: tools.appendingPathComponent("yt-dlp_macos").path, contents: Data(script.utf8), attributes: [.posixPermissions: 0o755])
         let site = try PageServer(["/": html("x"), "/slow": html("x")])
         let (_, left, _) = try await finish(ContentFinder(page: site.base.appendingPathComponent("/")))

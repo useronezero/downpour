@@ -148,12 +148,16 @@ public enum MediaInspector {
     // MARK: Wording
 
     static func label(height: Int?, width: Int?, fps: Double?) -> String? {
-        guard var h = height else { return nil }
-        // Name portrait and very wide videos after the standard they belong to.
-        if let w = width { h = w < h ? w : h; if w >= 1900 && w <= 1930 && h < 1080 { h = 1080 } else if w >= 1270 && w <= 1290 && h < 720 { h = 720 } }
-        let name = h >= 4320 ? "8K" : h >= 2160 ? "4K" : "\(h)p"
-        let rate = (fps ?? 0).within(0...1000)
+        guard let height else { return nil }
+        let h = lines(height: height, width: width), rate = (fps ?? 0).within(0...1000)
+        let name = h >= 4320 ? "8K" : h >= 2880 ? "5K" : h >= 2160 ? "4K" : "\(h)p"
         return rate > 40 ? name + "\(Int(rate.rounded()))" : name
+    }
+
+    /// Portrait and very wide videos go by the standard that they belong to.
+    static func lines(height h: Int, width w: Int?) -> Int {
+        let short = min(h, w ?? h)
+        return (1900...1930).contains(w ?? 0) && short < 1080 ? 1080 : (1270...1290).contains(w ?? 0) && short < 720 ? 720 : short
     }
 
     static func clock(_ seconds: Double) -> String? {

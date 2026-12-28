@@ -206,16 +206,8 @@ final class BrowserLink {
             // Chosen from the right-click menu, so problems are shown rather than handed back.
             if let request = request(m), MediaInspector.isVideoPage(request.url) { windows.showVideo(on: request.url) }
             else if let request = request(m) {
-                let offer = DownloadCenter.Offer(request: request, name: m["name"] as? String, page: page(m)), fetch = { [self] in
-                    let d = center.add(offer, provisional: true)
-                    center.begin(d)
-                    present(d)
-                }
-                if let d = center.claimFreshLink(offer) {
-                    // If it turns out to be something else, that something is what the user wanted.
-                    otherwise[d.id] = fetch
-                    windows.showProgress(d)
-                } else { fetch() }
+                let offer = DownloadCenter.Offer(request: request, name: m["name"] as? String, page: page(m))
+                take(offer, continuing: center.claimFreshLink(offer))
             }
         case "inspect": return inspect(m, client)
         #if DEBUG
@@ -334,9 +326,21 @@ final class BrowserLink {
         let title = (m["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Video"
         // Slashes in a title are punctuation, not folders.
         let name = title.replacingOccurrences(of: "/", with: "-") + "." + choice.ext
-        let d = center.add(.init(request: request, name: name, size: choice.size, source: choice.source, page: page(m)), provisional: true)
-        center.begin(d)
-        present(d)
+        let offer = DownloadCenter.Offer(request: request, name: name, size: choice.size, source: choice.source, page: page(m))
+        take(offer, continuing: center.claimStream(offer))
+    }
+
+    /// - Parameter old: one in the list that goes on with this.
+    private func take(_ offer: DownloadCenter.Offer, continuing old: Download?) {
+        let fetch = { [self] in
+            let d = center.add(offer, provisional: true)
+            center.begin(d)
+            present(d)
+        }
+        guard let old else { return fetch() }
+        // If it turns out to be something else, that something is what the user wanted.
+        otherwise[old.id] = fetch
+        windows.showProgress(old)
     }
 
     /// Everything on a page. Returns false if there is no window for it, so the browser needn't go on.

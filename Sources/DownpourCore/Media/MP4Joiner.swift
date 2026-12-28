@@ -11,10 +11,13 @@ enum MP4Joiner {
     /// Ticks in a second, for the times that sound and picture share.
     private static let second: Int64 = 90_000
 
-    /// - Parameter inputs: one file with everything, or one with the picture and one with the sound.
+    /// - Parameters:
+    ///   - inputs: one file with everything, or one with the picture and one with the sound.
+    ///   - soundOnly: leaves out the picture.
     /// - Returns: the new file, in the folder `work`.
-    static func join(_ inputs: [URL], in work: URL) throws -> URL {
-        let tracks = try JoinInput.pick(inputs) { try Track($0, isPicture: $1) }
+    static func join(_ inputs: [URL], in work: URL, soundOnly: Bool = false) throws -> URL {
+        let tracks = soundOnly ? Array(try inputs.lazy.compactMap { try Track($0, isPicture: false) }.prefix(1)) : try JoinInput.pick(inputs) { try Track($0, isPicture: $1) }
+        guard !tracks.isEmpty else { throw DownloadError.unsupported("This video has no sound.") }
         // The pieces of a broadcast can count from when that began, days ago.
         let first = tracks.map(\.begin).min()!, zero = first > 10 * second ? first : 0
 
@@ -60,6 +63,43 @@ enum MP4Joiner {
             at = b.contents.upperBound
         }
         return hasTable && at == file.count
+    }
+
+    /// HEVC video goes by two names. "hvc1" promises that all of the decoder's settings are at the front of the file, and
+    /// macOS plays nothing else. In nearly every file that is called "hev1" they are there too, so that the other name is
+    /// just as true. Nil if there is nothing to rename.
+    private static func renamed(_ kind: Data) -> Data? {
+        guard kind.dropFirst(4).starts(with: Data("hev1".utf8)), let start = kind.range(of: Data("hvcC".utf8))?.upperBound, start + 23 <= kind.count else { return nil }
+        var at = start + 23, found = Set<UInt8>()
+        for _ in 0..<kind[start + 22] {
+            guard at + 3 <= kind.count else { return nil }
+            let type = kind[at] & 63, count = Int(kind[at + 1]) << 8 | Int(kind[at + 2])
+            at += 3
+            for _ in 0..<count {
+                guard at + 2 <= kind.count else { return nil }
+                at += 2 + (Int(kind[at]) << 8 | Int(kind[at + 1]))
+                if at <= kind.count { found.insert(type) }
+            }
+        }
+        return found.isSuperset(of: [32, 33, 34]) ? kind.prefix(4) + Data("hvc1".utf8) + kind.dropFirst(8) : nil
+    }
+
+    /// The same for a file that otherwise stays as it is.
+    static func makePlayable(_ url: URL) {
+        guard let file = try? JoinInput(url) else { return }
+        var at = 0
+        while let b = try? file.box(at, file.count) {
+            for trak in b.type == "moov" ? (try? file.boxes(b.contents)) ?? [] : [] where trak.type == "trak" {
+                guard let mdia = try? file.find("mdia", in: trak), let minf = try? file.find("minf", in: mdia), let stbl = try? file.find("stbl", in: minf), let stsd = try? file.find("stsd", in: stbl) else { continue }
+                for d in (try? file.boxes(stsd.contents.dropFirst(8))) ?? [] {
+                    guard d.contents.count < 1 << 20, let kind = try? file.data(d.whole), renamed(kind) != nil, let output = try? FileHandle(forWritingTo: url) else { continue }
+                    try? output.seek(toOffset: UInt64(d.start + 4))
+                    try? output.write(contentsOf: Data("hvc1".utf8))
+                    try? output.close()
+                }
+            }
+            at = b.contents.upperBound
+        }
     }
 
     /// Samples of one track that lie next to each other.
@@ -129,7 +169,7 @@ enum MP4Joiner {
                 for d in try file.boxes(stsd.contents.dropFirst(8)) {
                     guard d.type != "encv", d.type != "enca" else { throw DownloadError.protected }
                     guard d.contents.count < 1 << 20, kinds.count < 200 else { throw DownloadError.damaged }
-                    let kind = try file.data(d.whole), n = kinds.firstIndex(of: kind) ?? kinds.count
+                    let said = try file.data(d.whole), kind = MP4Joiner.renamed(said) ?? said, n = kinds.firstIndex(of: kind) ?? kinds.count
                     if n == kinds.count { kinds.append(kind) }
                     known.append(UInt8(n))
                 }

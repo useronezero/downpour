@@ -22,10 +22,9 @@ async function world(name, answer, o = {}) {
     active++; peak = Math.max(peak, active); await new Promise(f => setTimeout(f, o.latency ?? 0)); active--;
     if (u.pathname.startsWith('/go/')) { r.writeHead(302, { location: u.pathname.slice(3) }); return r.end(); }
     const refuse = o.refuse?.(u, q, asked.length); if (refuse) { r.writeHead(refuse); return r.end(); }
+    if (o.serve?.(u, q, r)) return;
     const file = [dir, root].map(d => path.join(d, u.pathname)).find(f => fs.existsSync(f)); if (!file) { r.writeHead(404); return r.end(); }
-    const data = fs.readFileSync(file), m = /bytes=(\d+)-(\d+)/.exec(q.headers.range ?? '');
-    if (m && !o.noRange) { const a = +m[1], b = Math.min(+m[2], data.length - 1); r.writeHead(206, { 'content-range': `bytes ${a}-${b}/${data.length}`, 'content-length': b - a + 1 }); return r.end(data.subarray(a, b + 1)); }
-    r.writeHead(200, { 'content-length': data.length }); r.end(data);
+    send(fs.readFileSync(file), q, r, o);
   });
   await new Promise(f => server.listen(0, '127.0.0.1', f));
   const url = `http://127.0.0.1:${server.address().port}`, tool = path.join(home, 'Tools/yt-dlp/yt-dlp_macos');
@@ -34,12 +33,19 @@ async function world(name, answer, o = {}) {
   if (!o.isBare) { fs.mkdirSync(path.dirname(tool), { recursive: true }); fs.writeFileSync(tool, w.tool, { mode: 0o755 }); fs.mkdirSync(path.join(home, 'engine')); fs.writeFileSync(path.join(home, 'engine/qjs'), '', { mode: 0o755 }); }
   return w;
 }
+/** `speed` is in bytes per 10 ms, for each connection. */
+function send(data, q, r, { noRange, speed, cut } = {}) {
+  const m = noRange ? null : /bytes=(\d+)-(\d*)/.exec(q.headers.range ?? ''), a = m ? +m[1] : 0, b = m && m[2] ? Math.min(+m[2], data.length - 1) : data.length - 1;
+  r.writeHead(m ? 206 : 200, { ...(m ? { 'content-range': `bytes ${a}-${b}/${data.length}` } : {}), 'content-length': b - a + 1 });
+  if (!speed && !cut) return r.end(data.subarray(a, b + 1));
+  let at = a; const step = () => { if (r.destroyed) return; const n = Math.min(b + 1, at + (speed ?? 1 << 18)); r.write(data.subarray(at, n)); at = n; if (at > b) r.end(); else if (cut && at - a >= cut) setTimeout(() => q.socket.destroy(), 20); else setTimeout(step, 10); }; step();
+}
 const engine = url => `#!${fs.realpathSync(process.execPath)}
 const fs = require('fs'), page = process.argv.includes('--batch-file') ? fs.readFileSync(0, 'utf8').trim() : null, args = process.argv.slice(2), after = n => args[args.indexOf(n) + 1], jar = args.includes('--cookies') ? after('--cookies') : null;
 if (args[0] === '--version') { console.log('1'); process.exit(); }
 fetch('${url}/engine', { method: 'POST', body: JSON.stringify({ args, page, jar: jar && { file: jar, mode: (fs.statSync(jar).mode & 0o777).toString(8), text: fs.readFileSync(jar, 'utf8') } }) }).then(r => r.json()).then(a => {
   if (a.error) { console.error('ERROR: ' + a.error); process.exit(1); }
-  for (const [id, ext, from] of a.files ?? []) { fs.copyFileSync(from, after('-o').replace('%(format_id)s', id).replace('%(ext)s', ext)); console.log('DP|finished|100|100|NA|50'); }
+  for (const [id, ext, from] of a.files ?? []) { const to = after('-o').replace('%(format_id)s', id).replace('%(ext)s', ext); fs.copyFileSync(from, to); console.log('DP|finished|100|100|NA|50'); console.log(['FILE', id, to].join('|')); }
   if (a.info) console.log(JSON.stringify(a.info));
 });
 `;
@@ -47,7 +53,9 @@ const headers = { 'User-Agent': 'Engine/1', Referer: page, 'Accept-Language': 'e
 const picture = (url, more = {}) => ({ format_id: '137', ext: 'mp4', vcodec: 'avc1.64', acodec: 'none', height: 720, filesize: 9e6, protocol: 'https', url: url + '/picture.mp4', http_headers: headers, ...more });
 const sound = (url, more = {}) => ({ format_id: '140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a.40.2', filesize: 4e5, protocol: 'https', url: url + '/sound.m4a', http_headers: headers, ...more });
 const info = (...formats) => ({ info: { title: 'Rain', duration: 24, formats } });
-const out = n => path.join(dir, n);
+const out = n => path.join(dir, n), original = (f, n) => check(fs.readFileSync(out(f)).equals(fs.readFileSync(path.join(root, n))), 'not the original'), one = (url, more) => info(picture(url, { format_id: '22', acodec: 'mp4a', url: url + '/src720.mp4', ...more }));
+const both = w => info(sound(w.url), picture(w.url)), brought = { files: [['137', 'mp4', path.join(root, 'picture.mp4')], ['140', 'm4a', path.join(root, 'sound.m4a')]] }, asks = w => w.calls.map(c => c.args.includes('-J') ? 'ask' : 'fetch').join();
+const done = r => check(r.includes('"finished"'), r), gaveUp = (r, why) => check(r.includes('"failed') && r.includes(why), r), kept = n => fs.existsSync(out(n) + '.work') ? fs.readdirSync(out(n) + '.work').filter(f => /\.(part|state|mp4|m4a)$/.test(f)).sort().join() : '';
 
 async function good(file, { height = 720, video = true, audio = true, codec = 'h264' } = {}) {
   const j = JSON.parse((await sh('ffprobe', ['-v', 'error', '-count_packets', '-show_entries', 'stream=codec_type,codec_name,height,nb_read_packets:format=duration,format_name', '-of', 'json', file])).stdout), of = t => j.streams.find(s => s.codec_type === t);
@@ -59,7 +67,7 @@ async function good(file, { height = 720, video = true, audio = true, codec = 'h
 
 const tests = {
   async 'Downpour fetches it itself'() {
-    let w; w = await world('own', () => info(sound(w.url, { cookies: 'pass=yes; Domain=127.0.0.1; Path=/; Expires=1' }), picture(w.url, { cookies: 'pass=yes; Domain=127.0.0.1; Path=/; Expires=1' })), { latency: 250 });
+    let w; w = await world('own', () => info(sound(w.url, { cookies: 'pass=yes; Domain=127.0.0.1; Path=/; Expires=1' }), picture(w.url, { cookies: 'pass=yes; Domain=127.0.0.1; Path=/; Expires=1' })), { latency: 50, speed: 1 << 16 });
     const list = await w.run(['--inspect']); check(/^720p \| 0:24 \| 9400000\nAudio only \| 0:24 \| 400000$/.test(list), list);
     const r = await w.run(['--pick', '720p', '-o', out('own.mp4')]); check(r.includes('"finished"'), r);
     check(w.calls.length === 2, `asked yt-dlp ${w.calls.length} times`); check(w.peak() >= 4, `only ${w.peak()} connections`);
@@ -72,12 +80,87 @@ const tests = {
     const r = await w.run(['--pick', '720p', '-n', '2', '-o', out('exp.mp4')]); check(r.includes('"finished"'), r); check(w.calls.length === 2, `asked ${w.calls.length} times`); w.close(); return good(out('exp.mp4'));
   },
   async 'a protocol that only yt-dlp knows'() {
-    let w; w = await world('odd', c => c.args.includes('-J') ? info(sound(w.url, { protocol: 'mms' }), picture(w.url, { protocol: 'mms' })) : { files: [['137', 'mp4', path.join(root, 'picture.mp4')], ['140', 'm4a', path.join(root, 'sound.m4a')]] });
-    const r = await w.run(['--pick', '720p', '-o', out('odd.mp4')]); check(r.includes('"finished"'), r); const last = w.calls.at(-1).args; check(last[last.indexOf('-f') + 1].startsWith('137,140/'), last.join(' ')); w.close(); return good(out('odd.mp4'));
+    let w; w = await world('odd', c => c.args.includes('-J') ? info(sound(w.url, { protocol: 'mms' }), picture(w.url, { protocol: 'mms' })) : brought);
+    const r = await w.run(['--pick', '720p', '-o', out('odd.mp4')]); check(r.includes('"finished"'), r); const last = w.calls.at(-1).args; check(last[last.indexOf('-f') + 1] === '137,140', last.join(' ')); w.close(); return good(out('odd.mp4'));
   },
   async 'a server that only talks to yt-dlp'() {
-    let w; w = await world('shy', c => c.args.includes('-J') ? info(sound(w.url), picture(w.url)) : { files: [['137', 'mp4', path.join(root, 'picture.mp4')], ['140', 'm4a', path.join(root, 'sound.m4a')]] }, { refuse: (u, q) => q.headers.range === 'bytes=0-0' ? 0 : 403 });
-    const r = await w.run(['--pick', '720p', '-o', out('shy.mp4')]); check(r.includes('"finished"'), r); w.close(); return good(out('shy.mp4'));
+    let w; w = await world('shy', c => c.args.includes('-J') ? both(w) : brought, { refuse: () => 403 });
+    done(await w.run(['--pick', '720p', '-o', out('shy.mp4')])); check(asks(w) === 'ask,ask,ask,fetch', asks(w)); w.close(); return good(out('shy.mp4'));
+  },
+  async 'one stray 404, and one 503 at the start'() {
+    let w, n = 0, stray = false; w = await world('stray', () => one(w.url), { speed: 1 << 14, refuse: (u, q) => { if (++n === 1) return 503; if (!stray && !/=0-/.test(q.headers.range)) { stray = true; return 404; } } }); done(await w.run(['--pick', '720p', '-o', out('stray.mp4')])); check(stray && asks(w) === 'ask', `${n} ${asks(w)}`); w.close(); original('stray.mp4', 'src720.mp4');
+  },
+  async 'a connection that repeats itself'() {
+    // A network filter does this now and then: the first 64 KB come twice, header included.
+    let w, n = 0; const data = fs.readFileSync(path.join(root, 'src720.mp4')); w = await world('twice', () => one(w.url), { speed: 1 << 17, serve: (u, q, r) => {
+      const m = /bytes=(\d+)-(\d*)/.exec(q.headers.range); if (+m[1] === 0 || +m[1] > 12e6 || n++) return; const b = m[2] ? Math.min(+m[2], data.length - 1) : data.length - 1, body = data.subarray(+m[1], b + 1);
+      const head = Buffer.from(`HTTP/1.1 206 X\r\nContent-Range: bytes ${m[1]}-${b}/${data.length}\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n`), once = Buffer.concat([head, body]); q.socket.end(Buffer.concat([once.subarray(0, 65536), once]).subarray(0, once.length)); return true; } });
+    const r = await w.run(['--pick', '720p', '-o', out('twice.mp4')]); done(r); check(n > 0, 'nothing was repeated'); w.close(); original('twice.mp4', 'src720.mp4');
+  },
+  async 'connections that are cut after 1 MB'() { let w; w = await world('cut', () => one(w.url), { cut: 1e6 }); done(await w.run(['--pick', '720p', '-o', out('cut.mp4')])); w.close(); original('cut.mp4', 'src720.mp4'); },
+  async 'no more than four connections'() {
+    let w, open = 0, no = 0; w = await world('four', () => one(w.url), { speed: 1 << 15, refuse: (u, q) => { if (open >= 4) { no++; return 403; } }, serve: (u, q, r) => { open++; r.once('close', () => open--); } });
+    done(await w.run(['--pick', '720p', '-o', out('four.mp4')])); check(asks(w) === 'ask', asks(w)); w.close(); original('four.mp4', 'src720.mp4'); return `${no} turned away`;
+  },
+  async 'a file that is replaced half-way'() {
+    let w, first; const data = fs.readFileSync(path.join(root, 'src720.mp4')), other = Buffer.concat([data, Buffer.alloc(1000)]); w = await world('swap', () => one(w.url), { serve: (u, q, r) => { first ??= Date.now(); send(Date.now() - first > 700 ? other : data, q, r, { speed: 1 << 14, cut: 6e5 }); return true; } });
+    gaveUp(await w.run(['--pick', '720p', '-n', '4', '-o', out('swap.mp4')]), 'fileChanged'); w.close();
+  },
+  async 'a size that makes no sense'() {
+    let w; w = await world('huge', () => one(w.url), { serve: (u, q, r) => { r.writeHead(206, { 'content-range': 'bytes 0-0/9223372036854775807', 'content-length': 1 }); r.end('x'); return true; } }); const t = Date.now(), r = await w.run(['--pick', '720p', '-o', out('huge.mp4')]); w.close(); check(r.includes('"failed') && Date.now() - t < 9000, r);
+  },
+  async 'a web page instead of the video'() {
+    let w; const html = '<!doctype html><title>Log in</title>Please log in'; fs.writeFileSync(out('page.html'), html); w = await world('html', c => c.args.includes('-J') ? one(w.url) : { files: [['22', 'mp4', out('page.html')]] }, { serve: (u, q, r) => { r.writeHead(200, { 'content-type': 'text/html' }); r.end(html); return true; } });
+    gaveUp(await w.run(['--pick', '720p', '-o', out('html.mp4')]), 'web page'); w.close();
+  },
+  async 'no more at a time than the site likes'() {
+    let w; w = await world('small', () => one(w.url, { downloader_options: { http_chunk_size: 1 << 20 } }), { speed: 1 << 16 }); done(await w.run(['--pick', '720p', '-o', out('small.mp4')])); const most = Math.max(...w.asked.map(q => { const [a, b] = q.headers.range.slice(6).split('-'); return b ? b - a + 1 : 1 / 0; })); check(most <= 1 << 20, `asked for ${most} bytes`); w.close(); original('small.mp4', 'src720.mp4');
+  },
+  async 'addresses that hardly live'() {
+    // Each is good for three answers.
+    let w, now = 0, left = 0; w = await world('brief', () => { now++; left = 3; return one(w.url, { url: `${w.url}/src720.mp4?t=${now}` }); }, { cut: 1.5e6, refuse: u => u.search !== '?t=' + now || left-- <= 0 ? 403 : 0 });
+    done(await w.run(['--pick', '720p', '-n', '2', '-o', out('brief.mp4')])); check(!asks(w).includes('fetch') && now > 3, asks(w)); w.close(); original('brief.mp4', 'src720.mp4'); return `${now} addresses`;
+  },
+  async 'an address that expires while the site is in trouble'() {
+    let w, now = 0; const trouble = { error: '[x] 1: Unable to download webpage: Failed to resolve (caused by TransportError("x"))' }; w = await world('trouble', c => c.n === 2 || c.n === 3 ? trouble : one(w.url, { url: `${w.url}/src720.mp4?t=${now = c.n}` }), { cut: 3e6, refuse: u => u.search === '?t=1' && w.asked.length > 1 ? 403 : 0 });
+    done(await w.run(['--pick', '720p', '-n', '1', '-o', out('trouble.mp4')])); check(asks(w) === 'ask,ask,ask,ask', asks(w)); w.close(); original('trouble.mp4', 'src720.mp4');
+  },
+  async 'never another quality without a word'() {
+    // The addresses have expired, and the page has less to offer for a while. The sound also gets another name.
+    let w, less = false; const small = w => picture(w.url, { format_id: '18', height: 360, acodec: 'mp4a', url: w.url + '/src360.mp4' }), a = ['--pick', '720p', '-n', '1', '-o', out('less.mp4')];
+    w = await world('less', c => less && c.n > less ? info(small(w)) : info(small(w), sound(w.url, { format_id: c.n > 2 ? '140-0' : '140' }), picture(w.url, { url: `${w.url}/picture.mp4?t=${c.n}` })), { speed: 1 << 17, refuse: u => u.search && less && u.search <= '?t=' + less ? 403 : 0 });
+    const r = await w.run([...a, '--stop-after', '6000000']); check(r.includes('stopped'), r); less = 2; gaveUp(await w.run(a), 'isn’t on offer'); check(asks(w) === 'ask,ask,ask,ask,ask' && kept('less.mp4') === 'picture-137.part,picture-137.state,sound-140.m4a', asks(w) + kept('less.mp4'));
+    less = false; const before = w.asked.length; done(await w.run(a)); const again = w.asked.slice(before).filter(q => q.path === '/picture.mp4').map(q => +q.headers.range.slice(6).split('-')[0]); check(Math.min(...again) > 4e6, `picture fetched again from ${Math.min(...again)}`); w.close(); return good(out('less.mp4'));
+  },
+  async 'sound on another server, with a key of its own'() {
+    let w; const seen = [], other = http.createServer((q, r) => { const ok = q.headers['x-key'] === 'abc' && q.headers.cookie === 's=1'; seen.push(ok); if (!ok) { r.writeHead(403); return r.end(); } send(fs.readFileSync(path.join(root, 'sound.m4a')), q, r); }); await new Promise(f => other.listen(0, 'localhost', f));
+    w = await world('apart', () => info(sound(w.url, { url: `http://localhost:${other.address().port}/a.m4a`, http_headers: { ...headers, 'X-Key': 'abc' }, cookies: 's=1; Domain=localhost; Path=/' }), picture(w.url, { cookies: 'p="a\\054b"; Domain=127.0.0.1; Path=/' })));
+    done(await w.run(['--pick', '720p', '-o', out('apart.mp4')])); other.closeAllConnections(); other.close(); w.close(); check(asks(w) === 'ask' && seen.every(Boolean) && w.asked[0].headers.cookie === 'p=a,b' && !w.asked[0].headers['x-key'], JSON.stringify([asks(w), seen, w.asked[0].headers])); return good(out('apart.mp4'));
+  },
+  async 'a video that isn’t out yet'() {
+    let w; const from = Math.ceil(Date.now() / 1000) + 3; w = await world('early', () => info(sound(w.url, { available_at: from }), picture(w.url, { available_at: from })), { refuse: () => Date.now() / 1000 < from ? 403 : 0 }); done(await w.run(['--pick', '720p', '-o', out('early.mp4')])); check(asks(w) === 'ask', asks(w)); w.close(); return good(out('early.mp4'));
+  },
+  async 'picture as a file, sound as a stream'() {
+    // Once in the same container, and once in the older one.
+    fs.mkdirSync(out('aac')); execFileSync('ffmpeg', [...G, '-i', path.join(root, 'sound.m4a'), '-c', 'copy', '-f', 'hls', '-hls_time', '2', '-hls_playlist_type', 'vod', '-hls_segment_filename', out('aac/%03d.ts'), out('aac/a.m3u8')]); const notes = [];
+    for (const [n, list] of ['/fmp4/a.m3u8', '/aac/a.m3u8'].entries()) { let w; w = await world('mixed' + n, () => info(sound(w.url, { protocol: 'm3u8_native', ext: 'mp4', url: w.url + list }), picture(w.url))); const l = await w.run(['--inspect']); check(l.startsWith('720p |'), l); done(await w.run(['--pick', '720p', '-o', out(`mixed${n}.mp4`)])); w.close(); notes.push(await good(out(`mixed${n}.mp4`))); }
+    return notes.join();
+  },
+  async 'an MP3 stays one, whatever is installed'() {
+    execFileSync('ffmpeg', [...G, '-i', path.join(root, 'sound.m4a'), '-c:a', 'libmp3lame', out('song.mp3')]);
+    let w; w = await world('song', () => info(sound(w.url, { ext: 'mp3', acodec: 'mp3', url: w.url + '/song.mp3' }))); done(await w.run(['--pick', 'Audio only', '-o', out('kept.mp3')], { DOWNPOUR_NO_TOOLS: undefined })); w.close(); check(fs.readFileSync(out('kept.mp3')).equals(fs.readFileSync(out('song.mp3'))), 'changed');
+  },
+  async 'only the sound of a complete file'() {
+    let w; w = await world('taken', () => info(picture(w.url, { format_id: '18', height: 360, acodec: 'mp4a', filesize: 3e6, url: w.url + '/src360.mp4' }), picture(w.url, { format_id: '22', acodec: 'mp4a', filesize: 9e6, url: w.url + '/src720.mp4' })));
+    const l = await w.run(['--inspect']); check(/^720p[^\n]*\n360p[^\n]*\nAudio only[^\n]*$/.test(l), l); done(await w.run(['--pick', 'Audio only', '-o', out('taken.m4a')])); check(w.asked.every(q => q.path === '/src360.mp4'), 'not the smallest'); w.close(); return good(out('taken.m4a'), { video: false });
+  },
+  async 'another video of the same length, under the same name'() {
+    let w, later = false; w = await world('same', () => info(picture(w.url, { format_id: 'hls', protocol: 'm3u8_native', acodec: 'mp4a', url: w.url + '/list.m3u8' })), { latency: 60, serve: (u, q, r) => { if (u.pathname !== '/list.m3u8') return; r.end(fs.readFileSync(path.join(root, 'ts', later ? '360.m3u8' : '720.m3u8'), 'utf8').replace(/^(\d+-\d+\.ts)$/gm, 'ts/$1')); return true; } });
+    const a = ['--pick', '720p', '-n', '1', '-o', out('same.mp4')], r = await w.run([...a, '--stop-after', '5000000']); check(r.includes('stopped'), r); later = true; gaveUp(await w.run(a), 'fileChanged'); later = false; done(await w.run(a)); w.close(); return good(out('same.mp4'));
+  },
+  async 'a playlist without an end'() {
+    let w; w = await world('long', () => info(picture(w.url, { format_id: 'hls', protocol: 'm3u8_native', acodec: 'mp4a', url: w.url + '/long.m3u8' })), { serve: (u, q, r) => { r.writeHead(200); r.write('#EXTM3U\n'); const b = Buffer.alloc(1 << 20, '#EXTINF:2,\na.ts\n'), more = () => { while (r.write(b)); r.once('drain', more); }; r.on('error', () => {}); more(); return true; } });
+    const r = await w.run(['--pick', '720p', '-o', out('long.mp4')]); w.close(); gaveUp(r, 'too long');
   },
   async 'HLS behind a page'() {
     let w; w = await world('hls', () => info(sound(w.url, { protocol: 'm3u8_native', ext: 'mp4', acodec: null, url: w.url + '/fmp4/a.m3u8' }), picture(w.url, { protocol: 'm3u8_native', url: w.url + '/fmp4/v.m3u8' })));
@@ -103,9 +186,9 @@ const tests = {
     const n = w.asked.filter(q => q.path.startsWith('/go/')).length; check(n === 2, `asked the way ${n} times`); w.close(); return good(out('go.mp4'));
   },
   async 'stop and resume'() {
-    let w; w = await world('resume', () => info(sound(w.url), picture(w.url)), { latency: 200 });
+    let w; w = await world('resume', () => both(w), { speed: 1 << 17 });
     const a = ['--pick', '720p', '-n', '1', '-o', out('res.mp4')], r = await w.run([...a, '--stop-after', '4500000']); check(r.includes('stopped'), r); const before = w.asked.length;
-    await w.run(a); const twice = w.asked.filter(q => q.headers.range !== 'bytes=0-0').map(q => q.path + q.headers.range), again = twice.length - new Set(twice).size; check(again <= 1, `${again} pieces fetched again`); w.close(); return good(out('res.mp4'));
+    done(await w.run(a)); const again = w.asked.slice(before), from = Math.min(...again.filter(q => q.path === '/picture.mp4').map(q => +q.headers.range.slice(6).split('-')[0])); check(from > 3.9e6 && !again.some(q => q.path === '/sound.m4a'), `went on from ${from}`); w.close(); return good(out('res.mp4'));
   },
   async 'sound only'() { let w; w = await world('sound', () => info(sound(w.url), picture(w.url))); const r = await w.run(['--pick', 'Audio only', '-o', out('s.m4a')]); check(r.includes('"finished"'), r); w.close(); return good(out('s.m4a'), { video: false }); },
   async 'cookies'() {
@@ -120,7 +203,7 @@ const tests = {
     // The stand-in tries to read and write where it has no business, and to start another program.
     const w = await world('fence', c => ({ info: { title: JSON.stringify(c.tried), formats: [{ format_id: '1', ext: 'mp4', url: 'http://127.0.0.1:9/' }] } })), tool = path.join(w.home, 'Tools/yt-dlp/yt-dlp_macos');
     fs.writeFileSync(tool, w.tool.replace("fetch('", `const tried = {}; const attempt = (n, f) => { try { f(); tried[n] = 'done'; } catch (e) { tried[n] = e.code; } };
-attempt('list home', () => fs.readdirSync(${JSON.stringify(os.homedir())})); attempt('read', () => fs.readFileSync(${JSON.stringify(path.resolve(import.meta.dirname, 'page.mjs'))})); attempt('write', () => fs.writeFileSync(${JSON.stringify(path.join(dir, 'planted'))}, 'x')); attempt('start', () => { const r = require('child_process').spawnSync('/usr/bin/true'); if (r.error) throw r.error; });
+attempt('list home', () => fs.readdirSync(${JSON.stringify(os.homedir())})); attempt('read', () => fs.readFileSync(${JSON.stringify(path.join(os.homedir(), 'Library/Preferences/.GlobalPreferences.plist'))})); attempt('write', () => fs.writeFileSync(${JSON.stringify(path.join(dir, 'planted'))}, 'x')); attempt('start', () => { const r = require('child_process').spawnSync('/usr/bin/true'); if (r.error) throw r.error; });
 fetch('`).replace('{ args, page,', '{ args, tried, page,'), { mode: 0o755 });
     await w.run(['--inspect']); const t = w.calls[0].tried; w.close(); check(Object.values(t).every(v => v === 'EPERM' || v === 'EACCES'), JSON.stringify(t)); return Object.keys(t).length + ' attempts refused';
   },

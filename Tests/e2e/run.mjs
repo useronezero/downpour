@@ -125,6 +125,11 @@ const site = http.createServer(async (req, res) => {
     case '/embeds': return html(page(`<a href=/files/fine.zip>fine</a><a href="http://youtube.localhost:${port}/watch?v=1">theirs</a><iframe src="http://youtube.localhost:${port}/closed" width=700 height=420></iframe><script>fetch('/video/ts/master.m3u8')</script>`, 'Embeds'));
     case '/films.json': res.writeHead(200, { 'content-type': 'application/json' }); return res.end('{}');
   }
+  // A video whose addresses change with every visit. The first ones only last for half of it.
+  if (u.pathname.startsWith('/brief/')) {
+    const [, , visit, name] = u.pathname.split('/'); if (visit === 'first' && +name.slice(4, 7) > 5) { res.writeHead(403); return res.end(); }
+    res.writeHead(200, { 'content-type': name.endsWith('.ts') ? 'video/mp2t' : 'application/vnd.apple.mpegurl' }); return res.end(fs.readFileSync(path.join(fixtures, 'ts', name)));
+  }
   if (u.pathname.startsWith('/files/')) { const n = path.basename(u.pathname); return sendFile(req, res, file(n, n === 'plain.zip' ? 30 * MB : 3 * MB), n); }
   if (u.pathname.startsWith('/video/') || u.pathname.startsWith('/song/')) {
     let data; try { data = fs.readFileSync(path.join(fixtures, u.pathname.startsWith('/song/') ? 'sound.m4a' : u.pathname.slice(7))); } catch { res.writeHead(404); return res.end(); }
@@ -256,6 +261,14 @@ const tests = {
     const listed = await p.evaluate(`document.body.querySelectorAll('downpour-button').length + ' ' + (document.querySelector('downpour-button').shadowRoot === null)`); check(listed === '0 true', listed);
     if (!isFirefox) { await until('the full screen', async () => { await p.run('Page.bringToFront'); return p.evaluate(`v.requestFullscreen().then(() => true, () => false)`); }); await goes(p, 'it to leave the full screen alone'); await p.evaluate(`document.exitFullscreen()`); await see(p, 'it to come back', s => s.kind === 'button'); }
     await p.close();
+  },
+  async 'a video goes on when it is picked again in the browser'() {
+    const pick = (visit, q) => { const url = `${base}/brief/${visit}/${q}.m3u8`; return tellApp({ type: 'grab', url, page: base + '/brief', title: 'Brief film', choice: { id: 'p' + q, label: q + 'p', ext: 'mp4', url, source: { hls: { playlist: url } } } }); };
+    const saved = () => JSON.parse(fs.readFileSync(path.join(home, 'downloads.json'))).filter(d => d.name.startsWith('Brief film')), height = n => execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v', '-show_entries', 'stream=height', '-of', 'csv=p=0', path.join(ours, n)], { encoding: 'utf8' }).trim();
+    await pick('first', 720); await until('the refusal', () => saved()[0]?.status === 'failed' && saved()[0].received > 1e6, 25);
+    await pick('other', 360); await landed(ours, 'Brief film.mp4'); check(height('Brief film.mp4') === '360', 'another quality is another download'); await until('the first to be left alone', () => saved()[0].status === 'failed');
+    await pick('second', 720); await landed(ours, 'Brief film (1).mp4'); check(height('Brief film (1).mp4') === '720', 'the wrong one');
+    const n = seen.filter(q => q.path.startsWith('/brief/second/') && q.path.endsWith('.ts')).length; check(n === 7, `${n} of 12 pieces`); return 'six pieces kept';
   },
   async 'video button: choose a quality'() {
     const p = await front(base + '/watch'); await see(p, 'the button', s => s.kind === 'button'); await choose(p, '.main');

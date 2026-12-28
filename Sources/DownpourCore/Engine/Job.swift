@@ -57,6 +57,29 @@ public struct JobSnapshot: Equatable, Sendable {
         guard speed > 0, let total, total >= received else { return nil }
         return Double(total - received) / speed
     }
+
+    /// Several downloads that belong together, drawn next to each other.
+    static func together(_ parts: [JobSnapshot]) -> JobSnapshot {
+        if parts.count == 1 { return parts[0] }
+        var s = JobSnapshot()
+        s.received = parts.reduce(0) { $0.plus($1.received) }
+        s.speed = parts.reduce(0) { $0 + $1.speed }
+        s.connections = parts.flatMap(\.connections)
+        s.resumable = parts.contains { $0.resumable == false } ? false : parts.contains { $0.resumable == true } ? true : nil
+        guard !parts.isEmpty, parts.allSatisfy({ $0.total != nil }) else { return s }
+        let total = parts.reduce(Int64(0)) { $0.plus($1.total ?? 0) }
+        s.total = total
+        s.totalIsExact = parts.allSatisfy(\.totalIsExact)
+        var start = 0.0
+        for p in parts where total > 0 {
+            let share = Double(p.total ?? 0) / Double(total)
+            for span in p.spans.isEmpty ? [Stretch(start: 0, filled: p.progress ?? 0, end: 1, active: false)] : p.spans {
+                s.spans.append(Stretch(start: start + span.start * share, filled: start + span.filled * share, end: start + span.end * share, active: span.active))
+            }
+            start += share
+        }
+        return s
+    }
 }
 
 public enum JobEvent: Sendable {
@@ -80,6 +103,38 @@ public protocol DownloadJob: AnyObject {
     func reconnect()
 }
 
+extension DownloadJob where Self: Sendable {
+    /// Runs it from beginning to end. Cancelling the task stops it, and it keeps what it has.
+    /// - Parameter onReady: called when the download is under way. It is stopped if this throws.
+    func run(onReady: @escaping (ResourceInfo) throws -> Void = { _ in }) async throws -> URL {
+        let answer = Answer<URL>()
+        onEvent = { [weak self] event in
+            switch event {
+            case .ready(let info): do { try onReady(info) } catch { self?.stop { answer.give(.failure(error)) } }
+            case .finished(let file): answer.give(.success(file))
+            case .failed(let error): answer.give(.failure(error))
+            }
+        }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { c in
+                answer.wait(c)
+                start()
+                // It may have been cancelled before there was anything to stop.
+                if Task.isCancelled { stop(completion: nil) }
+            }
+        } onCancel: { stop { answer.give(.failure(CancellationError())) } }
+    }
+}
+
+/// What fetches a part of a video: the regular engine for an ordinary file, `PieceDownload` for many small ones, or yt-dlp.
+protocol PartJob: AnyObject, Sendable {
+    func snapshot() -> JobSnapshot
+    func setConnections(_ count: Int)
+    func limitChanged()
+    func reconnect()
+}
+extension SegmentedDownload: PartJob {}
+
 public struct EngineOptions: Sendable {
     public var connections = 16
     public var minSplit: Int64 = 256 << 10
@@ -92,6 +147,8 @@ public struct EngineOptions: Sendable {
     public var proxy: ProxySettings?
     /// Continue even if the server now gives the file another date.
     public var ignoresDates = false
+    /// The most to ask for at a time. Some servers are slow for those who want more.
+    public var largestRequest: Int64?
 
     public init() {}
 }

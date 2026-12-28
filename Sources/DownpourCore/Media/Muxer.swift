@@ -6,11 +6,23 @@ enum Muxer {
     struct Input { var url: URL; var container: String; var isVideo: Bool }
 
     /// Returns the finished file, whose extension says what it turned out to be.
-    static func mux(_ given: [Input], in work: URL) async throws -> URL {
+    /// - Parameter soundOnly: leaves out the picture. This works for MP4.
+    static func mux(_ given: [Input], in work: URL, soundOnly: Bool = false) async throws -> URL {
         // Sites aren't always right about what they send.
-        let inputs = given.map { Input(url: $0.url, container: container(of: $0.url) ?? $0.container, isVideo: $0.isVideo) }, files = inputs.map(\.url), kinds = Set(inputs.map(\.container))
-        // A file that is complete can have more in it than a picture and a sound, such as other languages.
-        if inputs.count == 1, kinds == ["mp4"] && MP4Joiner.isComplete(files[0]) || kinds == ["webm"] && WebMJoiner.isComplete(files[0]) { return try keep(inputs[0], in: work) }
+        var inputs = given.map { Input(url: $0.url, container: container(of: $0.url) ?? $0.container, isVideo: $0.isVideo) }
+        if soundOnly { return try MP4Joiner.join(inputs.map(\.url), in: work, soundOnly: true) }
+        // A video that is a file can have its sound in a stream, which often has another container.
+        if inputs.contains(where: { $0.container == "mp4" }) {
+            for i in inputs.indices where ["ts", "aac"].contains(inputs[i].container) {
+                let mp4 = work.appendingPathComponent("converted-\(i).mp4")
+                try? FileManager.default.removeItem(at: mp4)
+                try await TSRemuxer.remux([inputs[i].url], to: mp4)
+                inputs[i] = Input(url: mp4, container: "mp4", isVideo: inputs[i].isVideo)
+            }
+        }
+        let files = inputs.map(\.url), kinds = Set(inputs.map(\.container))
+        // A file that is complete can have more in it than a picture and a sound, such as other languages. And an MP3 is one.
+        if inputs.count == 1, kinds == ["mp4"] ? MP4Joiner.isComplete(files[0]) : kinds == ["webm"] ? WebMJoiner.isComplete(files[0]) : kinds.isDisjoint(with: ["ts", "aac"]) { return try keep(inputs[0], in: work) }
 
         var problem: DownloadError?
         do {
@@ -43,15 +55,25 @@ enum Muxer {
 
     /// Nothing to join, so it stays as it is.
     private static func keep(_ input: Input, in work: URL) throws -> URL {
-        let plain = work.appendingPathComponent("output." + input.container)
+        let plain = work.appendingPathComponent("output." + (beginning(of: input.url).flatMap(ContentFinder.contents) == "video/x-matroska" ? "mkv" : input.container))
         try? FileManager.default.removeItem(at: plain)
         try FileManager.default.moveItem(at: input.url, to: plain)
+        if input.container == "mp4" { MP4Joiner.makePlayable(plain) }
         return plain
     }
 
+    private static func beginning(of file: URL) -> Data? {
+        guard let h = try? FileHandle(forReadingFrom: file) else { return nil }
+        defer { try? h.close() }
+        return try? h.read(upToCount: 377)
+    }
+
+    /// Whether a site has sent a page instead of what was asked for: "please log in", say.
+    static func isWebPage(_ file: URL) -> Bool { beginning(of: file).flatMap(ContentFinder.contents) == "text/html" }
+
     /// What a file really is, judging by how it begins.
     static func container(of file: URL) -> String? {
-        guard let h = try? FileHandle(forReadingFrom: file), let head = try? h.read(upToCount: 377), head.count >= 12 else { return nil }
+        guard let head = beginning(of: file), head.count >= 12 else { return nil }
         if head.starts(with: [0x1A, 0x45, 0xDF, 0xA3]) { return "webm" }
         if ["ftyp", "styp", "moov", "moof", "sidx"].contains(String(decoding: head[4..<8], as: UTF8.self)) { return "mp4" }
         if head.count == 377, head[0] == 0x47, head[188] == 0x47, head[376] == 0x47 { return "ts" }

@@ -92,6 +92,8 @@ public struct HLSPlaylist {
                     guard let range else { throw DownloadError.unsupported("This playlist makes no sense.") }
                     rangeEnd[url] = range.upperBound
                 }
+                // Two seconds each would be more than four days.
+                guard segments.count < 200_000 else { throw DownloadError.unsupported("This playlist is too long.") }
                 segments.append(Segment(url: url, duration: duration, range: range, key: key, map: map, sequence: sequence))
                 sequence += 1
                 duration = 0
