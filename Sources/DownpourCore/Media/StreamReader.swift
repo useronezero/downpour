@@ -119,7 +119,6 @@ final class StreamReader {
         guard p[1] & 0x80 == 0, p[3] & 0x10 != 0 else { return }
         let start = p[3] & 0x20 != 0 ? 5 + Int(p[4]) : 4
         guard start < 188 else { return }
-        if start > 5, p[5] & 0x80 != 0 { isTurn = true }
         let body = UnsafeRawBufferPointer(rebasing: p[start...])
         if number == 0 || number == map { return try read(table: number, body, begins) }
         if strange.contains(number), begins { throw DownloadError.unsupported("Downpour can’t join a video of this kind.") }
@@ -128,6 +127,7 @@ final class StreamReader {
             return
         }
         guard p[3] & 0xC0 == 0 else { throw DownloadError.protected }
+        if start > 5, p[5] & 0x80 != 0 { isTurn = true } // careful servers mark where the clock changes
         if begins {
             try finish(s)
             guard body.count >= 9, body[0] == 0, body[1] == 0, body[2] == 1 else { return }
@@ -197,6 +197,9 @@ final class StreamReader {
         // It can also be one for later.
         guard end >= 8, t.count >= end + 4, t[5] & 1 == 1 else { return }
         tables[number] = []
+        // A damaged table would send everything in the wrong direction. But a server that always gets the checksum wrong is only odd.
+        let isIntact = t[..<(end + 4)].reduce(UInt32.max) { sum, b in (0..<8).reduce(sum ^ UInt32(b) << 24) { s, _ in s >> 31 == 1 ? s << 1 ^ 0x04C1_1DB7 : s << 1 } } == 0
+        guard isIntact || (number == 0 ? map == nil : known.isEmpty) else { return }
         if number == 0, t[0] == 0 {
             map = stride(from: 8, to: end - 3, by: 4).first { t[$0] | t[$0 + 1] != 0 }.map { Int(t[$0 + 2] & 31) << 8 | Int(t[$0 + 3]) }
         } else if t[0] == 2, end >= 12, known != Array(t[..<end]) {

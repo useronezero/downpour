@@ -15,8 +15,9 @@ enum MP4Joiner {
     /// - Parameters:
     ///   - inputs: one file with everything, or one with the picture and one with the sound.
     ///   - soundOnly: leaves out the picture.
+    ///   - say: gets a sentence for the user if something is missing.
     /// - Returns: the new file, in the folder `work`.
-    static func join(_ inputs: [URL], in work: URL, soundOnly: Bool = false) throws -> URL {
+    static func join(_ inputs: [URL], in work: URL, soundOnly: Bool = false, say: (String) -> Void = { _ in }) throws -> URL {
         func isStream(_ url: URL) -> Bool { Muxer.container(of: url) != "mp4" }
         func open(_ url: URL, _ isPicture: Bool) throws -> Track? {
             try isStream(url) ? StreamTrack.open(url, only: isPicture).first : FileTrack(url, isPicture: isPicture)
@@ -45,6 +46,7 @@ enum MP4Joiner {
             try tracks[c.track].copy(c.samples, to: out)
         }
         try out.finish()
+        if tracks.contains(where: \.isDamaged) { say(JoinInput.damage) }
         return result
     }
 
@@ -198,6 +200,8 @@ enum MP4Joiner {
         final var edits: [(length: Int64, from: Int64)] = [], isInPieces = false
         /// Some sound doesn't say when it begins.
         final var hasClock = true
+        /// Whether there were pieces in its source that nobody could make sense of.
+        final var isDamaged = false
         /// When the next sample begins.
         private(set) var clock: Int64 = 0
         /// The parts that have a clock of their own: the first sample, and when the last one ends.
@@ -388,6 +392,7 @@ enum MP4Joiner {
                 }
             }
             if kinds.isEmpty { return nil }
+            isDamaged = damaged > 0
             guard !samples.isEmpty, samples.count > seen / 10 * 9, damaged <= max(1, pieces / 10), lost <= file.count / 8 else { throw DownloadError.damaged }
         }
 

@@ -193,6 +193,23 @@ final class TransportTests: XCTestCase {
         XCTAssertNotNil(film.tracks[0].kinds[0].range(of: Clip.usual[1]))
     }
 
+    /// A server that gets the checksums of its tables wrong is odd, but its video is fine. Among good ones, a bad one is damaged.
+    func testChecksumsOfTables() throws {
+        let clip = Clip()
+        var odd = Packer()
+        odd.hasBadSums = true
+        clip.pack(.init(), into: &odd)
+        try check(joined(odd.data), [clip])
+        var stream = Packer(), shape = Clip.Shape()
+        clip.cut(0..<3).pack(shape, into: &stream)
+        stream.hasBadSums = true
+        stream.tables(map: shape.numbers.map, [(0x02, 0x300, Data()), (0x11, 0x301, Data())])
+        stream.hasBadSums = false
+        shape.clock += 90_000 * 3
+        clip.cut(3..<6).pack(shape, into: &stream)
+        try check(joined(stream.data), [clip])
+    }
+
     // MARK: - What stays a stream
 
     /// Better a stream that VLC plays than an MP4 without its sound.
@@ -206,17 +223,20 @@ final class TransportTests: XCTestCase {
             for m in clip.sounds { s.packet(of: 0x101, 0xC0, Clip.adts(m.data), shown: m.time) }
             return s.data
         }
-        func mux(_ data: Data) async throws -> URL { let url = folder.appendingPathComponent("a.ts"); try data.write(to: url); return try await Muxer.mux([.init(url: url, container: "ts", isVideo: true)], in: folder) }
+        var said: [String] = []
+        func mux(_ data: Data) async throws -> URL { let url = folder.appendingPathComponent("a.ts"); try data.write(to: url); said = []; return try await Muxer.mux([.init(url: url, container: "ts", isVideo: true)], in: folder) { said.append($0) } }
         for (name, data) in [("MPEG-2", stream(0x02)), ("LATM", stream(0x11)), ("DTS", stream(0x82)), ("Opus", stream(0x06, Data([5, 4]) + Data("Opus".utf8))), ("after an advert", stream(0x02, isLate: true))] {
             let result = try await mux(data)
             XCTAssertEqual(result.lastPathComponent, "output.ts", name)
             XCTAssertEqual(try Data(contentsOf: result), data, name)
+            XCTAssertEqual(said, ["Not everything in this video fits into an MP4, so it stays a .ts file. VLC and IINA play it."], name)
         }
         // Subtitles and notes for the player aren't worth that.
         for (name, data) in [("ID3", stream(0x15)), ("subtitles", stream(0x06, Data([0x59, 0]))), ("where adverts go", stream(0x86))] {
             let result = try await mux(data)
             XCTAssertEqual(result.lastPathComponent, "output.mp4", name)
             try check(MP4Film(Data(contentsOf: result)), [clip], name)
+            XCTAssertEqual(said, [], name)
         }
         // Most of it is something else, so an MP4 would be much shorter than the video.
         var rest = clip.packed()
@@ -321,6 +341,7 @@ final class TransportTests: XCTestCase {
 struct Packer {
     private(set) var data = Data()
     private var counters: [Int: UInt8] = [:]
+    var hasBadSums = false
 
     mutating func add(_ d: Data) { data += d }
 
@@ -336,13 +357,17 @@ struct Packer {
         } while at < all.count
     }
 
-    private static func table(_ kind: UInt8, _ body: Data) -> Data { let n = body.count + 9; return Data([0, kind, 0xB0 | UInt8(n >> 8), UInt8(n & 255), 0, 1, 0xC1, 0, 0]) + body + Data([1, 2, 3, 4]) }
+    private func table(_ kind: UInt8, _ body: Data) -> Data {
+        let n = body.count + 9, all = Data([kind, 0xB0 | UInt8(n >> 8), UInt8(n & 255), 0, 1, 0xC1, 0, 0]) + body
+        let sum = all.reduce(UInt32.max) { sum, b in (0..<8).reduce(sum ^ UInt32(b) << 24) { s, _ in s & 1 << 31 != 0 ? s << 1 ^ 0x04C1_1DB7 : s << 1 } }
+        return Data([0]) + all + withUnsafeBytes(of: (hasBadSums ? sum &+ 1 : sum).bigEndian) { Data($0) }
+    }
 
     /// The table that says where the other one is, and the one that says what the numbers mean.
     mutating func tables(map: Int, _ streams: [(type: UInt8, number: Int, about: Data)], filler: Int = 0) {
-        write(0, Self.table(0, Data([0, 1, 0xE0 | UInt8(map >> 8), UInt8(map & 255)])))
+        write(0, table(0, Data([0, 1, 0xE0 | UInt8(map >> 8), UInt8(map & 255)])))
         let about = filler == 0 ? Data() : (0..<filler / 100).reduce(Data()) { d, _ in d + [0x80, 98] + Data(repeating: 7, count: 98) }
-        write(map, Self.table(2, Data([0xE1, 0, 0xF0 | UInt8(about.count >> 8), UInt8(about.count & 255)]) + about + streams.reduce(Data()) { $0 + [$1.type, 0xE0 | UInt8($1.number >> 8), UInt8($1.number & 255), 0xF0 | UInt8($1.about.count >> 8), UInt8($1.about.count & 255)] + $1.about }))
+        write(map, table(2, Data([0xE1, 0, 0xF0 | UInt8(about.count >> 8), UInt8(about.count & 255)]) + about + streams.reduce(Data()) { $0 + [$1.type, 0xE0 | UInt8($1.number >> 8), UInt8($1.number & 255), 0xF0 | UInt8($1.about.count >> 8), UInt8($1.about.count & 255)] + $1.about }))
     }
 
     mutating func packet(of number: Int, _ id: UInt8, _ body: Data, shown: Int64?, decoded: Int64? = nil) {

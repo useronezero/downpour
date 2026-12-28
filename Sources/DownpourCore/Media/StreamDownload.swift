@@ -208,7 +208,7 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
         announce()
         if case .zip(let entries) = source { return try unpack(entries, files, plan) }
         lock.withLock { phase = .processing("Joining video") }
-        return try await Muxer.mux(zip(files, plan.tracks).map { .init(url: $0, container: $1.container, isVideo: $1.isVideo) }, in: work, soundOnly: plan.isSoundOnly)
+        return try await Muxer.mux(zip(files, plan.tracks).map { .init(url: $0, container: $1.container, isVideo: $1.isVideo) }, in: work, soundOnly: plan.isSoundOnly) { [self] text in lock.withLock { note = [note, text].compactMap { $0 }.joined(separator: " ") } }
     }
 
     /// One file comes out as it is, several in a folder.
