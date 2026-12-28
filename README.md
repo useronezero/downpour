@@ -24,14 +24,32 @@ After that, Downpour tells you when there is a new version, and installs it when
 
 ## Connect your browser
 
-| Browser | What to do |
-| --- | --- |
-| Chrome, Brave, Edge, Arc, Vivaldi, Opera and others built on Chrome | Open `chrome://extensions`, turn on **Developer mode**, and drag the folder that Downpour shows you onto the page |
-| Firefox Developer Edition and Nightly | Set `xpinstall.signatures.required` to `false` in `about:config`, then drag **Downpour for Firefox** onto a window |
-| Firefox | Not yet. It only accepts extensions that Mozilla has signed |
-| Safari | It gives extensions no access to downloads. Drag links onto the Downpour window or its drop target (**Window > Drop target**), paste them with **+**, or have Downpour offer to download links you copy (**Settings > General**) |
+<img src="docs/connect.png" width="380" align="right" alt="Downpour's window for connecting a browser: open the extensions page, turn on Developer mode, drag the folder onto the page">
+
+Downpour shows you this window when you open it for the first time. Later it is under **Downpour > Connect a browser**.
+
+**Chrome, Edge, Brave, Arc, Vivaldi, Opera and others built on Chrome**
+1. Open the page for extensions: `chrome://extensions`, `edge://extensions` or `brave://extensions`.
+2. Turn on **Developer mode**. The switch is at the top right, in Edge on the left. Leave it on, because without it the browser turns the extension off again.
+3. Drag the folder **Downpour extension** from Downpour's window onto that page. You can also click **Load unpacked** there and drag it into the window that opens.
+4. Downpour says that it is connected. Do the same in every browser you use.
+
+**Firefox Developer Edition and Nightly**
+1. Open `about:config`, search for `xpinstall.signatures.required`, and set it to `false`.
+2. Drag **Downpour for Firefox** from Downpour's window onto a Firefox window, and click **Add**.
+
+**Firefox:** not yet. It only accepts extensions that Mozilla has signed.
+
+**Safari** gives extensions no access to downloads. Drag links onto the Downpour window or its drop target (**Window > Drop target**), paste them with **+**, or have Downpour offer to download links you copy (**Settings > General**).
 
 If another download manager's extension is on, turn it off. Otherwise both grab the same downloads.
+
+## Try it
+
+- Click on any file on a website. Downpour's window opens instead of the browser's download.
+- Play a video. A **Download** button appears on it, with every quality there is.
+- Click the Downpour icon in the browser's toolbar, then **Find downloadable content**, to see everything a page has.
+- Want the browser to do it for once? Hold Option while you click.
 
 ## What it does
 

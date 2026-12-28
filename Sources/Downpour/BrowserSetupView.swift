@@ -52,7 +52,7 @@ struct BrowserSetupView: View {
             Button("Open in \(browser.name)") { open("chrome://extensions", in: browser) }
             Text("If it doesn’t open, paste the address. It has been copied for you.").font(.callout).foregroundStyle(.secondary)
         }
-        step(2, "Turn on Developer mode, at the top right of that page") {}
+        step(2, "Turn on Developer mode, \(browser.name == "Edge" ? "on the left" : "at the top right") of that page") {}
         step(3, "Drag this folder onto the page") {
             item(Browsers.extensionFolder, NSWorkspace.shared.icon(for: .folder), "Downpour extension")
             Text("Or click Load unpacked there, and drag it into the window that opens.").font(.callout).foregroundStyle(.secondary)
