@@ -107,6 +107,31 @@ final class StreamTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(began), 5, "at the start, not at the end")
     }
 
+    /// Two qualities of one video. The engine is only asked once, and the answer is for both, even if the first loses interest.
+    func testPausingOneOfTwoFromTheSamePage() async throws {
+        let engine = home.appendingPathComponent("engine/Tools/yt-dlp"), notes = home.appendingPathComponent("engine/Tools/cache/calls"), sound = Reel.sound(count: 300, size: 900..<1100).ordinary
+        let server = try PageServer(["/a.m4a": .init(type: "audio/mp4", body: sound), "/b.m4a": .init(type: "audio/mp4", body: sound)])
+        try FileManager.default.createDirectory(at: engine, withIntermediateDirectories: true)
+        let formats = ["a", "b"].map { "{\"format_id\":\"\($0)\",\"ext\":\"m4a\",\"vcodec\":\"none\",\"acodec\":\"mp4a\",\"protocol\":\"http\",\"url\":\"\(server.base)/\($0).m4a\"}" }.joined(separator: ",")
+        let script = "#!/bin/bash\nread page\necho x >> '\(notes.path)'\nSECONDS=0; while [ $SECONDS -lt 3 ]; do :; done\necho '{\"title\":\"Rain\",\"formats\":[\(formats)]}'\n"
+        XCTAssertTrue(FileManager.default.createFile(atPath: engine.appendingPathComponent("yt-dlp_macos").path, contents: Data(script.utf8), attributes: [.posixPermissions: 0o755]))
+        let before = ProcessInfo.processInfo.environment["DOWNPOUR_HOME"]
+        setenv("DOWNPOUR_HOME", home.appendingPathComponent("engine").path, 1); setenv("DOWNPOUR_FENCE_ALSO", "/bin", 1)
+        defer { if let before { setenv("DOWNPOUR_HOME", before, 1) } else { unsetenv("DOWNPOUR_HOME") }; unsetenv("DOWNPOUR_FENCE_ALSO") }
+
+        let c = center(), list = ["a", "b"].map { id in c.add(.init(request: RequestSpec(url: page), name: id + ".m4a", source: .tool(page: page, format: id, quality: "audio", ext: "m4a"), page: page)) }
+        c.begin(list[0])
+        try await see("the question") { (try? String(contentsOf: notes, encoding: .utf8)) != nil }
+        c.begin(list[1])
+        try await Task.sleep(for: .milliseconds(300))
+        c.pause(list[0])
+        try await see("the first to stop", 1.5) { list[0].live.phase == .stopped }
+        try await see("the other one") { list[1].status == .finished && list[1].record.ready == nil }
+        XCTAssertEqual(try Data(contentsOf: list[1].record.file), sound)
+        XCTAssertEqual(list[0].status, .paused)
+        XCTAssertEqual(try String(contentsOf: notes, encoding: .utf8), "x\n", "asked more than once")
+    }
+
     func testPausingWhileNobodyAnswers() async throws {
         let silent = try NWListener(using: .tcp, on: .any), ready = DispatchSemaphore(value: 0)
         silent.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
