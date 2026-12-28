@@ -448,7 +448,7 @@ final class FinderTests: XCTestCase {
         let site = try PageServer(["/": html("<title>Lessons</title>" + body)]), engine = Engine { page, _ in try reader(page) }
         return (try await finish(finder(site.base.appendingPathComponent("/")) { p, _, o in try await engine.read(p, o) }, 60).left, engine.asked)
     }
-    private static func onYouTube(_ page: URL) throws -> [String: Any] {
+    @Sendable private static func onYouTube(_ page: URL) throws -> [String: Any] {
         guard page.host == "www.youtube.com" else { throw Engine.nothing }
         return film(page.lastPathComponent, "Video " + page.lastPathComponent, heights: [720], at: "https://www.youtube.com/watch?v=" + page.lastPathComponent).merging(["extractor_key": "Youtube"]) { $1 }
     }
