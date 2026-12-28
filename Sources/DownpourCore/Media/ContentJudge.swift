@@ -1,0 +1,438 @@
+import Foundation
+
+/// What can be told about an address without asking anybody, and what the little that a server says about a file means.
+/// The search in ContentFinder.swift goes by this.
+extension ContentFinder {
+    // MARK: Files
+
+    static let kinds: [String: Kind] = {
+        let list: [(Kind, String)] = [
+            (.video, "mp4 m4v mov webm mkv avi wmv flv f4v mpg mpeg m2v mts m2ts 3gp 3g2 ogv vob rm rmvb asf divx mxf"),
+            (.audio, "mp3 m4a m4b m4r aac flac wav ogg oga opus wma aif aiff aifc weba alac mid midi ape wv mka amr ac3 dts caf"),
+            (.picture, "jpg jpeg jpe jfif png apng gif webp avif heic heif svg bmp tif tiff ico psd raw cr2 cr3 nef arw dng orf jxl jp2"),
+            (.document, "pdf doc docx docm xls xlsx xlsm xlsb ppt pptx pptm pps ppsx rtf txt md csv tsv epub mobi azw azw3 fb2 djvu djv cbz cbr chm ps eps tex xps pages numbers key odt ods odp odg"),
+            (.archive, "zip rar 7z tar gz tgz bz2 tbz tbz2 xz txz zst lz lzma cab arj lha sit sitx ace z"),
+            (.program, "dmg pkg mpkg xip iso img exe msi msix appx apk xapk aab ipa deb rpm appimage snap flatpak jar bin run vsix crx xpi"),
+            (.other, "torrent metalink srt vtt ass sub ttf otf ttc stl obj fbx blend glb gltf 3mf step stp dwg dxf ai indd sketch xd fig ova ovf vmdk vdi vhd vhdx qcow2 gguf safetensors onnx pt ckpt h5 parquet sqlite nes sfc smc gba nds rom unitypackage gpx kml kmz geojson ics vcf nupkg whl gem"),
+        ]
+        return Dictionary(list.flatMap { kind, words in words.split(separator: " ").map { (String($0), kind) } }) { first, _ in first }
+    }()
+
+    static func kind(of url: URL) -> Kind? { kinds[url.pathExtension.lowercased()] }
+
+    struct Verdict: Equatable { var kind: Kind; var name: String }
+
+    /// What a file is and what to call it, going by its address and by what a page, a browser or a server says about it.
+    /// Nil if nothing in all that sounds like a file.
+    /// - Parameters:
+    ///   - wanted: the name that the page asks for.
+    ///   - title: used for videos and music whose own name says nothing, like "720.mp4".
+    static func judge(_ url: URL, type: String? = nil, disposition: String? = nil, wanted: String? = nil, title: String? = nil) -> Verdict? {
+        let mime = bare(type)
+        // "get.php?file=report.pdf"
+        let given = [disposition, wanted, kind(of: url) == nil ? fileName(in: url.query) : nil].lazy.compactMap { $0 }.first { !$0.isEmpty }
+        var name = FileNaming.name(disposition: given, url: url, mime: isVague(mime) ? nil : mime)
+        // The end of a site's name isn't a type: "https://something.ai/".
+        let isNamed = given != nil || !isVague(mime) || !["", "/"].contains(url.lastPathComponent)
+        let ext = isNamed ? (name as NSString).pathExtension.lowercased() : "", said = kinds[ext], told = kind(ofType: mime)
+
+        // A page or a message, unless the server insists that this is a file.
+        if isPage(mime) || isMessage(mime) && said.map({ $0 != .document && $0 != .other && ext != "svg" }) != false { return disposition == nil ? nil : Verdict(kind: said ?? .document, name: name) }
+        guard var kind = told ?? said else { return disposition != nil || isBinary(mime) ? Verdict(kind: .other, name: name) : nil }
+
+        if let told, let right = FileNaming.preferredExtension(mime) {
+            func rename() { name = (said == nil ? name : (name as NSString).deletingPathExtension) + "." + right }
+            switch (told, said) {
+            case (.video, .audio?): kind = .audio // an M4A is an MP4 without a picture, and many servers don't know the difference
+            case (.audio, .video?): if ["mp4", "webm"].contains(ext) { rename() }
+            case (.picture, .picture?): if family(ext) != family(right) { rename() }
+            case (.video, .video?): if [ext, right].sorted() == ["mp4", "webm"] { rename() }
+            // "application/zip" is also what servers say about a .docx or an .epub.
+            case (.archive, .document?), (.archive, .program?), (.archive, .other?), (.program, _?), (.other, _?), (.document, .other?): kind = said ?? told
+            case (_, let said?) where said == told: break
+            default: if ext != right { rename() }
+            }
+        }
+        if given == nil, let title, [.video, .audio].contains(kind) {
+            let stem = (name as NSString).deletingPathExtension
+            if let rest = remains(of: stem) { name = file(title + (rest.isEmpty ? "" : " " + rest), (name as NSString).pathExtension) }
+        }
+        return Verdict(kind: kind, name: name)
+    }
+
+    /// A title as the name of a file. Slashes in it are punctuation, not folders.
+    static func file(_ title: String, _ ext: String) -> String { FileNaming.sanitize(title.replacingOccurrences(of: "/", with: "-") + (ext.isEmpty ? "" : "." + ext)) }
+
+    static func bare(_ type: String?) -> String { type?.split(separator: ";").first.map { $0.trimmingCharacters(in: .whitespaces).lowercased() } ?? "" }
+
+    /// "a file", as servers put it when they don't know which.
+    static func isBinary(_ mime: String) -> Bool { ["application/octet-stream", "binary/octet-stream", "application/binary", "application/force-download", "application/download", "application/x-download"].contains(mime) }
+    static func isVague(_ mime: String) -> Bool { isBinary(mime) || ["", "text/plain", "application/unknown", "application/x-unknown", "unknown/unknown", "*/*"].contains(mime) }
+    static func isPage(_ mime: String) -> Bool { mime == "text/html" || mime == "application/xhtml+xml" }
+    /// Written for programs. If this comes instead of a video or an archive, it says what went wrong.
+    static func isMessage(_ mime: String) -> Bool { mime.hasSuffix("json") || mime.hasSuffix("javascript") || mime == "text/css" || ["application/xml", "text/xml", "application/x-protobuf"].contains(mime) }
+
+    private static func kind(ofType mime: String) -> Kind? {
+        for (start, kind) in [("video/", Kind.video), ("audio/", .audio), ("image/", .picture)] where mime.hasPrefix(start) { return kind }
+        if mime == "application/ogg" { return .audio }
+        guard !isVague(mime), !isPage(mime), !isMessage(mime), let ext = FileNaming.preferredExtension(mime) else { return nil }
+        return kinds[ext]
+    }
+
+    private static func family(_ ext: String) -> String { ["jpeg": "jpg", "jpe": "jpg", "jfif": "jpg", "tiff": "tif", "heif": "heic", "apng": "png"][ext] ?? ext }
+
+    /// The name of a file among the parameters of an address.
+    private static func fileName(in query: String?) -> String? {
+        guard let query, query.utf8.count < 4000, query.contains(".") else { return nil }
+        for part in query.split(separator: "&") {
+            guard let value = part.split(separator: "=", maxSplits: 1).last, let text = String(value).removingPercentEncoding?.replacingOccurrences(of: "+", with: " ") else { continue }
+            let name = (text.split(whereSeparator: { "/\\?;\"=".contains($0) }).last.map(String.init) ?? "").trimmingCharacters(in: .whitespaces)
+            if kinds[(name as NSString).pathExtension.lowercased()] != nil, name.count > 4 { return name }
+        }
+        return nil
+    }
+
+    /// Nil if a name says something. Otherwise what is worth keeping of it: the number in "video_720p" or "3", but nothing
+    /// of "a81bc81b-dead-4e5d-abff-90865d1e13b1", which only the site can make sense of.
+    static func remains(of name: String) -> String? {
+        var rest: [Substring] = []
+        for word in name.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
+            if word.allSatisfy(\.isNumber) || word.last == "p" && word.dropLast().allSatisfy(\.isNumber) { if word.count < 6 { rest.append(word) } }
+            else if !dull.contains(String(word)), word.utf8.count < 8 || !word.allSatisfy(\.isHexDigit) { return nil }
+        }
+        // In the middle of a long number, a few digits mean nothing either.
+        return name.count < 20 ? rest.joined(separator: " ") : ""
+    }
+    private static func words(_ s: String) -> Set<String> { Set(s.split(separator: " ").map(String.init)) }
+    private static let dull = words("video videos movie clip audio sound track file files media stream master playlist index manifest main source src default original orig output out final download downloads get view play player content asset untitled unknown test hls dash mp4 mp3 m4a webm web mobile desktop high low medium hd sd hq lq fhd uhd 4k full h264 x264 hevc avc aac vp9 av1")
+
+    /// What buttons say. It isn't the name of anything.
+    static func isPhrase(_ text: String) -> Bool { text.lowercased().split(whereSeparator: { !$0.isLetter }).allSatisfy { phrases.contains(String($0)) || dull.contains(String($0)) } }
+    private static let phrases = words("click here to this the a now link links free watch listen read more open show see pdf doc zip kb mb gb size of for in and or your our as save save as click tap version direct mirror herunterladen hier télécharger ici descargar aquí scarica baixar скачать download")
+
+    /// "1080p60" → 1080
+    static func height(_ label: String) -> Int? { label.hasPrefix("4K") ? 2160 : label.hasPrefix("8K") ? 4320 : label.contains("p") ? Int(label.prefix { $0.isNumber }) : nil }
+
+    /// "(3) Some film - SiteName" → "Some film"
+    static func clean(_ title: String, on page: URL) -> String {
+        var text = title.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        if text.hasPrefix("("), let end = text.firstIndex(of: ")"), text[..<end].dropFirst().allSatisfy(\.isNumber) { text = text[text.index(after: end)...].trimmingCharacters(in: .whitespaces) }
+        func plain(_ s: some StringProtocol) -> String { String(s.lowercased().filter { $0.isLetter || $0.isNumber }) }
+        let site = plain(GrabPlan.domain(page.host?.lowercased() ?? "").split(separator: ".").first ?? "")
+        for mark in [" - ", " | ", " – ", " — ", " • ", " · ", " :: ", " on "] {
+            guard site.count > 1, let r = text.range(of: mark, options: .backwards), r.lowerBound > text.startIndex else { continue }
+            let end = plain(text[r.upperBound...])
+            guard mark == " on " ? end == site : end.contains(site) else { continue }
+            text = String(text[..<r.lowerBound])
+        }
+        return String(text.prefix(150))
+    }
+
+    // MARK: Contents
+
+    static let playlist = "application/vnd.apple.mpegurl", manifest = "application/dash+xml"
+    /// A stretch of a stream, which is of no use by itself.
+    static let piece = "piece"
+
+    /// What the beginning of a file says it is. "text/plain" is anything that can be read. Nil if there is no telling.
+    static func contents(_ start: Data) -> String? {
+        let b = [UInt8](start.prefix(4096))
+        func has(_ word: String, at i: Int = 0) -> Bool { b.dropFirst(i).starts(with: word.utf8) }
+        guard b.count >= 4 else { return b.isEmpty ? nil : "text/plain" }
+        if has("ftyp", at: 4) {
+            for (brand, type) in [("M4A", "audio/mp4"), ("M4B", "audio/mp4"), ("qt", "video/quicktime"), ("hei", "image/heic"), ("mif1", "image/heic"), ("avif", "image/avif")] where has(brand, at: 8) { return type }
+            return "video/mp4"
+        }
+        if ["styp", "moof", "sidx"].contains(where: { has($0, at: 4) }) || b.count > 376 && b[0] == 0x47 && b[188] == 0x47 && b[376] == 0x47 { return piece }
+        if ["moov", "mdat", "wide"].contains(where: { has($0, at: 4) }) { return "video/quicktime" }
+        if b.starts(with: [0x1A, 0x45, 0xDF, 0xA3]) { return String(decoding: b.prefix(64), as: UTF8.self).contains("webm") ? "video/webm" : "video/x-matroska" }
+        if has("RIFF") { return has("WAVE", at: 8) ? "audio/wav" : has("AVI ", at: 8) ? "video/x-msvideo" : has("WEBP", at: 8) ? "image/webp" : nil }
+        if b[0] == 0xFF, b[1] >= 0xE0, b[1] < 0xFE { return b[1] & 6 == 0 ? "audio/aac" : "audio/mpeg" }
+        for (word, type) in [("ID3", "audio/mpeg"), ("fLaC", "audio/flac"), ("OggS", "audio/ogg"), ("MThd", "audio/midi"), ("FLV", "video/x-flv"), ("%PDF", "application/pdf"), ("PK\u{3}\u{4}", "application/zip"),
+                             ("Rar!", "application/vnd.rar"), ("7z", "application/x-7z-compressed"), ("BZh", "application/x-bzip2"), ("GIF8", "image/gif"), ("xar!", "application/x-xar"), ("MZ", "application/x-msdownload"), ("{\\rtf", "application/rtf")] where has(word) { return type }
+        for (word, type) in [([0x1F, 0x8B], "application/gzip"), ([0xFD, 0x37, 0x7A, 0x58], "application/x-xz"), ([0xFF, 0xD8, 0xFF], "image/jpeg"), ([0x89, 0x50, 0x4E, 0x47], "image/png"), ([0, 0, 1, 0xBA], "video/mpeg"),
+                             ([0x30, 0x26, 0xB2, 0x75], "video/x-ms-asf"), ([0xD0, 0xCF, 0x11, 0xE0], "application/msword")] as [([UInt8], String)] where b.starts(with: word) { return type }
+
+        let text = String(decoding: b, as: UTF8.self).drop { $0.isWhitespace || $0 == "\u{FEFF}" }
+        if text.hasPrefix("#EXTM3U") { return playlist }
+        if text.prefix(2000).contains("<MPD") { return manifest }
+        let first = text.prefix(300).lowercased()
+        if ["<!doctype html", "<html", "<head>", "<body"].contains(where: first.contains) { return "text/html" }
+        return b.contains { $0 < 9 || $0 > 13 && $0 < 32 && $0 != 27 } ? nil : "text/plain"
+    }
+
+    // MARK: Addresses
+
+    /// The same for all addresses of one file: with and without encryption, "www.", a place on the page, an advertiser's
+    /// mark or a signature that runs out.
+    static func key(_ url: URL) -> String {
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: true) else { return url.absoluteString }
+        var host = parts.host?.lowercased() ?? ""
+        if host.hasPrefix("www.") { host.removeFirst(4) }
+        if host.hasSuffix("wikimedia.org") || host.hasSuffix("wikipedia.org"), let name = wikiFile(url) { return "wikimedia/" + name }
+        if let port = parts.port, port != 80, port != 443 { host += ":\(port)" }
+        // Without a file's name, a signature may be all that tells two of them apart. With a number that is unique in the
+        // world, nothing after the name matters.
+        let isNamed = kind(of: url) != nil || isPlaylist(url)
+        if isNamed, parts.path.split(separator: "/").contains(where: { $0.utf8.count == 36 && UUID(uuidString: String($0)) != nil }) { return host + parts.path }
+        parts.queryItems = parts.queryItems?.filter { item in
+            let name = item.name.lowercased()
+            return !(name.hasPrefix("utm_") || marks.contains(name) || isNamed && (signatures.contains(name) || name.hasPrefix("x-amz-") || name.hasPrefix("x-goog-")))
+        }.sorted { ($0.name, $0.value ?? "") < ($1.name, $1.value ?? "") }
+        let query = parts.percentEncodedQuery ?? ""
+        return host + (parts.path.isEmpty ? "/" : parts.path) + (query.isEmpty ? "" : "?" + query)
+    }
+    /// Wikipedia and its sisters have the same file in many places: ".../commons/a/ab/Cat.jpg", ".../Special:Redirect/file/Cat.jpg".
+    private static func wikiFile(_ url: URL) -> String? {
+        let steps = url.path.split(separator: "/").map(String.init)
+        guard let name = steps.last, kinds[(name as NSString).pathExtension.lowercased()] != nil else { return nil }
+        return steps.count == 5 && steps[0] == "wikipedia" && steps[3].hasPrefix(steps[2]) || steps.dropLast().last == "file" ? name.replacingOccurrences(of: " ", with: "_") : nil
+    }
+    private static let marks = words("fbclid gclid dclid msclkid yclid igshid mc_cid mc_eid _ga _gl ref_src ref_url")
+    private static let signatures = words("signature sig sign expires expire exp policy key-pair-id awsaccesskeyid googleaccessid token auth auth_key hash hmac hdnea hdnts hdntl md5 st e ttl validfrom validto verify wssecret wstime txsecret txtime se sp sv sr ske skoid sktid skt sks skv _ t ts v ver version cb rnd nocache")
+
+    static func isPlaylist(_ url: URL) -> Bool { ["m3u8", "mpd"].contains(url.pathExtension.lowercased()) }
+
+    /// A page that stands for a file, and the address of the file itself.
+    static func file(behind url: URL) -> URL? {
+        guard let host = url.host?.lowercased(), var parts = URLComponents(url: url, resolvingAgainstBaseURL: true) else { return nil }
+        let path = parts.percentEncodedPath, steps = path.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        func on(_ site: String) -> Bool { host == site || host.hasSuffix("." + site) }
+        if on("github.com"), steps.count > 5, steps[3] == "blob" { parts.percentEncodedPath = (steps[0..<3] + ["raw"] + steps[4...]).joined(separator: "/"); return parts.url }
+        if let r = path.range(of: "/-/blob/") { parts.percentEncodedPath = path.replacingCharacters(in: r, with: "/-/raw/"); return parts.url }
+        if on("dropbox.com"), steps.count > 3, ["s", "scl"].contains(steps[1]), steps[2] != "fo" {
+            parts.queryItems = (parts.queryItems ?? []).filter { $0.name != "dl" } + [URLQueryItem(name: "dl", value: "1")]
+            return parts.url
+        }
+        if host == "drive.google.com" {
+            let id = steps.count > 3 && steps[1] == "file" ? steps[3] : ["/open", "/uc"].contains(path) ? parts.queryItems?.first { $0.name == "id" }?.value : nil
+            return id.flatMap { URL(string: "https://drive.usercontent.google.com/download?id=\($0)&export=download&confirm=t") }
+        }
+        // Wikipedia and its sisters: "/wiki/File:Cat.jpg", in any language.
+        if ["wikimedia.org", "wikipedia.org"].contains(where: on), steps.count == 3, steps[1] == "wiki", let colon = steps[2].firstIndex(of: ":") {
+            let name = String(steps[2][steps[2].index(after: colon)...])
+            guard kinds[(name as NSString).pathExtension.lowercased()] != nil, !steps[2].hasPrefix("Special") else { return nil }
+            parts.percentEncodedPath = "/wiki/Special:Redirect/file/" + name
+            parts.query = nil
+            return parts.url
+        }
+        return nil
+    }
+
+    /// For addresses that surely lead to a single video on a site that the video engine knows: the site and the number of
+    /// the video, the way yt-dlp writes them.
+    static func video(at url: URL) -> String? {
+        guard var host = url.host?.lowercased() else { return nil }
+        for start in ["www.", "m.", "music."] where host.hasPrefix(start) { host.removeFirst(start.count) }
+        let steps = url.path.split(separator: "/").map(String.init), first = steps.first ?? "", second = steps.count > 1 ? steps[1] : ""
+        func parameter(_ name: String) -> String? { URLComponents(url: url, resolvingAgainstBaseURL: true)?.queryItems?.first { $0.name == name }?.value.flatMap { $0.isEmpty ? nil : $0 } }
+        func number(_ s: String?) -> String? { s.flatMap { !$0.isEmpty && $0.allSatisfy(\.isNumber) ? $0 : nil } }
+        func named(_ site: String, _ id: String?) -> String? { id.map { site + ":" + $0 } }
+        switch host {
+        case "youtube.com", "youtube-nocookie.com":
+            let id = first == "watch" ? parameter("v") : ["embed", "shorts", "live", "v"].contains(first) ? second : nil
+            return id?.utf8.count == 11 && id != "videoseries" ? named("youtube", id) : nil
+        case "youtu.be": return first.utf8.count == 11 ? named("youtube", first) : nil
+        case "vimeo.com": return named("vimeo", steps.last(where: { number($0) != nil && $0.count > 5 }))
+        case "player.vimeo.com": return first == "video" ? named("vimeo", number(second)) : nil
+        case "dailymotion.com", "geo.dailymotion.com": return named("dailymotion", first == "video" ? second : first == "embed" && steps.count > 2 ? steps[2] : parameter("video"))
+        case "dai.ly": return named("dailymotion", first)
+        case "tiktok.com": return second == "video" && steps.count > 2 ? named("tiktok", number(steps[2])) : nil
+        case "twitch.tv": return first == "videos" ? named("twitchvod", number(second).map { "v" + $0 }) : nil
+        case "clips.twitch.tv", "streamable.com", "fb.watch": return first.count > 4 ? named(host, first) : nil
+        case "facebook.com": return named("facebook", first == "watch" ? parameter("v") : steps.contains("videos") ? number(steps.last) : nil)
+        case "instagram.com": return ["reel", "tv"].contains(first) ? named("instagram", second) : nil
+        case "bilibili.com": return first == "video" && second.hasPrefix("BV") ? named("bilibili", second) : nil
+        case "rumble.com": return first.hasPrefix("v") && first.hasSuffix(".html") ? named("rumble", first) : nil
+        case "ted.com": return first == "talks" && !second.isEmpty ? named("ted", second) : nil
+        default: return nil
+        }
+    }
+
+    /// Whether a page inside the page could have a player on it.
+    static func mayPlay(_ url: URL) -> Bool {
+        if video(at: url) != nil || MediaInspector.isVideoPage(url) { return true }
+        let text = (url.host ?? "").lowercased() + url.path.lowercased()
+        return ["embed", "player", "video", "watch", "play", "media", "stream", "vod", "clip", "episode", "track", "podcast", "audio", "live", "film", "movie", "/e/", "/v/"].contains { text.contains($0) }
+    }
+
+    /// Advertisers, statistics and small helpers that half the web loads. There is never anything of the page's own there.
+    static func isNoise(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return true }
+        let parts = host.split(separator: ".")
+        return (2...4).contains { noise.contains(parts.suffix($0).joined(separator: ".")) } || ["pixel", "analytics", "stats", "metrics", "telemetry", "ads", "adserver"].contains(parts.first.map(String.init) ?? "")
+    }
+    private static let noise = words("""
+    googletagmanager.com google-analytics.com googlesyndication.com googleadservices.com doubleclick.net googletagservices.com adservice.google.com connect.facebook.net platform.twitter.com syndication.twitter.com platform.linkedin.com ads.linkedin.com \
+    licdn.com ct.pinterest.com assets.pinterest.com analytics.tiktok.com hotjar.com bat.bing.com clarity.ms scorecardresearch.com quantserve.com chartbeat.com chartbeat.net newrelic.com nr-data.net segment.com segment.io mixpanel.com amplitude.com fullstory.com \
+    intercom.io intercomcdn.com crisp.chat tawk.to zdassets.com onetrust.com cookielaw.org cookiebot.com trustarc.com consensu.org usercentrics.eu recaptcha.net hcaptcha.com challenges.cloudflare.com cloudflareinsights.com stripe.com paypal.com paypalobjects.com \
+    disqus.com disquscdn.com taboola.com outbrain.com criteo.com criteo.net adnxs.com rubiconproject.com pubmatic.com openx.net casalemedia.com amazon-adsystem.com adsafeprotected.com moatads.com teads.tv optimizely.com sentry.io sentry-cdn.com bugsnag.com \
+    datadoghq-browser-agent.com typekit.net fonts.googleapis.com fonts.gstatic.com fontawesome.com addthis.com sharethis.com addtoany.com stats.wp.com pixel.wp.com gravatar.com demdex.net omtrdc.net adobedtm.com everesttech.net tiqcdn.com mathtag.com rlcdn.com \
+    mc.yandex.ru top-fwz1.mail.ru cdnjs.cloudflare.com code.jquery.com polyfill.io accounts.google.com apis.google.com translate.google.com
+    """)
+
+    /// The well-known parts that many pages are built from.
+    static func isLibrary(_ script: URL) -> Bool {
+        let name = script.lastPathComponent.lowercased()
+        return ["jquery", "bootstrap", "polyfill", "react", "angular", "vue", "vendor", "lodash", "modernizr", "analytics", "gtag", "gtm", "recaptcha", "fontawesome", "webpack", "runtime", "framework", "sentry", "gsap", "swiper", "slick", "popper", "mathjax", "wp-emoji", "comment-reply", "cookie"].contains { name.hasPrefix($0) }
+    }
+
+    /// An address without a file's name that sounds as if there was a file, or a list of files, behind it.
+    static func soundsLike(_ url: URL, _ words: Set<String>) -> Bool {
+        (url.path + " " + (url.query ?? "")).lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).contains { words.contains(String($0)) }
+    }
+    static let downloads = words("download downloads downloader dl attachment attachments getfile file files export blob raw pdf mp3 mp4 zip epub")
+    /// The way to a file, possibly with a page in between.
+    static func saysDownload(_ url: URL, _ text: String?) -> Bool {
+        soundsLike(url, ["download", "downloads", "dl"]) || text.map { t in ["download", "herunterladen", "télécharger", "descargar", "scarica", "baixar", "скачать", "下载", "下載", "ダウンロード", "다운로드", "indir", "pobierz"].contains { t.lowercased().contains($0) } } == true
+    }
+    static let lists = words("api config playlist playlists manifest player video videos media audio stream streams source sources track tracks episode episodes embed hls dash m3u8 mpd")
+
+    // MARK: Pictures
+
+    /// Pages have the same picture in several sizes, and show the smallest that will do.
+    struct Version: Equatable {
+        /// The same for all sizes of a picture.
+        var same: String
+        /// The larger the better. Something between, if the address doesn't say.
+        var rank = 10_000
+        /// In pixels, if the address tells both.
+        var width: Int?
+        var height: Int?
+        /// Where the full picture should be. Some sites keep it in a place that follows from the address of a small one.
+        var original: URL?
+    }
+
+    static func version(of url: URL) -> Version {
+        if let original = original(of: url) { return Version(same: key(original), rank: .max, original: original) }
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: true) else { return Version(same: url.absoluteString) }
+        var result = Version(same: ""), width: Int?, factor = 1
+
+        /// Takes the size out of a name or a folder, and notes it.
+        func strip(_ text: String) -> String {
+            var text = text
+            if let r = text.range(of: #"(?<![0-9a-z])\d{2,5}x\d{2,5}(?![0-9a-z])"#, options: [.regularExpression, .caseInsensitive]) {
+                let size = text[r].lowercased().split(separator: "x").compactMap { Int($0) }
+                (result.width, result.height) = (size[0], size[1])
+                width = size.max()
+                text.removeSubrange(r)
+            }
+            if let r = text.range(of: #"^\d{2,5}px-|(?<=[-_])(w\d{2,5}|\d{2,5}w|s\d{2,5}-c\d+)$|^[swh]\d{2,5}(-[a-z0-9-]+)?$"#, options: .regularExpression) { width = Int(text[r].drop { !$0.isNumber }.prefix { $0.isNumber }); text.removeSubrange(r) }
+            if let r = text.range(of: #"@[1-4]x$"#, options: .regularExpression) { factor = Int(text[r].dropFirst().prefix(1)) ?? 1; text.removeSubrange(r) }
+            if let r = text.range(of: #"(?<=[-_]|^)(thumbs?|thumbnails?|tn|small|sm|medium|med|md|previews?|large|lg|xl|big|full|scaled|orig|originals?)$"#, options: [.regularExpression, .caseInsensitive]) {
+                let word = text[r].lowercased()
+                result.rank = word.hasPrefix("t") ? 100 : word.hasPrefix("s") && word != "scaled" ? 200 : word.hasPrefix("m") || word.hasPrefix("p") ? 500 : word.hasPrefix("o") || word == "full" ? 100_000 : 1000
+                text.removeSubrange(r)
+            }
+            return text.trimmingCharacters(in: CharacterSet(charactersIn: "-_"))
+        }
+        var steps = parts.path.split(separator: "/").map(String.init)
+        guard let last = steps.popLast() else { return Version(same: key(url)) }
+        // "c_fill,w_300,h_200" and "width=300,quality=75" are orders to a program that makes the sizes.
+        steps = steps.filter { $0.range(of: #"^([a-z]{1,3}_[\w.:-]+)(,[a-z]{1,3}_[\w.:-]+)+$|^(w|h|width|height)[=_:]\d+(,.*)?$"#, options: .regularExpression) == nil }.map(strip)
+        let stem = strip((last as NSString).deletingPathExtension)
+        parts.queryItems = parts.queryItems?.filter { item in
+            let name = item.name.lowercased()
+            if name == "s", let size = item.value.flatMap({ Int($0) }) { width = size; return false } // elsewhere it is a signature
+            if ["w", "width", "imwidth", "wid", "maxwidth", "max-width", "mw", "rw", "sw"].contains(name) { width = item.value.flatMap { Int($0) } ?? width; return false }
+            return !["h", "height", "imheight", "hei", "maxheight", "mh", "rh", "sh", "size", "resize", "fit", "crop", "quality", "q", "qlt", "dpr", "auto", "fm", "scale", "downsize", "ixlib", "ixid", "cs", "strip", "sharp", "impolicy", "rect", "ar", "blur", "c", "f", "fmt"].contains(name)
+        }
+        if let width { result.rank = width.multipliedReportingOverflow(by: factor).partialValue } else if factor > 1, result.rank == 10_000 { result.rank += factor }
+        if factor > 1 { result.width = result.width.map { $0 * factor }; result.height = result.height.map { $0 * factor } }
+        parts.path = "/" + (steps.filter { !$0.isEmpty } + [stem]).joined(separator: "/")
+        result.same = key(parts.url ?? url)
+        return result
+    }
+
+    private static func original(of url: URL) -> URL? {
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: true), let host = parts.host?.lowercased() else { return nil }
+        let path = parts.percentEncodedPath, steps = path.split(separator: "/").map(String.init)
+        func moved(_ path: String, query: String? = nil) -> URL? { parts.percentEncodedPath = path; parts.percentEncodedQuery = query; return parts.url }
+        func replacing(_ pattern: String, _ new: String) -> URL? { path.range(of: pattern, options: .regularExpression).flatMap { moved(path.replacingCharacters(in: $0, with: new), query: parts.percentEncodedQuery) } }
+
+        // Programs that make small versions are told where the original is: "/_next/image?url=%2Fa.jpg&w=640".
+        if let inner = parts.queryItems?.first(where: { ["url", "src", "image"].contains($0.name.lowercased()) })?.value, let target = PageScan.resolve(inner, url), kind(of: target) == .picture, target != url { return target }
+        if let r = path.range(of: "http(s)?(://|:/|%3A%2F%2F)", options: [.regularExpression, .caseInsensitive]), let target = URL(string: String(path[r.lowerBound...]).removingPercentEncoding ?? ""), target.host != nil, kind(of: target) == .picture { return target }
+        // MediaWiki: "/thumb/a/ab/Cat.jpg/120px-Cat.jpg". The original can also be a video or a document.
+        if let i = steps.firstIndex(of: "thumb"), steps.count == i + 5, steps[i + 1].count == 1, steps[i + 2].count == 2, kinds[(steps[i + 3] as NSString).pathExtension.lowercased()] != nil {
+            if host == "thumb.wikimedia.org" { parts.host = "upload.wikimedia.org" }
+            return moved("/" + (steps[..<i] + steps[(i + 1)...(i + 3)]).joined(separator: "/"))
+        }
+        if path.contains("/wp-content/uploads/") { return replacing(#"-\d{2,5}x\d{2,5}(?=\.[a-z]+$)"#, "") }
+        if host.hasSuffix(".wp.com"), parts.query != nil { return moved(path) }
+        if host == "pbs.twimg.com", steps.first == "media", parts.queryItems?.contains(where: { $0.name == "name" && $0.value != "orig" }) == true {
+            parts.queryItems = parts.queryItems?.map { $0.name == "name" ? URLQueryItem(name: "name", value: "orig") : $0 }
+            return parts.url
+        }
+        if host == "i.pinimg.com" { return replacing(#"^/\d+x\d*(_RS)?/"#, "/originals/") }
+        if host == "preview.redd.it", let name = steps.last, !name.contains("-") { return URL(string: "https://i.redd.it/" + name) }
+        if host.hasSuffix(".googleusercontent.com") || host.hasSuffix(".bp.blogspot.com") { return replacing(#"/[swh][1-9]\d*(-[a-z0-9-]+)?/(?=[^/]+$)"#, "/s0/") ?? replacing(#"=[swh][1-9]\d*(-[a-z0-9-]+)?$"#, "=s0") }
+        if host == "static.wixstatic.com", let r = path.range(of: "/v1/") { return moved(String(path[..<r.lowerBound])) }
+        if host == "cdn.shopify.com" || path.contains("/cdn/shop/") { return replacing(#"_(\d+x\d*|x\d+|pico|icon|thumb|small|compact|medium|large|grande)(_crop_[a-z]+)?(@\dx)?(?=\.[a-z]+$)"#, "") }
+        return nil
+    }
+
+    /// Icons, spacers and pictures that only count visitors.
+    static func isDecoration(_ url: URL, width: Int?, height: Int?) -> Bool {
+        let sizes = [width, height].compactMap { $0 }
+        if let least = sizes.min(), let most = sizes.max(), least <= 2 || most <= 80 { return true }
+        if isNoise(url) { return true }
+        let steps = url.path.lowercased().split(separator: "/"), names = (steps.last.map { String($0) } ?? "" as String)
+        if steps.dropLast().contains(where: { ["icons", "icon", "sprites", "emoji", "emojis", "smilies", "smileys", "spacer"].contains($0) }) { return true }
+        let all = (names as NSString).deletingPathExtension.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init), spoken = all.filter { $0.contains(where: \.isLetter) }
+        let marks: Set<String> = ["icon", "icons", "favicon", "sprite", "sprites", "spacer", "spinner", "emoji"], empty: Set<String> = ["blank", "pixel", "transparent", "loading", "loader", "clear", "empty", "placeholder", "arrow", "button", "bullet", "1x1", "gif", "img", "image"]
+        return marks.contains(spoken.first ?? "") || marks.contains(spoken.last ?? "") || !spoken.isEmpty && spoken.allSatisfy(empty.contains) && spoken != ["image"] && spoken != ["img"]
+    }
+
+    // MARK: Local addresses
+
+    /// Whether a host is this Mac or something in the user's own network, going by its name or number alone.
+    static func isLocal(_ host: String) -> Bool {
+        var host = host.lowercased()
+        while host.hasSuffix(".") { host.removeLast() }
+        if let percent = host.firstIndex(of: "%") { host = String(host[..<percent]) }
+        var four = in_addr(), six = in6_addr()
+        if inet_pton(AF_INET6, host, &six) == 1 { return isLocal(withUnsafeBytes(of: &six) { Array($0) }) }
+        // Also takes the odd spellings, such as "127.1" and "2130706433".
+        if inet_aton(host, &four) == 1 { return isLocal(withUnsafeBytes(of: &four) { Array($0) }) }
+        // Names on the internet have a dot in them.
+        return !host.contains(".") || [".localhost", ".local", ".localdomain", ".internal", ".intranet", ".lan", ".home", ".corp", ".private", ".home.arpa"].contains { host.hasSuffix($0) }
+    }
+
+    /// The same for the 4 or 16 bytes of an address.
+    static func isLocal(_ b: [UInt8]) -> Bool {
+        if b.count == 16 {
+            // IPv4 in disguise.
+            if b[..<10].allSatisfy({ $0 == 0 }), b[10] == b[11], b[10] == 0 || b[10] == 0xFF { return isLocal(Array(b[12...])) }
+            if b.starts(with: [0, 0x64, 0xFF, 0x9B]) { return isLocal(Array(b[12...])) }
+            if b.starts(with: [0x20, 0x02]) { return isLocal(Array(b[2..<6])) }
+            return b[0] & 0xFE == 0xFC || b[0] == 0xFE && b[1] & 0x80 == 0x80 || b[0] == 0xFF
+        }
+        switch (b[0], b[1]) {
+        case (0, _), (10, _), (127, _), (169, 254), (172, 16...31), (192, 168), (100, 64...127), (224..., _): return true
+        case (192, 0): return b[2] == 0
+        default: return false
+        }
+    }
+
+    /// Whether a name leads into the user's own network after all. Anybody can point a name on the internet there.
+    static func leadsHome(_ host: String) async -> Bool {
+        await withCheckedContinuation { done in
+            DispatchQueue.global(qos: .utility).async {
+                var list: UnsafeMutablePointer<addrinfo>?, hints = addrinfo()
+                hints.ai_socktype = SOCK_STREAM
+                guard getaddrinfo(host, nil, &hints, &list) == 0 else { return done.resume(returning: false) }
+                defer { freeaddrinfo(list) }
+                var all: [[UInt8]] = [], next = list
+                while let entry = next?.pointee {
+                    if entry.ai_family == AF_INET { entry.ai_addr?.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { p in all.append(withUnsafeBytes(of: p.pointee.sin_addr) { Array($0) }) } }
+                    if entry.ai_family == AF_INET6 { entry.ai_addr?.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { p in all.append(withUnsafeBytes(of: p.pointee.sin6_addr) { Array($0) }) } }
+                    next = entry.ai_next
+                }
+                // Some VPN apps give every name a made-up number, from here and from fc00::/18, and sort it out themselves.
+                let isMadeUp = all.contains { $0.count == 4 && $0[0] == 198 && $0[1] & 0xFE == 18 }
+                done.resume(returning: all.contains { isLocal($0) && !(isMadeUp && $0.count == 16 && $0[0] == 0xFC && $0[1] == 0 && $0[2] < 0x40) })
+            }
+        }
+    }
+}

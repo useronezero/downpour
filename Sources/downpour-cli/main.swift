@@ -59,6 +59,28 @@ if let depth = option("--grab").flatMap(Int.init) {
     }
 }
 
+// "--find" lists everything on a page that can be downloaded, and says on standard error what it is doing.
+// "--seconds 60" stops it after that time. "--timeline" also lists what was taken off again.
+if flag("--find") {
+    let limit = option("--seconds").flatMap(Double.init) ?? .infinity, finder = ContentFinder(page: url, visitor: spec), begun = Date()
+    var finds: [Int: ContentFinder.Found] = [:], doing = ""
+    func note(_ text: String) { FileHandle.standardError.write(Data(String(format: "%6.1fs  %@\n", Date().timeIntervalSince(begun), text).utf8)) }
+    finder.start()
+    while true {
+        let (progress, news) = finder.news()
+        news.forEach { finds[$0.id] = $0 }
+        let left = finds.values.filter { !$0.isGone }
+        if progress.doing != doing { doing = progress.doing; note("\(doing), \(left.count) found") }
+        if progress.isDone || Date().timeIntervalSince(begun) > limit {
+            finder.stop()
+            for f in finds.values.sorted(by: { $0.id < $1.id }) where !f.isGone || timeline { print((f.isGone ? "GONE " : "") + "\(f.kind.rawValue) | \(f.name) | \(f.size ?? -1) | \(f.detail ?? "-") | \(f.choices.count) | \(f.url)") }
+            note((progress.isDone ? "done" : "out of time") + ", \(left.count) found, \(finds.count - left.count) taken off again" + (progress.problem.map { ", problem: \($0)" } ?? "") + (progress.note.map { ", note: \($0)" } ?? ""))
+            exit(0)
+        }
+        try? await Task.sleep(for: .milliseconds(100))
+    }
+}
+
 // "--inspect" lists the qualities of a stream; "--pick <label>" downloads one of them.
 let inspecting = flag("--inspect"), pick = option("--pick"), viaTool = flag("--page")
 var job: any DownloadJob = url.scheme?.hasPrefix("ftp") == true ? FTPDownload(spec: spec, part: output.appendingPathExtension("part"), state: output.appendingPathExtension("state"), options: options, limiters: [RateLimiter(bytesPerSecond: limit)]) : SegmentedDownload(spec: spec, part: output.appendingPathExtension("part"), state: output.appendingPathExtension("state"),

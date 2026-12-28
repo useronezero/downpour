@@ -17,23 +17,49 @@ enum PageScan {
         var instead: URL?
         /// The part of the page that a link leads to.
         var fragment: String?
+        /// The name that the page wants a file to be saved under. Empty if it only says that this is a file.
+        var name: String?
+        /// What the page says it is, such as "video/mp4".
+        var type: String?
+        /// How large the page shows it, in pixels.
+        var width: Int?
+        var height: Int?
+        /// How large the picture itself is, if the page says that.
+        var full: Size?
+        /// A still from this video, or the small picture that stands for this link.
+        var picture: URL?
     }
 
+    struct Size: Equatable, Sendable { var width: Int; var height: Int }
+
     struct Page: Sendable {
+        /// What the addresses on it are relative to.
+        var base: URL?
         var title: String?
         var references: [Reference] = []
         /// What has to go when a copy is read from disk: "base" addresses, and checks that only work online.
         var obstacles: [Range<Int>] = []
+        /// The title that the page has for other sites. It usually comes without the name of its own.
+        var heading: String?
+        /// Only of interest to a thorough search: players that load when they are needed, files that are fetched ahead of
+        /// time, and the like. These have no place in the page.
+        var extras: [Reference] = []
+        /// News and podcasts.
+        var feeds: [URL] = []
     }
 
     // MARK: Pages
 
-    static func html(_ text: String, at address: URL) -> Page {
+    static func html(_ text: String, at address: URL) -> Page { html(text, at: address, depth: 0) }
+
+    private static func html(_ text: String, at address: URL, depth: Int) -> Page {
         let b = Array(text.utf8)
         var page = Page(), base = address
         var i = 0
         /// The link whose text is being read, and that text.
         var openLink: Int?, words: [UInt8] = []
+        /// The still of the player whose sources are being read.
+        var still: URL?
 
         while i < b.count {
             guard b[i] == UInt8(ascii: "<") else {
@@ -44,6 +70,7 @@ enum PageScan {
             if starts(b, i, "<!--") { i = find(b, "-->", from: i + 4).map { $0 + 3 } ?? b.count; continue }
             if i + 1 < b.count, b[i + 1] == UInt8(ascii: "/") {
                 if starts(b, i, "</a"), i + 3 >= b.count || !isLetter(b[i + 3]), let open = openLink { page.references[open].text = tidy(words); openLink = nil }
+                if starts(b, i, "</video") || starts(b, i, "</audio") { still = nil }
                 i = (find(b, ">", from: i) ?? b.count - 1) + 1
                 continue
             }
@@ -57,13 +84,19 @@ enum PageScan {
             page.obstacles += obstacles
 
             func value(_ name: String) -> String? { attributes[name].map { decode(b[$0]) } }
+            func pixels(_ name: String) -> Int? { value(name).flatMap { $0.contains("%") ? nil : Int($0.prefix { $0.isNumber }) } }
             @discardableResult func add(_ name: String, _ kind: Kind, isMinor: Bool = false) -> URL? {
                 guard let place = attributes[name] else { return nil }
                 let written = decode(b[place])
                 guard let url = resolve(written, base) else { return nil }
                 page.references.append(Reference(url: url, kind: kind, text: value("title") ?? value("alt") ?? value("aria-label"), place: place, isMinor: isMinor,
-                                                 fragment: written.firstIndex(of: "#").map { String(written[written.index(after: $0)...]) }))
+                                                 fragment: written.firstIndex(of: "#").map { String(written[written.index(after: $0)...]) }, name: kind == .link ? value("download") : nil,
+                                                 type: value("type"), width: pixels("width"), height: pixels("height"), picture: kind == .media ? still : nil))
                 return url
+            }
+            func extra(_ written: String?, _ kind: Kind) {
+                guard let written, let url = resolve(written, base) else { return }
+                page.extras.append(Reference(url: url, kind: kind, text: value("title"), place: 0..<0, type: value("type"), width: pixels("width"), height: pixels("height")))
             }
             /// Returns the largest.
             func addSet(_ name: String) -> URL? {
@@ -71,7 +104,9 @@ enum PageScan {
                 var best: (url: URL, size: Double)?
                 for o in srcset(b, place) {
                     guard let url = resolve(decode(b[o.place]), base) else { continue }
-                    page.references.append(Reference(url: url, kind: .picture, text: value("alt"), place: o.place))
+                    // Such a list has the widths. The height follows from the shape in which the page shows it.
+                    let shape = o.isWidth && o.size < 100_000 ? pixels("width").flatMap { w in pixels("height").flatMap { h in w > 0 && w < 100_000 && h < 100_000 ? Double(h) / Double(w) : nil } } : nil
+                    page.references.append(Reference(url: url, kind: .picture, text: value("alt"), place: o.place, full: shape.map { Size(width: Int(o.size), height: Int((o.size * $0).rounded())) }))
                     if o.size > best?.size ?? -1 { best = (url, o.size) }
                 }
                 return best?.url
@@ -94,25 +129,43 @@ enum PageScan {
                 var best: URL?
                 for name in ["srcset", "data-srcset"] { best = addSet(name) ?? best }
                 for name in ["data-original", "data-lazy-src", "data-src"] { let url = add(name, .picture); best = best ?? url }
-                add("src", .picture)
+                let plain = add("src", .picture)
+                // MediaWiki notes how large the original is.
+                if plain != nil, let w = pixels("data-file-width"), let h = pixels("data-file-height") { page.references[page.references.count - 1].full = Size(width: w, height: h) }
                 prefer(best)
+                if let open = openLink, page.references[open].picture == nil { page.references[open].picture = best ?? plain }
             case "source": add("src", .media); prefer(addSet("srcset"))
-            case "video": add("src", .media); add("poster", .picture)
+            case "video": still = value("poster").flatMap { resolve($0, base) }; add("src", .media); add("poster", .picture)
             case "audio", "embed", "track": add("src", .media)
             case "object": add("data", .media)
-            case "iframe", "frame": add("src", .frame)
+            case "iframe", "frame":
+                add("src", .frame)
+                for name in ["data-src", "data-lazy-src", "data-litespeed-src"] { extra(value(name), .frame) }
+                // A page inside an attribute. One such page inside another is as far as this goes.
+                if let inner = value("srcdoc"), depth < 2 { let inside = html(inner, at: base, depth: depth + 1); page.extras += inside.references + inside.extras }
+            case "include-fragment", "turbo-frame": extra(value("src"), .frame) // GitHub has its release files in these
+            case "param": if ["movie", "src", "url", "file", "filename"].contains(value("name")?.lowercased() ?? "") { extra(value("value"), .media) }
             case "input": if value("type")?.lowercased() == "image" { add("src", .picture) }
             case "body", "table", "td": add("background", .picture)
             case "link":
                 let rel = value("rel")?.lowercased() ?? ""
                 if rel.contains("stylesheet") { add("href", .style) } else if rel.contains("icon") { add("href", .picture, isMinor: true) }
                 else if ["next", "prev"].contains(rel) { add("href", .link) }
+                else if rel.contains("alternate"), let type = value("type")?.lowercased(), type.contains("rss") || type.contains("atom") || type.contains("feed+json") { if let url = value("href").flatMap({ resolve($0, base) }) { page.feeds.append(url) } }
+                else if rel.contains("enclosure") || ["video", "audio", "track"].contains(value("as")?.lowercased() ?? "") || value("itemprop")?.lowercased() == "contenturl" { extra(value("href"), .media) }
             case "meta":
-                let name = (value("property") ?? value("name") ?? "").lowercased()
+                let name = (value("property") ?? value("name") ?? value("itemprop") ?? "").lowercased()
                 if ["og:image", "og:image:url", "twitter:image"].contains(name) { add("content", .picture) }
                 else if ["og:video", "og:video:url", "og:audio"].contains(name) { add("content", .media) }
+                else if ["og:video:secure_url", "og:audio:url", "og:audio:secure_url", "twitter:player:stream", "contenturl"].contains(name) { extra(value("content"), .media) }
+                else if ["twitter:player", "embedurl"].contains(name) { extra(value("content"), .frame) }
+                else if name == "og:title", page.heading == nil { page.heading = value("content").flatMap { tidy(Array($0.utf8)) } }
             default: break
             }
+            // Players that a script puts in place only know the number of their video.
+            if let id = value("data-youtube-id") ?? value("data-yt-id") ?? value("data-ytid") ?? (tag.contains("youtube") ? value("videoid") ?? value("video-id") : nil), id.utf8.count == 11 { extra("https://www.youtube.com/embed/" + id, .frame) }
+            if let id = value("data-vimeo-id") ?? (tag.contains("vimeo") ? value("videoid") ?? value("video-id") : nil), !id.isEmpty, id.allSatisfy(\.isNumber) { extra("https://player.vimeo.com/video/" + id, .frame) }
+            page.base = base
             if let style = attributes["style"] { page.references += css(b, in: style, base) }
 
             // The contents of these aren't markup.
@@ -164,8 +217,8 @@ enum PageScan {
     }
 
     /// "small.jpg 480w, large.jpg 1200w". Addresses can contain commas, but not at the end.
-    private static func srcset(_ b: [UInt8], _ place: Range<Int>) -> [(place: Range<Int>, size: Double)] {
-        var result: [(Range<Int>, Double)] = [], i = place.lowerBound
+    private static func srcset(_ b: [UInt8], _ place: Range<Int>) -> [(place: Range<Int>, size: Double, isWidth: Bool)] {
+        var result: [(Range<Int>, Double, Bool)] = [], i = place.lowerBound
         while i < place.upperBound {
             while i < place.upperBound, isSpace(b[i]) || b[i] == UInt8(ascii: ",") { i += 1 }
             let start = i
@@ -174,13 +227,13 @@ enum PageScan {
             guard end > start else { break }
             if b[end - 1] == UInt8(ascii: ",") {
                 while end > start, b[end - 1] == UInt8(ascii: ",") { end -= 1 }
-                result.append((start..<end, 1))
+                result.append((start..<end, 1, false))
                 continue
             }
             let sizeStart = i
             while i < place.upperBound, b[i] != UInt8(ascii: ",") { i += 1 }
             let size = String(decoding: b[sizeStart..<i], as: UTF8.self).trimmingCharacters(in: .whitespaces)
-            result.append((start..<end, Double(size.dropLast()) ?? 1))
+            result.append((start..<end, (Double(size.dropLast()) ?? 1).within(0...1e6), size.hasSuffix("w")))
         }
         return result
     }
@@ -210,6 +263,258 @@ enum PageScan {
             result.append(Reference(url: url, kind: .other, place: place.lowerBound..<place.lowerBound))
         }
         return result
+    }
+
+    // MARK: Scripts and data
+
+    struct Mention: Equatable, Sendable {
+        var url: URL
+        /// As it was written, without the disguise.
+        var text: String
+        /// Written in full. Any other has been completed with the address of the page, and may be wrong.
+        var isWhole: Bool
+    }
+
+    /// Every address in a text of any kind, however well it is hidden: "https:\/\/a.com\/b", "\u002F", "%3A%2F%2F", "//a.com/b",
+    /// Base64, and all of that inside each other. "/b.mp4" and "b.mp4" count as well if they are clearly files.
+    static func addresses(in text: String, at base: URL, most: Int = 20_000) -> [Mention] {
+        var result: [Mention] = [], known = Set<String>()
+        /// Unpacking makes a text longer, so there has to be an end to it.
+        var room = 4 << 20
+
+        func add(_ written: String, isWhole: Bool) {
+            // A sentence or a list goes on after the address.
+            var text = written.replacingOccurrences(of: "&amp;", with: "&")[...]
+            while let last = text.last, ".,;:!?*]”’»…".contains(last) || last == ")" && !text.contains("(") { text.removeLast() }
+            guard result.count < most, text.utf8.count <= 2000, let url = resolve(String(text), base), known.insert(url.absoluteString).inserted else { return }
+            result.append(Mention(url: url, text: String(text), isWhole: isWhole))
+        }
+
+        /// A stretch without spaces, quotes and the like.
+        func word(_ b: [UInt8], _ r: Range<Int>, isQuoted: Bool, isCutShort: Bool, _ depth: Int) {
+            let r = r.lowerBound..<min(r.upperBound, r.lowerBound + 8000)
+            func string(_ r: Range<Int>) -> String { String(decoding: b[r], as: UTF8.self) }
+            var i = r.lowerBound, found = 0
+            while i < r.upperBound, found < 5 {
+                let first = i
+                i += 1
+                if b[first] == UInt8(ascii: "a"), b[first...].starts(with: "aHR0c".utf8) { // "http"
+                    var end = i
+                    while end < r.upperBound, isBase64(b[end]) { end += 1 }
+                    if depth < 3, let plain = base64(b, first..<end) { found += 1; look(plain, depth + 1); i = end }
+                    continue
+                }
+                guard starts(b, first, "http") else { continue }
+                i = first + (starts(b, first, "https") ? 5 : 4)
+                if starts(b, i, "://") {
+                    // Up to the next one, in a list without spaces.
+                    var end = i + 3
+                    while end < r.upperBound, b[end] != UInt8(ascii: ",") && b[end] != UInt8(ascii: ";") || !starts(b, end + 1, "http") { end += 1 }
+                    var text = string(first..<end)
+                    if end == r.upperBound {
+                        found += 1
+                        if isCutShort, !isClearlyFile(text, isRooted: true), let far = closingQuote(b, r) { let long = string(first..<far); if isClearlyFile(long, isRooted: true) { text = long } }
+                    }
+                    add(text, isWhole: true)
+                } else if starts(b, i, "%3a%2f%2f") || starts(b, i, "%253a%252f%252f") {
+                    found += 1
+                    var end = i
+                    while end < r.upperBound, b[end] != UInt8(ascii: "&") { end += 1 }
+                    if depth < 3, let plain = string(first..<end).removingPercentEncoding { look(Array(plain.utf8), depth + 1) }
+                    i = end
+                }
+            }
+            guard found == 0, r.count < 1000 else { return }
+
+            func path(_ r: Range<Int>) -> Bool {
+                guard r.count > 3 else { return false }
+                let isRooted = b[r.lowerBound] == UInt8(ascii: "/"), text = string(r)
+                let namesServer = text.hasPrefix("//") && text.dropFirst(2).prefix { $0 != "/" }.contains(".")
+                guard isRooted || isQuoted, isClearlyFile(text, isRooted: isRooted) || namesServer && isQuoted else { return false }
+                add(text, isWhole: namesServer)
+                return true
+            }
+            if path(r) { return }
+            // "file=/a.mp4&image=/b.jpg", "data-src=/a.mp4"
+            var start: Int?
+            for i in r.lowerBound...r.upperBound where i == r.upperBound || b[i] == UInt8(ascii: "=") || b[i] == UInt8(ascii: "&") {
+                if let start { _ = path(start..<i) }
+                start = i < r.upperBound && b[i] == UInt8(ascii: "=") ? i + 1 : nil
+            }
+        }
+
+        func look(_ raw: [UInt8], _ depth: Int) {
+            let b = unescaped(raw)
+            var start = 0, opening: UInt8 = 0, hasDot = false, hasColon = false, isPlain = true
+            for i in 0...b.count {
+                let c = i < b.count ? b[i] : 0
+                if !isBreak(c) {
+                    if c == UInt8(ascii: ".") { hasDot = true; isPlain = false }
+                    else if c == UInt8(ascii: ":") || c == UInt8(ascii: "%") { hasColon = true; isPlain = false }
+                    else if isPlain, !isBase64(c) { isPlain = false }
+                    continue
+                }
+                if hasDot || hasColon {
+                    if i - start > 3 { word(b, start..<i, isQuoted: isQuote(c) && c == opening, isCutShort: c == 32 && isQuote(opening), depth) }
+                } else if isPlain, i - start >= 24, depth < 3, let unpacked = base64(b, start..<i), unpacked.count <= room {
+                    room -= unpacked.count
+                    look(unpacked, depth + 1)
+                }
+                if result.count >= most { return }
+                start = i + 1; opening = c; hasDot = false; hasColon = false; isPlain = true
+            }
+        }
+        look(Array(text.utf8), 0)
+        return result
+    }
+
+    /// Undoes what scripts, data and attributes do to the characters of an address, however many times it has been done.
+    private static func unescaped(_ b: [UInt8]) -> [UInt8] {
+        guard b.contains(where: { $0 == UInt8(ascii: "\\") || $0 == UInt8(ascii: "&") }) else { return b }
+        var out: [UInt8] = [], i = 0
+        out.reserveCapacity(b.count)
+        func character(_ first: Int, _ digits: Int) -> UnicodeScalar? {
+            guard first + digits <= b.count, let code = UInt32(String(decoding: b[first..<first + digits], as: UTF8.self), radix: 16) else { return nil }
+            return UnicodeScalar(code)
+        }
+        while i < b.count {
+            let c = b[i]
+            guard c == UInt8(ascii: "\\") || c == UInt8(ascii: "&") else { out.append(c); i += 1; continue }
+            var j = i + 1
+            if c == UInt8(ascii: "&") {
+                while starts(b, j, "amp;") { j += 4 }
+                var end = j
+                while end < b.count, end - j < 8, isLetter(b[end]) || isDigit(b[end]) || b[end] == UInt8(ascii: "#") { end += 1 }
+                if end > j, end < b.count, b[end] == UInt8(ascii: ";") {
+                    let plain = decode(([c] + b[j...end])[...])
+                    if plain.utf8.count < end - j { out += plain.utf8; i = end + 1; continue }
+                }
+                out.append(c); i = j
+                continue
+            }
+            while j < b.count, b[j] == c { j += 1 }
+            guard j < b.count else { break }
+            switch b[j] {
+            case UInt8(ascii: "/"), UInt8(ascii: "\""), UInt8(ascii: "'"), UInt8(ascii: "`"), UInt8(ascii: "&"): out.append(b[j]); i = j + 1
+            case UInt8(ascii: "u"): if let s = character(j + 1, 4) { out += Array(String(Character(s)).utf8); i = j + 5 } else { out.append(c); i = j }
+            case UInt8(ascii: "x"): if let s = character(j + 1, 2) { out += Array(String(Character(s)).utf8); i = j + 3 } else { out.append(c); i = j }
+            case UInt8(ascii: "n"), UInt8(ascii: "r"), UInt8(ascii: "t"): out.append(10); i = j + 1
+            default: out.append(c); i = j
+            }
+        }
+        return out
+    }
+
+    /// Only if it turns out to be text. Most long words that could be Base64 are something else.
+    private static func base64(_ b: [UInt8], _ r: Range<Int>) -> [UInt8]? {
+        func decoded(_ r: Range<Int>) -> Data? {
+            var text = b[r].map { $0 == UInt8(ascii: "-") ? UInt8(ascii: "+") : $0 == UInt8(ascii: "_") ? UInt8(ascii: "/") : $0 }
+            while text.last == UInt8(ascii: "=") { text.removeLast() }
+            if text.count % 4 == 1 { text.removeLast() }
+            text += Array(repeating: UInt8(ascii: "="), count: (4 - text.count % 4) % 4)
+            return Data(base64Encoded: Data(text))
+        }
+        guard let start = decoded(r.lowerBound..<r.lowerBound + 16), start.allSatisfy({ $0 >= 32 && $0 < 127 || $0 >= 9 && $0 <= 13 }) else { return nil }
+        return decoded(r.lowerBound..<min(r.upperBound, r.lowerBound + 1 << 20)).map { Array($0) }
+    }
+
+    /// For addresses with a space in them, which only quotes hold together.
+    private static func closingQuote(_ b: [UInt8], _ r: Range<Int>) -> Int? {
+        guard r.lowerBound > 0 else { return nil }
+        for i in r.upperBound..<min(b.count, r.upperBound + 300) {
+            if b[i] == b[r.lowerBound - 1] { return i }
+            if b[i] != 32, isBreak(b[i]) || b[i] == UInt8(ascii: ":") { return nil }
+        }
+        return nil
+    }
+
+    /// Names that a script can hardly mean as anything but a file. "user.key" and "menu.pages" are not among them.
+    private static let plain = Set("mp4 m4v webm mov mkv flv avi wmv mp3 m4a m4b ogg wav flac aac opus pdf epub docx xlsx pptx zip rar 7z dmg exe apk m3u8 mpd json".split(separator: " ").map(String.init))
+
+    /// Whether this is written like a file that somebody could want. The less there is in front of it, the more it takes.
+    private static func isClearlyFile(_ text: String, isRooted: Bool) -> Bool {
+        let path = text.prefix { $0 != "?" && $0 != "#" }
+        guard let dot = path.lastIndex(of: "."), !path.contains("$"), !path.contains("*") else { return false }
+        let ext = path[path.index(after: dot)...].lowercased(), name = path[..<dot].split(separator: "/").last ?? ""
+        guard ext.utf8.count < 12, name.contains(where: { $0.isLetter || $0.isNumber }) else { return false }
+        if plain.contains(ext) { return isRooted || !path.contains(where: { ",+()".contains($0) }) }
+        guard let kind = ContentFinder.kinds[ext] else { return false }
+        return isRooted || kind == .picture && path.contains("/")
+    }
+
+    private static func isQuote(_ c: UInt8) -> Bool { c == UInt8(ascii: "\"") || c == UInt8(ascii: "'") || c == UInt8(ascii: "`") }
+    /// What can't be inside an address. Not brackets, which can.
+    private static func isBreak(_ c: UInt8) -> Bool { c <= 32 || c == 127 || isQuote(c) || [UInt8(ascii: "<"), UInt8(ascii: ">"), UInt8(ascii: "\\"), UInt8(ascii: "{"), UInt8(ascii: "}"), UInt8(ascii: "|"), UInt8(ascii: "^")].contains(c) }
+    private static func isBase64(_ c: UInt8) -> Bool { isLetter(c) || isDigit(c) || c == UInt8(ascii: "+") || c == UInt8(ascii: "/") || c == UInt8(ascii: "=") || c == UInt8(ascii: "-") || c == UInt8(ascii: "_") }
+
+    // MARK: Feeds
+
+    struct Episode: Equatable, Sendable {
+        var url: URL
+        var title: String?
+        var type: String?
+        var size: Int64?
+        var seconds: Double?
+        var picture: URL?
+    }
+
+    /// The files that a news feed or podcast comes with, the newest first.
+    static func feed(_ text: String, at address: URL, most: Int = 500) -> [Episode] {
+        let b = Array(text.utf8)
+        var result: [Episode] = [], i = 0
+        /// Where the files of the entry being read begin, and what is said about all of them.
+        var first = 0, title: String?, seconds: Double?, picture: URL?
+
+        /// What is written between a tag and the next one.
+        func contents(_ start: Int) -> String? {
+            var start = start
+            while start < b.count, isSpace(b[start]) { start += 1 }
+            let isRaw = starts(b, start, "<![cdata[")
+            if isRaw { start += 9 }
+            let limit = min(b.count, start + 1000)
+            var end = start
+            while end < limit, isRaw ? !starts(b, end, "]]>") : b[end] != UInt8(ascii: "<") { end += 1 }
+            return tidy(Array(b[start..<end]))
+        }
+
+        func finish() {
+            for k in first..<result.count { result[k].title = title ?? result[k].title; result[k].seconds = result[k].seconds ?? seconds; result[k].picture = picture }
+            first = result.count
+        }
+
+        while i < b.count, result.count < most {
+            guard b[i] == UInt8(ascii: "<") else { i += 1; continue }
+            if starts(b, i, "<![cdata[") { i = find(b, "]]>", from: i + 9) ?? b.count; continue }
+            if starts(b, i, "<!--") { i = find(b, "-->", from: i + 4) ?? b.count; continue }
+            if starts(b, i, "</item") || starts(b, i, "</entry") { finish() }
+            var end = i + 1
+            while end < b.count, isLetter(b[end]) || isDigit(b[end]) || b[end] == UInt8(ascii: ":") || b[end] == UInt8(ascii: "-") { end += 1 }
+            guard end > i + 1 else { i += 1; continue }
+            let tag = String(decoding: b[(i + 1)..<min(end, i + 40)], as: UTF8.self).lowercased(), (attributes, _, after) = attributes(b, from: end)
+            func value(_ name: String) -> String? { attributes[name].map { decode(b[$0]) } }
+            switch tag {
+            case "item", "entry": finish(); title = nil; seconds = nil; picture = nil
+            case "title": title = title ?? contents(after)
+            case "itunes:duration": seconds = contents(after).flatMap(Self.seconds)
+            case "itunes:image": picture = value("href").flatMap { resolve($0, address) }
+            case "enclosure", "media:content", "link":
+                guard tag != "link" || value("rel")?.lowercased() == "enclosure", let url = value(tag == "link" ? "href" : "url").flatMap({ resolve($0, address) }) else { break }
+                // Many entries name the same file twice.
+                guard !result[first...].contains(where: { $0.url == url }) else { break }
+                result.append(Episode(url: url, title: value("title"), type: value("type") ?? value("medium").map { $0 + "/*" }, size: (value("length") ?? value("filesize")).flatMap { Int64($0) }, seconds: value("duration").flatMap(Self.seconds)))
+            default: break
+            }
+            i = after
+        }
+        finish()
+        return result
+    }
+
+    /// "1:02:03", "62:03" or "3723".
+    static func seconds(_ text: String) -> Double? {
+        let parts = text.split(separator: ":").map { Double($0.trimmingCharacters(in: .whitespaces)) }
+        guard (1...3).contains(parts.count), !parts.contains(nil) else { return nil }
+        return parts.reduce(0) { ($0 * 60 + ($1 ?? 0)).within(0...1e8) }
     }
 
     // MARK: Style sheets
@@ -295,7 +600,9 @@ enum PageScan {
         return parts.url
     }
 
-    private static let entities = ["amp": "&", "lt": "<", "gt": ">", "quot": "\"", "apos": "'", "nbsp": " ", "ndash": "–", "mdash": "—", "hellip": "…", "copy": "©", "rsquo": "’", "lsquo": "‘", "rdquo": "”", "ldquo": "“"]
+    private static let entities = ["amp": "&", "lt": "<", "gt": ">", "quot": "\"", "apos": "'", "nbsp": " ", "ndash": "–", "mdash": "—", "hellip": "…", "copy": "©", "rsquo": "’", "lsquo": "‘", "rdquo": "”", "ldquo": "“",
+                                   "middot": "·", "bull": "•", "laquo": "«", "raquo": "»", "times": "×", "shy": "", "ensp": " ", "emsp": " ", "thinsp": " ", "euro": "€", "pound": "£", "reg": "®", "trade": "™", "deg": "°", "szlig": "ß",
+                                   "auml": "ä", "ouml": "ö", "uuml": "ü", "Auml": "Ä", "Ouml": "Ö", "Uuml": "Ü", "eacute": "é", "egrave": "è", "ecirc": "ê", "agrave": "à", "aacute": "á", "acirc": "â", "iacute": "í", "oacute": "ó", "ocirc": "ô", "uacute": "ú", "ntilde": "ñ", "ccedil": "ç"]
 
     static func decode(_ bytes: ArraySlice<UInt8>) -> String {
         let raw = String(decoding: bytes, as: UTF8.self)
