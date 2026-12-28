@@ -552,6 +552,10 @@ final class FinderTests: XCTestCase {
             XCTAssertEqual(a.same, b.same, small)
             XCTAssertLessThan(a.rank, b.rank, small)
         }
+        let photo = "8d6e3a00-02c9-11f2-abcf-c1c05d62fe1b.jpg", (small, large) = (version("https://ichef.a.co.uk/news/480/live/" + photo), version("https://ichef.a.co.uk/ace/1536/live/" + photo + ".webp"))
+        XCTAssertEqual(small.same, large.same, "a number that no other picture has")
+        XCTAssertLessThan(small.rank, large.rank)
+        XCTAssertEqual(version("https://a.com/p/cat.jpg.webp").same, version("https://a.com/p/cat.jpg").same)
         for (a, b) in [("https://a.com/IMG_1200.jpg", "https://a.com/IMG_1201.jpg"), ("https://a.com/cat-1.jpg", "https://a.com/cat-2.jpg"), ("https://a.com/cat.jpg?id=1", "https://a.com/cat.jpg?id=2"), ("https://a.com/cat.jpg?s=af01", "https://a.com/cat.jpg?s=af02")] { XCTAssertNotEqual(version(a).same, version(b).same, a) }
         XCTAssertEqual(version("https://a.com/cat-1200x800.jpg").width, 1200)
         for (small, original) in [
@@ -719,8 +723,8 @@ final class FinderTests: XCTestCase {
         for s in ["/downloads/clear", "/dl/vote"] { XCTAssertTrue(SiteGrabber.isRisky(URL(string: "https://x.com" + s)!, inDoubt: true), s) }
         XCTAssertEqual(SiteGrabber.words(in: "removeFrom_share-2Me"), ["remove", "from", "share", "2", "me"])
         func isPrecious(_ s: String, _ text: String? = nil) -> Bool { ContentFinder.isPrecious(URL(string: s)!, text) }
-        for s in ["https://shop.com/dl/8f3a9c/ebook.epub", "https://shop.com/file?token=9f8e7d6c5b4a", "https://shop.com/x/9f8e7d6c5b4a39281706f5e4/a.pdf"] { XCTAssertTrue(isPrecious(s), s) }
-        for s in ["https://a.com/download/v1.2/app.dmg", "https://cdn.a.com/dl/8f3a9c/a.zip", "https://github.com/a/b/releases/download/1.0/a.zip", "https://a.com/files/report-2026.pdf", "https://a.com/dl/a.zip?X-Amz-Signature=9f8e7d6c5b4a39281706f5e4&X-Amz-Date=20261228T000000Z", "https://a.com/wp-content/uploads/9f8e7d6c5b4a39281706f5e4/a.pdf"] { XCTAssertFalse(isPrecious(s), s) }
+        for s in ["https://shop.com/dl/8f3a9c/ebook.epub", "https://shop.com/dl/dQw4w9WgXcQ/a.zip", "https://shop.com/get/Xk3f9sL0pQ2/a.pdf", "https://shop.com/file?token=9f8e7d6c5b4a", "https://shop.com/x/9f8e7d6c5b4a39281706f5e4/a.pdf"] { XCTAssertTrue(isPrecious(s), s) }
+        for s in ["https://a.com/download/v1.2/app.dmg", "https://cdn.a.com/dl/8f3a9c/a.zip", "https://github.com/a/b/releases/download/1.0/a.zip", "https://a.com/files/report-2026.pdf", "https://a.com/dl/a.zip?X-Amz-Signature=9f8e7d6c5b4a39281706f5e4&X-Amz-Date=20261228T000000Z", "https://a.com/wp-content/uploads/9f8e7d6c5b4a39281706f5e4/a.pdf", "https://archive.org/download/BigBuckBunny_124/film.avi", "https://a.com/download/BigBuckBunny_124", "https://a.com/dl/iPhone15ProMax/a.zip", "https://a.com/download/windows10x64/a.exe"] { XCTAssertFalse(isPrecious(s), s) }
         XCTAssertTrue(isPrecious("https://a.com/get/1", "Download (5 credits)"))
     }
 

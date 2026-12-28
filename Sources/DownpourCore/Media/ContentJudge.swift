@@ -379,14 +379,17 @@ extension ContentFinder {
         return secrets.contains { isRandom($0, isDoor ? 6 : 16) }
     }
 
-    /// A long number that nobody could guess, such as "8f3a9c" or "dQw4w9WgXcQ".
+    /// A long number that nobody could guess, such as "8f3a9c" or "dQw4w9WgXcQ". It goes back and forth between digits,
+    /// capitals and small letters, which "BigBuckBunny_124" doesn't.
     private static func isRandom(_ text: String, _ least: Int) -> Bool {
-        let solid = text.filter { $0 != "-" && $0 != "_" }, digits = solid.filter(\.isNumber).count
-        guard solid.utf8.count >= least, solid.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }), digits > 0, digits < solid.count else { return false }
-        if solid.allSatisfy(\.isHexDigit) { return true }
-        // Capitals in the middle of words, and digits in between.
-        return solid.utf8.count >= max(10, least) && solid.contains(where: \.isUppercase) && solid.contains(where: \.isLowercase)
+        let solid = text.filter { $0 != "-" && $0 != "_" }
+        guard solid.utf8.count >= least, solid.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }), solid.contains(where: \.isNumber), solid.contains(where: \.isLetter) else { return false }
+        let kinds = solid.map { $0.isNumber ? 0 : $0.isUppercase ? 1 : 2 }, turns = zip(kinds, kinds.dropFirst()).filter { a, b in a != b && !(a == 1 && b == 2) }.count
+        return turns >= 2 && turns * 3 > solid.count && (solid.allSatisfy(\.isHexDigit) || solid.count >= 10)
     }
+
+    /// Whether a name is a number that nothing else in the world has.
+    private static func isUnique(_ name: String) -> Bool { UUID(uuidString: name) != nil || name.utf8.count >= 24 && name.allSatisfy(\.isHexDigit) && name.contains(where: \.isLetter) }
 
     // MARK: Pictures
 
@@ -448,7 +451,15 @@ extension ContentFinder {
             width = step.split(separator: ",").first { $0.hasPrefix("w") }.flatMap { Int($0.drop { !$0.isNumber }) }
             return false
         }.map { strip($0, isFolder: true) }
-        let stem = strip((last as NSString).deletingPathExtension, isFolder: false)
+        // "cat.jpg.webp" is another version of "cat.jpg".
+        var name = (last as NSString).deletingPathExtension
+        if kinds[(name as NSString).pathExtension.lowercased()] == .picture { name = (name as NSString).deletingPathExtension }
+        let stem = strip(name, isFolder: false)
+        if isUnique(stem) {
+            // Wherever it is, it is that picture: ".../480/<number>.jpg", ".../1536/<number>.jpg".
+            let size = steps.compactMap { Int($0) }.filter { (100...5000).contains($0) }.max()
+            return Version(same: GrabPlan.domain(parts.host?.lowercased() ?? "") + "/" + stem, rank: size ?? width ?? result.rank, width: result.width, height: result.height)
+        }
         let isNamed = kind(of: url) == .picture
         parts.queryItems = parts.queryItems?.filter { item in
             let name = item.name.lowercased(), value = item.value?.lowercased() ?? ""
