@@ -34,7 +34,7 @@ final class SegmentMapTests: XCTestCase {
                 if Int.random(in: 0..<200, using: &random) == 0 { speedsKnown = true }
 
                 if map.segment(ownedBy: me) == nil {
-                    if let claim = map.claim(by: me, minSplit: 4096, speedOf: { speedsKnown ? speeds[$0] : nil }) {
+                    if let claim = map.claim(by: me, minSplit: 4096, overdue: Int.random(in: 0..<20, using: &random) == 0 ? [Int.random(in: 0..<8, using: &random)] : [], speedOf: { speedsKnown ? speeds[$0] : nil }) {
                         XCTAssertEqual(claim.segment.owner, me)
                         if let e = claim.evicted { XCTAssertNil(map.segment(ownedBy: e)) }
                     }
@@ -81,6 +81,20 @@ final class SegmentMapTests: XCTestCase {
         XCTAssertNil(map.reserve(500, count: 100, for: 0), "would leave a hole")
         XCTAssertNil(map.reserve(100, count: 100, for: 1), "not the owner")
         XCTAssertEqual(map.received, 100)
+    }
+
+    func testTheSilentLoseTheirRange() {
+        var map = SegmentMap(total: 1_000_000)
+        for owner in 0...2 { _ = map.claim(by: owner, minSplit: 1024) { _ in nil } }
+        let silent = map.segment(ownedBy: 1)!
+        _ = map.reserve(silent.start, count: 1000, for: 1); map.commit(for: 1)
+        let claim = map.claim(by: 3, minSplit: 1 << 30, overdue: [1]) { _ in nil }
+        XCTAssertEqual(claim?.evicted, 1)
+        XCTAssertEqual(claim?.segment.written, silent.start + 1000, "what it has fetched stays")
+        XCTAssertNil(map.claim(by: 1, minSplit: 1 << 30, overdue: [1]) { _ in nil }, "nothing is left for it")
+        // What nobody has comes first.
+        map.release(0)
+        XCTAssertNil(map.claim(by: 1, minSplit: 1 << 30, overdue: [2]) { _ in nil }?.evicted)
     }
 
     func testAStreamGoesOnWhereNobodyHasBegun() {

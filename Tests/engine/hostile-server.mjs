@@ -38,7 +38,7 @@ export function serve(o) {
   let served = 0;
 
   const server = http.createServer(async (req, res) => {
-    stats.requests++;
+    const number = ++stats.requests;
     stats.headers.push(req.headers);
     const url = new URL(req.url, `http://${req.headers.host}`);
     const range = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range ?? '');
@@ -70,6 +70,7 @@ export function serve(o) {
     if (o.busy && Date.now() - born > o.busy.after && Date.now() - born < o.busy.until) { stats.refused++; res.writeHead(200, { 'content-type': 'text/html' }); return res.end('<h1>Too many visitors. Please wait a moment.</h1>'); }
     if (o.status) { res.writeHead(o.status); return res.end('nope'); }
 
+    if (o.sleepy && number % o.sleepy === 0) { stats.slept = (stats.slept ?? 0) + 1; return; } // no answer, ever
     if (o.once && served) {
       stats.refused++;
       if (o.once === 'hang') return;

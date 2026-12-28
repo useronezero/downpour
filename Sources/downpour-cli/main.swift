@@ -123,15 +123,17 @@ job.onEvent = { event in
 job.start()
 
 let timer = DispatchSource.makeTimerSource(queue: .global())
-var ticks = 0
+var ticks = 0, before: [Int: Int64] = [:]
 timer.schedule(deadline: .now() + 0.05, repeating: 0.05)
 timer.setEventHandler {
     let s = job.snapshot()
     peak = max(peak, s.connections.filter { $0.status == .receiving }.count)
     ticks += 1
     if timeline, ticks % 10 == 0 {
-        FileHandle.standardError.write(Data(String(format: "%5.1fs %9lld %8.0f KB/s conns %d %@\n", Date().timeIntervalSince(started), s.received,
-                                                   s.speed / 1000, s.connections.filter { $0.status == .receiving }.count, "\(s.phase)").utf8))
+        // One letter for each connection: R gets something, r got nothing in the last half second, c waits for an answer.
+        let each = s.connections.map { c in c.status == .connecting ? "c" : c.status == .idle ? "." : c.status == .waiting ? "w" : c.received > (before[c.id] ?? 0) ? "R" : "r" }.joined()
+        before = Dictionary(s.connections.map { ($0.id, $0.received) }) { $1 }
+        FileHandle.standardError.write(Data(String(format: "%5.1fs %9lld %8.0f KB/s  %@  %@\n", Date().timeIntervalSince(started), s.received, s.speed / 1000, each, "\(s.phase)").utf8))
     }
     if let stopAfter, s.received >= stopAfter { timer.cancel(); job.stop { report("stopped") } }
 }

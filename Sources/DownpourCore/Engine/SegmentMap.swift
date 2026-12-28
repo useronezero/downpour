@@ -51,12 +51,17 @@ public struct SegmentMap: Equatable {
     /// proportion to how fast the two connections are, so that both should finish together. A
     /// crawling connection near the end of a file loses its range entirely.
     ///
-    /// - Parameter speedOf: bytes per second of a connection, or nil if it is too new to judge.
-    public mutating func claim(by owner: Int, minSplit: Int64, speedOf: (Int) -> Double?) -> Claim? {
-        if let i = segments.firstIndex(where: { $0.owner == nil && !$0.isDone }) {
+    /// - Parameters:
+    ///   - overdue: connections that have been silent for unusually long. They lose their range as well.
+    ///   - speedOf: bytes per second of a connection, or nil if it is too new to judge.
+    public mutating func claim(by owner: Int, minSplit: Int64, overdue: Set<Int> = [], speedOf: (Int) -> Double?) -> Claim? {
+        func isFree(_ s: Segment) -> Bool { !s.isDone && s.owner == nil }
+        func isStuck(_ s: Segment) -> Bool { !s.isDone && s.owner.map { $0 != owner && overdue.contains($0) } == true }
+        if let i = segments.firstIndex(where: isFree) ?? segments.firstIndex(where: isStuck) {
+            let loser = segments[i].owner
             segments[i].owner = owner
             segments[i].reserved = segments[i].written
-            return Claim(segment: segments[i], evicted: nil)
+            return Claim(segment: segments[i], evicted: loser)
         }
 
         let known = segments.compactMap { $0.isDone ? nil : $0.owner.flatMap(speedOf) }

@@ -102,6 +102,15 @@ const tests = {
     same(r, s.sha());
     return `${r.seconds.toFixed(1)}s`;
   },
+  async 'every third request is never answered'() {
+    const s = await serve({ size: 12 * MB, perConn: 2 * MB, latency: 150, sleepy: 3 }), r = await run('sleepy', [s.url + '/f.bin']);
+    same(r, s.sha()); check(s.stats.slept > 3 && r.seconds < 12, `took ${r.seconds}, ${s.stats.slept} slept`); // without taking over, it takes over 20 s
+    return `${r.seconds.toFixed(1)}s, ${s.stats.slept} of ${s.stats.requests} without an answer`;
+  },
+  async 'a server that takes 3 seconds for every answer'() {
+    const s = await serve({ size: 12 * MB, perConn: 2 * MB, latency: 3000 }), r = await run('slowanswer', [s.url + '/f.bin']);
+    same(r, s.sha()); check(s.stats.requests < 40, `hurried: ${s.stats.requests} requests`); return `${r.seconds.toFixed(1)}s, ${s.stats.requests} requests`;
+  },
   async 'connections keep dropping'() {
     const s = await serve({ size: 40 * MB, perConn: 4 * MB, drop: { chance: 0.6, within: 2 * MB } });
     const r = await run('drop', [s.url + '/f.bin']);

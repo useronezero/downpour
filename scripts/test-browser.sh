@@ -1,13 +1,14 @@
 #!/bin/bash
-# Runs the browser tests in parts, three at a time. Usage: test-browser.sh <Downpour.app> <fixtures> [browser binary]
+# Runs the browser tests in parts, three at a time if this Mac can take it. Usage: test-browser.sh <Downpour.app> <fixtures> [browser binary]
 # The app has to be a debug build. Without a window, Edge closes itself after 31 seconds, so it gets smaller parts.
 cd "$(dirname "$0")/.."; T="${TEST_TMP:-$(mktemp -d)}"; B="${3:-/Applications/Google Chrome.app/Contents/MacOS/Google Chrome}"
-N=3; [[ "$B" = *Edge* ]] && N=9
+PARTS=3; [[ "$B" = *Edge* ]] && PARTS=9
+AT_ONCE=1; [ "$(sysctl -n hw.ncpu)" -ge 8 ] && AT_ONCE=3
 status=0
-for ((first = 1; first <= N; first += 3)); do
-  pids=()
-  for n in $first $((first + 1)) $((first + 2)); do node Tests/e2e/run.mjs "$1" "$2" "$B" $n/$N > "$T/e2e-$n.txt" 2>&1 & pids+=($!); done
+for ((first = 1; first <= PARTS; first += AT_ONCE)); do
+  pids=(); files=()
+  for ((n = first; n < first + AT_ONCE; n++)); do files+=("$T/e2e-$n.txt"); node Tests/e2e/run.mjs "$1" "$2" "$B" $n/$PARTS > "$T/e2e-$n.txt" 2>&1 & pids+=($!); done
   for p in "${pids[@]}"; do wait "$p" || status=1; done
-  cat "$T/e2e-$first.txt" "$T/e2e-$((first + 1)).txt" "$T/e2e-$((first + 2)).txt"
+  cat "${files[@]}"
 done
 exit $status
