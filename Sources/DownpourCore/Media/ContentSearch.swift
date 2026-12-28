@@ -103,6 +103,9 @@ final class ContentSearch: @unchecked Sendable {
     var others: [Tip]? = []
     /// Links to videos that the engine is being asked about anyway. They count if it doesn't get anywhere.
     var spares: [String: Tip] = [:]
+    /// Players that the engine is being asked about right now, and what to do if that gets nowhere. What it says about the page
+    /// names the same ones.
+    var players: [String: () -> Void] = [:]
 
     init(page: URL, title: String?, leads: [ContentFinder.Lead], visitor: RequestSpec?, proxy: ProxySettings?, renew: (@Sendable () async -> Bool)?, border: Border, reader: @escaping ContentFinder.Reader) {
         self.page = page
