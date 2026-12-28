@@ -42,8 +42,8 @@ enum Muxer {
         }
         guard inputs.count == 1 else { throw problem ?? .unsupported("The sound and picture of this video don’t fit together. Try another quality.") }
         let file = try keep(inputs[0], in: work)
-        if file.pathExtension == "ts" { say("Not everything in this video fits into an MP4, so it stays a .ts file. VLC and IINA play it.") }
-        else if problem == .damaged { say("Much of this video is damaged, so it may not play to the end.") }
+        if problem == .damaged { say("Much of this video is damaged, so it may not play to the end.") }
+        else if file.pathExtension == "ts" { say("Not everything in this video fits into an MP4, so it stays a .ts file. VLC and IINA play it.") }
         return file
     }
 

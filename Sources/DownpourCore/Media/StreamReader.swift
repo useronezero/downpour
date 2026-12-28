@@ -70,7 +70,9 @@ final class StreamReader {
 
     private let file: JoinInput, only: Bool?, isBare: Bool
     private var at = 0, isInStep = false, isOver = false
-    private var streams: [Int: Stream] = [:], others = Set<Int>(), strange = Set<Int>()
+    private var streams: [Int: Stream] = [:], strange = Set<Int>()
+    /// What can be left out, and whether nobody knows what it is.
+    private var others: [Int: Bool] = [:]
     private var map: Int?, tables: [Int: [UInt8]] = [:], known: [UInt8] = []
     /// The part that is being read, the last time in it, and whether something says that another one begins.
     private var part = 0, now: Int64?, isTurn = false
@@ -123,7 +125,7 @@ final class StreamReader {
         if number == 0 || number == map { return try read(table: number, body, begins) }
         if strange.contains(number), begins { throw DownloadError.unsupported("Downpour can’t join a video of this kind.") }
         guard let s = streams[number] else {
-            if others.contains(number) { hasDoubts = true } else if number >= 0x20, number < 0x1FF0 { lost += 188 }
+            if let isUnknown = others[number] { hasDoubts = hasDoubts || isUnknown } else if number >= 0x20, number < 0x1FF0 { lost += 188 }
             return
         }
         guard p[3] & 0xC0 == 0 else { throw DownloadError.protected }
@@ -210,7 +212,7 @@ final class StreamReader {
 
     private func follow(_ t: [UInt8]) throws {
         var now: [Int: Stream] = [:], pictures = 0, sounds = 0, i = 12 + (Int(t[10] & 15) << 8 | Int(t[11]))
-        (others, strange) = ([], [])
+        (others, strange) = ([:], [])
         while i + 5 <= t.count {
             let number = Int(t[i + 1] & 31) << 8 | Int(t[i + 2]), end = min(t.count, i + 5 + (Int(t[i + 3] & 15) << 8 | Int(t[i + 4]))), type = t[i]
             var name = "", language: [UInt8] = [], j = i + 5
@@ -245,9 +247,8 @@ final class StreamReader {
                 // The table can change while a packet is on its way.
                 if let old = streams[number], old.lane === lane, old.format == format { now[number] = old } else { now[number] = Stream(lane, format) }
             } else if only != nil || name == "text" || [0x05, 0x15, 0x86].contains(type) || (0x0A...0x0E).contains(type) || (0x16...0x19).contains(type) || (0x90...0x92).contains(type) {
-                // Subtitles, notes for the player and the like. They don't count.
-                others.insert(number)
-            } else if type == 0x06, !["Opus", "AV01", "AC-4", "DTS1", "DTS2", "DTS3", "VC-1"].contains(name) { others.insert(number) } else { strange.insert(number) }
+                others[number] = false // subtitles, notes for the player and the like
+            } else if type == 0x06, !["Opus", "AV01", "AC-4", "DTS1", "DTS2", "DTS3", "VC-1"].contains(name) { others[number] = true } else { strange.insert(number) }
         }
         for (number, old) in streams.sorted(by: { $0.key < $1.key }) where now[number] !== old { try finish(old) }
         isTurn = true
@@ -285,7 +286,7 @@ final class StreamReader {
         try s.data.withUnsafeBytes { b in
             var start: Int?, i = 2
             func unit(_ to: Int) throws {
-                guard var from = start else { return }
+                guard let from = start else { return }
                 var to = to
                 while to > from, b[to - 1] == 0 { to -= 1 }
                 guard to - from > (isHEVC ? 2 : 1) else { return }
@@ -299,7 +300,6 @@ final class StreamReader {
                     withUnsafeBytes(of: UInt32(to - from).bigEndian) { body.append(contentsOf: $0) }
                     body.append(contentsOf: b[from..<to])
                 }
-                from = to
             }
             while i < b.count, let found = memchr(b.baseAddress! + i, 1, b.count - i) {
                 i = b.baseAddress!.distance(to: found)
@@ -364,7 +364,8 @@ final class StreamReader {
                     continue
                 }
                 if s.format == nil { s.format = Self.format(of: b, i) }
-                guard let format = s.format, let f = Self.frame(b, i, format), s.isInStep || i + f.length + 10 > b.count || Self.frame(b, i + f.length, format) != nil || isBare && b[i + f.length] == 0x49 else {
+                // Any two bytes can look like the beginning of a moment, but not when another one follows right behind it.
+                guard let format = s.format, let f = Self.frame(b, i, format), s.isInStep || f.samples > 0 && (i + f.length + 10 > b.count || Self.frame(b, i + f.length, format) != nil || isBare && b[i + f.length] == 0x49) else {
                     s.isInStep = false
                     lost += 1
                     i += 1

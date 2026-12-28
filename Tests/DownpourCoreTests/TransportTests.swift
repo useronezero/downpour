@@ -182,6 +182,20 @@ final class TransportTests: XCTestCase {
         XCTAssertEqual(film.tracks.map(\.language), [0x55C4, 0x15C7, 0x10B5])
     }
 
+    /// A recording can begin anywhere, and what is left of a moment of sound can look like the head of another.
+    func testBeginsInTheMiddle() throws {
+        let clip = Clip()
+        var stream = Packer()
+        stream.tables(map: 0x1000, [(0x1B, 0x100, Data()), (0x0F, 0x101, Data())])
+        stream.packet(of: 0x101, 0xC0, Data([1, 2, 3, 0xFF, 0xF1, 0x4C, 0x80, 0x7F, 0xFF, 0xFE]) + Data(repeating: 5, count: 90), shown: clip.sounds[0].time)
+        for m in clip.sounds { stream.packet(of: 0x101, 0xC0, Clip.adts(m.data), shown: m.time) }
+        for m in clip.pictures[17...] { stream.packet(of: 0x100, 0xE0, clip.annexB(m, true), shown: m.shown, decoded: m.time) }
+        let film = try joined(stream.data)
+        // Nobody can decode a picture without the one it is made from.
+        XCTAssertEqual(film.tracks[0].data, clip.pictures[30...].map(\.inMP4))
+        XCTAssertEqual(film.tracks[1].data.suffix(clip.sounds.count - 1), clip.sounds.dropFirst().map(\.data)[...])
+    }
+
     /// Settings can come in more than one unit, and in a later picture.
     func testSeveralSettings() throws {
         var clip = Clip()
@@ -238,6 +252,15 @@ final class TransportTests: XCTestCase {
             try check(MP4Film(Data(contentsOf: result)), [clip], name)
             XCTAssertEqual(said, [], name)
         }
+        // It can also be silent. Notes don't make sound, but something without a name might be some.
+        func silent(_ type: UInt8) -> Data {
+            var s = Packer()
+            s.tables(map: 0x1000, [(0x1B, 0x100, Data()), (type, 0x102, Data())])
+            for m in clip.pictures { s.packet(of: 0x100, 0xE0, clip.annexB(m, true), shown: m.shown, decoded: m.time); s.packet(of: 0x102, 0xBD, Data(repeating: 9, count: 20), shown: m.time) }
+            return s.data
+        }
+        let quiet = try await mux(silent(0x15)), unsure = try await mux(silent(0x06))
+        XCTAssertEqual([quiet.lastPathComponent, unsure.lastPathComponent], ["output.mp4", "output.ts"])
         // Most of it is something else, so an MP4 would be much shorter than the video.
         var rest = clip.packed()
         rest += Data((0..<rest.count / 4).map { UInt8(truncatingIfNeeded: $0 &* 31) })
