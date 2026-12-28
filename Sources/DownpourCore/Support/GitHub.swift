@@ -53,7 +53,7 @@ extension GitHubRelease.Asset {
         let job = SegmentedDownload(spec: RequestSpec(url: url), part: part, state: state, options: options)
         let ticker = Task { while !Task.isCancelled { progress(job.snapshot().received); try? await Task.sleep(for: .milliseconds(200)) } }
         defer { ticker.cancel() }
-        let answer = Answer()
+        let answer = Answer<URL>()
         let result: URL = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { c in
                 answer.wait(c)
@@ -74,27 +74,5 @@ extension GitHubRelease.Asset {
         }
         try? FileManager.default.removeItem(at: file)
         try FileManager.default.moveItem(at: result, to: file)
-    }
-}
-
-/// Passes on whichever result comes first: the download can finish at the very moment it is cancelled.
-private final class Answer: @unchecked Sendable {
-    private let lock = NSLock()
-    private var waiting: CheckedContinuation<URL, Error>?
-    private var early: Result<URL, Error>?
-
-    func wait(_ c: CheckedContinuation<URL, Error>) {
-        let known = lock.withLock { () -> Result<URL, Error>? in if early == nil { waiting = c }; return early }
-        if let known { c.resume(with: known) }
-    }
-
-    func give(_ result: Result<URL, Error>) {
-        let c = lock.withLock { () -> CheckedContinuation<URL, Error>? in
-            guard early == nil else { return nil }
-            early = result
-            defer { waiting = nil }
-            return waiting
-        }
-        c?.resume(with: result)
     }
 }

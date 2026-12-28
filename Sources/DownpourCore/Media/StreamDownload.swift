@@ -25,6 +25,8 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
     private var received: Int64 = 0
     private var meter = SpeedMeter()
     private var stopping: [() -> Void] = []
+    /// Does the fetching for the few sites where Downpour can't.
+    private var helper: ToolDownload?
 
     private enum Piece: Equatable { case waiting, active, done(Int64), missing }
 
@@ -79,15 +81,36 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
         if let running { running.cancel() } else { completion?() }
     }
 
-    public func setConnections(_ count: Int) { lock.withLock { connections = max(1, count) } }
+    public func setConnections(_ count: Int) { lock.withLock { connections = max(1, count); helper?.setConnections(connections) } }
     public func limitChanged() {}
     public func reconnect() { lock.withLock { workers }.forEach { $0.abort() } }
 
     // MARK: - Work
 
     private func run() async throws -> URL {
-        let fetcher = Fetcher(spec, proxy: proxy)
-        var plan = try await StreamPlan.make(source, using: fetcher)
+        do { return try await fetchAndJoin() } catch is StreamPlan.NotOurs { return try await handOver() }
+    }
+
+    private func handOver() async throws -> URL {
+        guard case .tool(let page, let format, let sort, let ext) = source else { throw DownloadError.damaged }
+        try Task.checkCancellation()
+        onEvent?(.ready(ResourceInfo(finalURL: spec.url, total: nil, mime: "video/mp4", dispositionName: nil, etag: nil, lastModified: nil)))
+        let helper = lock.withLock { () -> ToolDownload in
+            let h = ToolDownload(page: page, as: spec, format: format, sort: sort, ext: ext, work: work.appendingPathComponent("engine", isDirectory: true), connections: connections, proxy: proxy, limiters: limiters)
+            self.helper = h
+            return h
+        }
+        return try await helper.run()
+    }
+
+    private func look(using fetcher: Fetcher, isFresh: Bool) async throws -> StreamPlan {
+        guard case .tool(let page, let format, let sort, _) = source else { return try await StreamPlan.make(source, using: fetcher) }
+        return try await StreamPlan.page(page, format, sort, as: spec, isFresh: isFresh, proxy: proxy)
+    }
+
+    private func fetchAndJoin() async throws -> URL {
+        var plan = try await look(using: Fetcher(spec, proxy: proxy), isFresh: false)
+        let fetcher = Fetcher(plan.visitor ?? spec, proxy: proxy)
         try prepare(plan)
         onEvent?(.ready(ResourceInfo(finalURL: spec.url, total: nil, mime: source.isVideo ? "video/mp4" : nil, dispositionName: nil, etag: nil, lastModified: nil)))
 
@@ -105,14 +128,19 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
         defer { ticker.cancel() }
 
         // Addresses of pieces can expire while downloading. Looking up the playlist again gives new ones.
-        for round in 0... {
-            do { try await fetchAll(plan, keys: KeyCache(fetcher)); break } catch let e as DownloadError {
-                guard case .http(let code) = e, [401, 403, 410].contains(code) else { throw e }
-                guard round < 3 else { throw DownloadError.linkExpired(code) }
-                let fresh = try await StreamPlan.make(source, using: fetcher)
-                guard fresh.tracks.map(\.parts.count) == plan.tracks.map(\.parts.count) else { throw DownloadError.linkExpired(code) }
-                plan = fresh
+        do {
+            for round in 0... {
+                do { try await fetchAll(plan, keys: KeyCache(fetcher)); break } catch let e as DownloadError {
+                    guard case .http(let code) = e, [401, 403, 410].contains(code) else { throw e }
+                    guard round < 3 else { throw DownloadError.linkExpired(code) }
+                    let fresh = try await look(using: fetcher, isFresh: true)
+                    guard Self.layout(fresh) == Self.layout(plan) else { throw DownloadError.linkExpired(code) }
+                    plan = fresh
+                }
             }
+        } catch let e as DownloadError {
+            // What a site doesn't give to Downpour, it perhaps gives to yt-dlp.
+            switch e { case .http, .linkExpired, .unsupported: if case .tool = source { throw StreamPlan.NotOurs() }; throw e; default: throw e }
         }
 
         if case .zip(let entries) = source { return try unpack(entries, plan) }
@@ -142,7 +170,7 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
     private func prepare(_ plan: StreamPlan) throws {
         let fm = FileManager.default
         let note = work.appendingPathComponent("layout")
-        let layout = plan.tracks.map { "\($0.container):\($0.parts.count)" + ($0.entries.first.map { "@\($0.offset)" } ?? "") }.joined(separator: ",")
+        let layout = Self.layout(plan)
         if (try? String(contentsOf: note, encoding: .utf8)) != layout {
             try? fm.removeItem(at: work)
             try fm.createDirectory(at: work, withIntermediateDirectories: true)
@@ -156,21 +184,30 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
                 return .done(size)
             }
         }
-        let ranges = plan.tracks.flatMap(\.parts).map(\.range)
-        let exact = ranges.contains { $0 == nil } ? nil : ranges.reduce(Int64(0)) { $0 + Int64($1!.count) }
+        let sizes = plan.tracks.flatMap(\.parts).map { $0.range.map { Int64($0.count) } ?? $0.size }
+        let exact = sizes.contains { $0 == nil } ? nil : sizes.reduce(Int64(0)) { $0.plus($1!) }
         lock.withLock { self.plan = plan; pieces = found; received = total; exactTotal = exact; phase = .downloading }
+    }
+
+    /// Pieces from an earlier run are only of use if this hasn't changed.
+    private static func layout(_ plan: StreamPlan) -> String {
+        plan.tracks.map { t in
+            let end = t.id.isEmpty ? "" : "\(t.id):\(t.parts.last?.range?.upperBound ?? 0):"
+            return end + "\(t.container):\(t.parts.count)" + (t.entries.first.map { "@\($0.offset)" } ?? "")
+        }.joined(separator: ",")
     }
 
     private func file(_ track: Int, _ index: Int) -> URL { work.appendingPathComponent(String(format: "%d-%06d", track, index)) }
 
     private func fetchAll(_ plan: StreamPlan, keys: KeyCache) async throws {
-        let jar = URLSessionConfiguration.ephemeral.httpCookieStorage
-        spec.fill(jar)
-        let crew = (0..<maxWorkers).map { Worker(spec, index: $0, configuration: .download(jar: jar, proxy: proxy, perHost: 1), limiters: limiters) }
+        let jar = URLSessionConfiguration.ephemeral.httpCookieStorage, who = plan.visitor ?? spec
+        who.fill(jar)
+        let crew = (0..<maxWorkers).map { Worker(who, index: $0, configuration: .download(jar: jar, proxy: proxy, perHost: 1), limiters: limiters) }
         lock.withLock { workers.forEach { $0.close() }; workers = crew }
         try await withThrowingTaskGroup(of: Void.self) { group in
             for worker in crew { group.addTask { try await self.keepFetching(worker, plan, keys) } }
-            try await group.waitForAll()
+            // Not `waitForAll`: that would leave the others waiting for work after one has failed.
+            while try await group.next() != nil {}
         }
     }
 
@@ -188,7 +225,7 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
             guard let job else { try await Task.sleep(for: .milliseconds(200)); continue }
             guard let (t, i) = job else { return }
             do {
-                let size = try await fetch(plan.tracks[t].parts[i], to: file(t, i), worker, keys)
+                let size = try await fetch(plan.tracks[t].parts[i], as: plan.visitor ?? spec, to: file(t, i), worker, keys)
                 lock.withLock { pieces[t][i] = .done(size) }
             } catch {
                 lock.withLock { pieces[t][i] = .waiting }
@@ -203,9 +240,14 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
         }
     }
 
-    private func fetch(_ part: StreamPlan.Part, to file: URL, _ worker: Worker, _ keys: KeyCache) async throws -> Int64 {
+    private func fetch(_ part: StreamPlan.Part, as who: RequestSpec, to file: URL, _ worker: Worker, _ keys: KeyCache) async throws -> Int64 {
+        if let bytes = part.bytes {
+            do { try bytes.write(to: file, options: .atomic) } catch { throw DownloadError.diskFull(needed: Int64(bytes.count)) }
+            lock.withLock { received += Int64(bytes.count) }
+            return Int64(bytes.count)
+        }
         let scratch = file.appendingPathExtension("tmp")
-        let request = spec.urlRequest(to: part.url, range: part.range.map { "bytes=\($0.lowerBound)-\($0.upperBound - 1)" })
+        let request = who.urlRequest(to: part.url, range: part.range.map { "bytes=\($0.lowerBound)-\($0.upperBound - 1)" })
         var attempt = 0
         while true {
             try Task.checkCancellation()
@@ -214,6 +256,7 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
                 try await worker.fetch(request, to: scratch, expecting: part.range) { [self] n in
                     lock.withLock { received += Int64(n); counted += Int64(n) }
                 }
+                if let range = part.range, counted != range.count { throw DownloadError.network("The connection was lost.") }
                 if let key = part.key { try decrypt(scratch, key: try await keys.key(key.url), iv: key.iv) }
                 try? FileManager.default.removeItem(at: file)
                 try FileManager.default.moveItem(at: scratch, to: file)
@@ -272,7 +315,8 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
     // MARK: - Progress
 
     public func snapshot() -> JobSnapshot {
-        lock.withLock {
+        if let helper = lock.withLock({ phase == .connecting || phase == .downloading ? helper : nil }) { return helper.snapshot() }
+        return lock.withLock {
             var s = JobSnapshot()
             s.phase = phase
             s.received = received
@@ -292,7 +336,7 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
                 s.total = max(estimate, received)
             }
             let done = all.filter { if case .done = $0 { return true } else { return $0 == .missing } }.count
-            if case .processing = phase { s.fraction = 1 } else if !all.isEmpty { s.fraction = Double(done) / Double(all.count) }
+            if case .processing = phase { s.fraction = 1 } else if !all.isEmpty, exactTotal == nil { s.fraction = Double(done) / Double(all.count) }
 
             // Neighbouring pieces in the same state are drawn as one.
             var i = 0

@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/icon.png" width="112" alt=""></p>
 <h1 align="center">Downpour</h1>
-<p align="center">A fast download manager for the Mac, in the spirit of Internet Download Manager.<br>It fetches each file over up to 32 connections, takes over downloads from your browser, and saves videos from web pages. Free and open source.</p>
+<p align="center">A fast download manager for the Mac, in the spirit of Internet Download Manager.<br>It fetches each file over up to 32 connections, takes over downloads from your browser, and catches the videos on web pages, from YouTube in 4K to a player hidden in a corner. Free and open source.</p>
 <p align="center"><a href="https://github.com/useronezero/downpour/releases/latest/download/Downpour.dmg"><img src="docs/download.svg" width="264" height="56" alt="Download for Mac"></a></p>
 <p align="center">macOS 14 or newer, on Apple silicon or Intel</p>
 
@@ -12,7 +12,7 @@
 2. Open Downpour. The first time, macOS says that it can't check the app. Click **Done**, go to **System Settings > Privacy & Security**, scroll down, and click **Open Anyway**.
 3. Downpour shows you how to [connect your browser](#connect-your-browser).
 
-Step 2 is needed because Apple only vouches for apps from developers who pay for that. If you'd rather not take our word for it, all of the source is here, and every release is [built from it in public](.github/workflows/release.yml).
+Step 2 is needed because Apple only vouches for apps from developers who pay for that. If you'd rather not take our word for it, all of the source is here, and every release is [built from it in public](.github/workflows/release.yml). Only yt-dlp, the part that understands sites like YouTube, comes ready-made from [its own project](https://github.com/yt-dlp/yt-dlp).
 
 If you use Terminal, this does steps 1 and 2 for you:
 
@@ -49,8 +49,14 @@ If another download manager's extension is on, turn it off. Otherwise both grab 
 
 **Your browser**
 - Click a download, and it lands in Downpour. If Downpour can't get it, the browser simply carries on.
-- Point at a video, click **Download** and pick a quality. Or paste the address of the page into Downpour, which works with any browser. For YouTube and many other sites, Downpour offers to fetch [yt-dlp](https://github.com/yt-dlp/yt-dlp), the free helper this needs.
 - Hold Option while clicking to use the browser instead.
+
+**Videos and music**
+- A **Download** button appears on every video by itself. Click it and pick a quality, up to 8K, or only the sound.
+- YouTube and more than 1,000 other sites are understood directly. The engine for that, [yt-dlp](https://github.com/yt-dlp/yt-dlp), is built in and keeps itself up to date (you can turn that off), so there is nothing else to install.
+- Elsewhere, whatever a player fetches is caught as it plays.
+- **Find downloadable content** goes through a whole page, with its players, scripts, data and embedded pages, and lists every video, song, picture, document and archive it can find.
+- No extension? Paste the address of a page into Downpour.
 
 **Many files at once**
 - Choose from all the links on a page, or search a whole website for pictures, music or documents.
@@ -81,17 +87,18 @@ What IDM has and Downpour doesn't: about 30 languages (Downpour is in English), 
 ## Good to know
 
 - Many connections help most when a server limits the speed of each one. They can't make your internet connection faster than it is.
-- Videos protected by DRM (Netflix, Disney+ and similar) and live streams can't be downloaded.
+- Videos protected by DRM (Netflix, Disney+ and similar, and some on other sites) and live streams can't be downloaded.
+- 4K from YouTube needs a player such as [IINA](https://iina.io) or VLC on many Macs, because Apple's own can't show it. 1080p and below play everywhere.
 - Please only download what you have the right to.
 - Scripts can add downloads too: `open "downpour://add?url=https://example.com/file.zip"`. Downpour asks first, and fetches nothing before you say yes.
 
 ## Privacy
 
-Downpour has no accounts and collects nothing. It talks to the servers you download from, to GitHub once a day to look for a new version (you can turn that off), and to GitHub for the video helper if you want it. [The details](PRIVACY.md).
+Downpour has no accounts and collects nothing. It talks to the servers you download from, and to GitHub to look for new versions of itself and of its video engine. You can turn both off. [The details](PRIVACY.md).
 
 ## Build it yourself
 
-You need Xcode 27 or its command line tools. To build Downpour and put it in your Applications folder:
+You need Xcode 27 or its command line tools. To build Downpour (which fetches 56 MB for the video engine) and put it in your Applications folder:
 
 ```bash
 scripts/install.sh
@@ -103,10 +110,13 @@ scripts/install.sh
 | `Sources/Downpour` | The app |
 | `Sources/DownpourHost` | The helper that browsers start to reach the app |
 | `Extension`, `Extension-Firefox` | The browser extension |
+| `Vendor/quickjs` | A small JavaScript engine that the video engine needs for YouTube |
 | `Tests` | Unit tests, badly behaved servers, and tests that click links in a real browser |
 
 `scripts/test.sh` runs every test. It needs Node and ffmpeg. [Publishing a new version](docs/publishing.md) is described separately.
 
 ## License
 
-[MIT](LICENSE). Downpour has nothing to do with Tonec, the makers of Internet Download Manager.
+Downpour's own code is under the [MIT license](LICENSE), and so is [QuickJS-ng](https://github.com/quickjs-ng/quickjs), whose source is in `Vendor`. The app also contains [yt-dlp](https://github.com/yt-dlp/yt-dlp), a separate program whose Mac version is under the GNU General Public License, version 3 or later, as a whole. Its source is next to the app on the [release page](https://github.com/useronezero/downpour/releases). All licenses are in the [Acknowledgements](Assets/Engine/Acknowledgements.txt).
+
+Downpour has nothing to do with Tonec, the makers of Internet Download Manager.

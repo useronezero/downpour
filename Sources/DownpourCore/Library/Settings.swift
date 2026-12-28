@@ -142,6 +142,8 @@ public struct Settings: Codable, Equatable, Sendable {
     public var resumeAtLaunch = true
     public var watchClipboard = false
     public var checkForUpdates = true
+    /// Whether yt-dlp may be renewed on its own.
+    public var updatesEngine = true
     /// A program that gets the path of every finished file, such as a virus scanner.
     public var script: String?
 
@@ -170,7 +172,7 @@ public struct Settings: Codable, Equatable, Sendable {
         c.read(.sortByCategory, &sortByCategory); c.read(.categories, &categories); c.read(.askBeforeDownload, &askBeforeDownload)
         c.read(.showProgressWindow, &showProgressWindow); c.read(.showCompleteWindow, &showCompleteWindow); c.read(.playSound, &playSound)
         c.read(.showMenuBarIcon, &showMenuBarIcon); c.read(.showDropTarget, &showDropTarget); c.read(.resumeAtLaunch, &resumeAtLaunch); c.read(.watchClipboard, &watchClipboard)
-        c.read(.checkForUpdates, &checkForUpdates); c.read(.limitOn, &limitOn); c.read(.limit, &limit); c.read(.quota, &quota)
+        c.read(.checkForUpdates, &checkForUpdates); c.read(.updatesEngine, &updatesEngine); c.read(.limitOn, &limitOn); c.read(.limit, &limit); c.read(.quota, &quota)
         c.read(.captureOn, &captureOn); c.read(.captureVideo, &captureVideo); c.read(.captureMinimum, &captureMinimum)
         c.read(.skipHosts, &skipHosts); c.read(.skipExtensions, &skipExtensions)
         script = try? c.decodeIfPresent(String.self, forKey: .script)

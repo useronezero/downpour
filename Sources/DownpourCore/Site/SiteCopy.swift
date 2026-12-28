@@ -136,7 +136,8 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
 
         try await withThrowingTaskGroup(of: Void.self) { group in
             for n in 0..<8 { group.addTask { try await self.keepFetching(n) } }
-            try await group.waitForAll()
+            // Not `waitForAll`: that would leave the others waiting for work after one has failed.
+            while try await group.next() != nil {}
         }
 
         save()

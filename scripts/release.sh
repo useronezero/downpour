@@ -1,5 +1,6 @@
 #!/bin/bash
 # Makes everything a release needs, in one folder. Usage: release.sh [output folder]
+# SOURCES=yes adds the source of yt-dlp, which has to be on the same page as the app. GitHub does that by itself.
 # With SIGN_IDENTITY and NOTARY_PROFILE set (see docs/publishing.md), Apple checks it too, and macOS opens it
 # without asking.
 set -euo pipefail
@@ -26,5 +27,8 @@ if [ -n "${NOTARY_PROFILE:-}" ]; then
 fi
 scripts/make-extension.sh chrome "$OUT/Downpour-extension-Chrome.zip"
 cp "$OUT/Downpour.app/Contents/Resources/Downpour.xpi" "$OUT/Downpour-extension-Firefox.xpi"
-(cd "$OUT" && shasum -a 256 Downpour.dmg Downpour.zip Downpour-extension-Chrome.zip Downpour-extension-Firefox.xpi > SHA256SUMS)
+FILES=(Downpour.dmg Downpour.zip Downpour-extension-Chrome.zip Downpour-extension-Firefox.xpi)
+rm -f "$OUT"/*-source.tar.gz
+if [ "${SOURCES:-no}" = yes ]; then scripts/get-engine.sh --sources .build/engine; cp .build/engine/*-source.tar.gz "$OUT/"; FILES+=(yt-dlp-source.tar.gz mutagen-source.tar.gz); fi
+(cd "$OUT" && shasum -a 256 "${FILES[@]}" > SHA256SUMS)
 echo "Downpour $VERSION is in $OUT:"; cat "$OUT/SHA256SUMS"

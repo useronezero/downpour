@@ -13,6 +13,7 @@ struct VideoPageView: View {
 
     @State private var isLooking = false
     @State private var offer: MediaOffer?
+    @State private var question: Task<Void, Never>?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -41,6 +42,7 @@ struct VideoPageView: View {
         .frame(width: 440)
         .tint(Palette.water)
         .onAppear { if startsAtOnce { look() } }
+        .onDisappear { question?.cancel() }
     }
 
     private func choices(_ offer: MediaOffer) -> some View {
@@ -59,8 +61,10 @@ struct VideoPageView: View {
         isLooking = true
         offer = nil
         let engine = windows.engine
-        Task {
-            offer = await MediaInspector.inspectPage(page) { await engine.renew() }
+        question = Task {
+            let answer = await MediaInspector.inspectPage(page) { await engine.renew() }
+            guard !Task.isCancelled else { return }
+            offer = answer
             isLooking = false
         }
     }

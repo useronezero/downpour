@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."; mkdir -p "$1"; OUT="$(cd "$1" && pwd)"; T="$(mktemp -d)"
 trap 'kill $SERVER 2>/dev/null; rm -rf "$T"' EXIT; SERVER=
-scripts/build-app.sh debug "$T" 2>&1 | grep -E "error|Built"
+ENGINE=no scripts/build-app.sh debug "$T" 2>&1 | grep -E "error|Built"
 for A in light dark; do
   node scripts/demo-server.mjs 8799 & SERVER=$!; sleep 0.4
   mkdir -p "$T/$A"; echo "{\"folder\":\"$T/$A/Downloads\",\"showMenuBarIcon\":false}" > "$T/$A/settings.json"

@@ -22,6 +22,12 @@ try {
   const jobs = [[web.url + '/web.zip', 'web.zip', web], [plain.url + '/plain.zip', 'plain.zip', plain], [ftp.url + '/pub/f.bin', 'f.bin', ftp]];
   const c = net.connect(socket); for (const [url] of jobs) c.write(JSON.stringify({ type: 'add', url }) + '\n');
   for (const [, name, server] of jobs) { await until(name, () => { const f = path.join(dir, 'Downloads', name); return fs.existsSync(f) && sha(f) === server.sha(); }, 40); console.log(`  ok   ${name}`); }
+  const engine = path.join(app, 'Contents/Resources/Engine/versions.json');
+  if (fs.existsSync(engine)) {
+    const v = JSON.parse(fs.readFileSync(engine)), tools = path.join(home, 'Tools'); await until('the video engine', () => fs.existsSync(path.join(tools, 'installed.json')), 90);
+    const said = execFileSync(path.join(tools, 'yt-dlp/yt-dlp_macos'), ['--version'], { encoding: 'utf8' }).trim(); if (said !== v.tool) throw new Error(`the video engine says ${said}`);
+    if (execFileSync(path.join(app, 'Contents/MacOS/qjs'), ['-e', 'console.log([3,1,2].sort().join())'], { encoding: 'utf8' }).trim() !== '1,2,3') throw new Error('QuickJS can’t sort'); console.log(`  ok   video engine ${said}`);
+  }
   if (web.stats.peak < 8) throw new Error(`only ${web.stats.peak} connections`);
   console.log(`Works on macOS ${execFileSync('sw_vers', ['-productVersion'], { encoding: 'utf8' }).trim()}, ${os.arch()}, with ${web.stats.peak} connections at once`);
 } catch (e) { code = 1; console.log(`FAIL ${e.message}\n${log.slice(-1500)}`); }

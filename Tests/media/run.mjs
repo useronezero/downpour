@@ -50,6 +50,13 @@ async function good(out, { height = 720, audio = true, video = true, frames = 72
   return `${p.format.split(',').includes('mp4') ? 'mp4' : p.format}, ${p.seconds.toFixed(1)}s`;
 }
 const out = n => path.join(dir, n);
+/** When each picture is shown, in seconds. */
+async function times(file, kind = 'v') { return (await sh('ffprobe', ['-v', 'error', '-select_streams', kind + ':0', '-show_entries', 'packet=pts_time', '-of', 'csv=p=0', file], { maxBuffer: 1 << 26 })).stdout.split('\n').filter(Boolean).map(parseFloat); }
+/** After a jump, the picture that belongs there has to appear, and nothing may be amiss. */
+async function seeks(file) {
+  const hash = async a => { const r = await sh('ffmpeg', ['-v', 'warning', ...a, '-map', '0:v:0', '-frames:v', '1', '-f', 'framemd5', '-']); check(!r.stderr, r.stderr); return r.stdout.trim().split(',').pop(); };
+  for (const t of [3.11, 11.51, 20.31]) check(await hash(['-ss', t, '-i', file]) === await hash(['-i', file, '-vf', `trim=start=${t}`]), `another picture at ${t}s`);
+}
 const noTools = { DOWNPOUR_NO_TOOLS: '1' };
 
 const tests = {
@@ -70,6 +77,13 @@ const tests = {
   async 'HLS without ffmpeg'() { const s = await serve(); const r = await cliRun([s.url + '/ts/master.m3u8', '--pick', '720p', '-o', out('nf.mp4')], noTools); check(r.includes('"finished"'), r); return good(out('nf.mp4')); },
   async 'separate sound without ffmpeg'() { const s = await serve(); const r = await cliRun([s.url + '/fmp4/master.m3u8', '--pick', '720p', '-o', out('nf2.mp4')], noTools); check(r.includes('"finished"'), r); return good(out('nf2.mp4')); },
   async 'DASH without ffmpeg'() { const s = await serve(); const r = await cliRun([s.url + '/dash/manifest.mpd', '--pick', '720p', '-o', out('nf3.mp4')], noTools); check(r.includes('"finished"'), r); return good(out('nf3.mp4')); },
+  async 'DASH in WebM, without ffmpeg'() { const s = await serve(); const r = await cliRun([s.url + '/webm/manifest.mpd', '--pick', '720p', '-o', out('w1.webm')], noTools); check(r.includes('"finished"'), r); const g = await good(out('w1.webm')); check(g.includes('webm'), g); return g; },
+  async 'DASH in WebM, single files'() { const s = await serve(); const r = await cliRun([s.url + '/webm/single.mpd', '--pick', '720p', '-o', out('w2.webm')], noTools); check(r.includes('"finished"'), r); await seeks(out('w2.webm')); return good(out('w2.webm')); },
+  async 'DASH with VP9 in MP4'() { const s = await serve(); const r = await cliRun([s.url + '/vp9/manifest.mpd', '--pick', '720p', '-o', out('v1.mp4')], noTools); check(r.includes('"finished"'), r); await seeks(out('v1.mp4')); return good(out('v1.mp4')); },
+  async 'DASH with VP9 in MP4, single files'() { const s = await serve(); const r = await cliRun([s.url + '/vp9/single.mpd', '--pick', '720p', '-o', out('v2.mp4')], noTools); check(r.includes('"finished"'), r); return good(out('v2.mp4')); },
+  // What comes after the gap has to be there, and at its own time.
+  async 'one piece of the picture missing'() { const s = await serve({ missing: ['/v005.m4s'] }); const r = await cliRun([s.url + '/fmp4/master.m3u8', '--pick', '720p', '-o', out('gap2.mp4')], noTools); check(r.includes('"finished"'), r); const t = await times(out('gap2.mp4')); check(t.length === 660 && Math.abs(Math.max(...t) - 23.97) < 0.1, `${t.length} pictures until ${Math.max(...t)}`); return good(out('gap2.mp4'), { frames: 660 }); },
+  async 'one piece of the sound missing, in WebM'() { const s = await serve({ missing: ['/chunk-stream1-00005.webm'] }); const r = await cliRun([s.url + '/webm/manifest.mpd', '--pick', '720p', '-o', out('gap3.webm')], noTools); check(r.includes('"finished"'), r); const t = await times(out('gap3.webm'), 'a'); check(t.length < 1150 && Math.max(...t) > 23.9, `${t.length} moments of sound until ${Math.max(...t)}`); return good(out('gap3.webm')); },
   async 'flaky server'() { const s = await serve({ flaky: 0.6 }); await cliRun([s.url + '/ts/master.m3u8', '--pick', '720p', '-o', out('fl.mp4')]); return good(out('fl.mp4')); },
   async 'needs the page as referer'() {
     const s = await serve({ referer: 'https://site.example/watch' });
@@ -90,25 +104,6 @@ const tests = {
     const twice = Object.entries(s.stats.hits).filter(([k, n]) => k.endsWith('.ts') && n > 1).length; check(twice <= 2, `${twice} pieces fetched again`);
     return good(out('res.mp4'));
   },
-};
-/** Stands in for yt-dlp: describes a video, then "downloads" the formats it is asked for. */
-function pretendTool(home) {
-  const formats = [{ format_id: '401', ext: 'webm', vcodec: 'vp9', acodec: 'none', height: 2160 }, { format_id: '137', ext: 'mp4', vcodec: 'avc1.64', acodec: 'none', height: 720, filesize: 9e6 }, { format_id: '140', ext: 'm4a', vcodec: 'none', acodec: 'mp4a.40.2', filesize: 4e5 }];
-  const at = path.join(home, 'Tools/yt-dlp'); fs.mkdirSync(at, { recursive: true }); fs.writeFileSync(path.join(home, 'Tools/qjs'), '', { mode: 0o755 });
-  fs.writeFileSync(path.join(at, 'yt-dlp_macos'), `#!/bin/bash
-echo "$@" >> "${home}/calls"
-case "$*" in *" -J "*) echo '${JSON.stringify({ title: 'Rain', duration: 24, formats })}'; exit;; esac
-while [ $# -gt 0 ]; do [ "$1" = -o ] && O="$2"; [ "$1" = -f ] && F="$2"; shift; done
-put() { cp "$1" "$(echo "$O" | sed -e "s/%(format_id)s/$2/" -e "s/%(ext)s/$3/")"; echo "DP|finished|100|100|NA|50"; }
-case "$F" in *,*) put "${root}/picture.mp4" 137 mp4; put "${root}/sound.m4a" 140 m4a;; ba*) put "${root}/sound.m4a" 140 m4a;; *) put "${root}/src720.mp4" 22 mp4;; esac
-`, { mode: 0o755 });
-}
-tests['a page, through yt-dlp and without ffmpeg'] = async () => {
-  const home = out('tool-home'); pretendTool(home); const env = { ...noTools, DOWNPOUR_HOME: home }, page = 'https://video.example/watch?v=1';
-  const list = await cliRun([page, '--page', '--inspect'], env); check(/^720p[^\n]*\nAudio only/.test(list) && !list.includes('4K'), 'only offers what can be joined: ' + list);
-  const r = await cliRun([page, '--page', '--pick', '720p', '-o', out('page.mp4')], env); check(r.includes('"finished"'), r);
-  const calls = fs.readFileSync(path.join(home, 'calls'), 'utf8'); check(calls.split('\n').filter(Boolean).every(l => l.includes('--js-runtimes quickjs:') && l.endsWith('-- ' + page)), calls);
-  return good(out('page.mp4'));
 };
 
 let failed = 0;

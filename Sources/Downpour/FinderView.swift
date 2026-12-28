@@ -22,6 +22,8 @@ final class FinderModel {
     private(set) var page: URL?
     private(set) var title: String?
     private(set) var isLooking = false
+    /// The user has stopped it before it was done.
+    private(set) var wasStopped = false
     private(set) var progress = ContentFinder.Progress()
     private(set) var list = FinderList()
     /// What has become of those that were taken.
@@ -40,7 +42,7 @@ final class FinderModel {
     private(set) var current: Int?
     private(set) var showsCurrent = false
 
-    @ObservationIgnored let thumbnails: Thumbnails
+    @ObservationIgnored private(set) var thumbnails: Thumbnails?
     @ObservationIgnored let cache = NSCache<NSURL, NSImage>()
     /// Gives the keyboard to the list.
     @ObservationIgnored var takeKeyboard: () -> Void = {}
@@ -50,6 +52,7 @@ final class FinderModel {
     @ObservationIgnored var startTyping: (NSEvent) -> Void = { _ in }
 
     @ObservationIgnored private let center: DownloadCenter
+    @ObservationIgnored private let engine: VideoEngine
     @ObservationIgnored private var visitor: RequestSpec?
     @ObservationIgnored private var leads: [ContentFinder.Lead] = []
     @ObservationIgnored private var search: (any PageSearch)?
@@ -63,10 +66,10 @@ final class FinderModel {
     static var pretender: ((URL, [ContentFinder.Lead], RequestSpec) -> any PageSearch)? = Echo.isWanted ? Echo.init : nil
     #endif
 
-    init(center: DownloadCenter, showProgress: @escaping (Download) -> Void) {
+    init(center: DownloadCenter, engine: VideoEngine, showProgress: @escaping (Download) -> Void) {
         self.center = center
+        self.engine = engine
         self.showProgress = showProgress
-        thumbnails = Thumbnails(proxy: center.settings.proxy)
         cache.totalCostLimit = 128 << 20
     }
 
@@ -84,30 +87,35 @@ final class FinderModel {
         self.visitor = visitor
         progress = ContentFinder.Progress()
         startsOver = true
+        thumbnails = Thumbnails(on: page, proxy: center.settings.proxy)
         search = nil
         #if DEBUG
         search = Self.pretender?(page, leads, visitor ?? RequestSpec(url: page))
         #endif
-        search = search ?? ContentFinder(page: page, title: self.title, leads: leads, visitor: visitor, proxy: center.settings.proxy)
+        search = search ?? ContentFinder(page: page, title: self.title, leads: leads, visitor: visitor, proxy: center.settings.proxy) { [engine] in await engine.renew() }
         search?.start()
         listen(isAll)
     }
 
-    func lookAgain() { if let page { look(at: page, title: title, leads: leads, visitor: visitor) } }
+    /// From the beginning, or if the user has stopped it, from there.
+    func lookAgain() {
+        if wasStopped, let search { search.start(); listen(true) }
+        else if let page { look(at: page, title: title, leads: leads, visitor: visitor) }
+    }
 
     /// More from the browser, which is going through the page while this does the same.
     func add(_ more: [ContentFinder.Lead], isAll: Bool) {
         if leads.count < 20_000 { leads += more }
-        // Nobody wants more after pressing "Stop".
-        guard let search else { return }
-        search.add(more)
-        listen(isAll)
+        search?.add(more)
+        // Nobody wants to see more after pressing "Stop". It is there when they want to go on.
+        if !wasStopped { listen(isAll) }
     }
 
     private func listen(_ isAll: Bool) {
         // The browser could be closed in the middle of it, and then there would be no end to the waiting.
         listensUntil = Date().addingTimeInterval(isAll ? 0.6 : 20)
         isLooking = true
+        wasStopped = false
         guard timer == nil else { return }
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.update() } }
     }
@@ -132,10 +140,11 @@ final class FinderModel {
     }
 
     func stop() {
+        guard isLooking else { return }
         search?.stop()
         update()
-        search = nil
         rest()
+        wasStopped = true
     }
 
     /// Some of it may be among the user's downloads already.
@@ -250,6 +259,10 @@ struct FinderView: View {
         VStack(spacing: 0) {
             Group { if model.page == nil { question } else { header } }.padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 12)
             if model.list.count > 0 { filters.padding(.horizontal, 16).padding(.bottom, 12) }
+            if let note = model.progress.note, !model.isLooking || model.list.count > 0 {
+                Label(note, systemImage: "info.circle").font(.callout).foregroundStyle(.secondary).lineLimit(2).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.bottom, 12)
+            }
             Divider()
             if model.list.count > 0 {
                 FindsTable(model: model).overlay { if model.shown.isEmpty { ContentUnavailableView.search(text: model.words) } }
@@ -296,7 +309,7 @@ struct FinderView: View {
             }
             .help(model.page?.absoluteString ?? "")
             Spacer(minLength: 0)
-            if model.isLooking { Button("Stop") { model.stop() } } else { Button("Look again") { model.lookAgain() } }
+            if model.isLooking { Button("Stop") { model.stop() } } else { Button(model.wasStopped ? "Go on" : "Look again") { model.lookAgain() } }
             if model.list.count > 0 { FilterField(model: model).frame(width: 150) }
         }
     }

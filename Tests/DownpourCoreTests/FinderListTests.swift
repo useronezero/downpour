@@ -230,7 +230,7 @@ final class ThumbnailTests: XCTestCase {
         let other = try PageServer(["/poster.png": picture, "/moved.png": picture]), elsewhere = URL(string: "http://localhost:\(other.base.port!)/poster.png")!
         let site = try PageServer(["/big.png": picture, "/film.mp4": .init(type: "video/mp4", body: Data(count: 9)), "/text.png": .init(body: Data("not a picture".utf8)),
                                    "/here.png": .init(body: Data(), headers: ["Location": elsewhere.deletingLastPathComponent().appendingPathComponent("moved.png").absoluteString], status: 302)])
-        let page = site.base.appendingPathComponent("album/7"), t = Thumbnails()
+        let page = site.base.appendingPathComponent("album/7"), t = Thumbnails(on: page)
 
         let small = await t.picture(of: found(site.base.appendingPathComponent("big.png"), page: page), side: 200)
         XCTAssertEqual(small.map { [$0.width, $0.height] }, [200, 133])
@@ -249,6 +249,18 @@ final class ThumbnailTests: XCTestCase {
         XCTAssertNil(nothing)
         let missing = await t.picture(of: found(site.base.appendingPathComponent("gone.png"), page: page), side: 90)
         XCTAssertNil(missing)
+    }
+
+    func testAPageOnTheInternetGetsNothingFromHome() async throws {
+        let picture = PageServer.Reply(type: "image/png", body: try png(300, 200)), router = try PageServer(["/a.png": picture, "/b.png": picture])
+        let web = try PageServer(["/hop.png": .init(body: Data(), headers: ["Location": router.base.absoluteString.replacingOccurrences(of: "127.0.0.1", with: "localhost") + "/b.png"], status: 302), "/fine.png": picture])
+        // The server called 127.0.0.1 plays the internet, and the one called localhost the router.
+        let page = web.base, t = Thumbnails(border: Border(around: page, isLocal: { $0 == "localhost" }, leadsHome: { _ in false }))
+        let inside = URL(string: "http://localhost:\(router.base.port!)/a.png")!
+        for url in [inside, web.base.appendingPathComponent("hop.png")] { let none = await t.picture(of: found(url, page: page), side: 50); XCTAssertNil(none, url.absoluteString) }
+        XCTAssertEqual(router.requests, [])
+        let fine = await t.picture(of: found(web.base.appendingPathComponent("fine.png"), page: page), side: 50)
+        XCTAssertNotNil(fine)
     }
 
     func testWhatIsNotAskedFor() throws {
@@ -278,7 +290,7 @@ final class ThumbnailTests: XCTestCase {
 
     func testAFewAtATimeAndNotWhatIsGone() async throws {
         let one = PageServer.Reply(type: "image/png", body: try png(300, 200))
-        let site = try PageServer(Dictionary(uniqueKeysWithValues: (0..<60).map { ("/\($0).png", one) })), t = Thumbnails()
+        let site = try PageServer(Dictionary(uniqueKeysWithValues: (0..<60).map { ("/\($0).png", one) })), t = Thumbnails(on: site.base)
         let page = site.base, list = (0..<60).map { found(site.base.appendingPathComponent("\($0).png"), page: page) }
         let jobs = list.map { f in Task { await t.picture(of: f, side: 50) } }
         // Everything but the last few has scrolled away before its turn came.

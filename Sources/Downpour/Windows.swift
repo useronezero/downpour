@@ -191,7 +191,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
     /// The same for a page that the user still has to name. If they have just copied an address, it is probably that.
     func showFinder() { show(newFinder(), "find-\(UUID())", address: Links.copied ?? "") }
 
-    private func newFinder() -> FinderModel { FinderModel(center: center) { [unowned self] in showProgress($0) } }
+    private func newFinder() -> FinderModel { FinderModel(center: center, engine: engine) { [unowned self] in showProgress($0) } }
     func isOpen(_ model: FinderModel) -> Bool { finders.values.contains { $0 === model } }
     /// What came from one of these windows is followed there, so no other needs to open for it.
     func isInFinder(_ d: Download) -> Bool { finders.values.contains { $0.isShowing(d) } }

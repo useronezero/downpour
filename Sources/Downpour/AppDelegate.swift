@@ -39,6 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.updateDock() } }
 
+        engine.mayUpdate = { [unowned self] in center.settings.updatesEngine }
         engine.prepare()
         updater.start(center)
         browser.problems = Browsers.register()
@@ -92,7 +93,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         browser.stop()
-        center.shutDown { NSApp.reply(toApplicationShouldTerminate: true) }
+        center.shutDown { VideoEngine.stop(); NSApp.reply(toApplicationShouldTerminate: true) }
         return .terminateLater
     }
 
@@ -137,6 +138,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         else { center.runningQueues.forEach { center.stopQueue($0) } }
     }
     @objc func toggleLimit() { center.settings.limitOn.toggle() }
+    @objc func showAcknowledgements() { if let file = Bundle.main.url(forResource: "Acknowledgements", withExtension: "txt") { NSWorkspace.shared.open(file) } }
     @objc func showAbout() {
         NSApp.activate()
         NSApp.orderFrontStandardAboutPanel(options: [.credits: NSAttributedString(string: "Downloads files over many connections at once.", attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.secondaryLabelColor])])
@@ -185,7 +187,7 @@ enum MainMenu {
         services.submenu = NSMenu()
         NSApp.servicesMenu = services.submenu
         _ = menu("Downpour", [
-            item("About Downpour", #selector(AppDelegate.showAbout)), item("Check for updates…", #selector(AppDelegate.checkForUpdates)), .separator(),
+            item("About Downpour", #selector(AppDelegate.showAbout)), item("Acknowledgements", #selector(AppDelegate.showAcknowledgements)), item("Check for updates…", #selector(AppDelegate.checkForUpdates)), .separator(),
             item("Settings…", #selector(AppDelegate.showSettings), ","), item("Connect a browser…", #selector(AppDelegate.connectBrowser)), .separator(),
             services, .separator(),
             item("Hide Downpour", #selector(NSApplication.hide(_:)), "h", mine: false),

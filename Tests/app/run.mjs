@@ -37,9 +37,13 @@ await new Promise(r => github.listen(0, '127.0.0.1', r));
 let n = 0;
 /** A fresh copy of the app with a home of its own. */
 async function fresh() {
-  const d = path.join(dir, 'run' + n++), app = path.join(d, 'Downpour.app'), home = path.join(d, 'home'), trace = path.join(d, 'trace.txt'); fs.mkdirSync(home, { recursive: true });
-  fs.cpSync(process.argv[2], app, { recursive: true, verbatimSymlinks: true });
-  fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({ folder: d, showMenuBarIcon: false }));
+  const d = path.join(dir, 'run' + n++); fs.mkdirSync(path.join(d, 'home'), { recursive: true });
+  fs.cpSync(process.argv[2], path.join(d, 'Downpour.app'), { recursive: true, verbatimSymlinks: true });
+  fs.writeFileSync(path.join(d, 'home/settings.json'), JSON.stringify({ folder: d, showMenuBarIcon: false }));
+  return again({ app: path.join(d, 'Downpour.app') });
+}
+async function again({ app }) {
+  const d = path.dirname(app), home = path.join(d, 'home'), trace = path.join(d, 'trace.txt'); fs.rmSync(path.join(home, 'bridge.sock'), { force: true });
   const p = spawn(path.join(app, 'Contents/MacOS/Downpour'), ['--background'], { env: { ...process.env, DOWNPOUR_HOME: home, DOWNPOUR_TRACE: trace, DOWNPOUR_GITHUB: `http://127.0.0.1:${github.address().port}`, DOWNPOUR_NO_TOOLS: '1' }, stdio: 'ignore' });
   const socket = path.join(home, 'bridge.sock'); await until('the app', () => fs.existsSync(socket));
   const kill = () => { try { execFileSync('pkill', ['-KILL', '-f', path.join(app, 'Contents/MacOS/Downpour')]); } catch {} }; process.on('exit', kill);
@@ -81,16 +85,20 @@ const tests = {
       check(fs.realpathSync(fs.readFileSync(path.join(home, 'app-path'), 'utf8')) === fs.realpathSync(path.join(goal, 'Downpour.app')), 'the browser would look for it in the old place');
     } finally { try { sh('pkill', '-KILL', '-f', moved); } catch {} p.kill('SIGKILL'); }
   },
-  async 'gets the video helper, and replaces it when there is a newer one'() {
+  async 'gets a newer video engine when there is one'() {
     const tool = v => { const d = path.join(dir, 'tool' + v); fs.mkdirSync(path.join(d, '_internal'), { recursive: true }); fs.writeFileSync(path.join(d, 'yt-dlp_macos'), `#!/bin/sh\necho ${v}\n`, { mode: 0o755 }); const z = path.join(dir, v + '.zip'); execFileSync('zip', ['-q', '-r', z, '.'], { cwd: d }); return fs.readFileSync(z); };
-    const engine = Buffer.from('#!/bin/sh\n'); releases['quickjs-ng/quickjs'] = { version: 'v0.19.0', files: { 'qjs-darwin-arm64': engine, 'qjs-darwin-x86_64': engine } };
-    releases['yt-dlp/yt-dlp'] = { version: '2026.12.12', files: { 'yt-dlp_macos.zip': tool('2026.12.12') } };
-    const a = await fresh(); await a.tell({ type: 'test-tools' }); const l = await a.said('tools'); check(l === 'tools ready 2026.12.12 true', l);
-    const at = path.join(a.home, 'Tools/yt-dlp/yt-dlp_macos'); check(sh(at).trim() === '2026.12.12', 'does not run');
-    releases['yt-dlp/yt-dlp'] = { version: '2027.01.01', files: { 'yt-dlp_macos.zip': tool('2027.01.01') } };
-    await a.tell({ type: 'test-tools' }); await a.said('tools ready 2027.01.01 true'); check(sh(at).trim() === '2027.01.01', 'still the old one');
-    await a.tell({ type: 'test-tools' }); await a.said('tools ready 2027.01.01 false');
-    check(fs.readdirSync(path.join(a.home, 'Tools')).sort().join() === 'installed.json,qjs,yt-dlp', fs.readdirSync(path.join(a.home, 'Tools')).join()); a.kill();
+    const offer = v => { releases['yt-dlp/yt-dlp'] = { version: v, files: { 'yt-dlp_macos.zip': tool(v) } }; }; offer('2026.12.12');
+    const a = await fresh(), tools = path.join(a.home, 'Tools'), at = path.join(tools, 'yt-dlp/yt-dlp_macos');
+    // It looks by itself when it starts, because it has none.
+    await until('the first one', () => fs.existsSync(at)); check(sh(at).trim() === '2026.12.12', 'does not run');
+    offer('2027.01.01'); await a.tell({ type: 'test-engine' }); await a.said('engine 2027.01.01 true'); check(sh(at).trim() === '2027.01.01', 'still the old one');
+    await a.tell({ type: 'test-engine' }); await a.said('engine 2027.01.01 false');
+    check(fs.existsSync(path.join(tools, 'yt-dlp-2026.12.12')), 'one that may be running was taken away'); a.kill();
+    // The next start clears up: old versions, what was left on a desk, and an engine that nobody waits for any more.
+    fs.mkdirSync(path.join(tools, 'Desks/x'), { recursive: true }); fs.writeFileSync(path.join(tools, 'Desks/x/cookies'), 'secret');
+    const left = path.join(tools, 'yt-dlp-2026.12.12/left'); fs.copyFileSync('/bin/sleep', left); fs.chmodSync(left, 0o755); sh('codesign', '--force', '--sign', '-', left); execFileSync('/bin/sh', ['-c', `"${left}" 60 >/dev/null 2>&1 &`]);
+    const b = await again(a); await until('the old things to go', () => !fs.existsSync(path.join(tools, 'yt-dlp-2026.12.12')) && !fs.existsSync(path.join(tools, 'Desks')));
+    let runs = true; try { sh('pgrep', '-f', left); } catch { runs = false; } check(!runs, 'an engine without an app is still running'); check(sh(at).trim() === '2027.01.01', 'the current one is gone'); b.kill();
   },
 };
 let failed = 0; const only = (process.argv[3] ?? '').toLowerCase(), part = /^(\d+)\/(\d+)$/.exec(only);

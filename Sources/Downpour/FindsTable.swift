@@ -357,7 +357,7 @@ private struct Thumbnail: View {
         .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         .accessibilityHidden(true)
         .task(id: Thumbnails.address(for: f)) {
-            guard image == nil, let address = Thumbnails.address(for: f), let small = await model.thumbnails.picture(of: f, side: 360) else { return }
+            guard image == nil, let address = Thumbnails.address(for: f), let small = await model.thumbnails?.picture(of: f, side: 360) else { return }
             let new = NSImage(cgImage: small, size: .zero)
             model.cache.setObject(new, forKey: address as NSURL, cost: small.bytesPerRow * small.height)
             image = new

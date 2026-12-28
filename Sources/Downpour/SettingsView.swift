@@ -159,11 +159,12 @@ struct SettingsPane: View {
                 TextField("Websites", text: list($center.settings.skipHosts), prompt: Text("None"))
             }
             Section {
-                LabeledContent {
-                    Button("Check now") { Task { await windows.engine.update() } }.disabled(windows.engine.isUpdating)
-                } label: {
-                    Text("Video engine")
-                    Text(windows.engine.isUpdating ? "Looking for a newer version" : "yt-dlp \(windows.engine.version ?? ""), kept up to date")
+                Toggle(isOn: $center.settings.updatesEngine) {
+                    Text("Keep the video engine up to date")
+                    Text("yt-dlp\(windows.engine.version.map { " " + $0 } ?? ""), from GitHub. Sites like YouTube change often, and an old version soon stops working.")
+                }
+                LabeledContent(windows.engine.isUpdating ? "Looking for a newer version" : "Look for a newer version now") {
+                    Button("Check") { Task { await windows.engine.update() } }.disabled(windows.engine.isUpdating)
                 }
             } header: { Text("Videos from YouTube and similar sites") }
             Section {
