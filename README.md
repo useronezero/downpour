@@ -58,6 +58,8 @@ If another download manager's extension is on, turn it off. Otherwise both grab 
 - **Find downloadable content** goes through a whole page, with its players, scripts, data and embedded pages, and lists every video, song, picture, document and archive it can find.
 - No extension? Paste the address of a page into Downpour.
 
+<p align="center"><img src="docs/videos.png" width="49%" alt="The button on a video, opened: qualities with running times and sizes, songs from the same page, and “Find downloadable content” at the bottom"> <img src="docs/finder.png" width="49%" alt="Everything found on a page: videos with a choice of quality, music, pictures, documents and more"></p>
+
 **Many files at once**
 - Choose from all the links on a page, or search a whole website for pictures, music or documents.
 - Save a website to read offline.
