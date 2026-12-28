@@ -56,7 +56,7 @@ final class FinderModel {
     @ObservationIgnored private let center: DownloadCenter
     @ObservationIgnored private let engine: VideoEngine
     @ObservationIgnored private var visitor: RequestSpec?
-    @ObservationIgnored private var leads: [ContentFinder.Lead] = []
+    @ObservationIgnored private var leads: [ContentFinder.Lead]?
     @ObservationIgnored private var search: (any PageSearch)?
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var leavesOutYouTube = false
@@ -79,11 +79,11 @@ final class FinderModel {
     // MARK: Looking
 
     /// - Parameters:
-    ///   - leads: what the browser has come across on the page.
+    ///   - leads: what the browser has come across on the page. Nil if it doesn't have it open.
     ///   - visitor: who to be: the browser's cookies, for pages that need a login.
     ///   - isAll: false if the browser is still going through the page, and more will come.
     ///   - leavesOutYouTube: for the extension from Google's store.
-    func look(at page: URL, title: String? = nil, leads: [ContentFinder.Lead] = [], visitor: RequestSpec? = nil, isAll: Bool = true, leavesOutYouTube: Bool = false) {
+    func look(at page: URL, title: String? = nil, leads: [ContentFinder.Lead]? = nil, visitor: RequestSpec? = nil, isAll: Bool = true, leavesOutYouTube: Bool = false) {
         search?.stop()
         self.page = page
         self.title = title.flatMap { $0.isEmpty ? nil : $0 }
@@ -95,7 +95,7 @@ final class FinderModel {
         thumbnails = Thumbnails(on: page, proxy: center.settings.proxy)
         search = nil
         #if DEBUG
-        search = Self.pretender?(page, leads, visitor ?? RequestSpec(url: page))
+        search = Self.pretender?(page, leads ?? [], visitor ?? RequestSpec(url: page))
         // The page is made up, but its pictures come from this Mac.
         if search != nil, let demo = ProcessInfo.processInfo.environment["DOWNPOUR_DEMO"].flatMap(URL.init(string:)) { thumbnails = Thumbnails(on: demo) }
         #endif
@@ -112,7 +112,7 @@ final class FinderModel {
 
     /// More from the browser, which is going through the page while this does the same.
     func add(_ more: [ContentFinder.Lead], cookies: [BrowserCookie] = [], isAll: Bool) {
-        if leads.count < 20_000 { leads += more }
+        if leads?.count ?? 0 < 20_000 { leads = (leads ?? []) + more }
         if let old = visitor?.cookies { visitor?.cookies = old + cookies.filter { !old.contains($0) }.prefix(5000) }
         search?.add(more, cookies: cookies)
         // Nobody wants to see more after pressing "Stop". It is there when they want to go on.
@@ -315,7 +315,7 @@ struct FinderView: View {
     }
 
     private func address(of page: URL?) -> String {
-        let text = page?.absoluteString ?? ""
+        let text = page?.separated.url.absoluteString ?? ""
         return text.range(of: "://").map { String(text[$0.upperBound...]) } ?? text
     }
 

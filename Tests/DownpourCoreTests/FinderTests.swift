@@ -13,7 +13,7 @@ final class FinderTests: XCTestCase {
     private let here = URL(string: "https://example.com/films/index.html")!
 
     /// The test servers are all on this Mac. To the finder, 127.0.0.1 is somewhere on the internet, and "localhost" isn't.
-    private func finder(_ page: URL, title: String? = nil, _ leads: [Lead] = [], visitor: RequestSpec? = nil, engine: ContentFinder.Reader? = nil) -> ContentFinder {
+    private func finder(_ page: URL, title: String? = nil, _ leads: [Lead]? = nil, visitor: RequestSpec? = nil, engine: ContentFinder.Reader? = nil) -> ContentFinder {
         ContentFinder(page: page, title: title, leads: leads, visitor: visitor, border: Border(around: page, isLocal: { $0 == "localhost" }, leadsHome: { _ in false }),
                       reader: engine ?? { _, _, _ in throw EngineRoom.Problem(text: "nothing", isUnknownPage: true) })
     }
@@ -260,10 +260,11 @@ final class FinderTests: XCTestCase {
         XCTAssertEqual(found.map(\.name), ["b.zip"])
         XCTAssertEqual(shop.requests, ["/b.zip"])
         // "Your order has been cancelled", and nothing else that it could pass on.
-        _ = try await finish(finder(order, visitor: browser))
+        _ = try await finish(finder(order, [], visitor: browser))
         XCTAssertEqual(shop.requests, ["/b.zip"])
-        // If the user has typed that in, they want to go there.
-        _ = try await finish(finder(order))
+        // If the browser doesn't have it open, there is nobody to say what is on it, and the user has asked for it. This can
+        // also be a link that was meant to be a download, and that one has the browser's cookies.
+        _ = try await finish(finder(order, visitor: browser))
         XCTAssertEqual(shop.requests, ["/b.zip", "/order/cancel", "/a.zip"])
     }
 
@@ -1199,6 +1200,12 @@ final class FinderTests: XCTestCase {
         XCTAssertEqual(Set(files.logins), ["guest:s@cret"])
         XCTAssertEqual([elsewhere.logins, site.logins], [[], []])
         XCTAssertEqual(elsewhere.requests, ["/moved.zip"])
+        // Or the user has typed in the page like that.
+        let own = try PageServer(["/": html("<title>Mine</title><a href=/a.zip>a</a>"), "/a.zip": file("application/zip")], login: "guest:s@cret"), typed = URL(string: "http://guest:s%40cret@127.0.0.1:\(own.base.port!)/")!, engine = Engine { _, _ in throw Engine.nothing }
+        let (_, mine, _) = try await finish(finder(typed) { p, _, o in try await engine.read(p, o) })
+        XCTAssertEqual(mine.map(\.url.absoluteString), ["http://127.0.0.1:\(own.base.port!)/a.zip"])
+        XCTAssertEqual(mine.first?.request.login?.password, "s@cret")
+        XCTAssertEqual(engine.asked, [typed], "it knows what to do with that")
     }
 
     func testManyLinksWithoutAName() async throws {

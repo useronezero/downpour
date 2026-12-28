@@ -176,11 +176,11 @@ final class WindowManager: NSObject, NSWindowDelegate {
     /// Shows everything on a page that can be downloaded, as it is found. Looking at the same page again happens in
     /// the same window.
     /// - Parameters:
-    ///   - leads: what the browser has come across on the page.
+    ///   - leads: what the browser has come across on the page. Nil if it doesn't have it open.
     ///   - visitor: who to be: the browser's cookies, for pages that need a login.
     ///   - isAll: false if the browser is still going through the page, and more will come.
     @discardableResult
-    func showFinder(on page: URL, title: String? = nil, leads: [ContentFinder.Lead] = [], visitor: RequestSpec? = nil, isAll: Bool = true, leavesOutYouTube: Bool = false) -> FinderModel {
+    func showFinder(on page: URL, title: String? = nil, leads: [ContentFinder.Lead]? = nil, visitor: RequestSpec? = nil, isAll: Bool = true, leavesOutYouTube: Bool = false) -> FinderModel {
         let old = finders.first { $0.value.page == page }, model = old?.value ?? newFinder()
         model.look(at: page, title: title, leads: leads, visitor: visitor, isAll: isAll, leavesOutYouTube: leavesOutYouTube)
         show(model, old?.key ?? "find-\(UUID())")

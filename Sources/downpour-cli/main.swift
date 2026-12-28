@@ -62,7 +62,7 @@ if let depth = option("--grab").flatMap(Int.init) {
 // "--find" lists everything on a page that can be downloaded, and says on standard error what it is doing.
 // "--seconds 60" stops it after that time. "--timeline" also lists what was taken off again.
 if flag("--find") {
-    let limit = option("--seconds").flatMap(Double.init) ?? .infinity, finder = ContentFinder(page: url, visitor: cookies.isEmpty && headers.isEmpty ? nil : spec), begun = Date()
+    let limit = option("--seconds").flatMap(Double.init) ?? .infinity, finder = ContentFinder(page: url, visitor: spec), begun = Date()
     var finds: [Int: ContentFinder.Found] = [:], doing = ""
     func note(_ text: String) { FileHandle.standardError.write(Data(String(format: "%6.1fs  %@\n", Date().timeIntervalSince(begun), text).utf8)) }
     finder.start()
