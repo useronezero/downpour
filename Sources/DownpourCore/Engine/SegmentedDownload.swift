@@ -242,19 +242,23 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         }
     }
 
+    /// How many are at work. Those who have been waiting for too long don't keep others from it.
+    private var occupied: Int { connections.count { $0.isBusy && !$0.isTail } - lock.withLock { overdue().count } }
+
     private func fill() {
         guard running else { return }
         if let nextTry, monotonicNow() < nextTry { return }
         nextTry = nil
         askForTail()
-        while connections.filter({ $0.isBusy && !$0.isTail }).count < allowed {
+        while occupied < allowed {
             guard let c = freeConnection(), assign(c) else { return }
         }
     }
 
     private func freeConnection(evenIfFull: Bool = false) -> Connection? {
         let now = monotonicNow()
-        if let idle = connections.first(where: { !$0.isBusy && $0.retryAt <= now }) { return idle }
+        let idle = connections.filter { !$0.isBusy && $0.retryAt <= now }
+        if let best = idle.first(where: { $0.failures == 0 }) ?? idle.first { return best }
         guard evenIfFull || connections.count < options.connections else { return nil }
         let c = Connection(index: nextIndex, job: self, configuration: .download(jar: jar, proxy: options.proxy, perHost: 1))
         nextIndex += 1
@@ -296,7 +300,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             }
             if let mine = map!.segment(ownedBy: c.index), !mine.isDone { take(mine); return true }
             map!.release(c.index)
-            let speeds = Dictionary(uniqueKeysWithValues: connections.map { ($0.index, $0.knownSpeed) }), late = overdue()
+            let speeds = Dictionary(uniqueKeysWithValues: connections.map { ($0.index, $0.knownSpeed) }), late = c.failures == 0 || receiving == 0 ? overdue() : [:]
+            // Who was turned away lately only gets what another one is waiting for if nobody does better.
             guard let claim = map!.claim(by: c.index, minSplit: options.minSplit, overdue: Set(late.keys), speedOf: { speeds[$0] ?? nil }) else { return false }
             // If this one has to wait as well, the server may just be slow. So everybody after it gets more time.
             c.patience = claim.evicted.flatMap { late[$0] }.map { $0 * 2 } ?? 1
@@ -318,7 +323,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         guard !isLimited, !answerTimes.isEmpty else { return [:] }
         let now = monotonicNow(), usual = answerTimes.sorted()[answerTimes.count / 2]
         return Dictionary(uniqueKeysWithValues: connections.filter { c in
-            c.isBusy && c.isTail == isTail && !c.isSleeping && now - c.lastActivity > min(options.stallTimeout, max(c.answered ? 3 : 1.5, usual * 2) * c.patience)
+            c.isBusy && c.isTail == isTail && !c.isSleeping && c.reason == nil && now - c.lastActivity > min(options.stallTimeout, max(c.answered ? 3 : 1.5, usual * 2 * c.patience))
         }.map { ($0.index, $0.patience) })
     }
 
@@ -483,6 +488,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     private func succeeded(_ c: Connection) {
         c.failures = 0
         c.patience = 1
+        c.noteAnswer()
         answerTimes = answerTimes.suffix(19) + [monotonicNow() - c.openedAt]
         politeSince = nil
         phase = .downloading
@@ -662,12 +668,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             return next(c)
         }
         noteSeams(of: c)
-        // Somebody else has its range now. It may have been one too many for the server, so it rests for a moment.
-        if reason == .overdue {
-            c.failures += 1
-            c.retryAt = monotonicNow() + min(8, 0.5 * pow(2, Double(min(c.failures, 5) - 1)))
-            return
-        }
+        // Somebody else has its range now. It may have been one too many for the server.
+        if reason == .overdue { return failed(c, .network("The server didn't answer."), beforeAnswer: !c.answered, gotSomething: false) }
 
         let (complete, mine, isStream) = lock.withLock {
             (map?.isComplete ?? false, map?.segment(ownedBy: c.index), map == nil && file != nil)
@@ -695,7 +697,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
 
     /// A connection is free: give it more, once any speed limit allows it.
     private func next(_ c: Connection) {
-        guard connections.filter({ $0.isBusy && !$0.isTail }).count < allowed else {
+        guard occupied < allowed else {
             lock.withLock { map?.release(c.index) }
             return
         }
@@ -799,7 +801,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
 
         for c in connections where c.isBusy {
             let (bytes, quiet) = lock.withLock { (c.bytes, now - c.lastActivity) }
-            c.meter.sample(bytes, at: now)
+            if c.answered { c.meter.sample(bytes, at: now) }
             guard !c.isSleeping else { continue }
             let patience: Double
             if c.answered { patience = anyReceiving ? options.stallTimeout : options.stallTimeout * 2 }
@@ -921,7 +923,7 @@ private final class Connection: NSObject, URLSessionDataDelegate, @unchecked Sen
     /// How many times longer than usual it may be silent.
     var patience = 1.0
     private(set) var openedAt = 0.0
-    private var firstOpenedAt = 0.0
+    private var firstAnsweredAt = 0.0
 
     // Touched from both sides, so guarded by its own lock.
     private let own = NSLock()
@@ -954,10 +956,15 @@ private final class Connection: NSObject, URLSessionDataDelegate, @unchecked Sen
         set { own.withLock { stop = newValue } }
     }
 
-    /// Nil until there has been enough time to judge.
+    /// Nil until there has been enough time to judge. Waiting for an answer says nothing about that.
     var knownSpeed: Double? {
-        guard firstOpenedAt > 0, monotonicNow() - firstOpenedAt > 1.5 else { return nil }
+        guard firstAnsweredAt > 0, monotonicNow() - firstAnsweredAt > 1.5 else { return nil }
         return meter.rate
+    }
+
+    func noteAnswer() {
+        if firstAnsweredAt == 0 { firstAnsweredAt = monotonicNow() }
+        meter.pause()
     }
 
     var info: ConnectionInfo {
@@ -972,7 +979,6 @@ private final class Connection: NSObject, URLSessionDataDelegate, @unchecked Sen
         failure = nil
         retryAfter = nil
         openedAt = monotonicNow()
-        if firstOpenedAt == 0 { firstOpenedAt = openedAt }
         lastActivity = openedAt
         bytesAtOpen = bytes
         while interrupt.wait(timeout: .now()) == .success {}

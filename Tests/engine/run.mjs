@@ -110,7 +110,8 @@ const tests = {
   },
   async 'a server that takes 3 seconds for every answer'() {
     const s = await serve({ size: 12 * MB, perConn: 2 * MB, latency: 3000 }), r = await run('slowanswer', [s.url + '/f.bin']);
-    same(r, s.sha()); check(s.stats.requests < 40 * slack, `hurried: ${s.stats.requests} requests`); return `${r.seconds.toFixed(1)}s, ${s.stats.requests} requests`;
+    same(r, s.sha()); check(s.stats.requests <= 16 * (r.seconds / 3 + 1), `hurried: ${s.stats.requests} requests in ${r.seconds} s`); // nobody asks again before there was an answer
+    return `${r.seconds.toFixed(1)}s, ${s.stats.requests} requests`;
   },
   async 'connections keep dropping'() {
     const s = await serve({ size: 40 * MB, perConn: 4 * MB, drop: { chance: 0.6, within: 2 * MB } });

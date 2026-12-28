@@ -43,4 +43,6 @@ struct SpeedMeter {
     }
 
     mutating func reset() { rate = 0; last = nil }
+    /// The time until the next sample doesn't count.
+    mutating func pause() { last = nil }
 }
