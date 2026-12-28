@@ -4,7 +4,7 @@
   window.__downpour = true;
   // Firefox calls it "browser". A page can have an element of that name, which would turn up here instead.
   const chrome = typeof globalThis.browser?.runtime?.connect === 'function' ? globalThis.browser : globalThis.chrome;
-  const { make, fill, fade, rain } = downpourList;
+  const { make, fill, fade, isUnsteady, rain } = downpourList;
 
   const send = message => { try { return chrome.runtime.sendMessage(message).catch(() => null); } catch { return Promise.resolve(null); } };
 
@@ -343,6 +343,7 @@
       if (ok) leave(); else say(make('p', { className: 'note' }, failed));
     }, draw('glass'), 'Find downloadable content'));
     const mine = menu = make('div', { className: 'menu' }, list, foot);
+    menu.addEventListener('click', e => { if (isUnsteady(list)) e.stopImmediatePropagation(); }, true);
     fill(list, { groups: [], isLooking: true });
     wrap.append(menu);
     wrap.classList.add('open');

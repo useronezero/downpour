@@ -11,6 +11,7 @@ const isPage = /^https?:/.test(tab?.url ?? '');
 $('page').hidden = !isPage;
 if (isPage) {
   const line = chrome.runtime.connect({ name: 'offers' });
+  $('found').addEventListener('click', e => { if (downpourList.isUnsteady($('found'))) e.stopImmediatePropagation(); }, true);
   line.onMessage.addListener(found => {
     $('title').textContent = $('title').title = found.title || tab.title;
     downpourList.fill($('found'), found, async (ref, row) => { if (await send({ type: 'grab', ref })) close(); else row.firstChild.textContent = 'App not found'; });

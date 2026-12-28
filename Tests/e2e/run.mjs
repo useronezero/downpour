@@ -197,11 +197,13 @@ const look = p => inside(p, `root => {
 const see = (p, what, test, seconds) => until(what, async () => { const s = await look(p); return s && test(s) && s; }, seconds);
 const goes = (p, what = 'it to go') => until(what, async () => !await look(p));
 const press = isFirefox ? (p, x, y) => p.press(x, y) : async (p, x, y) => { for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) await p.run('Input.dispatchMouseEvent', { type, x, y, button: type === 'mouseMoved' ? 'none' : 'left', clickCount: 1 }); };
-/** Clicks on something the extension has drawn, as a user would. */
+/** Clicks on something the extension has drawn, as a user would: in the menu, only once it has come to rest. */
 async function choose(p, selector, text = '') {
-  await press(p, ...await until(`${selector} ${text}`, () => inside(p, `(root, selector, text) => {
+  const find = () => until(`${selector} ${text}`, () => inside(p, `(root, selector, text) => {
     const e = [...root.querySelectorAll(selector)].find(e => e.textContent.includes(text)); e?.scrollIntoView({ block: 'nearest' }); const b = e?.getBoundingClientRect(); return b?.width ? [b.x + b.width / 2, b.y + b.height / 2] : null;
-  }`, selector, text)));
+  }`, selector, text));
+  let at = await find(), before; if (!/^\.(main|close)$/.test(selector)) do { before = at; await sleep(450); at = await find(); } while (at.join() !== before.join());
+  await press(p, ...at);
 }
 const boxOf = (p, id) => p.evaluate(`(() => { const b = document.getElementById('${id}').getBoundingClientRect(); return { left: b.left, right: b.right, top: b.top, bottom: b.bottom }; })()`);
 const isOn = (at, box) => at.left >= box.left && at.right <= box.right && at.top >= box.top && at.bottom <= box.bottom;
@@ -254,7 +256,7 @@ const tests = {
   },
   async 'video button: choose a quality'() {
     const p = await front(base + '/watch'); await see(p, 'the button', s => s.kind === 'button'); await choose(p, '.main');
-    const s = await see(p, 'the qualities', s => /720p/.test(s.rows) && !/Looking/.test(s.menu)); check(/^MP4 file 3 MB$/m.test(s.rows.join('\n')) && s.rows.filter(r => /^720p 0:24/.test(r)).length === 1 && s.rows.length === 3, s.rows.join('|')); await sleep(400);
+    const s = await see(p, 'the qualities', s => /720p/.test(s.rows) && !/Looking/.test(s.menu)); check(/^MP4 file 3 MB$/m.test(s.rows.join('\n')) && s.rows.filter(r => /^720p 0:24/.test(r)).length === 1 && s.rows.length === 3, s.rows.join('|'));
     await choose(p, '.row', '720p');
     const f = path.join(ours, 'Rainy day.mp4'); await landed(ours, path.basename(f)); const info = sheet(f);
     check(info.streams.some(s => s.height === 720) && info.streams.some(s => s.codec_type === 'audio') && Math.abs(info.format.duration - 24) < 0.5, JSON.stringify(info));
@@ -262,8 +264,8 @@ const tests = {
   },
   async 'the menu fills in two steps, and says nothing twice'() {
     const p = await front(base + '/more'); await see(p, 'the button', s => s.kind === 'button'); await choose(p, '.main');
-    const early = await see(p, 'what the browser has seen', s => /720p/.test(s.rows)); check(/Looking for more/.test(early.menu) && !/1440p/.test(early.rows), 'waited for the slowest: ' + early.menu); await shot(p, 'menu');
-    const all = await see(p, 'what the engine finds', s => /1440p/.test(s.rows) && !/Looking/.test(s.menu)); check(/Behind the page/.test(all.menu) && /needs a player/.test(all.menu) && all.rows.length === early.rows.length + 1 && all.rows.at(-1).startsWith('1440p'), all.menu); await shot(p, 'menu-full');
+    const early = await see(p, 'what the browser has seen', s => /720p/.test(s.rows)), at = await inside(p, `root => { const b = root.querySelector('.row').getBoundingClientRect(); return [b.x + 60, b.y + 15]; }`); await press(p, ...at); check(/Looking for more/.test(early.menu) && !/1440p/.test(early.rows), 'waited for the slowest: ' + early.menu); await shot(p, 'menu');
+    const all = await see(p, 'what the engine finds', s => /1440p/.test(s.rows) && !/Looking/.test(s.menu)); check(!told('grab').some(m => m.page === base + '/more'), 'took a click that was meant for something else'); check(/Behind the page/.test(all.menu) && /needs a player/.test(all.menu) && all.rows.length === early.rows.length + 1 && all.rows.at(-1).startsWith('1440p'), all.menu); await shot(p, 'menu-full');
     await p.move(5, 5); await press(p, 5, 5); await see(p, 'the menu to close', s => !s.menu); await choose(p, '.main'); const again = await see(p, 'the menu', s => s.rows.length > 1); check(again.rows.length === all.rows.length && !/Looking/.test(again.menu), 'had to ask again: ' + again.menu);
     const asked = told('inspect').filter(m => m.kind === 'page' && m.url === base + '/more'); check(asked.length === 1, `asked ${asked.length} times`); await p.close();
     const q = await front(base + '/same'); await see(q, 'the button', s => s.kind === 'button'); await choose(q, '.main'); const same = await see(q, 'the menu', s => s.rows.length > 1 && !/Looking/.test(s.menu));
@@ -272,7 +274,7 @@ const tests = {
   async 'pointing at a video that hasn’t started, and all of its versions'() {
     const p = await front(base + '/versions'), [v, w] = [await boxOf(p, 'v'), await boxOf(p, 'w')]; await sleep(1200); check(!await look(p), 'a button on a video that isn’t ready');
     await p.move(w.left + 50, w.top + 60); await see(p, 'the button on an empty one', s => isOn(s.at, w)); await p.move(v.left + 50, v.top + 60); await see(p, 'the button', s => isOn(s.at, v)); await choose(p, '.main');
-    const s = await see(p, 'the menu', s => s.rows.length > 1 && !/Looking/.test(s.menu)); check(s.rows.join('|') === '720p MP4|360p MP4', s.rows.join('|')); await sleep(400);
+    const s = await see(p, 'the menu', s => s.rows.length > 1 && !/Looking/.test(s.menu)); check(s.rows.join('|') === '720p MP4|360p MP4', s.rows.join('|'));
     await choose(p, '.row', '360p'); const small = fs.readFileSync(path.join(fixtures, 'src360.mp4')); await landed(ours, 'src360.mp4', { sha: () => sha(small) }); await p.close();
   },
   async 'in a feed, the menu is about the post'() {
@@ -296,7 +298,7 @@ const tests = {
     const p = await front(base + '/many'); await see(p, 'the bar', s => s.kind === 'bar' && s.says === '11 files found'); await choose(p, '.main');
     const s = await see(p, 'all of them', s => s.rows.length === 12 && !/Looking/.test(s.menu)); check(/^720p/.test(s.rows[0]) && /^360p/.test(s.rows[1]) && s.rows.slice(2).every(r => /^\d+ \w+\.m4a 389 KB$/.test(r)) && new Set(s.rows).size === 12, s.rows.join('|')); await shot(p, 'many');
     const edges = () => inside(p, `root => root.querySelector('.list').className`); check(await edges() === 'list below', 'nothing shows that there is more: ' + await edges());
-    await inside(p, `root => { root.querySelector('.list').scrollTop = 9999; }`); await until('the other edge to fade', async () => await edges() === 'list above'); await sleep(400);
+    await inside(p, `root => { root.querySelector('.list').scrollTop = 9999; }`); await until('the other edge to fade', async () => await edges() === 'list above');
     await choose(p, '.row', 'Frost'); await landed(ours, '9 Frost.m4a'); await p.close();
     const q = await front(base + '/ten'); await see(q, 'the button', s => s.kind === 'button'); await choose(q, '.main'); const t = await see(q, 'ten qualities', s => s.rows.length > 7 && !/Looking/.test(s.menu)); await shot(q, 'ten');
     const [has, shows] = await inside(q, `root => { const l = root.querySelector('.list'); return [l.scrollHeight, l.clientHeight]; }`); check(t.rows.length === 9 && /4K60 and 1440p60 need/.test(t.menu) && has === shows, `cut off although there is room: ${shows} of ${has}, ${t.rows.join('|')}`); await q.close();

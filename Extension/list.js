@@ -18,8 +18,7 @@ var downpourList = (() => {
     const want = (name, create) => { if (!parts.has(name)) parts.set(name, create()); wanted.push(parts.get(name)); };
     const row = r => {
       const b = make('button', { type: 'button', className: 'row', title: r.label }, make('b', {}, r.label), make('span', {}, r.detail ?? ''), make('span', {}, r.size ? size(r.size) : ''));
-      // Something new above has just pushed it to where the pointer is. That click was for what was there before.
-      b.addEventListener('click', e => { if (!(performance.now() - list.movedAt < 350)) pick(r.ref, b, e); });
+      b.addEventListener('click', e => pick(r.ref, b, e));
       return b;
     };
     const looking = (text = found.groups.length ? 'Looking for more' : 'Looking for video') => want(text, () => rain(text));
@@ -34,12 +33,15 @@ var downpourList = (() => {
     if (found.isLooking && !found.pageFirst) looking();
     if (found.problem) want('problem', () => make('p', { className: 'note' }, found.problem));
 
-    const places = [...list.querySelectorAll('.row')].map(r => [r, r.offsetTop]);
+    if (wanted.length !== list.children.length || wanted.some((e, i) => e !== list.children[i])) changedAt.set(list, performance.now());
     for (const e of [...list.children]) if (!wanted.includes(e)) e.remove();
     wanted.forEach((e, i) => { if (list.children[i] !== e) list.insertBefore(e, list.children[i] ?? null); });
-    if (places.some(([r, top]) => r.offsetTop !== top)) list.movedAt = performance.now();
     fade(list);
   }
+
+  const changedAt = new WeakMap();
+  /** Whether what is under the pointer has only just got there. A click now was meant for something else. */
+  const isUnsteady = list => performance.now() - changedAt.get(list) < 350;
 
   /** Has the edges fade where there is more to scroll to. */
   function fade(list) {
@@ -47,5 +49,5 @@ var downpourList = (() => {
     list.classList.toggle('below', list.scrollTop + list.clientHeight < list.scrollHeight - 4);
   }
 
-  return { make, fill, fade, rain };
+  return { make, fill, fade, isUnsteady, rain };
 })();
