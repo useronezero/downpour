@@ -48,7 +48,8 @@ If another download manager's extension is on, turn it off. Otherwise both grab 
 - Neighbouring parts overlap and have to match. What arrives damaged is fetched again.
 
 **Your browser**
-- Click a download, and it lands in Downpour. If Downpour can't get it, the browser simply carries on.
+- Click on any file, on any site, and it goes straight to Downpour, before the browser has asked for it. That works for links, buttons, countdown pages and pop-ups, and even for links that only work once.
+- What doesn't look like a file beforehand is taken over the moment the browser is about to save it. If Downpour can't get something, the browser simply carries on.
 - Hold Option while clicking to use the browser instead.
 
 **Videos and music**

@@ -160,7 +160,7 @@ final class BrowserLink {
     @ObservationIgnored private let marker = DownloadCenter.defaultHome.appendingPathComponent("browser-connected")
 
     /// The browser keeps its own copy of a download going until we confirm that ours works.
-    private struct Question { var client: SocketServer.Client; var id: Any; var mime: String?; var size: Int64?; var isFreshLink = false }
+    private struct Question { var client: SocketServer.Client; var id: Any; var mime: String?; var size: Int64?; var isFreshLink = false, isFirst = false }
     @ObservationIgnored private var questions: [UUID: Question] = [:]
     /// What to do with a link that was tried for an old download, if it doesn't lead to the same file.
     @ObservationIgnored private var otherwise: [UUID: () -> Void] = [:]
@@ -261,30 +261,47 @@ final class BrowserLink {
     // MARK: Taking over a download
 
     private func takeOver(_ m: [String: Any], _ client: SocketServer.Client) {
-        guard let id = m["id"], let request = request(m) else { return client.send(["type": "answer", "id": m["id"] ?? NSNull(), "taken": false]) }
+        // Nobody has clicked on this many files without answering any of the questions. That's a page having its way, and
+        // the browser knows how to deal with those.
+        guard let id = m["id"], let request = request(m), center.downloads.filter(\.isProvisional).count < 15 else { return client.send(["type": "answer", "id": m["id"] ?? NSNull(), "taken": false]) }
         let offer = DownloadCenter.Offer(request: request, name: m["name"] as? String, size: number(m["size"]), page: page(m))
         let fresh = center.claimFreshLink(offer), d = fresh ?? center.add(offer, provisional: true)
-        questions[d.id] = Question(client: client, id: id, mime: m["mime"] as? String, size: offer.size, isFreshLink: fresh != nil)
+        let isFirst = m["isFirst"] as? Bool == true
+        questions[d.id] = Question(client: client, id: id, mime: m["mime"] as? String, size: offer.size, isFreshLink: fresh != nil, isFirst: isFirst)
         if fresh != nil { windows.showProgress(d) } else { center.begin(d) }
-        // The browser won't wait for ever before asking its own questions.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 11) { [weak self] in MainActor.assumeIsolated { self?.decline(d, "The server didn't answer in time.") } }
+        // The browser won't wait for ever before asking its own questions. If it hasn't started yet, there is more time.
+        DispatchQueue.main.asyncAfter(deadline: .now() + (isFirst ? 15 : 11)) { [weak self] in MainActor.assumeIsolated { self?.decline(d, "The server didn't answer in time.", .late) } }
     }
 
     /// The engine reached the server. Is it really the file the browser was about to save?
     func ready(_ d: Download, _ info: ResourceInfo) {
         otherwise[d.id] = nil
         guard let q = questions[d.id] else { return }
-        if let expected = q.size, let total = info.total, expected != total { return decline(d, "The server sent something else.") }
-        // Links that work once, or only with a login we don't have, usually lead to a web page or a message.
-        if Self.isMessage(info.mime), !Self.isMessage(q.mime) { return decline(d, "The server sent a message instead of the file.") }
+        // When in doubt, the browser keeps what it has: if ours turned out to be wrong, there would be nothing left.
+        if let expected = q.size, expected != info.total { return decline(d, "The server sent something else.") }
+        let got = Self.vagueness(of: info.mime), isShort = info.total ?? 0 < 100_000
+        if q.isFirst {
+            // Nobody has seen the answer yet. A page is something for the browser, and so are a few words in place of a file.
+            if got == 2 || got == 1 && isShort && !Self.texts.contains(d.record.request.url.pathExtension.lowercased()) { return decline(d, "The server sent a page instead of a file.", .page) }
+            if let total = info.total, total < center.settings.captureMinimum { return decline(d, "The file is smaller than you want them.") }
+        } else if got > Self.vagueness(of: q.mime) || got > 0 && q.size == nil && isShort {
+            // Links that work once, or only with a login we don't have, usually lead to a web page or a message. Next to a
+            // text of unknown size, only its length gives a message away.
+            return decline(d, "The server sent a message instead of the file.")
+        }
         questions[d.id] = nil
         q.client.send(["type": "answer", "id": q.id, "taken": true])
         if !q.isFreshLink { present(d) }
     }
 
-    private static func isMessage(_ mime: String?) -> Bool {
-        guard let mime = mime?.split(separator: ";").first?.trimmingCharacters(in: .whitespaces).lowercased() else { return false }
-        return ["text/html", "application/xhtml+xml", "application/json", "application/problem+json", "application/xml", "text/xml", "text/plain"].contains(mime)
+    private static let texts: Set = ["txt", "md", "csv", "tsv", "json", "xml", "log", "srt", "vtt"]
+    /// 0 for a file, 1 for what could be a message as well, and 2 for a web page.
+    private static func vagueness(of mime: String?) -> Int {
+        switch mime?.split(separator: ";").first?.trimmingCharacters(in: .whitespaces).lowercased() {
+        case "text/html", "application/xhtml+xml": return 2
+        case "application/json", "application/problem+json", "application/xml", "text/xml", "text/plain": return 1
+        default: return 0
+        }
     }
 
     /// Returns true if the browser is still looking after this download, so nobody needs to be told.
@@ -295,9 +312,11 @@ final class BrowserLink {
         return !q.isFreshLink
     }
 
-    private func decline(_ d: Download, _ why: String) {
+    /// What the browser needs to know about it, to find its own way.
+    private enum Refusal: String { case page, late, other }
+    private func decline(_ d: Download, _ why: String, _ kind: Refusal = .other) {
         guard let q = questions.removeValue(forKey: d.id) else { return }
-        q.client.send(["type": "answer", "id": q.id, "taken": false, "why": why])
+        q.client.send(["type": "answer", "id": q.id, "taken": false, "why": why, "kind": kind.rawValue])
         // One that was waiting for a new link keeps what it has.
         if !q.isFreshLink { center.remove([d], deleteFiles: false) }
     }
@@ -312,13 +331,17 @@ final class BrowserLink {
 
     private func inspect(_ m: [String: Any], _ client: SocketServer.Client) {
         guard let id = m["id"], let request = request(m) else { return }
-        let isPage = m["kind"] as? String == "page", proxy = center.settings.proxy, engine = windows.engine, noYouTube = m["noYouTube"] as? Bool == true
+        let kind = m["kind"] as? String, proxy = center.settings.proxy, engine = windows.engine, noYouTube = m["noYouTube"] as? Bool == true
         // Pages can name anything as a playlist, so this has to know which one did.
         let page = page(m) ?? request.referrer.flatMap(URL.init(string:))
         Task {
-            let offer = isPage ? await MediaInspector.inspectPage(request.url, as: request, leavesOutYouTube: noYouTube, proxy: proxy) { await engine.renew() } : await MediaInspector.inspect(request, on: page, proxy: proxy, leavesOutYouTube: noYouTube)
+            let offer = switch kind {
+            case "page": await MediaInspector.inspectPage(request.url, as: request, leavesOutYouTube: noYouTube, proxy: proxy) { await engine.renew() }
+            case "file": await MediaInspector.inspectFile(request, on: page, proxy: proxy, leavesOutYouTube: noYouTube)
+            default: await MediaInspector.inspect(request, on: page, proxy: proxy, leavesOutYouTube: noYouTube)
+            }
             let choices = (try? JSONEncoder().encode(offer.choices)).flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? []
-            client.send(["type": "offer", "id": id, "title": offer.title ?? NSNull(), "choices": choices, "problem": offer.problem ?? NSNull(), "note": offer.note ?? NSNull(), "addresses": offer.addresses ?? NSNull()])
+            client.send(["type": "offer", "id": id, "title": offer.title ?? NSNull(), "choices": choices, "problem": offer.problem ?? NSNull(), "note": offer.note ?? NSNull(), "addresses": offer.addresses ?? NSNull(), "lasts": offer.seconds ?? NSNull()])
         }
     }
 

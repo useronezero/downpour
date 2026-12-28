@@ -69,6 +69,12 @@ export function serve(o) {
     if (o.failFirst && stats.requests <= o.failFirst) { res.writeHead(503); return res.end(); }
     if (o.status) { res.writeHead(o.status); return res.end('nope'); }
 
+    if (o.once && served) {
+      stats.refused++;
+      if (o.once === 'hang') return;
+      res.writeHead(o.once === 'page' ? 200 : o.once, { 'content-type': 'text/html' });
+      return res.end('<h1>This link has already been used</h1>');
+    }
     if (o.maxConn && stats.active >= o.maxConn) {
       stats.refused++;
       if (o.refuse === 'reset') return req.socket.destroy();

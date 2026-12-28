@@ -186,7 +186,7 @@ private struct FindRow: View {
     @State private var hovered: Int?
 
     var body: some View {
-        let isTicked = model.list.ticked.contains(f.id), choice = model.list.choice(for: f.id), d = model.download(of: f.id), caption = FinderList.caption(of: f)
+        let isTicked = model.list.ticked.contains(f.id), choice = model.list.choice(for: f.id), d = model.download(of: f.id), caption = d?.record.note ?? FinderList.caption(of: f)
         HStack(spacing: 12) {
             Tick(name: f.name, isOn: Binding { isTicked } set: { model.setTicked(f.id, $0) })
             Thumbnail(f: f, model: model).id(f.id).frame(width: 64, height: 40)

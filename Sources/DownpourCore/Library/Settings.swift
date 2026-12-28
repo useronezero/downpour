@@ -159,7 +159,7 @@ public struct Settings: Codable, Equatable, Sendable {
     public var captureMinimum: Int64 = 0
     public var skipHosts: [String] = []
     /// Pictures and pages are usually being looked at or saved one by one, so the browser keeps them.
-    public var skipExtensions = ["jpg", "jpeg", "png", "gif", "webp", "avif", "svg", "ico", "htm", "html", "mhtml"]
+    public var skipExtensions = ["htm", "html", "mhtml"]
 
     public init() {
         folder = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first?.path ?? NSHomeDirectory() + "/Downloads"
