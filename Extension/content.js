@@ -130,6 +130,7 @@
   const unwanted = new WeakSet(), greeted = new WeakSet(); // where the button is hidden, and where it has been in full
   let player = null, pointed = null; // the one that has the button, and the last one the pointer was on
   let bar = null, dismissed = ''; // what to show at the bottom of the page instead, and the page where that isn't wanted
+  let isKnown = false; // the user has seen that there is something here
   let allowed, asking = false; // whether there may be a button here, and what kind of site this is
 
   /** Worth a button: not tiny, not a camera, and not a small clip that moves for decoration. Pointing at one that is still empty will do. */
@@ -257,13 +258,17 @@
     // What is in front of everything else has to contain the button as well.
     const front = m?.closest(':is(:modal, :popover-open)') ?? document.documentElement;
     if (host.parentNode !== front) front.append(host);
-    if (m ? !greeted.has(m) : !bar.greeted) { if (m) greeted.add(m); else bar.greeted = true; grow(); }
+    if (m ? !greeted.has(m) : !isKnown) { if (m) greeted.add(m); else isKnown = true; grow(); }
+    else if (!isShown) wrap.classList.add('small');
     place();
-    requestAnimationFrame(() => wrap.classList.add('on'));
+    isShown = true;
+    requestAnimationFrame(() => { if (isShown) wrap.classList.add('on'); });
   }
+  let isShown = false;
 
   function place() {
     if (player && !player.isConnected) return choose();
+    if (!player && !bar) return; // on its way out
     const b = player?.getBoundingClientRect(), width = document.documentElement.clientWidth || innerWidth;
     // An audio player has no room to spare. The button goes next to it, or else on its edge.
     const isSound = player?.localName === 'audio', isBeside = isSound && b.right + 130 < width;
@@ -290,10 +295,11 @@
 
   function hide() {
     clearTimeout(shrinking);
+    isShown = false;
     if (!host) return;
     if (menu) close();
     wrap.classList.remove('on');
-    setTimeout(() => { if (!wrap.classList.contains('on')) host.remove(); }, 200);
+    setTimeout(() => { if (!isShown) host.remove(); }, 200);
   }
 
   // ------------------------------------------------------------ Choosing a quality
@@ -302,7 +308,7 @@
   const playing = () => ({
     source: /^https?:/.test(player?.currentSrc ?? '') ? player.currentSrc : undefined, duration: Number.isFinite(player?.duration) ? player.duration : undefined,
     versions: [...player?.querySelectorAll('source[src]') ?? []].slice(0, 20).map(s => ({ url: s.src, type: s.type, height: +/\d{3,4}/.exec(s.getAttribute('size') ?? s.getAttribute('res') ?? s.getAttribute('label') ?? s.title) || undefined })),
-    post: player && allowed.hasPosts ? postOf(player) : undefined,
+    post: player && allowed?.hasPosts ? postOf(player) : undefined,
   });
 
   const POST = /\/(watch\/?\?(.*&)?v=|shorts\/\w|status\/\d|(p|reels?|tv|pin|posts?)\/[\w-]+|(videos?|clips?)[/-][\w.-]*\d|comments\/\w|permalink)/;
@@ -316,7 +322,7 @@
       if (link || isPost) return link?.href;
     }
   }
-  const lost = 'Downpour can’t be reached. Reload this page and try again.', failed = 'That didn’t work. Reload this page and try again.';
+  const lost = 'Downpour can’t be reached. Reload this page and try again.', why = answer => answer === null ? lost : 'Open the Downpour app and try again.';
 
   let line; // to the background, while the menu is open
   function close() {
@@ -340,7 +346,7 @@
       say(rain('Opening Downpour'));
       const ok = await send({ type: 'find' });
       if (menu !== mine) return;
-      if (ok) leave(); else say(make('p', { className: 'note' }, failed));
+      if (ok) leave(); else say(make('p', { className: 'note' }, why(ok)));
     }, draw('glass'), 'Find downloadable content'));
     const mine = menu = make('div', { className: 'menu' }, list, foot);
     menu.addEventListener('click', e => { if (isUnsteady(list)) e.stopImmediatePropagation(); }, true);
@@ -354,8 +360,8 @@
       if (!e.isTrusted) return;
       const ok = await send({ type: 'grab', ref });
       if (menu !== mine) return;
-      say(make('p', { className: 'note' }, ok ? 'Sent to Downpour' : failed));
-      setTimeout(() => { if (menu === mine) leave(); }, 1400);
+      say(make('p', { className: 'note' }, ok ? 'Sent to Downpour' : why(ok)));
+      setTimeout(() => { if (menu === mine) leave(); }, ok ? 1400 : 5000);
     };
     let hasFocus = !byKeyboard, isAnswered = false;
     try {
@@ -397,8 +403,9 @@
       return true;
     }
     if (m.type === 'bar') {
-      const text = location.href === dismissed ? '' : m.text;
-      bar = text ? { ...m, greeted: bar?.greeted, lift: bar?.lift ?? lift() } : null;
+      // What a player has shown already, or what is still there after scrolling, is no news.
+      if (m.count === 0) isKnown = false; else if (m.count && !m.text) isKnown = true;
+      bar = m.text && location.href !== dismissed ? { ...m, lift: bar?.lift ?? lift() } : null;
       if (!player) choose();
     }
     if (m.type === 'open-menu') {

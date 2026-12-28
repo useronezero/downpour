@@ -24,6 +24,7 @@ function learn(m) {
   chrome.storage.local.set({ settings });
   action.setIcon({ path: { 16: 'icons/16.png', 32: 'icons/32.png' } });
   action.setTitle({ title: settings.captureOn ? 'Downpour' : 'Downpour (not taking over downloads)' });
+  for (const tabId of caught.keys()) changed(tabId);
 }
 
 // ---------------------------------------------------------------- Talking to the app
@@ -233,16 +234,26 @@ function changed(tabId) {
   clearTimeout(saving);
   saving = setTimeout(() => chrome.storage.session.set({ caught: [...caught].map(([k, { finds, pieces }]) => [k, { finds, pieces }]) }).catch(() => {}), 500);
 }
-function forget(tabId) { if (caught.delete(tabId)) changed(tabId); }
 
-const pages = new Map(); // tabId → the page that was last loaded there
+const pages = new Map();   // tabId → the page that is there
+const earlier = new Map(); // tab and page → what was known of one that is gone, in case the user goes back
+
+/** The tab shows another page now. Only one that is loaded anew says again what is in it. */
+function turn(tabId, page, isLoaded) {
+  const old = caught.get(tabId), name = `${tabId} ${page.split('#')[0]}`;
+  if (old && pages.has(tabId)) earlier.set(`${tabId} ${pages.get(tabId).split('#')[0]}`, old);
+  if (earlier.size > 50) earlier.delete(earlier.keys().next().value);
+  pages.set(tabId, page);
+  if (isLoaded || !earlier.has(name)) caught.delete(tabId); else caught.set(tabId, earlier.get(name));
+  if (old || caught.has(tabId)) changed(tabId);
+}
 
 chrome.webRequest.onResponseStarted.addListener(async d => {
   const header = name => d.responseHeaders?.find(h => h.name.toLowerCase() === name)?.value;
   const seen = sent.get(d.requestId), answer = { url: d.url, type: d.type, method: d.method, statusCode: d.statusCode, header };
   // A download leaves the page where it is, and so does a page that is only fetched in case it is wanted.
-  const isAhead = d.documentLifecycle === 'prerender' || Object.entries(seen?.headers ?? {}).some(([k, v]) => /^(sec-)?purpose$/i.test(k) && /prefetch/i.test(v));
-  if (d.type === 'main_frame' && !isAhead && d.statusCode !== 204 && !willBeSaved(answer)) { forget(d.tabId); pages.set(d.tabId, d.url); }
+  const isAhead = () => d.documentLifecycle === 'prerender' || Object.entries(seen?.headers ?? {}).some(([k, v]) => /^(sec-)?purpose$/i.test(k) && /prefetch/i.test(v));
+  if (d.type === 'main_frame' && d.statusCode !== 204 && !willBeSaved(answer) && !isAhead()) turn(d.tabId, d.url, true);
   if (d.type === 'sub_frame' && d.tabId >= 0) { const tab = at(d.tabId); tab.frames = [...tab.frames.filter(([id]) => id !== d.frameId), [d.frameId, d.url]].slice(-100); }
 
   const found = classify(answer);
@@ -269,8 +280,7 @@ chrome.tabs.onRemoved.addListener(tabId => { for (const map of [caught, pages, a
 // Sites like YouTube go from page to page without loading one, and browsers bring back earlier pages as they were.
 chrome.tabs.onUpdated.addListener((tabId, change) => {
   if (!change.url || isSamePage(pages.get(tabId), change.url)) return;
-  if (pages.has(tabId)) forget(tabId);
-  pages.set(tabId, change.url);
+  if (pages.has(tabId)) turn(tabId, change.url, false); else pages.set(tabId, change.url);
 });
 
 // ---------------------------------------------------------------- Telling the page
@@ -302,13 +312,13 @@ const answers = new Map(); // what the app has said: → { until, answer }
 function inspect(kind, item, tab, open) {
   const key = [kind, item.url, tab.incognito, tab.cookieStoreId].join(' '), known = answers.get(key);
   if (known && Date.now() < known.until) return known.answer;
-  const entry = { until: Infinity };
-  entry.answer = (async () => {
+  const entry = { until: Infinity }, look = async () => {
     const offer = await ask({ type: 'inspect', open, kind, url: item.url, ...await asBrowser([item.url, tab.url], { headers: item.headers }, visitor(tab)) }, kind === 'page' ? 45 : 20);
     // Reading a page takes seconds, so once is enough. Playlists change, and what didn't work may work soon.
     entry.until = Date.now() + (!offer ? 0 : !offer.choices?.length ? 1 : kind === 'page' ? 15 : 2) * 60e3;
     return offer && { ...offer, choices: offer.choices ?? [], url: item.url, item };
-  })();
+  };
+  entry.answer = look().catch(() => { entry.until = 0; return null; });
   answers.set(key, entry);
   if (answers.size > 200) answers.delete(answers.keys().next().value);
   return entry.answer;
@@ -476,7 +486,9 @@ function find(tab) {
 async function search(tab) {
   const key = crypto.randomUUID(), known = new Map([[tab.url.split('#')[0], 'link']]);
   const round = async (seconds, done) => {
-    const leads = leadsFrom(await everything(tab, await framesOf(tab), seconds), known);
+    // By the second time, the user can have gone somewhere else.
+    const isHere = isSamePage(tab.url, (await chrome.tabs.get(tab.id).catch(() => null))?.url);
+    const leads = leadsFrom(isHere ? await everything(tab, await framesOf(tab), seconds) : [], known);
     const hosts = new Map();
     for (const url of [tab.url, ...leads.map(l => l.url)]) if (hosts.size < 40 && !hosts.has(hostOf(url))) hosts.set(hostOf(url), url);
     return deliver({ type: 'find', key, url: tab.url, title: tab.title, leads, done, ...await asBrowser([...hosts.values()], null, visitor(tab)) });
