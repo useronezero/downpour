@@ -129,7 +129,7 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(EngineRoom.explain("WARNING: x\nERROR: [youtube] dQw4w9WgXcQ: Private video. Sign in").text, "The site says: Private video. Sign in")
         XCTAssertEqual(EngineRoom.explain("ERROR: Unsupported URL: https://x").text, "No downloadable video was found on this page.")
         XCTAssertTrue(EngineRoom.explain("ERROR: Unsupported URL: https://x").isUnknownPage)
-        XCTAssertEqual(EngineRoom.explain("ERROR: [youtube] abc: Sign in to confirm your age. Use --cookies-from-browser or --cookies. See  https://x").text, "The site says: Sign in to confirm your age")
+        XCTAssertEqual(EngineRoom.explain("ERROR: [youtube] a-b_c1: Sign in to confirm your age. Use --cookies-from-browser or --cookies. See  https://x").text, "The site says: Sign in to confirm your age")
     }
 
     func testReadingWhatYtDlpFound() throws {
@@ -163,6 +163,19 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(offer.note, "4K60 and 1440p60 need a player such as IINA or VLC.")
         // Protected, or only pictures.
         XCTAssertEqual(MediaInspector.offer(["formats": [["format_id": "1", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a", "height": 720, "has_drm": true]]], page: URL(string: "https://x.com/")!).problem, DownloadError.protected.message)
+    }
+
+    func testVimeosOwnPlaylists() throws {
+        let json = #"{"clip_id":"c","base_url":"../../range/","video":[{"id":"v1","base_url":"","mime_type":"video/mp4","codecs":"avc1.64","bitrate":900000,"duration":12,"framerate":30,"width":1920,"height":1080,"init_segment":"AAAB","segments":[{"start":0,"end":6,"url":"a/1.mp4?sig=x&r=1","size":600000},{"start":6,"end":12,"url":"a/2.mp4","size":600000}]},{"id":"v2","mime_type":"video/mp4","codecs":"avc1.64","height":240,"width":426,"duration":12,"init_segment":"AAAB","segments":[{"start":0,"end":12,"url":"b/1.mp4","size":1}]}],"audio":[{"id":"s1","mime_type":"audio/mp4","codecs":"mp4a.40.2","duration":12,"init_segment":"AAAB","segments":[{"start":0,"end":12,"url":"c/1.mp4","size":150000}]}]}"#
+        let mpd = try DASHManifest(Data(json.utf8), base: URL(string: "https://vod.vimeocdn.com/exp=1/id/v2/playlist/av/playlist.json?omit=1")!)
+        XCTAssertEqual(mpd.duration, 12)
+        XCTAssertEqual(mpd.video.map(\.height), [1080, 240])
+        XCTAssertEqual(mpd.video[0].parts.map(\.bytes), [Data([0, 0, 1]), nil, nil])
+        XCTAssertEqual(mpd.video[0].parts[1].url.absoluteString, "https://vod.vimeocdn.com/exp=1/id/v2/range/a/1.mp4?sig=x&r=1")
+        XCTAssertEqual(mpd.video[0].bandwidth, 800_000)
+        XCTAssertEqual(mpd.bestAudio(for: mpd.video[0])?.id, "s1")
+        for bad in ["{}", "{\"video\":[]}", "{\"video\":[{\"id\":1}]}", "{\"video\":7}", "{"] { XCTAssertThrowsError(try DASHManifest(Data(bad.utf8), base: URL(string: "https://x.com/")!)) }
+        XCTAssertEqual(EngineRoom.explain("ERROR: [vimeo] 1: Got HTTP Error 403 when using impersonate target \"chrome-152:windows-10\". If you").text, "This site only lets browsers in. Play the video in your browser, and click Download there.")
     }
 
     func testCookiesForAndFromTheEngine() {

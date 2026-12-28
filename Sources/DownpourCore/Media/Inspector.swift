@@ -38,7 +38,7 @@ public enum MediaInspector {
             let base = http.url ?? spec.url
             let text = String(decoding: data.prefix(4096), as: UTF8.self)
             if text.contains("#EXTM3U") { return try await hls(String(decoding: data, as: UTF8.self), base: base, fetcher) }
-            if text.contains("<MPD") { return try dash(data, base: base) }
+            if text.contains("<MPD") || text.contains("\"clip_id\"") { return try dash(data, base: base) }
             return MediaOffer(choices: [], problem: "This isn't a video Downpour understands.")
         } catch {
             return MediaOffer(choices: [], problem: DownloadError(error).message)

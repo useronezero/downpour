@@ -25,6 +25,8 @@ struct StreamPlan: Equatable {
         var duration: Double = 0
         /// For one that can only be fetched whole.
         var size: Int64?
+        /// The playlist had it in it, so there is nothing to fetch.
+        var bytes: Data?
     }
     struct Track: Equatable {
         var isVideo: Bool

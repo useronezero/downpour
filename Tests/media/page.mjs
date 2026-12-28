@@ -87,6 +87,12 @@ const tests = {
     const list = await w.run(['--inspect']); check(/^4K[^\n]*\n720p[^\n]*\nAudio only[^\n]*\nnote: 4K needs a player such as IINA or VLC\.$/.test(list), list);
     const r = await w.run(['--pick', '4K', '-o', out('4k.webm')]); check(r.includes('"finished"'), r); w.close(); return good(out('4k.webm'), { height: 360, codec: 'vp9' });
   },
+  async 'Vimeo, which has a playlist format of its own'() {
+    const w = await world('vimeo', () => ({})), at = path.join(dir, 'v/playlist'), pieces = k => fs.readdirSync(path.join(root, 'fmp4')).filter(f => new RegExp(`^${k}\\d+\\.m4s$`).test(f)).sort();
+    const track = (k, more) => ({ id: k + '1', base_url: '', duration: 24, init_segment: fs.readFileSync(path.join(root, 'fmp4', k + '-init.mp4')).toString('base64'), segments: pieces(k).map((f, i) => ({ start: i * 2, end: i * 2 + 2, url: f + '?sig=1', size: fs.statSync(path.join(root, 'fmp4', f)).size - 1 })), ...more });
+    fs.mkdirSync(at, { recursive: true }); fs.writeFileSync(path.join(at, 'playlist.json'), JSON.stringify({ clip_id: 'c', base_url: '../../fmp4/', video: [track('v', { mime_type: 'video/mp4', codecs: 'avc1.64', width: 1280, height: 720 })], audio: [track('a', { mime_type: 'audio/mp4', codecs: 'mp4a.40.2' })] }));
+    const r = (await sh(cli, [w.url + '/v/playlist/playlist.json', '--pick', '720p', '-o', out('vimeo.mp4')], { env: { ...process.env, DOWNPOUR_NO_TOOLS: '1' } })).stdout; check(r.includes('"finished"'), r); w.close(); return good(out('vimeo.mp4'));
+  },
   async 'a server without ranges'() {
     let w; w = await world('whole', () => info(picture(w.url, { url: w.url + '/src720.mp4', acodec: 'mp4a' })), { noRange: true });
     const r = await w.run(['--pick', '720p', '-o', out('whole.mp4')]); check(r.includes('"finished"') && r.includes(`"total":${fs.statSync(path.join(root, 'src720.mp4')).size}`), r); w.close(); return good(out('whole.mp4'));

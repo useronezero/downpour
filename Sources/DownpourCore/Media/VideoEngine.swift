@@ -226,6 +226,8 @@ actor EngineRoom {
         // The site's own number for the video.
         if let r = text.range(of: #"^([\w-]{6,}|\w*\d[\w-]*): "#, options: .regularExpression) { text.removeSubrange(r) }
         if text.contains("Unsupported URL") { return Problem(text: "No downloadable video was found on this page.", isUnknownPage: true) }
+        // Vimeo, for one, checks whether it is talking to a browser. The extension sees what the browser gets.
+        if text.contains("impersonat") || text.contains("TLS fingerprint") || text.localizedCaseInsensitiveContains("cloudflare") { return Problem(text: "This site only lets browsers in. Play the video in your browser, and click Download there.") }
         if text.localizedCaseInsensitiveContains("drm") { return Problem(text: DownloadError.protected.message) }
         // Its advice is for people who use it in Terminal.
         for tail in ["; please report", ". Use --", " Use --", ". See  http", ". See http", ". Install "] { if let r = text.range(of: tail) { text = String(text[..<r.lowerBound]) } }

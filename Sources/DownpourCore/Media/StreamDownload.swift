@@ -241,6 +241,11 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
     }
 
     private func fetch(_ part: StreamPlan.Part, as who: RequestSpec, to file: URL, _ worker: Worker, _ keys: KeyCache) async throws -> Int64 {
+        if let bytes = part.bytes {
+            do { try bytes.write(to: file, options: .atomic) } catch { throw DownloadError.diskFull(needed: Int64(bytes.count)) }
+            lock.withLock { received += Int64(bytes.count) }
+            return Int64(bytes.count)
+        }
         let scratch = file.appendingPathExtension("tmp")
         let request = who.urlRequest(to: part.url, range: part.range.map { "bytes=\($0.lowerBound)-\($0.upperBound - 1)" })
         var attempt = 0
