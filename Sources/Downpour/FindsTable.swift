@@ -191,7 +191,8 @@ private struct FindRow: View {
             Tick(name: f.name, isOn: Binding { isTicked } set: { model.setTicked(f.id, $0) })
             Thumbnail(f: f, model: model).id(f.id).frame(width: 64, height: 40)
             VStack(alignment: .leading, spacing: 3) {
-                Text(f.name).font(.body.weight(.medium)).foregroundStyle(.primary).lineLimit(1).truncationMode(.middle)
+                // Its download knows what it is really called.
+                Text(f.needsTitle ? d?.record.name ?? f.name : f.name).font(.body.weight(.medium)).foregroundStyle(.primary).lineLimit(1).truncationMode(.middle)
                 if d != nil || caption != nil {
                     HStack(spacing: 14) {
                         if let d { FindStatus(d: d, model: model).layoutPriority(1) }

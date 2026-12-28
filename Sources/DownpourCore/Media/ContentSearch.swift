@@ -46,6 +46,8 @@ final class ContentSearch: @unchecked Sendable {
     enum Most { static let finds = 5000, addresses = 30_000, reads = 200, scripts = 40, frames = 20, landings = 10, playlists = 60, questions = 12, names = 40, videos = 500, looks = 2000, trials = 400, behindALink = 100 }
 
     let page: URL
+    /// The same, perhaps with a name and password in it. That is how the engine gets to know them.
+    private let typedPage: URL
     let border: Border
     let proxy: ProxySettings?
     let renew: (@Sendable () async -> Bool)?
@@ -63,8 +65,8 @@ final class ContentSearch: @unchecked Sendable {
     /// For what the page itself names, and for what others do. The second one has nothing that belongs to the page's website.
     private let inside: Desk, outside: Desk
 
-    /// Whether somebody is looking at the page already. Otherwise, the user has typed in where it is.
-    private let isFromBrowser: Bool
+    /// Whether the browser has the page open. Otherwise, nobody has been there yet, and the user wants to.
+    private let isInBrowser: Bool
     /// Who to be. The browser can add to that at any time. It has a lock of its own, because it is needed with the other one.
     func visitor(isForeign: Bool) -> RequestSpec { visitorLock.withLock { isForeign ? stranger : me } }
     private var me: RequestSpec, stranger: RequestSpec
@@ -114,13 +116,14 @@ final class ContentSearch: @unchecked Sendable {
     /// The engine has been turned away for the moment. It isn't sent again just for a name.
     var isEngineBusy = false
 
-    init(page: URL, title: String?, leads: [ContentFinder.Lead], visitor: RequestSpec?, proxy: ProxySettings?, renew: (@Sendable () async -> Bool)?, border: Border, reader: @escaping ContentFinder.Reader) {
-        self.page = page
+    init(page: URL, title: String?, leads: [ContentFinder.Lead]?, visitor: RequestSpec?, proxy: ProxySettings?, renew: (@Sendable () async -> Bool)?, border: Border, reader: @escaping ContentFinder.Reader) {
         self.title = title.flatMap { $0.isEmpty ? nil : ContentFinder.clean($0, on: page) }
-        isFromBrowser = visitor != nil
-        me = (visitor ?? RequestSpec(url: page)).aimed(at: page)
+        isInBrowser = leads != nil
+        var me = (visitor ?? RequestSpec(url: page)).aimed(at: page)
+        me.separateLogin()
+        (self.me, self.page, typedPage) = (me, me.url, page)
         self.proxy = proxy; self.renew = renew; self.border = border; self.reader = reader
-        firstLeads = leads
+        firstLeads = leads ?? []
         stranger = Self.stranger(me, at: page)
         inside = Desk(me, proxy, border)
         outside = Desk(stranger, proxy, border)
@@ -138,8 +141,8 @@ final class ContentSearch: @unchecked Sendable {
             hasBegun = true
             guard Border.web.contains(page.scheme?.lowercased() ?? ""), page.host != nil else { progress.problem = "Only web pages can be searched."; return }
             guard !border.leavesOutYouTube || !Border.isYouTube(page) else { progress.problem = "The store that this extension comes from doesn’t allow it to look for videos on this site."; return }
-            // The browser is there already. Loading an address like "/order/cancel" once more could do harm.
-            let isSafe = !isFromBrowser || !SiteGrabber.isRisky(page)
+            // Loading an address like "/order/cancel" once more could do harm, and the browser says what is on it.
+            let isSafe = !isInBrowser || !SiteGrabber.isRisky(page)
             put(.sort(firstLeads.prefix(Most.addresses).map(tip)), .sorting)
             seen.insert(ContentFinder.key(page))
             if isSafe {
@@ -202,7 +205,7 @@ final class ContentSearch: @unchecked Sendable {
     func put(_ chore: Chore, _ lane: Lane, _ urgency: Int = 0) { lines[lane.rawValue].add(chore, urgency) }
 
     /// With the lock.
-    private func askAboutPage(isRead: Bool) { put(.ask(Question(address: page, page: page, isMain: true, isRead: isRead)), .asking) }
+    private func askAboutPage(isRead: Bool) { put(.ask(Question(address: typedPage, page: page, isMain: true, isRead: isRead)), .asking) }
 
     /// Whether there may be one more of these. With the lock.
     func spend(_ what: String, _ most: Int) -> Bool {

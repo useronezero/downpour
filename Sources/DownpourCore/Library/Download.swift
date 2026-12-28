@@ -11,6 +11,9 @@ public struct Record: Codable, Identifiable, Equatable, Sendable {
     public var source: MediaSource?
     public var page: URL?
     public var name: String
+    /// The name comes from the page that a video was found on. The download gives it its own as soon as the engine says what
+    /// that is, unless the user has decided about it.
+    public var needsTitle = false
     public var folder: URL
     public var category: String
     public var status = Status.paused
@@ -70,7 +73,7 @@ public struct Record: Codable, Identifiable, Equatable, Sendable {
                   category: (try? c.decode(String.self, forKey: .category)) ?? Category.other.id, part: try c.decode(URL.self, forKey: .part))
         c.read(.status, &status); c.read(.received, &received); c.read(.added, &added); c.read(.activeSeconds, &activeSeconds)
         c.read(.limit, &limit); c.read(.inQueue, &inQueue); c.read(.queue, &queue); c.read(.tries, &tries)
-        c.read(.waitsForData, &waitsForData); c.read(.after, &after); c.read(.ignoresDates, &ignoresDates)
+        c.read(.waitsForData, &waitsForData); c.read(.needsTitle, &needsTitle); c.read(.after, &after); c.read(.ignoresDates, &ignoresDates)
         error = try? c.decodeIfPresent(DownloadError.self, forKey: .error)
         total = try? c.decodeIfPresent(Int64.self, forKey: .total)
         resumable = try? c.decodeIfPresent(Bool.self, forKey: .resumable)

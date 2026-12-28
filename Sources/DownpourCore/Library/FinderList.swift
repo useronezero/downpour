@@ -178,7 +178,7 @@ public struct FinderList: Sendable {
         // What the browser said when it asked for this very address is right as it is.
         let request = f.request.url == url ? f.request : f.request.aimed(at: url, from: f.page)
         let name = choice.map { (f.name as NSString).deletingPathExtension + "." + $0.ext } ?? f.name
-        return .init(request: request, name: name, size: size(of: id), source: choice?.source, page: f.page, folder: folder)
+        return .init(request: request, name: name, size: size(of: id), source: choice?.source, page: f.page, folder: folder, needsTitle: f.needsTitle)
     }
 }
 

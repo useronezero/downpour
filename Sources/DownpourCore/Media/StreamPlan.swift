@@ -60,6 +60,8 @@ struct StreamPlan: Equatable {
     var isOurs = true
     /// For a page: what was chosen, for the next time.
     var format = "", quality = ""
+    /// What the site calls the video.
+    var title: String?
     /// What the user should know, because they had chosen something else.
     var note: String?
 }
