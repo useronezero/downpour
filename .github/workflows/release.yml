@@ -10,12 +10,16 @@ permissions:
 jobs:
   release:
     runs-on: xcode-27
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - name: Check that the tag and the app agree
         run: test "v$(plutil -extract CFBundleShortVersionString raw Assets/Info.plist)" = "$GITHUB_REF_NAME"
-      - run: scripts/release.sh dist
+      - run: command -v ffmpeg >/dev/null || brew install --quiet ffmpeg
+      - run: scripts/test.sh
+      - run: SOURCES=yes scripts/release.sh dist
+      - name: Try the finished app, with the video engine in it
+        run: node Tests/app/smoke.mjs dist/Downpour.app
       - name: Record what these files were built from
         uses: actions/attest-build-provenance@v4
         with:
@@ -25,4 +29,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: >
           gh release create "$GITHUB_REF_NAME" --title "Downpour ${GITHUB_REF_NAME#v}" --notes-file "docs/releases/$GITHUB_REF_NAME.md"
-          dist/Downpour.dmg dist/Downpour.zip dist/Downpour-extension-Chrome.zip dist/Downpour-extension-Firefox.xpi dist/SHA256SUMS
+          dist/Downpour.dmg dist/Downpour.zip dist/Downpour-extension-Chrome.zip dist/Downpour-extension-Firefox.xpi
+          dist/yt-dlp-source.tar.gz dist/mutagen-source.tar.gz dist/SHA256SUMS

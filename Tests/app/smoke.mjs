@@ -26,7 +26,7 @@ try {
   if (fs.existsSync(engine)) {
     const v = JSON.parse(fs.readFileSync(engine)), tools = path.join(home, 'Tools'); await until('the video engine', () => fs.existsSync(path.join(tools, 'installed.json')), 90);
     const said = execFileSync(path.join(tools, 'yt-dlp/yt-dlp_macos'), ['--version'], { encoding: 'utf8' }).trim(); if (said !== v.tool) throw new Error(`the video engine says ${said}`);
-    execFileSync(path.join(tools, 'qjs'), ['-e', '1']); console.log(`  ok   video engine ${said}`);
+    if (execFileSync(path.join(app, 'Contents/MacOS/qjs'), ['-e', 'console.log([3,1,2].sort().join())'], { encoding: 'utf8' }).trim() !== '1,2,3') throw new Error('QuickJS can’t sort'); console.log(`  ok   video engine ${said}`);
   }
   if (web.stats.peak < 8) throw new Error(`only ${web.stats.peak} connections`);
   console.log(`Works on macOS ${execFileSync('sw_vers', ['-productVersion'], { encoding: 'utf8' }).trim()}, ${os.arch()}, with ${web.stats.peak} connections at once`);
