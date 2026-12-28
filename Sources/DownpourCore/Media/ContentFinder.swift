@@ -60,6 +60,8 @@ public final class ContentFinder: @unchecked Sendable {
         public var request: RequestSpec
         /// It turned out not to be there, or to be the same as something else. Take it off the list.
         public var isGone = false
+        /// The one that is in the list instead, if this is the same. What the user wants with this goes for that.
+        public var heir: Int?
     }
 
     public struct Progress: Equatable, Sendable {

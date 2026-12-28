@@ -134,6 +134,8 @@ final class FinderModel {
             (list, downloads, current, showsCurrent) = (FinderList(), [:], nil, false)
             arrange()
         }
+        // The download of one that has gone belongs to the one that stands for it now, if there is one.
+        for f in news where f.isGone { if let d = downloads.removeValue(forKey: f.id), let heir = f.heir { downloads[heir] = downloads[heir] ?? d } }
         if !news.isEmpty, list.add(news) { recognize(news); arrange() }
         if progress != now { progress = now }
         if isDone { rest() }
