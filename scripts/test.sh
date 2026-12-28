@@ -1,6 +1,6 @@
 #!/bin/bash
 # Runs every test, a few suites side by side. Needs node, and ffmpeg for the video tests. The browser tests
-# run in every browser that is installed, with throwaway profiles.
+# run in every browser that is installed, with throwaway profiles. BROWSERS=no leaves them out.
 cd "$(dirname "$0")/.."; T="$(mktemp -d)"; export TEST_TMP="$T"
 # A second, small disk, for moving files between disks and filling one up.
 DISK="$T/disk"; mkdir "$DISK"
@@ -28,6 +28,7 @@ together "engine, part 1" 'node Tests/engine/run.mjs 1/2' "engine, part 2" 'node
 together "video" 'node Tests/media/run.mjs "$T/video"' "video behind pages" 'node Tests/media/page.mjs "$T/video"'
 together "results window" 'node Tests/app/find.mjs "$T/Downpour.app"' "results window with the real search" 'FINDER=real node Tests/app/find.mjs "$T/Downpour.app"' \
   "updates, part 1" 'node Tests/app/run.mjs "$T/Downpour.app" 1/2' "updates, part 2" 'node Tests/app/run.mjs "$T/Downpour.app" 2/2'
+[ "${BROWSERS:-yes}" = no ] && exit $status
 for b in "Google Chrome" "Firefox Developer Edition"; do
   binary="/Applications/$b.app/Contents/MacOS/$([[ $b = Firefox* ]] && echo firefox || echo "$b")"
   if [ -x "$binary" ]; then export binary; together "$b" 'scripts/test-browser.sh "$T/Downpour.app" "$T/video" "$binary"'; together "$b, looking through pages" 'node Tests/e2e/dig.mjs "$binary"'; else echo "--    $b isn't installed"; fi

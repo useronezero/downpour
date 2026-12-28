@@ -16,7 +16,8 @@ jobs:
       - name: Check that the tag and the app agree
         run: test "v$(plutil -extract CFBundleShortVersionString raw Assets/Info.plist)" = "$GITHUB_REF_NAME"
       - run: command -v ffmpeg >/dev/null || brew install --quiet ffmpeg
-      - run: scripts/test.sh
+      # The browsers have their turn in the other workflow, with every push.
+      - run: BROWSERS=no scripts/test.sh
       - run: SOURCES=yes scripts/release.sh dist
       - name: Try the finished app, with the video engine in it
         run: node Tests/app/smoke.mjs dist/Downpour.app

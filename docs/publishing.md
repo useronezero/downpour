@@ -5,9 +5,10 @@
 1. Run `scripts/get-engine.sh --newest`. The video engine inside the app has to be recent, because sites like YouTube change often. The app renews it by itself later on.
 2. Write what changed in `docs/releases/v1.2.0.md`. The app shows this text to people who update.
 3. Run `scripts/set-version.sh 1.2.0`. It changes the app and both extensions.
-4. Commit, then push a tag: `git tag v1.2.0 && git push origin main v1.2.0`
+4. Commit and push: `git push origin main`
+5. Then push a tag: `git tag v1.2.0 && git push origin v1.2.0`
 
-GitHub tests everything, builds the app from that tag and publishes it ([release.yml](../.github/workflows/release.yml)). Everyone who has Downpour is offered it within a day. `scripts/release.sh` makes the same files on your own Mac.
+Wait until the [tests](../.github/workflows/test.yml) for `main` are green before you push the tag. GitHub then tests the app once more (without the browsers), builds it from that tag and publishes it ([release.yml](../.github/workflows/release.yml)). Everyone who has Downpour is offered it within a day. `scripts/release.sh` makes the same files on your own Mac.
 
 A release also contains the source of yt-dlp and of mutagen, a part of it (`yt-dlp-source.tar.gz` and `mutagen-source.tar.gz`). Their license, the GPL, asks for that: whoever gets the app must be able to get the source of these from the same place. So keep them there for as long as the app is there, and if you hand the app to people in another way, add them.
 

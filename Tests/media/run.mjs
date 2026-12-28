@@ -1,4 +1,5 @@
 // Downloads each fixture stream and checks the result with ffprobe. Usage: node run.mjs <fixtures folder> [part of a name]
+import { slack } from '../slack.mjs';
 import { execFile } from 'node:child_process';
 import { createCipheriv, createDecipheriv } from 'node:crypto';
 import fs from 'node:fs';
@@ -37,7 +38,7 @@ function serve(o = {}) {
   });
   return new Promise(r => s.listen(0, '127.0.0.1', () => r({ url: `http://127.0.0.1:${s.address().port}`, stats })));
 }
-async function cliRun(args, env = {}, timeout = 40000) {
+async function cliRun(args, env = {}, timeout = 40000 * slack) {
   try { return (await sh(cli, args, { timeout, env: { ...process.env, ...env } })).stdout.trim(); } catch (e) { return (e.stdout ?? '').trim() || String(e); }
 }
 async function probe(file) {
@@ -136,7 +137,7 @@ const tests = {
   },
   async 'a key that never comes'() { const s = await serve({ stumble: { 'key.bin': Array(99).fill(503) } }); const r = await cliRun([s.url + '/enc/index.m3u8', '--pick', 'Video', '-o', out('nokey.mp4')], noTools), n = Object.keys(s.stats.hits).filter(k => k.endsWith('.ts')).length; check(r.includes('failed: http(503)') && n === 0, `${r}, ${n} pieces fetched for nothing`); },
   async 'the key doesn’t come at once'() { const s = await serve({ stumble: { 'key.bin': [503, 503, 503, 503, 503] } }); const r = await cliRun([s.url + '/enc/index.m3u8', '--pick', 'Video', '-o', out('key.mp4')]); check(r.includes('"finished"'), r); return good(out('key.mp4')); },
-  async 'no more than three connections'() { const s = await serve({ most: 3, latency: 150 }), t = Date.now(); const r = await cliRun([s.url + '/ts/master.m3u8', '--pick', '720p', '-o', out('three.mp4')]); check(r.includes('"finished"'), r); check(Date.now() - t < 12000, `took ${Date.now() - t} ms`); await good(out('three.mp4')); return `${s.stats.refused} refused`; },
+  async 'no more than three connections'() { const s = await serve({ most: 3, latency: 150 }), t = Date.now(); const r = await cliRun([s.url + '/ts/master.m3u8', '--pick', '720p', '-o', out('three.mp4')]); check(r.includes('"finished"'), r); check(Date.now() - t < 12000 * slack, `took ${Date.now() - t} ms`); await good(out('three.mp4')); return `${s.stats.refused} refused`; },
   async 'pieces of one file, and a server that sends another one'() {
     fs.mkdirSync(path.join(dir, 'range')); await sh('ffmpeg', ['-v', 'error', '-i', path.join(root, 'src720.mp4'), '-c', 'copy', '-f', 'hls', '-hls_time', '2', '-hls_playlist_type', 'vod', '-hls_flags', 'single_file', '-hls_segment_filename', path.join(dir, 'range/all.ts'), path.join(dir, 'range/i.m3u8')]);
     const s = await serve({ stumble: { 'all.ts': [1, 0, 1, 0, 0, 1] } }), r = await cliRun([s.url + '/range/i.m3u8', '--pick', 'Video', '-o', out('range.mp4')]); check(r.includes('"finished"'), r); return good(out('range.mp4'));

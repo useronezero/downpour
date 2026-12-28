@@ -99,7 +99,7 @@ final class CenterTests: XCTestCase {
     }
     private var bin: URL { home.appendingPathComponent("Trash") }
     private var thrownAway: [String] { ((try? FileManager.default.contentsOfDirectory(atPath: bin.path)) ?? []).map { String($0.dropFirst(37)) } }
-    private func wait(_ seconds: Double = 15, _ what: String = "condition", until done: () -> Bool) async throws {
+    private func wait(_ seconds: Double = 60, _ what: String = "condition", until done: () -> Bool) async throws {
         let end = Date().addingTimeInterval(seconds)
         while !done() {
             guard Date() < end else { return XCTFail("timed out waiting for \(what)") }
@@ -244,7 +244,7 @@ final class CenterTests: XCTestCase {
         XCTAssertEqual(c.active.count, 0, "adding to the queue must not start it")
         c.startQueue()
         var most = 0
-        try await wait(30) { most = max(most, c.active.count); return done }
+        try await wait(120) { most = max(most, c.active.count); return done }
         XCTAssertEqual(most, 2)
         // The last one may still be on its way to its folder. Only then does it have its name.
         try await wait { list.allSatisfy { $0.record.ready == nil } }

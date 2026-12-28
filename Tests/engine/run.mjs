@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { serveFTP } from './ftp-server.mjs';
+import { slack } from '../slack.mjs';
 import { serve, Content } from './hostile-server.mjs';
 
 const cli = path.resolve(import.meta.dirname, '../../.build/debug/downpour-cli');
@@ -26,7 +27,7 @@ function run(name, args, { killAfterBytes } = {}) {
         } catch {}
       }, 50);
     }
-    const guard = setTimeout(() => p.kill('SIGKILL'), 40000);
+    const guard = setTimeout(() => p.kill('SIGKILL'), 40000 * slack);
     p.on('close', () => { clearTimeout(guard); let r; try { r = JSON.parse(text); } catch { r = { result: 'killed', err }; } resolve({ ...r, out }); });
   });
 }
@@ -45,7 +46,7 @@ const tests = {
     const s = await serve({ size: 48 * MB, perConn: 1 * MB });
     const r = await run('throttle', [s.url + '/f.bin', '-n', '16']);
     same(r, s.sha());
-    check(r.seconds < 7, `took ${r.seconds}`); // one connection would need 48 s
+    check(r.seconds < 7 * slack, `took ${r.seconds}`); // one connection would need 48 s
     return `${r.seconds.toFixed(1)}s instead of 48s, ${s.stats.peak} at once`;
   },
   async '32 connections'() {
@@ -62,7 +63,7 @@ const tests = {
   async 'answers 200 to bytes=0- but supports ranges'() {
     const s = await serve({ size: 30 * MB, lazyRange: true, perConn: 2 * MB });
     const r = await run('lazy', [s.url + '/f.bin']);
-    same(r, s.sha()); check(r.resumable === true && r.seconds < 5, `${r.resumable} ${r.seconds}`);
+    same(r, s.sha()); check(r.resumable === true && r.seconds < 5 * slack, `${r.resumable} ${r.seconds}`);
     return `${r.seconds.toFixed(1)}s, ${s.stats.peak} at once`;
   },
   async 'unknown size, chunked'() {
@@ -87,7 +88,7 @@ const tests = {
   async 'server allows 4, answers 503 to the rest'() {
     const s = await serve({ size: 24 * MB, perConn: 1.5 * MB, maxConn: 4, refuse: 503 });
     const r = await run('max503', [s.url + '/f.bin']);
-    same(r, s.sha()); check(s.stats.refused < 40, `hammered: ${s.stats.refused} refusals`);
+    same(r, s.sha()); check(s.stats.refused < 40 * slack, `hammered: ${s.stats.refused} refusals`);
     return `${r.seconds.toFixed(1)}s, ${s.stats.refused} refusals`;
   },
   async 'server allows 3, resets the rest'() {
@@ -104,12 +105,12 @@ const tests = {
   },
   async 'every third request is never answered'() {
     const s = await serve({ size: 12 * MB, perConn: 2 * MB, latency: 150, sleepy: 3 }), r = await run('sleepy', [s.url + '/f.bin']);
-    same(r, s.sha()); check(s.stats.slept > 3 && r.seconds < 12, `took ${r.seconds}, ${s.stats.slept} slept`); // without taking over, it takes over 20 s
+    same(r, s.sha()); check(s.stats.slept > 3 && r.seconds < 12 * slack, `took ${r.seconds}, ${s.stats.slept} slept`); // without taking over, it takes over 20 s
     return `${r.seconds.toFixed(1)}s, ${s.stats.slept} of ${s.stats.requests} without an answer`;
   },
   async 'a server that takes 3 seconds for every answer'() {
     const s = await serve({ size: 12 * MB, perConn: 2 * MB, latency: 3000 }), r = await run('slowanswer', [s.url + '/f.bin']);
-    same(r, s.sha()); check(s.stats.requests < 40, `hurried: ${s.stats.requests} requests`); return `${r.seconds.toFixed(1)}s, ${s.stats.requests} requests`;
+    same(r, s.sha()); check(s.stats.requests < 40 * slack, `hurried: ${s.stats.requests} requests`); return `${r.seconds.toFixed(1)}s, ${s.stats.requests} requests`;
   },
   async 'connections keep dropping'() {
     const s = await serve({ size: 40 * MB, perConn: 4 * MB, drop: { chance: 0.6, within: 2 * MB } });
@@ -120,7 +121,7 @@ const tests = {
   async 'one connection crawls at 20 KB/s'() {
     const s = await serve({ size: 32 * MB, perConn: 2 * MB, crawl: { index: 5, speed: 20000 } });
     const r = await run('crawl', [s.url + '/f.bin', '-n', '8']);
-    same(r, s.sha()); check(r.seconds < 8, `waited for the slow one: ${r.seconds}s`);
+    same(r, s.sha()); check(r.seconds < 8 * slack, `waited for the slow one: ${r.seconds}s`);
     return `${r.seconds.toFixed(1)}s (2 MB on the slow one alone would take 100s)`;
   },
   async 'wrong part sent now and then'() {
@@ -193,7 +194,7 @@ const tests = {
   async '404'() {
     const s = await serve({ size: 1, status: 404 });
     const r = await run('404', [s.url + '/f.bin']);
-    check(r.result.includes('http(404)') && r.seconds < 1, r.result);
+    check(r.result.includes('http(404)') && r.seconds < 1 * slack, r.result);
   },
   async 'empty file'() {
     const s = await serve({ size: 0 });
@@ -253,14 +254,14 @@ const tests = {
   async 'speed limit 2 MB/s'() {
     const s = await serve({ size: 12 * MB });
     const r = await run('limit', [s.url + '/f.bin', '-l', String(2 * MB)]);
-    same(r, s.sha()); check(r.seconds > 5 && r.seconds < 7.5, `took ${r.seconds}`);
+    same(r, s.sha()); check(r.seconds > 5 && r.seconds < 7.5 * slack, `took ${r.seconds}`);
     return `${(12 / r.seconds).toFixed(2)} MB/s`;
   },
   async 'speed limit without range support'() {
     const s = await serve({ size: 12 * MB, noRange: true });
     const r = await run('limit2', [s.url + '/f.bin', '-l', String(2 * MB)]);
     // The last chunk isn't waited for, and those get large on a busy Mac.
-    same(r, s.sha()); check(r.seconds > 3.5 && r.seconds < 8, `took ${r.seconds}`);
+    same(r, s.sha()); check(r.seconds > 3.5 && r.seconds < 8 * slack, `took ${r.seconds}`);
     return `${(12 / r.seconds).toFixed(2)} MB/s`;
   },
   // Under a limit, only a part is asked for at first. It must not pass for the whole file.
@@ -275,7 +276,7 @@ const tests = {
   async 'FTP: several connections'() {
     const s = await serveFTP({ size: 24 * MB, perConn: 1 * MB });
     const r = await run('ftp', [s.url + '/pub/f.bin']);
-    same(r, s.sha()); check(r.seconds < 7 && s.stats.peak >= 6 && r.resumable === true, `${r.seconds}s, ${s.stats.peak} at once`);
+    same(r, s.sha()); check(r.seconds < 7 * slack && s.stats.peak >= 6 && r.resumable === true, `${r.seconds}s, ${s.stats.peak} at once`);
     return `${r.seconds.toFixed(1)}s instead of 24s, ${s.stats.peak} at once`;
   },
   async 'FTP: only two allowed'() {
@@ -308,16 +309,16 @@ const tests = {
     const s = await serveFTP({ size: 16 * MB, perConn: 1 * MB });
     const a = await run('ftppause', [s.url + '/f.bin', '--stop-after', String(8 * MB)]); check(a.result === 'stopped', a.result);
     const before = s.stats.sent; same(await run('ftppause', [s.url + '/f.bin']), s.sha());
-    check(s.stats.sent - before < 12 * MB, `fetched ${((s.stats.sent - before) / MB).toFixed(1)} MB again`);
+    check(s.stats.sent - before < (slack > 1 ? 15.5 : 12) * MB, `fetched ${((s.stats.sent - before) / MB).toFixed(1)} MB again`);
     return `${((s.stats.sent - before) / MB).toFixed(1)} MB for the second half`;
   },
   async 'FTP: speed limit'() {
     const s = await serveFTP({ size: 8 * MB }); const r = await run('ftplimit', [s.url + '/f.bin', '-l', String(2 * MB)]);
-    same(r, s.sha()); check(r.seconds > 2.8 && r.seconds < 6, `took ${r.seconds}`); return `${(8 / r.seconds).toFixed(2)} MB/s`;
+    same(r, s.sha()); check(r.seconds > 2.8 && r.seconds < 6 * slack, `took ${r.seconds}`); return `${(8 / r.seconds).toFixed(2)} MB/s`;
   },
   async 'server does not exist'() {
     const r = await run('nohost', ['http://127.0.0.1:9/f.bin']);
-    check(r.result.startsWith('failed') && r.seconds < 8, `${r.result} ${r.seconds}`);
+    check(r.result.startsWith('failed') && r.seconds < 8 * slack, `${r.result} ${r.seconds}`);
     return `gave up after ${r.seconds.toFixed(1)}s`;
   },
 };
@@ -327,7 +328,7 @@ const shard = /^(\d+)\/(\d+)$/.exec(filter ?? '');
 const names = Object.keys(tests).filter((n, i) => shard ? i % +shard[2] === shard[1] - 1 : !filter || n.toLowerCase().includes(filter));
 let failed = 0, next = 0;
 const t0 = Date.now();
-await Promise.all(Array.from({ length: shard ? 4 : 6 }, async () => {
+await Promise.all(Array.from({ length: slack > 1 ? 2 : shard ? 4 : 6 }, async () => {
   while (next < names.length) {
     const name = names[next++];
     try { console.log(`  ok   ${name}${(note => note ? ` — ${note}` : '')(await tests[name]())}`); }

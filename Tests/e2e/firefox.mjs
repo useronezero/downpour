@@ -95,9 +95,9 @@ export async function launch({ binary, profile, env, host, downloads, replace = 
       await go();
       return {
         context, evaluate: e => evaluate(context, e),
-        async click(selector, { modifiers = 0 } = {}) {
+        async click(selector, { modifiers = 0, isDouble } = {}) {
           const [x, y] = await evaluate(context, `(() => { const e = document.querySelector(${JSON.stringify(selector)}); e.scrollIntoView({ block: 'center' }); const b = e.getBoundingClientRect(); return [Math.round(b.x + b.width / 2), Math.round(b.y + b.height / 2)]; })()`);
-          const alt = modifiers & 1, press = [{ type: 'pointerMove', x, y }, { type: 'pointerDown', button: 0 }, { type: 'pointerUp', button: 0 }];
+          const alt = modifiers & 1, once = [{ type: 'pointerDown', button: 0 }, { type: 'pointerUp', button: 0 }], press = [{ type: 'pointerMove', x, y }, ...once, ...(isDouble ? once : [])];
           await pointer(context, alt ? [{ type: 'pause' }, ...press, { type: 'pause' }] : press, alt ? [{ type: 'keyDown', value: '\uE00A' }, { type: 'pause' }, { type: 'pause' }, { type: 'pause' }, { type: 'keyUp', value: '\uE00A' }] : null);
         },
         move: (x, y) => pointer(context, [{ type: 'pointerMove', x: Math.round(x), y: Math.round(y) }]),

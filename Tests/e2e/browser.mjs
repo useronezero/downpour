@@ -1,4 +1,5 @@
 // Runs a browser with a throwaway profile and drives it over a pipe. No extra packages needed.
+import { slack } from '../slack.mjs';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -61,11 +62,10 @@ export async function launch({ binary, profile, env, host, downloads, headless =
       for (let n = 0; n < 200 && !await t.evaluate(`document.readyState === 'complete' && location.href !== 'about:blank'`).catch(() => false); n++) await sleep(50);
       return Object.assign(t, {
         /** A real mouse click, which pages and the browser treat like the user's own. */
-        async click(selector, { modifiers = 0, button = 'left' } = {}) {
+        async click(selector, { modifiers = 0, button = 'left', isDouble } = {}) {
           const [x, y] = await t.evaluate(`(() => { const e = document.querySelector(${JSON.stringify(selector)}); e.scrollIntoView({block:'center'}); const b = e.getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]; })()`);
           await t.run('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, modifiers });
-          await t.run('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button, clickCount: 1, modifiers });
-          await t.run('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button, clickCount: 1, modifiers });
+          for (const clickCount of isDouble ? [1, 2] : [1]) for (const type of ['mousePressed', 'mouseReleased']) await t.run('Input.dispatchMouseEvent', { type, x, y, button, clickCount, modifiers });
         },
         async move(x, y) { await t.run('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }); },
         async screenshot(file, clip) { const r = await t.run('Page.captureScreenshot', { format: 'png', ...(clip ? { clip: { ...clip, scale: 2 } } : {}) }); fs.writeFileSync(file, Buffer.from(r.data, 'base64')); },
@@ -88,7 +88,7 @@ export async function launch({ binary, profile, env, host, downloads, headless =
 }
 export const sleep = ms => new Promise(r => setTimeout(r, ms));
 export async function until(what, test, seconds = 12) {
-  const end = Date.now() + seconds * 1000; let last;
+  const end = Date.now() + seconds * 1000 * slack; let last;
   while (Date.now() < end) { try { last = await test(); if (last) return last; } catch (e) { last = e.message; } await sleep(80); }
   throw new Error(`timed out waiting for ${what} (last: ${JSON.stringify(last)})`);
 }

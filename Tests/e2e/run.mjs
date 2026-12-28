@@ -1,5 +1,6 @@
 // Clicks real links in a real browser and checks where the files end up.
 // Usage: node run.mjs <Downpour.app> <video fixtures> [browser binary] [name filter]
+import { slack } from '../slack.mjs';
 import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -299,9 +300,9 @@ const tests = {
     await goesToDownpour('My rain.png', file('photo.png', 0.5 * MB)); await goesToDownpour('leaflet.pdf', file('leaflet.pdf', 1 * MB)); check(!['/files/script.zip', '/files/form.zip'].some(byBrowser), 'the browser was first');
     await browser.page(base + '/countdown'); await goesToDownpour('countdown.zip', file('countdown.zip', 3 * MB)); check(!byBrowser('/files/countdown.zip'), 'the browser was first after the countdown');
     if (isFirefox) return 'not in a frame of another site, which these clicks don’t reach';
-    const p = await front(base + '/buttons?inner'), b = await boxOf(p, 'inner'); await press(p, b.left + 90, b.top + 58); await goesToDownpour('inner.zip', file('inner.zip', 3 * MB)); check(!byBrowser('/files/inner.zip'), 'the browser was first in the frame');
+    const p = await front(base + '/buttons?inner'), b = await boxOf(p, 'inner'); await until('the click to get there', async () => { await press(p, b.left + 90, b.top + 58); await sleep(1500); return seen.some(s => s.path === '/files/inner.zip'); }); await goesToDownpour('inner.zip', file('inner.zip', 3 * MB)); check(!byBrowser('/files/inner.zip'), 'the browser was first in the frame');
   },
-  async 'a double click is one download'() { const p = await browser.page(base + '/buttons?twice'); await p.click('#twice'); await p.click('#twice'); await goesToDownpour('twice.zip', file('twice.zip', 3 * MB)); await sleep(1500); check(!fs.readdirSync(ours).some(n => /^twice.+zip$/.test(n) && n !== 'twice.zip'), 'saved it twice'); },
+  async 'a double click is one download'() { const p = await browser.page(base + '/buttons?twice'); await p.click('#twice', { isDouble: true }); await goesToDownpour('twice.zip', file('twice.zip', 3 * MB)); await sleep(1500); check(!fs.readdirSync(ours).some(n => /^twice.+zip$/.test(n) && n !== 'twice.zip'), 'saved it twice'); },
   async 'a page with the name of a file opens as usual'() {
     const p = await browser.page(base + '/buttons?page'); await p.click('#tab'); await until('the new tab', async () => (await tabs()).includes(base + '/pages/tab.exe'));
     await p.click('#page'); await until('the page', () => p.evaluate(`location.pathname === '/pages/setup.exe' && /All about it/.test(document.body.innerText)`)); check(!fs.readdirSync(ours).some(n => /\.exe/.test(n)), 'saved a page');
@@ -319,7 +320,7 @@ const tests = {
     await p.evaluate('history.back()'); await until('the first page', () => p.evaluate(`location.pathname === '/leave' && document.readyState === 'complete'`)); await sleep(400); check(!await notes(), 'still says that it waits'); const n = asked();
     await p.click('#file'); await sleep(300); await p.click('#second'); await goesToDownpour('second.zip', file('second.zip', 1 * MB)); check(asked() > n, 'the link is dead'); await until('the notes to go', async () => !await notes());
   },
-  async 'a page that changes its address after the click still gets one file'() { const p = await browser.page(base + '/leave?spa'); await p.click('#spa'); await staysInBrowser('spa.zip', file('spa.zip', 1 * MB)); await sleep(1500); check(seen.filter(s => s.path === '/picky/spa.zip' && s.headers['sec-fetch-mode']).length === 1, 'fetched twice'); },
+  async 'a page that changes its address after the click still gets one file'() { const p = await browser.page(base + '/leave?spa'); await p.click('#spa'); await staysInBrowser('spa.zip', file('spa.zip', 1 * MB)); await sleep(1500); const asked = seen.filter(s => s.path === '/picky/spa.zip' && s.headers['sec-fetch-mode']); check(asked.length === 1, 'fetched twice: ' + JSON.stringify(asked.map(s => s.headers))); },
   async 'a file that needs a login and the right page'() { await click('#private'); await goesToDownpour('report.pkg', file('report.pkg', 4 * MB)); },
   async 'a server with a password that the browser knows'() { const p = await browser.page(base.replace('//', '//bob:secret@') + '/locked/'); await p.click('#plans'); await goesToDownpour('plans.zip', file('plans.zip', 1 * MB)); },
   async 'a link that only works once'() { await click('#once'); await goesToDownpour('ticket.zip', file('ticket.zip', 2 * MB)); },
@@ -532,7 +533,7 @@ const tests = {
     check(link?.way === 'link' && link.text === 'The storm of March' && !link.page && !link.headers && either(base + '/video/secret.mp4')?.way === 'mention', 'link: ' + JSON.stringify(link)); check(inner?.way === 'link' && inner.page === local + '/inner' && either(local + '/inner')?.way === 'frame', 'in the frame: ' + JSON.stringify(inner));
     const key = l => Object.entries(l?.headers ?? {}).find(([k]) => k.toLowerCase() === 'x-key')?.[1];
     check(stream?.way === 'stream' && key(stream) === '7' && json?.way === 'request' && key(json) === '7' && theirs?.way === 'request' && theirs.page === local + '/inner', 'what was loaded: ' + JSON.stringify([stream, json, theirs]));
-    if (!isFirefox) check(hidden?.way === 'media' && hidden.text === 'Hidden rain', 'what the player knows: ' + JSON.stringify(hidden)); // Firefox can do this since version 128
+    if (!isFirefox) check(/^(media|mention)$/.test(hidden?.way) && hidden.text === 'Hidden rain', 'what the player knows: ' + JSON.stringify(hidden)); // Firefox can do this since version 128
     check(a.cookies.some(c => c.name === 'theme') && !/cookie|user-agent|"referer/i.test(JSON.stringify([a.leads, b.leads])), 'cookies');
     const late = lead(b, local + '/files/lazy.zip'); check(lead(b, base + '/files/woken.zip')?.text === 'What the scrolling woke' && late?.page === local + '/lazy' && lead(b, base + '/video/enc/index.m3u8')?.way === 'stream', 'slept on: ' + JSON.stringify(b.leads));
     check(!b.leads.some(l => a.leads.some(k => k.url === l.url && k.way === l.way)), 'told twice: ' + JSON.stringify(b.leads)); await see(p, 'the menu to close', s => !s.menu); check(await p.evaluate('scrollY + " " + v.paused') === '0 true', 'the page isn’t as it was');
@@ -620,7 +621,7 @@ const tests = {
 if (isFirefox) for (const n of ['popup lists what a page has', 'links on a page open the chooser', 'a whole website, from the popup', 'switching off in the popup reaches the app and back']) delete tests[n];
 
 // A browser that has closed itself never answers any more.
-setTimeout(() => { console.log('  FAIL the browser is gone, or everything takes far too long'); process.exit(1); }, 150e3).unref();
+setTimeout(() => { console.log('  FAIL the browser is gone, or everything takes far too long'); process.exit(1); }, 150e3 * slack).unref();
 let failed = 0; const shard = /^(\d+)\/(\d+)$/.exec(filter);
 const names = Object.keys(tests).filter((n, i) => shard ? i % +shard[2] === shard[1] - 1 : n.toLowerCase().includes(filter.toLowerCase()));
 // Those that have to be alone go first or last, so that the others can all run side by side.

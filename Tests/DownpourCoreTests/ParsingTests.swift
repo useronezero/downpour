@@ -1,4 +1,3 @@
-import VideoToolbox
 import XCTest
 @testable import DownpourCore
 
@@ -206,10 +205,15 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(offer.choices.map(\.ext), ["webm", "webm", "mp4", "mp4", "m4a"])
         XCTAssertEqual(offer.choices.map(\.size), [9090, 5090, 3100, 500, 100])
         XCTAssertEqual(offer.note, "4K60 and 1440p60 need a player such as IINA or VLC.")
-        // Without a chip for AV1, a player has more trouble with that than with VP9.
-        let both = menu(formats + [f("401", "mp4", "av01.0", "none", 2160, fps: 60, size: 5000)])
-        XCTAssertTrue(["315+251", "401+140"].contains(asked(both)[0]))
-        XCTAssertEqual(asked(both)[0] == "401+140", VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1))
+        // Newer Macs have a chip for AV1. On the others, a player has more trouble with that than with VP9. On neither is it a
+        // reason to pass over what plays everywhere.
+        let own = PageFormat.hasAV1
+        defer { PageFormat.hasAV1 = own }
+        for hasChip in [true, false] {
+            PageFormat.hasAV1 = hasChip
+            let both = menu(formats + [f("401", "mp4", "av01.0", "none", 2160, fps: 60, size: 5000)])
+            XCTAssertEqual(asked(both), [hasChip ? "401+140" : "315+251", "308+251", "299+140", "18", "140"], "\(hasChip)")
+        }
         // Sites that don't say what is in their files: MP4 rather than what only other players can show.
         XCTAssertEqual(menu([["format_id": "0", "ext": "mp4"], ["format_id": "1", "ext": "webm"], ["format_id": "2", "ext": "ogv"]]).choices.map(\.ext), ["mp4"])
         // Protected, or only pictures.

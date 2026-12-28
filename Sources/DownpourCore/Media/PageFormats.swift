@@ -68,13 +68,13 @@ struct PageFormat {
     }
     private var isAV1: Bool { picture.map { $0.lowercased().hasPrefix("av01") || $0.lowercased() == "av1" } ?? false }
     /// Newer Macs have it built into the chip.
-    private static let hasAV1 = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)
+    nonisolated(unsafe) static var hasAV1 = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) // the tests are for both kinds of Macs
 
     /// What makes a picture better than others, the most important first. One that plays everywhere is worth more than one
     /// that is a little better. Surround sound is three times the size, and some players can't play it at all.
     /// - Parameter sound: what would go with it.
     func rank(with sound: PageFormat?) -> [Double] {
-        [hasSound || sound != nil, playsOnMac].map { $0 ? 1 : 0 } + [(sound ?? self).language] + [!isHDR, !isHLS, !isAV1 || Self.hasAV1, !isWebM, (fps ?? 0) > 40].map { $0 ? 1 : 0 } + [rate]
+        [hasSound || sound != nil, playsOnMac].map { $0 ? 1 : 0 } + [(sound ?? self).language] + [!isAV1, !isHDR, !isHLS, !isWebM, (fps ?? 0) > 40].map { $0 ? 1 : 0 } + [rate]
     }
     /// The best of several sounds. If nothing else decides, it is the last one, because the engine puts the best last.
     /// - Parameter picture: what it is for. It is better if both are served in the same way.

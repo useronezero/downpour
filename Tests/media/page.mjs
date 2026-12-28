@@ -1,5 +1,6 @@
 // Videos that only the engine can find: Downpour asks yt-dlp what is behind a page, and fetches it itself.
 // A stand-in for yt-dlp answers whatever each test wants. Usage: node page.mjs <fixtures folder>
+import { slack } from '../slack.mjs';
 import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -111,7 +112,7 @@ const tests = {
     const r = await w.run([...a, '--stop-after', '4500000']); check(r.includes('stopped'), r); day = 2; gaveUp(await w.run(a), 'fileChanged'); day = 1; done(await w.run(a)); w.close(); original('next.mp4', 'src720.mp4');
   },
   async 'a size that makes no sense'() {
-    let w; w = await world('huge', () => one(w.url), { serve: (u, q, r) => { r.writeHead(206, { 'content-range': 'bytes 0-0/9223372036854775807', 'content-length': 1 }); r.end('x'); return true; } }); const t = Date.now(), r = await w.run(['--pick', '720p', '-o', out('huge.mp4')]); w.close(); check(r.includes('"failed') && Date.now() - t < 9000, r);
+    let w; w = await world('huge', () => one(w.url), { serve: (u, q, r) => { r.writeHead(206, { 'content-range': 'bytes 0-0/9223372036854775807', 'content-length': 1 }); r.end('x'); return true; } }); const t = Date.now(), r = await w.run(['--pick', '720p', '-o', out('huge.mp4')]); w.close(); check(r.includes('"failed') && Date.now() - t < 9000 * slack, r);
   },
   async 'a web page instead of the video'() {
     let w; const html = '<!doctype html><title>Log in</title>Please log in'; fs.writeFileSync(out('page.html'), html); w = await world('html', c => c.args.includes('-J') ? one(w.url) : { files: [['22', 'mp4', out('page.html')]] }, { serve: (u, q, r) => { r.writeHead(200, { 'content-type': 'text/html' }); r.end(html); return true; } });
