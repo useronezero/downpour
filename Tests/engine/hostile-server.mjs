@@ -67,6 +67,7 @@ export function serve(o) {
     }
     if (o.rejectRangeHeader && req.headers.range) { res.writeHead(o.rejectRangeHeader); return res.end(); }
     if (o.failFirst && stats.requests <= o.failFirst) { res.writeHead(503); return res.end(); }
+    if (o.busy && Date.now() - born > o.busy.after && Date.now() - born < o.busy.until) { stats.refused++; res.writeHead(200, { 'content-type': 'text/html' }); return res.end('<h1>Too many visitors. Please wait a moment.</h1>'); }
     if (o.status) { res.writeHead(o.status); return res.end('nope'); }
 
     if (o.once && served) {

@@ -89,6 +89,9 @@ const site = http.createServer(async (req, res) => {
       <a id=read href=/leaflet.pdf>Leaflet</a><a id=keep href=/leaflet.pdf?keep>Download the leaflet</a><a id=page href=/pages/setup.exe>about</a><a id=tab target=_blank href=/pages/tab.exe>about, in a tab</a><a id=once href=/ticket?id=1>ticket</a>
       <a id=handled href=/files/handled.zip onclick="event.preventDefault(); window.handled = true">handled</a><iframe id=inner src="http://localhost:${port}/inner" width=300 height=120></iframe>`, 'Buttons'));
     case '/countdown': return html(page(`<p>Your download will start soon.</p><script>onload = () => setTimeout(() => { location.href = '/files/countdown.zip'; }, 500)</script>`));
+    case '/leave': return html(page(`<a id=file href=/slow/left.zip>file</a><a id=second href=/slow/second.zip>second</a><a id=on href=/two?left>on</a><p contenteditable>Here is <a id=text target=_blank href=/files/text.zip>a file</a>, and that is all.</p><a id=spa href=/picky/spa.zip onclick="setTimeout(() => history.pushState({}, '', '/leave/thanks'), 100)">spa</a>`, 'Leave'));
+    case '/slow/left.zip': case '/slow/second.zip': await sleep(1500); return sendFile(req, res, file(path.basename(u.pathname), 1 * MB), path.basename(u.pathname));
+    case '/picky/spa.zip': await sleep(500); if (req.headers['sec-fetch-mode']) return sendFile(req, res, file('spa.zip', 1 * MB), 'spa.zip'); res.writeHead(403); return res.end();
     case '/greedy': return html(page(`<script>let n = 0; const timer = setInterval(() => { if (++n > 3) return clearInterval(timer); location.href = '/files/greedy' + n + '.zip'; }, 700)</script>`));
     case '/pages/setup.exe': case '/pages/tab.exe': return html(page('<p>All about it</p>'));
     case '/leaflet.pdf': return sendFile(req, res, file('leaflet.pdf', 1 * MB), '', { 'content-type': 'application/pdf' });
@@ -304,10 +307,19 @@ const tests = {
     await p.click('#page'); await until('the page', () => p.evaluate(`location.pathname === '/pages/setup.exe' && /All about it/.test(document.body.innerText)`)); check(!fs.readdirSync(ours).some(n => /\.exe/.test(n)), 'saved a page');
   },
   async 'what the page does with a click itself is up to the page'() {
-    const p = await browser.page(base + '/buttons?handled'); await p.click('#handled'); await sleep(1200); check(await p.evaluate('window.handled') && !seen.some(s => s.path === '/files/handled.zip'), 'fetched it all the same');
+    const e = await browser.page(base + '/leave?text'); await e.click('#text'); // the cursor goes there, and that is all
+    const p = await browser.page(base + '/buttons?handled'); await p.click('#handled'); await sleep(1200); check(!seen.some(s => s.path === '/files/text.zip'), 'fetched what somebody was editing'); check(await p.evaluate('window.handled') && !seen.some(s => s.path === '/files/handled.zip'), 'fetched it all the same');
     await p.click('#read'); await until('the browser to open the leaflet', () => seen.some(s => s.url === '/leaflet.pdf')); check(byBrowser('/leaflet.pdf'), 'saved what was only to be read');
   },
-  async 'a page that starts one download after another has to ask the browser'() { if (isFirefox) return 'only Chrome asks'; await browser.page(base + '/greedy'); await until('the second', () => byBrowser('/files/greedy2.zip')); check(!byBrowser('/files/greedy1.zip'), 'the browser was first'); },
+  async 'a page that starts one download after another has to ask the browser'() {
+    if (isFirefox) return 'only Chrome asks'; await browser.page(base + '/greedy'); await until('the second', () => byBrowser('/files/greedy2.zip')); check(!byBrowser('/files/greedy1.zip'), 'the browser was first');
+  },
+  async 'a link works again when the user comes back, and with others beside it'() {
+    const p = await browser.page(base + '/leave'), notes = () => p.evaluate(`document.querySelectorAll('downpour-note').length`), asked = () => seen.filter(s => s.path === '/slow/left.zip').length; await p.click('#file'); await sleep(700); await p.click('#on'); await until('the other page', () => p.evaluate(`location.pathname === '/two'`)); await landed(ours, 'left.zip');
+    await p.evaluate('history.back()'); await until('the first page', () => p.evaluate(`location.pathname === '/leave' && document.readyState === 'complete'`)); await sleep(400); check(!await notes(), 'still says that it waits'); const n = asked();
+    await p.click('#file'); await sleep(300); await p.click('#second'); await goesToDownpour('second.zip', file('second.zip', 1 * MB)); check(asked() > n, 'the link is dead'); await until('the notes to go', async () => !await notes());
+  },
+  async 'a page that changes its address after the click still gets one file'() { const p = await browser.page(base + '/leave?spa'); await p.click('#spa'); await staysInBrowser('spa.zip', file('spa.zip', 1 * MB)); await sleep(1500); check(seen.filter(s => s.path === '/picky/spa.zip' && s.headers['sec-fetch-mode']).length === 1, 'fetched twice'); },
   async 'a file that needs a login and the right page'() { await click('#private'); await goesToDownpour('report.pkg', file('report.pkg', 4 * MB)); },
   async 'a server with a password that the browser knows'() { const p = await browser.page(base.replace('//', '//bob:secret@') + '/locked/'); await p.click('#plans'); await goesToDownpour('plans.zip', file('plans.zip', 1 * MB)); },
   async 'a link that only works once'() { await click('#once'); await goesToDownpour('ticket.zip', file('ticket.zip', 2 * MB)); },
@@ -324,8 +336,7 @@ const tests = {
     await tellApp({ type: 'add', url: `${base}/dying/big.zip` }); const saved = () => JSON.parse(fs.readFileSync(path.join(home, 'downloads.json'))).find(d => d.name === 'big.zip');
     await until('the link to expire', () => saved()?.status === 'failed' && saved().received > 1e6, 25); await sleep(300); const had = saved().received;
     await tellApp({ type: 'test-await' });
-    await click('#other'); await goesToDownpour('other.zip', file('other.zip', 1 * MB, 78)); // a different file, though nobody knows its size, becomes a download of its own
-    await tellApp({ type: 'test-await' });
+    await click('#other'); await goesToDownpour('other.zip', file('other.zip', 1 * MB, 78)); // a different file, though nobody knows its size, becomes a download of its own. The old one goes on waiting.
     await tellApp({ type: 'add', url: `${base}/files/beside.zip` }); await landed(ours, 'beside.zip', file('beside.zip', 3 * MB)); // asked for by hand, and also something else
     await tellApp({ type: 'test-await' });
     await click('#renewed'); await goesToDownpour('big.zip', file('big.zip', 12 * MB, 77));

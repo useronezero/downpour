@@ -17,6 +17,7 @@ function serve(o = {}) {
   const s = http.createServer(async (req, res) => {
     const name = decodeURIComponent(new URL(req.url, 'http://x').pathname);
     stats.hits[name] = (stats.hits[name] ?? 0) + 1;
+    if (o.noise && name.endsWith(o.noise)) return res.end(fs.readFileSync(path.join(root, name)).map((b, i) => i > 400 && i % 188 ? b ^ 0x5A : b));
     if (o.referer && req.headers.referer !== o.referer) { res.writeHead(403); return res.end(); }
     if (o.missing?.some(m => name.endsWith(m))) { res.writeHead(404); return res.end(); }
     const stumble = o.stumble?.[path.basename(name)]?.[stats.hits[name] - 1]; if (stumble > 1) { res.writeHead(stumble); return res.end(); }
@@ -139,6 +140,35 @@ const tests = {
   async 'pieces of one file, and a server that sends another one'() {
     fs.mkdirSync(path.join(dir, 'range')); await sh('ffmpeg', ['-v', 'error', '-i', path.join(root, 'src720.mp4'), '-c', 'copy', '-f', 'hls', '-hls_time', '2', '-hls_playlist_type', 'vod', '-hls_flags', 'single_file', '-hls_segment_filename', path.join(dir, 'range/all.ts'), path.join(dir, 'range/i.m3u8')]);
     const s = await serve({ stumble: { 'all.ts': [1, 0, 1, 0, 0, 1] } }), r = await cliRun([s.url + '/range/i.m3u8', '--pick', 'Video', '-o', out('range.mp4')]); check(r.includes('"finished"'), r); return good(out('range.mp4'));
+  },
+  // Most people have no ffmpeg, so none of these may need it.
+  async 'an advert, and then the film'() {
+    // Other numbers, another clock, other settings of the encoder. All of that is allowed at such a place.
+    fs.mkdirSync(path.join(dir, 'ad')); await sh('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'smptebars=size=640x360:rate=30:duration=4', '-f', 'lavfi', '-i', 'sine=frequency=880:duration=4:sample_rate=44100', '-c:v', 'libx264', '-profile:v', 'baseline', '-preset', 'ultrafast', '-g', '60', '-c:a', 'aac', '-f', 'segment', '-segment_time', '2', '-segment_format', 'mpegts', '-segment_format_options', 'mpegts_start_pid=0x200:mpegts_pmt_start_pid=0x1100', path.join(dir, 'ad/%d.ts')]);
+    const film = fs.readFileSync(path.join(root, 'ts/720.m3u8'), 'utf8').replace(/^(720-\d+\.ts)$/gm, '/ts/$1'), ad = '#EXTINF:2,\n/ad/0.ts\n#EXTINF:2,\n/ad/1.ts\n', at = film.indexOf('#EXTINF', film.indexOf('720-005')); fs.writeFileSync(path.join(dir, 'ad/i.m3u8'), film.slice(0, at) + '#EXT-X-DISCONTINUITY\n' + ad + '#EXT-X-DISCONTINUITY\n' + film.slice(at));
+    const s = await serve(), r = await cliRun([s.url + '/ad/i.m3u8', '--pick', 'Video', '-o', out('ad.mp4')], noTools); check(r.includes('"finished"'), r); const p = await probe(out('ad.mp4')); check(!p.damage && Math.abs(p.seconds - 28) < 0.3 && +p.video.nb_read_packets === 840 && p.audio, JSON.stringify(p));
+    const t = await times(out('ad.mp4')), sorted = [...t].sort((a, b) => a - b); check(sorted.every((x, i) => !i || x - sorted[i - 1] < 0.12), 'a gap in the picture'); return 'both, one after the other';
+  },
+  async 'other sound in a transport stream'() {
+    const s = await serve(); return (await Promise.all([['libmp3lame', 'mp3'], ['mp2', 'mp2'], ['ac3', 'ac3'], ['eac3', 'eac3']].map(async ([codec, name]) => { fs.mkdirSync(path.join(dir, name)); await sh('ffmpeg', ['-v', 'error', '-i', path.join(root, 'src720.mp4'), '-c:v', 'copy', '-c:a', codec, '-f', 'hls', '-hls_time', '2', '-hls_playlist_type', 'vod', path.join(dir, name, 'i.m3u8')]);
+      const r = await cliRun([`${s.url}/${name}/i.m3u8`, '--pick', 'Video', '-o', out(name + '.mp4')], noTools); check(r.includes('"finished"'), r); await good(out(name + '.mp4')); check((await probe(out(name + '.mp4'))).audio.codec_name === name, name); return name; }))).join(', ');
+  },
+  async 'sound in pieces of its own, which say when they play'() {
+    // The picture begins at ten seconds, and the tag in front of each piece says the same for the sound.
+    const d = path.join(dir, 'packed'); fs.mkdirSync(d); await sh('ffmpeg', ['-v', 'error', '-i', path.join(root, 'src720.mp4'), '-map', '0:v', '-c', 'copy', '-output_ts_offset', '8.6', '-f', 'hls', '-hls_time', '2', '-hls_playlist_type', 'vod', '-hls_segment_filename', d + '/v%03d.ts', d + '/v.m3u8']); await sh('ffmpeg', ['-v', 'error', '-i', path.join(root, 'src720.mp4'), '-map', '0:a', '-c', 'copy', '-f', 'adts', d + '/all.aac']);
+    const all = fs.readFileSync(d + '/all.aac'), frames = []; for (let i = 0; i + 7 < all.length;) { const n = (all[i + 3] & 3) << 11 | all[i + 4] << 3 | all[i + 5] >> 5; frames.push(all.subarray(i, i + n)); i += n; }
+    let list = '#EXTM3U\n#EXT-X-TARGETDURATION:3\n#EXT-X-PLAYLIST-TYPE:VOD\n'; for (let i = 0; i < frames.length; i += 94) { const time = Buffer.alloc(8); time.writeBigUInt64BE(BigInt(900000 + i * 1920)); const body = Buffer.concat([Buffer.from('com.apple.streaming.transportStreamTimestamp\0'), time]); fs.writeFileSync(`${d}/a${i}.aac`, Buffer.concat([Buffer.from('ID3\x04\0\0\0\0\0'), Buffer.from([body.length + 10]), Buffer.from('PRIV\0\0\0'), Buffer.from([body.length, 0, 0]), body, ...frames.slice(i, i + 94)])); list += `#EXTINF:2.005,\na${i}.aac\n`; }
+    fs.writeFileSync(d + '/a.m3u8', list + '#EXT-X-ENDLIST\n'); fs.writeFileSync(d + '/i.m3u8', '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="English",DEFAULT=YES,URI="a.m3u8"\n#EXT-X-STREAM-INF:BANDWIDTH=4200000,RESOLUTION=1280x720,CODECS="avc1.64001f,mp4a.40.2",AUDIO="a"\nv.m3u8\n');
+    const s = await serve(), r = await cliRun([s.url + '/packed/i.m3u8', '--pick', '720p', '-o', out('packed.mp4')], noTools); check(r.includes('"finished"'), r); return good(out('packed.mp4'), { gap: 0.07 });
+  },
+  // What comes after it has to be there, and the user gets to know. A server can have a bad piece for good.
+  async 'a damaged piece'() {
+    return (await Promise.all([['/ts/master.m3u8', '720-005.ts', 'mp4', false], ['/fmp4/master.m3u8', 'v005.m4s', 'mp4', true], ['/webm/manifest.mpd', 'chunk-stream0-00006.webm', 'webm', true]].map(async ([list, bad, ext, isSaid]) => {
+      const s = await serve({ noise: bad }), o = out('noise-' + bad + '.' + ext), r = await cliRun([s.url + list, '--pick', '720p', '-o', o], noTools); check(r.includes('"finished"') && (!isSaid || r.includes('damaged')), r); const t = await times(o); check(t.length > 650 && t.length < 720 && Math.max(...t) > 23.9, `${bad}: ${t.length} pictures until ${Math.max(...t)}`); return `${t.length} of 720`; }))).join(', ');
+  },
+  async 'what doesn’t fit into an MP4 stays a stream'() {
+    fs.mkdirSync(path.join(dir, 'mpeg2')); await sh('ffmpeg', ['-v', 'error', '-t', '6', '-i', path.join(root, 'src360.mp4'), '-c:v', 'mpeg2video', '-b:v', '1M', '-c:a', 'copy', '-f', 'hls', '-hls_time', '2', '-hls_playlist_type', 'vod', path.join(dir, 'mpeg2/i.m3u8')]);
+    for (const env of [noTools, {}]) { const s = await serve(), r = await cliRun([s.url + '/mpeg2/i.m3u8', '--pick', 'Video', '-o', out('mpeg2.ts')], env); check(r.includes('"finished"') && r.includes('stays a .ts'), r); check((await probe(out('mpeg2.ts'))).format === 'mpegts', 'not a stream'); }
   },
   async 'refuses DRM and live'() {
     const s = await serve();

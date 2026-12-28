@@ -81,6 +81,24 @@ final class WebMTests: XCTestCase {
         XCTAssertEqual(film.seconds, 8.4, accuracy: 0.001)
     }
 
+    /// One bad piece is no reason to lose what comes after it, and certainly not to lose it without a word.
+    func testDamagedPieces() throws {
+        var picture = Maker.picture(count: 200)
+        picture.isOpen = true; picture.seconds = nil; picture.perCluster = 10
+        let whole = picture.file, starts = whole.ranges(of: Data([0x1F, 0x43, 0xB6, 0x75])).map(\.lowerBound) + [whole.count]
+        func harmed(_ which: Set<Int>, _ harm: (Data) -> Data) -> Data { (0..<starts.count - 1).reduce(whole[..<starts[0]]) { d, n in let p = Data(whole[starts[n]..<starts[n + 1]]); return d + (which.contains(n) ? harm(p) : p) } }
+        let noise: (Data) -> Data = { Data($0.map { $0 ^ 0x5A }) }
+        for (name, harm, left) in [("cut short", { $0.prefix($0.count * 3 / 5) }, 193...199), ("the beginning twice", { $0.prefix(700) + $0 }, 199...200), ("so that nobody notices", { $0.prefix(900) + $0 }, 200...200), ("all of it twice", { $0 + $0 }, 200...200), ("noise", noise, 189...191)] as [(String, (Data) -> Data, ClosedRange<Int>)] {
+            let film = try joined(harmed([7], harm), Maker.sound(count: 1000).file).film, got = film.moments.filter { $0.track == 1 }
+            XCTAssertTrue(left.contains(got.count), "\(name): \(got.count) of 200")
+            XCTAssertEqual(got.map(\.time), got.map(\.time).sorted(), name)
+            // What comes after it is as it was, at its own time.
+            for (m, old) in zip(got.suffix(120), picture.moments.suffix(120)) { XCTAssertEqual(m.data, old.data, name); XCTAssertEqual(m.time, old.time, name) }
+        }
+        XCTAssertThrowsError(try joined(harmed(Set(10..<20), noise), Maker.sound().file)) { XCTAssertEqual($0 as? DownloadError, .damaged) }
+        XCTAssertThrowsError(try joined(harmed([3, 6, 9, 12, 15], noise), Maker.sound().file)) { XCTAssertEqual($0 as? DownloadError, .damaged) }
+    }
+
     func testDescriptionsStayAsTheyAre() throws {
         // Colours for bright screens, how much silence to skip at the start, and something from the future.
         let colours = el(0xE0, el(0xB0, uint(3840)) + el(0xBA, uint(2160)) + el(0x55B0, el(0x55B1, uint(9)) + el(0x55BA, uint(16)) + el(0x55D0, el(0x55D9, Data([0x44, 0x7A, 0, 0])))))

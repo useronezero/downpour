@@ -92,6 +92,7 @@ What IDM has and Downpour doesn't: about 30 languages (Downpour is in English), 
 - Many connections help most when a server limits the speed of each one. They can't make your internet connection faster than it is.
 - Videos protected by DRM (Netflix, Disney+ and similar, and some on other sites) and live streams can't be downloaded.
 - 4K from YouTube needs a player such as [IINA](https://iina.io) or VLC on many Macs, because Apple's own can't show it. 1080p and below play everywhere.
+- A file that a page puts together itself, or sends as the answer to a form, stays with the browser, because nobody can ask for it a second time.
 - Please only download what you have the right to.
 - Scripts can add downloads too: `open "downpour://add?url=https://example.com/file.zip"`. Downpour asks first, and fetches nothing before you say yes.
 

@@ -22,6 +22,8 @@ final class FinderModel {
     private(set) var page: URL?
     private(set) var title: String?
     private(set) var isLooking = false
+    /// The browser is still going through the page, and what it comes across will follow.
+    private(set) var isBrowserLooking = false
     /// The user has stopped it before it was done.
     private(set) var wasStopped = false
     private(set) var progress = ContentFinder.Progress()
@@ -54,7 +56,7 @@ final class FinderModel {
     @ObservationIgnored private let center: DownloadCenter
     @ObservationIgnored private let engine: VideoEngine
     @ObservationIgnored private var visitor: RequestSpec?
-    @ObservationIgnored private var leads: [ContentFinder.Lead] = []
+    @ObservationIgnored private var leads: [ContentFinder.Lead]?
     @ObservationIgnored private var search: (any PageSearch)?
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var leavesOutYouTube = false
@@ -77,11 +79,11 @@ final class FinderModel {
     // MARK: Looking
 
     /// - Parameters:
-    ///   - leads: what the browser has come across on the page.
+    ///   - leads: what the browser has come across on the page. Nil if it doesn't have it open.
     ///   - visitor: who to be: the browser's cookies, for pages that need a login.
     ///   - isAll: false if the browser is still going through the page, and more will come.
     ///   - leavesOutYouTube: for the extension from Google's store.
-    func look(at page: URL, title: String? = nil, leads: [ContentFinder.Lead] = [], visitor: RequestSpec? = nil, isAll: Bool = true, leavesOutYouTube: Bool = false) {
+    func look(at page: URL, title: String? = nil, leads: [ContentFinder.Lead]? = nil, visitor: RequestSpec? = nil, isAll: Bool = true, leavesOutYouTube: Bool = false) {
         search?.stop()
         self.page = page
         self.title = title.flatMap { $0.isEmpty ? nil : $0 }
@@ -93,7 +95,7 @@ final class FinderModel {
         thumbnails = Thumbnails(on: page, proxy: center.settings.proxy)
         search = nil
         #if DEBUG
-        search = Self.pretender?(page, leads, visitor ?? RequestSpec(url: page))
+        search = Self.pretender?(page, leads ?? [], visitor ?? RequestSpec(url: page))
         // The page is made up, but its pictures come from this Mac.
         if search != nil, let demo = ProcessInfo.processInfo.environment["DOWNPOUR_DEMO"].flatMap(URL.init(string:)) { thumbnails = Thumbnails(on: demo) }
         #endif
@@ -110,7 +112,7 @@ final class FinderModel {
 
     /// More from the browser, which is going through the page while this does the same.
     func add(_ more: [ContentFinder.Lead], cookies: [BrowserCookie] = [], isAll: Bool) {
-        if leads.count < 20_000 { leads += more }
+        if leads?.count ?? 0 < 20_000 { leads = (leads ?? []) + more }
         if let old = visitor?.cookies { visitor?.cookies = old + cookies.filter { !old.contains($0) }.prefix(5000) }
         search?.add(more, cookies: cookies)
         // Nobody wants to see more after pressing "Stop". It is there when they want to go on.
@@ -121,6 +123,7 @@ final class FinderModel {
         // The browser could be closed in the middle of it, and then there would be no end to the waiting.
         listensUntil = Date().addingTimeInterval(isAll ? 0.6 : 20)
         isLooking = true
+        isBrowserLooking = !isAll
         wasStopped = false
         guard timer == nil else { return }
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.update() } }
@@ -140,6 +143,9 @@ final class FinderModel {
         if progress != now { progress = now }
         if isDone { rest() }
     }
+
+    /// For the user. Once everything has been looked at here, it depends on the browser.
+    var doing: String { progress.isDone && isBrowserLooking ? "Looking through the page in your browser" : progress.doing.isEmpty ? "Looking" : progress.doing }
 
     private func rest() {
         timer?.invalidate()
@@ -161,8 +167,8 @@ final class FinderModel {
         guard !known.isEmpty else { return }
         for f in news where downloads[f.id] == nil {
             guard let offer = list.offer(for: f.id), let d = known[offer.request.url] else { continue }
-            // Several videos on one page share its address.
-            if case .tool = d.record.source, (d.record.name as NSString).deletingPathExtension != (f.name as NSString).deletingPathExtension { continue }
+            // Several videos on one page share its address. A player's belongs to a single one, whatever that is called by now.
+            if case .tool = d.record.source, offer.request.url == page, (d.record.name as NSString).deletingPathExtension != (f.name as NSString).deletingPathExtension { continue }
             downloads[f.id] = d
             list.setTaken([f.id])
         }
@@ -309,7 +315,7 @@ struct FinderView: View {
     }
 
     private func address(of page: URL?) -> String {
-        let text = page?.absoluteString ?? ""
+        let text = page?.separated.url.absoluteString ?? ""
         return text.range(of: "://").map { String(text[$0.upperBound...]) } ?? text
     }
 
@@ -324,7 +330,7 @@ struct FinderView: View {
                 HStack(spacing: 14) {
                     // Without a title, the name of the website takes its place. Then this says which page.
                     Text(model.title == nil ? address(of: model.page) : model.page?.host ?? "").truncationMode(.middle).layoutPriority(model.title == nil ? 0 : 1)
-                    if model.isLooking { Text(model.progress.doing.isEmpty ? "Looking" : model.progress.isDone ? "Looking through the page in your browser" : model.progress.doing) }
+                    if model.isLooking { Text(model.doing) }
                 }
                 .foregroundStyle(.secondary).lineLimit(1)
             }

@@ -18,9 +18,12 @@ test('tells files from pages before anybody has asked for them', () => {
   for (const path of ['/setup.exe', '/a/Rain%20song.MP3', '/film.mp4?token=1#t=3', '/v1.2/tool-1.2.tar.gz', '/book.epub']) assert(at(path), path);
   for (const path of ['/', '/setup.php', '/download?file=setup.exe', '/leaflet.pdf', '/photo.jpg', '/wiki/File:Rain.ogg', '/you/tool/blob/main/tool.zip', '/a.zip/', '/index.html']) assert(!at(path), path);
   assert(at('/leaflet.pdf', null, 'Download (PDF, 2 MB)')); assert(at('/leaflet.pdf', null, ' btn descargar')); assert(!at('/leaflet.pdf', null, 'Our leaflet')); assert(!at('/downloads.php', null, 'Download'), 'could be a page');
+  for (const says of ['Download', 'PDF downloaden', 'Télécharger le PDF', 'indir', 'Скачать', 'PDFをダウンロード']) assert(at('/leaflet.pdf', null, says), says);
+  for (const says of ['Indirect cost rates', 'Indira Gandhi', 'Pliego de descargo', 'Paper, 1,204 downloads', 'Paper, 1 download', 'How we unduhed']) assert(!at('/leaflet.pdf', null, says), says);
   assert(at('/photo.jpg', '')); assert(at('/export', 'export.csv')); assert(!at('/page.html', ''), 'on the list of the user');
   assert(!isFile('blob:https://x.com/1', defaults, 'a.zip')); assert(!isFile('https://x.com/a.zip', undefined), 'nothing is known yet'); assert(!isFile('https://x.com/a.zip', { ...defaults, captureOn: false }));
   assert(!isFile('https://dl.bank.com/a.zip', { ...defaults, skipHosts: ['bank.com'] })); assert(!isFile('https://x.com/a.iso', { ...defaults, skipExtensions: ['iso'] }));
+  assert(!isFile('https://x.com/a.zip', { ...defaults, captureMinimum: 50000 }), 'nobody knows yet how large it is');
   assert(isSaved('https://x.com/a.zip', defaults)); assert(!isSaved('https://x.com/a.mp4', defaults), 'could be there to be watched');
 });
 test('leaves the rest to the browser', () => {

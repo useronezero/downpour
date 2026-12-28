@@ -57,6 +57,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     private var lastRefusal = 0.0
     private var attempts = 0
     private var startOvers = 0
+    /// Since when only web pages have come in place of the file.
+    private var politeSince: Double?
     private var everAnswered = false
     private var nextTry: Double?
     /// The last bytes of the file are fetched separately, to check the range that has no neighbour.
@@ -406,7 +408,10 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         }
         func isPage(_ mime: String?) -> Bool { mime?.lowercased().contains("html") == true }
         if isPage(candidate.mime), !isPage(info?.mime), !spec.url.pathExtension.lowercased().hasPrefix("htm"), validated ? ranges == .yes : saved != nil {
-            c.failure = .http(403) // a page in place of the rest: that's how a link says politely that it has been used
+            // A page in place of the rest. A busy server may say so politely, but if it keeps doing that, the link has been used up.
+            let now = monotonicNow()
+            politeSince = politeSince ?? now
+            c.failure = .http(now - politeSince! > 12 && receiving == 0 ? 403 : 503)
         } else if validated, ranges == .yes {
             c.failure = .http(503) // it does support ranges, just not on this connection
         } else if saved != nil {
@@ -459,6 +464,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
 
     private func succeeded(_ c: Connection) {
         c.failures = 0
+        politeSince = nil
         phase = .downloading
         proven = max(proven, receiving + 1)
         cap = max(cap, proven)

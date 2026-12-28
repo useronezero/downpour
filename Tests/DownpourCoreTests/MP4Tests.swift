@@ -53,9 +53,10 @@ final class MP4Tests: XCTestCase {
         // Pictures that are decoded in another order than they are shown, as H.264 does it.
         var picture = Reel.picture(), sound = Reel.sound()
         for i in picture.moments.indices { picture.moments[i].shift = [2, 5, 1, 0][i % 4] * 512 }
+        // The first picture comes a blink after the sound. Nobody should see a black one before it.
         let plain = try joined(picture.inPieces, sound.inPieces)
-        try check(plain.tracks[0], picture)
-        XCTAssertEqual(try XCTUnwrap(plain.tracks[0].shown.min()), 2.0 / 30, accuracy: 0.0001)
+        try check(plain.tracks[0], picture, moved: -2.0 / 30); try check(plain.tracks[1], sound, moved: -2.0 / 30)
+        XCTAssertEqual(try XCTUnwrap(plain.tracks[0].shown.min()), 0, accuracy: 0.0001)
         // The usual way to make up for that, and for the silence that encoders put in front of sound.
         picture.edits = [(12_000, 1024)]; sound.edits = [(12_000, 1024)]
         for (x, y) in [(picture.ordinary, sound.ordinary), (picture.inPieces, sound.inPieces)] {
@@ -124,7 +125,7 @@ final class MP4Tests: XCTestCase {
         for i in sound.moments.indices { sound.moments[i].time = Int64(i) * 2_000_000; sound.moments[i].length = 2_000_000 }
         let film = try joined(picture.inPieces, sound.inPieces)
         try check(film.tracks[1], sound)
-        XCTAssertEqual(film.tracks[1].edits.map(\.from), [0, -1, 71 * 20 * 2_000_000])
+        XCTAssertEqual(film.tracks[1].edits.map(\.from), [0, -1, 70 * 20 * 2_000_000])
         XCTAssertEqual(film.seconds, 400, accuracy: 0.03)
     }
 
@@ -142,6 +143,31 @@ final class MP4Tests: XCTestCase {
         var picture = Reel.picture()
         picture.missing = [35]
         try check(joined(picture.inPieces, Reel.sound().inPieces).tracks[0], picture)
+    }
+
+    /// One bad piece is no reason to lose what comes after it, and certainly not to lose it without a word.
+    func testDamagedPieces() throws {
+        let picture = Reel.picture(size: 100..<400), whole = picture.inPieces, starts = whole.ranges(of: Data("moof".utf8)).map { $0.lowerBound - 4 } + [whole.count]
+        func harmed(_ which: Set<Int>, _ harm: (Data) -> Data) -> Data { (0..<starts.count - 1).reduce(whole[..<starts[0]]) { d, n in let p = Data(whole[starts[n]..<starts[n + 1]]); return d + (which.contains(n) ? harm(p) : p) } }
+        let noise: (Data) -> Data = { Data($0.enumerated().map { $0.offset > 3 ? $0.element ^ 0x5A : $0.element }) }
+        for (name, harm, isLost) in [("cut short", { $0.prefix($0.count * 3 / 5) }, true), ("the beginning twice", { $0.prefix(900) + $0 }, false), ("noise", noise, true), ("nothing but zeros", { Data(count: $0.count) }, true)] as [(String, (Data) -> Data, Bool)] {
+            var left = picture
+            if isLost { left.missing = [7] }
+            let film = try joined(harmed([7], harm), Reel.sound().inPieces)
+            try check(film.tracks[0], left, name)
+            XCTAssertEqual(film.seconds, 12, accuracy: 0.03, name)
+        }
+        // The user gets to know, and nothing is said when all is well.
+        var said: [String] = []
+        for bad in [[], [7]] as [Set<Int>] {
+            let file = folder.appendingPathComponent("said.mp4")
+            try harmed(bad, noise).write(to: file)
+            _ = try MP4Joiner.join([file], in: folder) { said.append($0) }
+        }
+        XCTAssertEqual(said, ["Some pieces of this video are damaged, so there are short gaps."])
+        // If it is a lot, that isn't a video any more.
+        XCTAssertThrowsError(try joined(harmed(Set(18..<36), noise), Reel.sound().inPieces)) { XCTAssertEqual($0 as? DownloadError, .damaged) }
+        XCTAssertThrowsError(try joined(harmed(Set(stride(from: 3, to: 36, by: 5)), noise), Reel.sound().inPieces)) { XCTAssertEqual($0 as? DownloadError, .damaged) }
     }
 
     func testAdvertsInBetween() throws {
@@ -214,10 +240,17 @@ final class MP4Tests: XCTestCase {
         // Nor one that isn't a video at all, however friendly the server was about it.
         setenv("DOWNPOUR_NO_TOOLS", "1", 1)
         defer { unsetenv("DOWNPOUR_NO_TOOLS") }
-        let binary = Data((0..<4000).map { UInt8(truncatingIfNeeded: $0 * 7 + 1) })
+        let binary = Data((0..<4000).map { UInt8(truncatingIfNeeded: $0 * 7 + 1) }), noise = Data((0..<20_000).map { UInt8(truncatingIfNeeded: $0 &* 31 / 7) })
         for (what, name) in [(Data("{\"error\":\"token expired\",\"code\":4031}".utf8), "ts"), (Data(), "ts"), (binary, "ts"), (binary, "mp4"), (Data("<html><body>Please log in</body></html>".utf8), "mp3"), (Data("Not found, sorry about that".utf8), "avi"), (Data(), "avi")] {
             do { let r = try await mux((what, name)); XCTFail("made \(r.lastPathComponent) of \(what.prefix(20))") } catch { XCTAssertTrue(error is DownloadError, "\(error)") }
         }
+        // Most of it is noise. It is kept, but not without a word.
+        let bad = picture.inPieces.prefix(4000) + noise, file = folder.appendingPathComponent("bad.mp4")
+        try bad.write(to: file)
+        var said: [String] = []
+        let result = try await Muxer.mux([.init(url: file, container: "mp4", isVideo: true)], in: folder) { said.append($0) }
+        XCTAssertEqual(try Data(contentsOf: result), bad)
+        XCTAssertEqual(said, ["Much of this video is damaged, so it may not play to the end."])
         // What Downpour doesn't know, but the site calls by a name of its own, is worth keeping.
         for (what, name) in [(Data("ID3".utf8) + binary, "mp3"), (Data("RIFF....AVI LIST".utf8) + binary, "avi"), (Data([0x2E, 0x52, 0x4D, 0x46]) + binary, "rm")] {
             let r = try await mux((what, name))
@@ -357,7 +390,7 @@ final class MP4Tests: XCTestCase {
     private func joined(_ files: Data...) throws -> Film { try files.count == 1 ? Film(Data(contentsOf: join(files[0]))) : Film(Data(contentsOf: join(files[0], files[1]))) }
 
     /// Everything that went in has to come out unchanged, at the right time.
-    private func check(_ track: Film.Track, _ reel: Reel, _ name: String = "", line: UInt = #line) throws {
+    private func check(_ track: Film.Track, _ reel: Reel, _ name: String = "", moved: Double = 0, line: UInt = #line) throws {
         let moments = reel.left
         XCTAssertEqual(track.isPicture, reel.isPicture, name, line: line)
         XCTAssertEqual(track.data, moments.map(\.data), name, line: line)
@@ -366,10 +399,11 @@ final class MP4Tests: XCTestCase {
         // Where the file says that it plays, in seconds.
         let wait = Double(reel.edits.first.map { $0.1 < 0 ? $0.0 : 0 } ?? 0) / 1000, from = reel.edits.first { $0.1 >= 0 }?.1 ?? 0
         for (i, (shown, m)) in zip(track.shown, moments).enumerated() {
-            let expected = wait + Double(reel.start + m.time + Int64(m.shift) - from) / Double(reel.scale)
+            let expected = moved + wait + Double(reel.start + m.time + Int64(m.shift) - from) / Double(reel.scale)
             guard abs(shown - expected) < 0.0001 else { return XCTFail("\(name): number \(i) plays at \(shown) instead of \(expected)", line: line) }
         }
-        for (i, length) in track.lengths.enumerated() where i + 1 < moments.count { XCTAssertEqual(length, moments[i + 1].time - moments[i].time, name, line: line) }
+        // A picture stays until the next one. Sound doesn't, so where a piece is missing, the list of what is played has to tell.
+        for (i, length) in track.lengths.enumerated() where i + 1 < moments.count { XCTAssertEqual(length, reel.isPicture ? moments[i + 1].time - moments[i].time : moments[i].length, name, line: line) }
         XCTAssertEqual(track.lengths.last, moments.last?.length, name, line: line)
     }
 }
@@ -523,6 +557,7 @@ private extension Data {
 }
 
 private struct Nonsense: Error { var why: String }
+private typealias Film = MP4Film
 
 private func boxes(_ d: Data) throws -> [(type: String, start: Int, body: Data)] {
     var list: [(String, Int, Data)] = [], i = 0
@@ -537,7 +572,7 @@ private func boxes(_ d: Data) throws -> [(type: String, start: Int, body: Data)]
 }
 
 /// Reads a file strictly. It shares nothing with the joiner.
-private struct Film {
+struct MP4Film {
     struct Track {
         var isPicture = false, scale = 0, look = Data(), language = 0, kinds: [Data] = []
         var data: [Data] = [], places: [Int] = [], kindOf: [Int] = [], lengths: [Int64] = [], isKey: [Bool] = []

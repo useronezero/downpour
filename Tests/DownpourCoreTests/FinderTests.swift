@@ -13,7 +13,7 @@ final class FinderTests: XCTestCase {
     private let here = URL(string: "https://example.com/films/index.html")!
 
     /// The test servers are all on this Mac. To the finder, 127.0.0.1 is somewhere on the internet, and "localhost" isn't.
-    private func finder(_ page: URL, title: String? = nil, _ leads: [Lead] = [], visitor: RequestSpec? = nil, engine: ContentFinder.Reader? = nil) -> ContentFinder {
+    private func finder(_ page: URL, title: String? = nil, _ leads: [Lead]? = nil, visitor: RequestSpec? = nil, engine: ContentFinder.Reader? = nil) -> ContentFinder {
         ContentFinder(page: page, title: title, leads: leads, visitor: visitor, border: Border(around: page, isLocal: { $0 == "localhost" }, leadsHome: { _ in false }),
                       reader: engine ?? { _, _, _ in throw EngineRoom.Problem(text: "nothing", isUnknownPage: true) })
     }
@@ -255,9 +255,17 @@ final class FinderTests: XCTestCase {
         XCTAssertEqual(Set(site.requests), ["/", "/photo.jpg"])
         // The browser is on such a page. Loading it once more could cancel something.
         let shop = try PageServer(["/order/cancel": html("<a href=/a.zip>a</a>"), "/b.zip": file("application/zip")])
-        let (_, found, _) = try await finish(finder(shop.base.appendingPathComponent("order/cancel"), [Lead(url: shop.base.appendingPathComponent("b.zip"), way: .link)]))
+        let order = shop.base.appendingPathComponent("order/cancel"), browser = RequestSpec(url: order, userAgent: "Browser")
+        let (_, found, _) = try await finish(finder(order, [Lead(url: shop.base.appendingPathComponent("b.zip"), way: .link)], visitor: browser))
         XCTAssertEqual(found.map(\.name), ["b.zip"])
         XCTAssertEqual(shop.requests, ["/b.zip"])
+        // "Your order has been cancelled", and nothing else that it could pass on.
+        _ = try await finish(finder(order, [], visitor: browser))
+        XCTAssertEqual(shop.requests, ["/b.zip"])
+        // If the browser doesn't have it open, there is nobody to say what is on it, and the user has asked for it. This can
+        // also be a link that was meant to be a download, and that one has the browser's cookies.
+        _ = try await finish(finder(order, visitor: browser))
+        XCTAssertEqual(shop.requests, ["/b.zip", "/order/cancel", "/a.zip"])
     }
 
     // MARK: Hostile pages
@@ -514,9 +522,11 @@ final class FinderTests: XCTestCase {
 
     /// Twenty videos on a site that the engine knows, each in a player.
     private static let lessons = (10...29).map { "abcdefghi\($0)" }
-    /// - Parameter waits: how long the engine takes for the page, and for each of its players.
-    private func watch(_ body: String, waits: (page: Int, player: Int) = (0, 0), _ reader: @escaping @Sendable (URL) throws -> [String: Any]) async throws -> ([Found], [URL]) {
-        let site = try PageServer(["/": html("<title>Lessons</title>" + body)]), engine = Engine { page, _ in try page.host == "127.0.0.1" ? Self.players(in: body, reader) : reader(page) }
+    /// - Parameters:
+    ///   - waits: how long the engine takes for the page, and for each of its players.
+    ///   - knowsPage: false if it can't make anything of the page.
+    private func watch(_ body: String, waits: (page: Int, player: Int) = (0, 0), knowsPage: Bool = true, _ reader: @escaping @Sendable (URL) throws -> [String: Any]) async throws -> ([Found], [URL]) {
+        let site = try PageServer(["/": html("<title>Lessons</title>" + body)]), engine = Engine { page, _ in try page.host == "127.0.0.1" ? Self.players(in: knowsPage ? body : "", reader) : reader(page) }
         return (try await finish(finder(site.base.appendingPathComponent("/")) { p, _, o in
             try await Task.sleep(for: .milliseconds(p.host == "127.0.0.1" ? waits.page : waits.player))
             return try await engine.read(p, o)
@@ -593,14 +603,51 @@ final class FinderTests: XCTestCase {
 
     /// There is an end to the questions, but not to what is listed.
     func testMorePlayersThanQuestions() async throws {
-        let (left, asked) = try await watch(Self.lessons.map { "<iframe src='https://www.youtube.com/embed/\($0)'></iframe>" }.joined(), Self.onYouTube)
-        XCTAssertEqual(left.compactMap { $0.choices.isEmpty ? nil : ContentFinder.video(at: $0.url) }.sorted(), Self.lessons.map { "youtube:" + $0 }, "\(asked.count) questions")
+        let numbers = (100...159).map { "abcdefgh\($0)" }, players = numbers.map { "<iframe src='https://www.youtube.com/embed/\($0)'></iframe>" }.joined()
+        for knowsPage in [true, false] {
+            let (left, asked) = try await watch(players, knowsPage: knowsPage, Self.onYouTube)
+            XCTAssertEqual(left.compactMap { $0.choices.isEmpty ? nil : ContentFinder.video(at: $0.url) }.sorted(), numbers.map { "youtube:" + $0 }, "\(asked.count) questions")
+            XCTAssertLessThanOrEqual(asked.count, 53)
+            // Those that it had time for have their own names, and the others know that theirs is only a guess.
+            XCTAssertGreaterThanOrEqual(left.filter { $0.name.hasPrefix("Video ") }.count, 40)
+            XCTAssertTrue(left.allSatisfy { $0.needsTitle != $0.name.hasPrefix("Video ") }, "\(left.map(\.name))")
+        }
+        for knowsPage in [true, false] {
+            let (some, _) = try await watch(Self.lessons.map { "<iframe src='https://www.youtube.com/embed/\($0)'></iframe>" }.joined(), knowsPage: knowsPage, Self.onYouTube)
+            XCTAssertEqual(Set(some.map(\.name)), Set(Self.lessons.map { "Video \($0).mp4" }), "there is time for twenty")
+        }
+        // What a link says is good enough for the list, but it needn't be the title.
+        let (links, asked) = try await watch("<a href='https://youtu.be/abcdefghijk'>Watch the first lesson.</a>", Self.onYouTube)
+        XCTAssertEqual(links.map { "\($0.name) \($0.needsTitle)" }, ["Watch the first lesson.mp4 true"])
+        XCTAssertEqual(asked.count, 1)
+    }
+
+    /// Browsers don't show them, so nobody would find a file by its name.
+    func testNobodySeesTheseCharacters() async throws {
+        let site = try PageServer(["/": html("<title>Open Cul\u{AD}ture. The best on the\u{200B} Web.</title><video src=/720.mp4></video><a href='/get/1'>for\u{AD}mer Euro Dis\u{AD}ney</a><a href=/d>Down&shy;load</a><a href='https://youtu.be/abcdefghijk'>Euro Dis&shy;ney</a><a href=/map.pdf>The old m\u{200B}ap</a>"), "/map.pdf": file("application/pdf"), "/720.mp4": file("video/mp4"), "/get/1": file("application/pdf"), "/d": file("application/zip")])
+        let (_, left, _) = try await finish(finder(site.base.appendingPathComponent("/")))
+        XCTAssertEqual(Set(left.map { "\($0.name): \($0.title ?? "-")" }), ["Open Culture. The best on the Web. 720.mp4: -", "d.zip: Download", "Euro Disney.mp4: Euro Disney", "map.pdf: The old map"])
+        XCTAssertEqual(["Web.", "To be continued ...", "...", "A.B", "Vol. 2"].map { ContentFinder.file($0, "mp4") }, ["Web.mp4", "To be continued.mp4", "download.mp4", "A.B.mp4", "Vol. 2.mp4"])
+        for hidden in ["\u{AD}", "\u{200B}", "\u{2060}", "\u{FEFF}", "\u{202E}", "\u{200F}", "\u{2066}"] { XCTAssertEqual(FileNaming.sanitize("exe\(hidden).gpj"), "exe.gpj") }
+        XCTAssertEqual(FileNaming.sanitize("\u{200B}..\u{200B}/\u{200B}.a"), "a")
+        for joined in ["👨‍👩‍👧.jpg", "می‌خواهم.pdf", "🏴󠁧󠁢󠁳󠁣󠁴󠁿.png", "e\u{301}.txt"] { XCTAssertEqual(FileNaming.sanitize(joined), joined) }
     }
 
     /// The engine can't say anything right now. That doesn't make the players go away.
     func testPlayersWhileTheEngineIsBusy() async throws {
-        let (left, _) = try await watch(Self.lessons.map { "<iframe src='https://www.youtube.com/embed/\($0)'></iframe>" }.joined()) { page in throw page.host == "www.youtube.com" ? EngineRoom.Problem(text: "HTTP Error 503", isTemporary: true) : Engine.nothing }
+        let (left, asked) = try await watch(Self.lessons.map { "<iframe src='https://www.youtube.com/embed/\($0)'></iframe>" }.joined()) { page in throw page.host == "www.youtube.com" ? EngineRoom.Problem(text: "HTTP Error 503", isTemporary: true) : Engine.nothing }
         XCTAssertEqual(left.compactMap { $0.choices.isEmpty ? nil : ContentFinder.video(at: $0.url) }.sorted(), Self.lessons.map { "youtube:" + $0 })
+        XCTAssertLessThanOrEqual(asked.count, 13, "it isn't sent again for their names")
+        // After a few answers, the site wants to see a person. That is no word against the videos.
+        for (known, most) in [(0, 6), (7, 13)] {
+            let (all, asked) = try await watch(Self.lessons.map { "<iframe src='https://www.youtube.com/embed/\($0)'></iframe>" }.joined()) { page in
+                guard Self.lessons.prefix(known).contains(page.lastPathComponent) else { throw EngineRoom.explain("ERROR: [youtube] \(page.lastPathComponent): Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication.") }
+                return try Self.onYouTube(page)
+            }
+            XCTAssertEqual(all.compactMap { ContentFinder.video(at: $0.url) }.sorted(), Self.lessons.map { "youtube:" + $0 }, "\(known)")
+            XCTAssertEqual(all.filter { !$0.needsTitle }.count, known)
+            XCTAssertLessThanOrEqual(asked.count, 1 + max(12, most), "it isn't bothered for names")
+        }
         // Of these, only the engine knows that there is something to play. It had said so when it was asked about the page.
         let songs = (1...4).map { "<iframe src='https://w.soundcloud.com/player/?url=https%3A//api.soundcloud.com/tracks/\($0)'></iframe>" }.joined()
         for waits in [(0, 200), (200, 0)] {
@@ -834,7 +881,7 @@ final class FinderTests: XCTestCase {
                     "aHR0c", "aHR0cHM6Ly9", "Ly9", "aHR0cHM6Ly9jZG4uZXhhbXBsZS9hLm1wNA==", "A", "x", "X", "é", "漢字", "😀", "٣٤", "९०", "12", "1920", "1920x1080", "٣٤x٥٦", "99999999999999999999", "w_", "h_", "w=", "?w=", "?url=", "#", ":", "@", "@2x", "-large", "thumb", "original", "cdn.example", "www.", "youtube.com/watch?v=", "youtu.be/", "vimeo.com/", "upload.wikimedia.org/wikipedia/commons/thumb/a/ab/", "px-", ".mp4", ".m3u8", ".jpg", ".zip", ".tar.gz", ".7z.001", "1:02:03", "duration", "{", "}", "[", "]", "null"]
         let deadline = Date().addingTimeInterval(6), base = URL(string: "https://site.example/folder/page.html?x=1")!
         var tried = 0
-        while Date() < deadline {
+        while tried < 300 || Date() < deadline { // on a busy Mac, six seconds are over before much has been tried
             let text = (0..<random(14) + 1).map { _ in bits[random(bits.count)] }.joined()
             _ = PageScan.html(text, at: base)
             _ = PageScan.feed(text, at: base)
@@ -852,7 +899,6 @@ final class FinderTests: XCTestCase {
             }
             tried += 1
         }
-        XCTAssertGreaterThan(tried, 300)
     }
     // MARK: What a review found
 
@@ -1115,6 +1161,52 @@ final class FinderTests: XCTestCase {
         XCTAssertEqual(left.first { $0.url.path == "/recording.ts" }?.kind, .video)
     }
 
+    func testLinksThatSayWhatTheyAre() async throws {
+        let texts = ["PDF", "View PDF", "Annual report (PDF, 2 MB)", "Report [pdf, 1.2MB]", "The minutes of the meeting that the board held in the spring of 2026 as PDF", "EPUB (illustrated)", "All that has ever been said about the weather in this town (PDF, 1.2 MB)"]
+        let others = ["Our people", "How to open a PDF that somebody has sent to you by mail", "Zipper", "csvs"]
+        var replies = Dictionary(uniqueKeysWithValues: texts.indices.map { ("/view/\($0)", file("application/pdf", 40_000 + $0)) } + others.indices.map { ("/about/\($0)", html("a page")) })
+        replies["/"] = html("<title>Papers</title>" + texts.enumerated().map { "<a href=/view/\($0)>\($1)</a>" }.joined() + others.enumerated().map { "<a href=/about/\($0)>\($1)</a>" }.joined())
+        let site = try PageServer(replies), (_, left, _) = try await finish(finder(site.base.appendingPathComponent("/")))
+        XCTAssertEqual(left.map(\.url.path).sorted(), texts.indices.map { "/view/\($0)" })
+        XCTAssertEqual(left.first { $0.title == texts[2] }?.name, "Annual report.pdf")
+        XCTAssertFalse(site.requests.contains { $0.hasPrefix("/about") }, "nothing speaks for a file")
+    }
+
+    func testAPlainListOfSongs() async throws {
+        let list = "#EXTM3U\r\n#EXTINF:123,Somebody - Something\r\n01 Something.mp3\r\n#EXTINF:-1 x=\"1\",On air\r\nhttp://127.0.0.1:1/air.mp3\r\n\r\n# a remark\r\n../other/Größe.mp3\r\nC:\\Music\\mine.mp3\r\n", songs = PageScan.songs(list, at: URL(string: "https://a.com/music/all.m3u")!)
+        XCTAssertEqual(songs.map(\.url.absoluteString), ["https://a.com/music/01%20Something.mp3", "http://127.0.0.1:1/air.mp3", "https://a.com/other/Gr%C3%B6%C3%9Fe.mp3"])
+        XCTAssertEqual(songs.map(\.title), ["Somebody - Something", "On air", nil])
+        XCTAssertEqual(songs.map(\.seconds), [123, nil, nil])
+        XCTAssertEqual(PageScan.songs(String(repeating: "a.mp3\n", count: 9000), at: here).count, 500)
+        let site = try PageServer(["/": html("<title>Songs</title><a href=/music/all.m3u>Play all</a>"), "/music/all.m3u": text(list.replacingOccurrences(of: "http://127.0.0.1:1/", with: "/"), "audio/x-mpegurl"), "/music/01%20Something.mp3": file("audio/mpeg")])
+        let (_, left, _) = try await finish(finder(site.base.appendingPathComponent("/")))
+        XCTAssertEqual(left.first { $0.name == "01 Something.mp3" }.map { [$0.title, $0.detail] }, ["Somebody - Something", "2:03"])
+    }
+
+    /// Some pages have the name and password for their files in the links.
+    func testALoginInAnAddress() async throws {
+        let elsewhere = try PageServer(["/moved.zip": file("application/zip")]), away = "http://localhost:\(elsewhere.base.port!)"
+        let files = try PageServer(["/a%20b.zip": file("application/zip", 40_000), "/jump.zip": .init(body: Data(), headers: ["Location": away + "/moved.zip"], status: 302)], login: "guest:s@cret"), port = files.base.port!
+        let site = try PageServer(["/": html("<title>Files</title><a href='http://guest:s%40cret@127.0.0.1:\(port)/a%20b.zip'>a</a><a href='http://guest:s%40cret@127.0.0.1:\(port)/jump.zip'>b</a><a href='ftp://me:mine@ftp.example.com/c.zip'>c</a><a href=/d.zip>d</a>"), "/d.zip": file("application/zip")]), page = site.base.appendingPathComponent("/")
+        let (_, left, _) = try await finish(ContentFinder(page: page, border: Border(around: page, isLocal: { _ in false }, leadsHome: { _ in false })) { _, _, _ in throw Engine.nothing })
+        XCTAssertEqual(left.map(\.name), ["a b.zip", "jump.zip", "d.zip", "c.zip"])
+        XCTAssertEqual(left.first?.size, 40_000)
+        XCTAssertFalse(left.contains { $0.url.absoluteString.contains("@") }, "nobody needs to see it")
+        // The download gets both, and gives them to that server alone.
+        var list = FinderList()
+        list.add(left)
+        XCTAssertEqual(left.map { list.offer(for: $0.id)?.request.login.map { [$0.user, $0.password] } }, [["guest", "s@cret"], ["guest", "s@cret"], nil, ["me", "mine"]])
+        XCTAssertEqual(Set(files.logins), ["guest:s@cret"])
+        XCTAssertEqual([elsewhere.logins, site.logins], [[], []])
+        XCTAssertEqual(elsewhere.requests, ["/moved.zip"])
+        // Or the user has typed in the page like that.
+        let own = try PageServer(["/": html("<title>Mine</title><a href=/a.zip>a</a>"), "/a.zip": file("application/zip")], login: "guest:s@cret"), typed = URL(string: "http://guest:s%40cret@127.0.0.1:\(own.base.port!)/")!, engine = Engine { _, _ in throw Engine.nothing }
+        let (_, mine, _) = try await finish(finder(typed) { p, _, o in try await engine.read(p, o) })
+        XCTAssertEqual(mine.map(\.url.absoluteString), ["http://127.0.0.1:\(own.base.port!)/a.zip"])
+        XCTAssertEqual(mine.first?.request.login?.password, "s@cret")
+        XCTAssertEqual(engine.asked, [typed], "it knows what to do with that")
+    }
+
     func testManyLinksWithoutAName() async throws {
         var replies = ["/": html("<title>Papers</title>" + (1...700).map { "<a href='/download.php?id=\($0)'>Paper number \($0) (PDF)</a>" }.joined())]
         for n in 1...700 { replies["/download.php?id=\(n)"] = file("application/pdf", 20_000 + n) }
@@ -1276,6 +1368,27 @@ final class FinderTests: XCTestCase {
         for n in 0..<500 { _ = add(&videos, .video, .media, "/v/\(n)") { $0.origin = .engine; $0.files = (0..<200).map { ["example.com/f/\(n)/\($0).mp4"] } } }
         XCTAssertEqual(videos.news().filter { !$0.isGone }.count, 500)
         XCTAssertLessThan(Date().timeIntervalSince(begun), 4)
+    }
+
+    /// A course with eighty lessons. Not all of their playlists are read, but all of them are there.
+    func testMorePlaylistsThanAreRead() async throws {
+        let list = "application/vnd.apple.mpegurl"
+        var replies: [String: PageServer.Reply] = [:]
+        for n in 1...80 { replies["/\(n)/lesson.m3u8"] = text("#EXTM3U\n#EXT-X-TARGETDURATION:60\n#EXTINF:\(20 + n),\n\(n)a.ts\n#EXT-X-ENDLIST", list) }
+        replies["/"] = html("<title>Course</title>" + (1...80).map { "<a href='/\($0)/lesson.m3u8'>Lesson number \($0)</a>" }.joined())
+        replies["/app"] = html("<title>Course</title><script src=/app.js></script>"); replies["/app.js"] = text((1...80).map { "play('/\($0)/lesson.m3u8')" }.joined(separator: ";"), "text/javascript")
+        let site = try PageServer(replies), (progress, left, _) = try await finish(finder(site.base.appendingPathComponent("/")), 60)
+        XCTAssertEqual(Set(left.map(\.name)), Set((1...80).map { "Lesson number \($0).mp4" }))
+        XCTAssertNil(progress.note, "nothing is missing")
+        XCTAssertEqual(site.requests.count, 61)
+        // It may have its sound in another playlist, and only the engine will know about that.
+        let unread = left.filter { $0.detail == nil }
+        XCTAssertEqual(unread.count, 20)
+        XCTAssertTrue(unread.allSatisfy { find in find.choices.count == 5 && find.choices.allSatisfy { if case .tool(find.url, "", _, _)? = $0.source { true } else { false } } })
+        // What a script says may be an example, or long gone. Without a look at it, that can't be told.
+        let (note, some, _) = try await finish(finder(site.base.appendingPathComponent("app")), 60)
+        XCTAssertEqual(some.count, 60)
+        XCTAssertEqual(note.note?.contains("may be more"), true)
     }
 
     /// There is one name after another to look up in a playlist like this, and nothing to gain.

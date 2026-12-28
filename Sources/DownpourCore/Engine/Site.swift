@@ -42,7 +42,7 @@ public struct Login: Codable, Equatable, Sendable {
 
 extension URL {
     /// The same address without "name:password@", and what was there.
-    var separated: (url: URL, user: String?, password: String?) {
+    public var separated: (url: URL, user: String?, password: String?) {
         guard user != nil || password != nil, var parts = URLComponents(url: self, resolvingAgainstBaseURL: true) else { return (self, nil, nil) }
         let login = (parts.user, parts.password)
         parts.user = nil

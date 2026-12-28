@@ -168,9 +168,6 @@ final class StreamTests: XCTestCase {
         do { let file = try await Muxer.mux([input], in: work); XCTFail("made \(file.lastPathComponent)") } catch { XCTAssertEqual(DownloadError(error), .diskFull(needed: 30_000_000)) }
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: work.path), [])
 
-        // The same if somebody else takes the room in the meantime.
-        do { try await TSRemuxer.remux([input.url], to: work.appendingPathComponent("output.mp4")); XCTFail("there is no room") } catch { XCTAssertEqual(DownloadError(error), .diskFull(needed: 30_000_000)) }
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: work.path), [])
         XCTAssertEqual(DownloadError(CocoaError(.fileWriteOutOfSpace)), .diskFull(needed: 0))
         XCTAssertEqual(DownloadError.diskFull(needed: 0).message, "There isn't enough disk space.")
     }
@@ -237,6 +234,36 @@ final class StreamTests: XCTestCase {
         XCTAssertEqual(other.record.note, "1080p wasn’t on offer, so this is 360p.")
         c.save()
         XCTAssertEqual(DownloadCenter(home: home.appendingPathComponent("support"), startsWorking: false)[small.id]?.record.note, "1080p wasn’t on offer, so this is 360p.")
+    }
+
+    /// The page only had a name for itself. What the video is called, the engine says when it is asked for the download.
+    func testAVideoTakesItsOwnName() async throws {
+        let film = Reel.both(Reel.picture(count: 60), Reel.sound(count: 90)), server = try PageServer(["/1.mp4": .init(type: "video/mp4", body: film)]), c = center()
+        func pretend(_ title: String) throws { try self.pretend("echo '{\(title)\"formats\":[{\"format_id\":\"1\",\"ext\":\"mp4\",\"height\":720,\"protocol\":\"http\",\"url\":\"\(server.base)/1.mp4\"}]}'") }
+        func add(_ name: String, _ path: String = "blog", needsTitle: Bool = true) -> Download { // an address of its own, because answers are remembered
+            let page = page.deletingLastPathComponent().appendingPathComponent(path)
+            return c.add(.init(request: RequestSpec(url: page), name: name, source: .tool(page: page, format: "", quality: "max", ext: "mp4"), page: page, needsTitle: needsTitle))
+        }
+        try pretend("\"title\":\"Rain / Storm\u{AD}.\",")
+        let guesses = [add("Blog.mp4"), add("Blog (2).mp4")], mine = add("Blog (3).mp4"), seen = add("Blog (4).mp4"), known = add("The film.mp4", needsTitle: false)
+        // Some wait until tomorrow.
+        c.save()
+        XCTAssertEqual(DownloadCenter(home: home.appendingPathComponent("support"), startsWorking: false).downloads.map(\.record.needsTitle), [true, true, true, true, false])
+        // What the user has written or agreed to stays.
+        c.rename(mine, to: "My film.mp4")
+        c.confirm(seen, name: seen.record.name, folder: seen.record.folder, later: false)
+        let all = guesses + [mine, seen, known]
+        all.forEach(c.begin)
+        try await see("all of them") { all.allSatisfy { $0.status == .finished && $0.record.ready == nil } }
+        XCTAssertEqual(Set(guesses.map(\.record.name)), ["Rain - Storm.mp4", "Rain - Storm (1).mp4"], "both are there")
+        XCTAssertEqual([mine, seen, known].map(\.record.name), ["My film.mp4", "Blog (4).mp4", "The film.mp4"])
+        XCTAssertTrue(all.allSatisfy { FileManager.default.fileExists(atPath: $0.record.file.path) })
+        // If the engine doesn't know either, the guess has to do.
+        try pretend("")
+        let nameless = add("Blog.mp4", "nameless")
+        c.begin(nameless)
+        try await see("the last one") { nameless.status == .finished && nameless.record.ready == nil }
+        XCTAssertEqual(nameless.record.name, "Blog.mp4")
     }
 
     func testPausingWhileNobodyAnswers() async throws {

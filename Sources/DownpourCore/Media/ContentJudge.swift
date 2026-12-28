@@ -84,8 +84,12 @@ extension ContentFinder {
         return Verdict(kind: kind, name: name)
     }
 
-    /// A title as the name of a file. Slashes in it are punctuation, not folders.
-    static func file(_ title: String, _ ext: String) -> String { FileNaming.sanitize(title.replacingOccurrences(of: "/", with: "-") + (ext.isEmpty ? "" : "." + ext)) }
+    /// A title as the name of a file. Slashes in it are punctuation, not folders, and the full stop at its end isn't wanted twice.
+    static func file(_ title: String, _ ext: String) -> String {
+        var name = FileNaming.visible(title).replacingOccurrences(of: "/", with: "-")
+        while let last = name.last, last == "." || last.isWhitespace { name.removeLast() }
+        return FileNaming.sanitize((name.isEmpty ? "download" : name) + (ext.isEmpty ? "" : "." + ext))
+    }
 
     static func bare(_ type: String?) -> String { type?.split(separator: ";").first.map { $0.trimmingCharacters(in: .whitespaces).lowercased() } ?? "" }
 
@@ -152,7 +156,7 @@ extension ContentFinder {
 
     /// "(3) Some film - SiteName" → "Some film"
     static func clean(_ title: String, on page: URL) -> String {
-        var text = title.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        var text = FileNaming.visible(title).split(whereSeparator: \.isWhitespace).joined(separator: " ")
         if text.hasPrefix("("), let end = text.firstIndex(of: ")"), text[..<end].dropFirst().allSatisfy(\.isNumber) { text = text[text.index(after: end)...].trimmingCharacters(in: .whitespaces) }
         func plain(_ s: some StringProtocol) -> String { String(s.lowercased().filter { $0.isLetter || $0.isNumber }) }
         let site = plain(GrabPlan.domain(page.host?.lowercased() ?? "").split(separator: ".").first ?? "")
@@ -366,10 +370,19 @@ extension ContentFinder {
         return !GrabPlan.isPage(url) && ext.utf8.count < 10 && !["js", "css", "map", "com", "org", "net"].contains(ext)
     }
 
+    /// Whether a link's text says what is behind it: "PDF", "Download MP3", "Annual report (PDF, 2 MB)". In the middle of a long
+    /// sentence, it is about something else.
+    private static func namesType(_ text: String) -> Bool {
+        let words = SiteGrabber.words(in: text).filter { types.contains($0) || !$0.contains(where: \.isNumber) && !["kb", "mb", "gb"].contains($0) }
+        return (words.count > 6 ? [words[0], words[words.count - 1]] : words).contains(where: types.contains)
+    }
+    /// Those that hardly mean anything else.
+    private static let types = words("pdf docx xlsx pptx epub mobi zip rar 7z mp3 m4a flac wav mp4 mkv avi webm dmg exe msi apk csv")
+
     /// Whether there could be a file behind a link that doesn't name one.
     static func mayBeFile(_ url: URL, _ text: String?) -> Bool {
         let words = spoken(url.path + " " + (url.query ?? ""))
-        if saysDownload(url, text) || !words.isDisjoint(with: ["downloader", "attachment", "attachments", "getfile", "export", "blob", "raw", "pdf", "mp3", "mp4", "zip", "epub"]) { return true }
+        if saysDownload(url, text) || text.map(namesType) == true || !words.isDisjoint(with: ["downloader", "attachment", "attachments", "getfile", "export", "blob", "raw", "pdf", "mp3", "mp4", "zip", "epub"]) { return true }
         // "/files/12", but not "/files/settings".
         return !words.isDisjoint(with: ["file", "files"]) && (steps(url).last.map(isNumber) ?? false || url.query?.contains(where: \.isNumber) == true)
     }

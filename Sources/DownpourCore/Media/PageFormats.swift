@@ -202,6 +202,7 @@ extension StreamPlan {
             let isLive = info["is_live"] as? Bool, seconds = isLive == true ? nil : (info["duration"] as? NSNumber)?.doubleValue ?? (isLive == false ? 0 : nil)
 
             var plan = StreamPlan(tracks: [], isSoundOnly: option.isTakenOut, format: option.files.map(\.id).joined(separator: "+"), quality: option.id)
+            plan.title = (info["title"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             if let wanted, let lines, lines != wanted, let name = MediaInspector.label(height: lines, width: nil, fps: nil) { plan.note = "\(wanted)p wasn’t on offer, so this is \(name)." }
             do {
                 for f in option.files {

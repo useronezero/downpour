@@ -10,15 +10,17 @@ enum WebMJoiner {
         static let header: UInt32 = 0x1A45DFA3, docType: UInt32 = 0x4282, segment: UInt32 = 0x18538067, void: UInt32 = 0xEC, checksum: UInt32 = 0xBF
         static let seekHead: UInt32 = 0x114D9B74, seek: UInt32 = 0x4DBB, seekID: UInt32 = 0x53AB, seekPosition: UInt32 = 0x53AC
         static let info: UInt32 = 0x1549A966, tick: UInt32 = 0x2AD7B1, duration: UInt32 = 0x4489, muxer: UInt32 = 0x4D80, writer: UInt32 = 0x5741
-        static let tracks: UInt32 = 0x1654AE6B, track: UInt32 = 0xAE, number: UInt32 = 0xD7, uid: UInt32 = 0x73C5, kind: UInt32 = 0x83, pace: UInt32 = 0x23E383
+        static let tracks: UInt32 = 0x1654AE6B, track: UInt32 = 0xAE, number: UInt32 = 0xD7, uid: UInt32 = 0x73C5, kind: UInt32 = 0x83, codec: UInt32 = 0x86, pace: UInt32 = 0x23E383
         static let encodings: UInt32 = 0x6D80, encoding: UInt32 = 0x6240, encryption: UInt32 = 0x5035
         static let cluster: UInt32 = 0x1F43B675, time: UInt32 = 0xE7, simpleBlock: UInt32 = 0xA3, group: UInt32 = 0xA0, block: UInt32 = 0xA1, length: UInt32 = 0x9B, reference: UInt32 = 0xFB
         static let cues: UInt32 = 0x1C53BB6B, cue: UInt32 = 0xBB, cueTime: UInt32 = 0xB3, cuePlace: UInt32 = 0xB7, cueTrack: UInt32 = 0xF7, cueCluster: UInt32 = 0xF1
     }
 
-    /// - Parameter inputs: one file with everything, or one with the picture and one with the sound.
+    /// - Parameters:
+    ///   - inputs: one file with everything, or one with the picture and one with the sound.
+    ///   - say: gets a sentence for the user if something is missing.
     /// - Returns: the new file, in the folder `work`.
-    static func join(_ inputs: [URL], in work: URL) throws -> URL {
+    static func join(_ inputs: [URL], in work: URL, say: (String) -> Void = { _ in }) throws -> URL {
         let tracks = try JoinInput.pick(inputs) { try Track($0, isPicture: $1) }
         let isWebM = tracks.allSatisfy(\.isWebM), result = work.appendingPathComponent(isWebM ? "output.webm" : "output.mkv")
         let out = try JoinOutput(result, size: 1 << 16 + (inputs.count == 1 ? tracks[0].file.count : tracks.reduce(0) { $0 + $1.file.count }))
@@ -77,6 +79,7 @@ enum WebMJoiner {
         try out.fill(length(out.count - start, width: 8) + index + space(room - index.count), at: start - 8)
         try out.fill(withUnsafeBytes(of: (Double(end) / Double(tick)).bitPattern.bigEndian) { Data($0) }, at: start + tracksAt - 8)
         try out.finish()
+        if tracks.contains(where: { $0.damaged > 0 }) { say(JoinInput.damage) }
         return result
     }
 
@@ -121,6 +124,11 @@ enum WebMJoiner {
         private var number: UInt64 = 0, pace: Int64 = 0, stated = 0.0
         private var place = 0, segment = 0, cluster: Int?, clusterTime: Int64 = 0
         private var last: Int64?, counted: Int64 = 0, isCut = false
+        /// Where the last block begins, how many clusters there are, how many of them are damaged, and what is there twice because of that.
+        private var good = 0, clusters = 0, lost = 0, seen: Int64?, isFirst = false
+        private(set) var damaged = 0
+        /// Some codecs decode their pictures in another order than they show them.
+        private var isShuffled = false
 
         /// Nil if there is none of the kind in this file.
         init?(_ url: URL, isPicture: Bool) throws {
@@ -158,6 +166,9 @@ enum WebMJoiner {
                 switch p.id {
                 case ID.number: number = try file.value(p.contents)
                 case ID.uid, ID.void, ID.checksum: break // a checksum would be wrong now
+                case ID.codec:
+                    isShuffled = try file.data(p.contents.prefix(6)) == Data("V_MPEG".utf8)
+                    entry += try file.data(p.whole)
                 default:
                     if p.id == ID.encodings, try file.boxes(p.contents).contains(where: { try $0.id == ID.encoding && file.boxes($0.contents).contains { $0.id == ID.encryption } }) { throw DownloadError.protected }
                     if p.id == ID.pace { pace = Int64(clamping: try file.value(p.contents)).clamped(to: 0...60_000_000_000) }
@@ -170,21 +181,34 @@ enum WebMJoiner {
         func next() throws -> Block? {
             for _ in 0..<1_000_000 {
                 if let cluster, place >= cluster { self.cluster = nil }
-                let found: Box?
-                // What follows a complete video can't do any harm.
-                do { found = try file.box(place, cluster ?? file.count) } catch { guard place >= segment else { throw error }; return nil }
-                guard let b = found else { isCut = isCut || place < file.count; return nil }
+                var found: Box?, isDamaged = false
+                do { found = try file.box(place, cluster ?? file.count) } catch DownloadError.damaged { isDamaged = true }
+                guard let b = found, !isDamaged else {
+                    // What follows a complete video can't do any harm, and the last piece can be cut short. Otherwise it goes on with the next one.
+                    let isOver = place >= segment
+                    guard !isOver, clusters > 0, let next = try file.find([0x1F, 0x43, 0xB6, 0x75], from: good + 1, { try file.isCluster($0) }) else {
+                        if clusters == 0 || !isOver && file.count - max(good, place) > file.count / 8 || damaged > max(1, clusters / 10) { throw DownloadError.damaged }
+                        isCut = isCut || !isOver && place < file.count
+                        return nil
+                    }
+                    (damaged, lost, good, place, cluster, seen) = (damaged + 1, lost + max(0, next - place), next, next, nil, nil)
+                    guard lost <= file.count / 8 else { throw DownloadError.damaged }
+                    continue
+                }
                 // A cluster of unknown length goes on until something begins that can't be in one.
                 if cluster != nil, b.id > 0xFF_FFFF { cluster = nil; continue }
                 place = b.contents.upperBound
                 switch b.id {
                 case ID.segment: (place, segment, isCut) = (b.contents.lowerBound, b.contents.upperBound, b.isCut)
-                case ID.cluster: (place, cluster, clusterTime) = (b.contents.lowerBound, b.contents.upperBound, 0)
+                case ID.cluster: (place, cluster, clusterTime, clusters, good) = (b.contents.lowerBound, b.contents.upperBound, 0, clusters + 1, b.start)
+                    isFirst = true
                 case ID.time where cluster != nil:
                     let (time, isTooLong) = Int64(clamping: try file.value(b.contents)).multipliedReportingOverflow(by: tick)
                     guard !isTooLong, time < 1 << 61 else { throw DownloadError.damaged }
                     clusterTime = time
-                case ID.simpleBlock where cluster != nil: if let block = try block(b.contents, with: nil) { return block }
+                case ID.simpleBlock where cluster != nil:
+                    good = b.start
+                    if let block = try block(b.contents, with: nil) { return block }
                 case ID.group where cluster != nil:
                     let parts = try file.boxes(b.contents)
                     if let body = parts.first(where: { $0.id == ID.block }), let block = try block(body.contents, with: parts.filter { ![ID.block, ID.void, ID.checksum].contains($0.id) }) { return block }
@@ -200,6 +224,10 @@ enum WebMJoiner {
             guard let owner = try file.length(&at, r.upperBound), r.upperBound - at >= 3 else { throw DownloadError.damaged }
             guard owner == number else { return nil }
             let time = clusterTime + Int64(Int16(bitPattern: UInt16(try file.number(at, 2)))) * tick, flags = try file.byte(at + 2)
+            // What jumps back a few seconds has been there before.
+            if isFirst || !isShuffled, let last, time < last, last - time < 30_000_000_000 { seen = last }
+            isFirst = false
+            if let seen { if time <= seen { return nil }; self.seen = nil }
             // Several moments of sound can share a block.
             let shared = flags & 0x06 == 0 || r.upperBound - at < 4 ? 1 : Int64(try file.byte(at + 3)) + 1
             let told = try extras?.first { $0.id == ID.length }.map { try file.value($0.contents) }
@@ -291,6 +319,12 @@ private extension JoinInput {
         let all = (UInt64(1) << UInt64(7 * width)) - 1, v = try number(i, width) & all
         i += width
         return v == all ? .max : v
+    }
+
+    /// Whether a cluster really begins there. It does with its time, or something short about itself.
+    func isCluster(_ at: Int) throws -> Bool {
+        guard let b = try? box(at, count), b.id == WebMJoiner.ID.cluster, let first = try? box(b.contents.lowerBound, b.contents.upperBound) else { return false }
+        return [WebMJoiner.ID.time, WebMJoiner.ID.checksum, 0xA7, 0xAB].contains(first.id)
     }
 
     func value(_ r: Range<Int>) throws -> UInt64 {

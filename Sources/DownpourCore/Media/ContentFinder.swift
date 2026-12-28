@@ -45,6 +45,8 @@ public final class ContentFinder: @unchecked Sendable {
         public var name: String
         /// What the page calls it.
         public var title: String?
+        /// Nobody has said yet what this video is called. So far, it goes by the page, or by a link to it.
+        public var needsTitle = false
         /// The file, or the page that a video is on.
         public var url: URL
         /// Where it was found.
@@ -80,10 +82,11 @@ public final class ContentFinder: @unchecked Sendable {
     private let search: ContentSearch
 
     /// - Parameters:
+    ///   - leads: what the browser has come across on the page. Nil if it doesn't have it open, so nobody has been there yet.
     ///   - visitor: who to be: the browser's cookies, for pages that need a login.
     ///   - leavesOutYouTube: for the extension from Google's store, which must have nothing to do with it.
     ///   - renew: gets a newer video engine, and says whether there was one.
-    public convenience init(page: URL, title: String? = nil, leads: [Lead] = [], visitor: RequestSpec? = nil, proxy: ProxySettings? = nil, leavesOutYouTube: Bool = false, renew: (@Sendable () async -> Bool)? = nil) {
+    public convenience init(page: URL, title: String? = nil, leads: [Lead]? = nil, visitor: RequestSpec? = nil, proxy: ProxySettings? = nil, leavesOutYouTube: Bool = false, renew: (@Sendable () async -> Bool)? = nil) {
         self.init(page: page, title: title, leads: leads, visitor: visitor, proxy: proxy, renew: renew, border: Border(around: page, proxy: proxy, leavesOutYouTube: leavesOutYouTube)) { try await EngineRoom.shared.read($0, as: $1, $2) }
     }
 
@@ -93,7 +96,7 @@ public final class ContentFinder: @unchecked Sendable {
     /// - Parameters:
     ///   - border: what counts as the user's own network, and what to leave alone. Tests see that differently.
     ///   - reader: the video engine, or what stands in for it in a test.
-    init(page: URL, title: String? = nil, leads: [Lead] = [], visitor: RequestSpec? = nil, proxy: ProxySettings? = nil, renew: (@Sendable () async -> Bool)? = nil, border: Border, reader: @escaping Reader) {
+    init(page: URL, title: String? = nil, leads: [Lead]? = nil, visitor: RequestSpec? = nil, proxy: ProxySettings? = nil, renew: (@Sendable () async -> Bool)? = nil, border: Border, reader: @escaping Reader) {
         self.page = page; self.title = title
         search = ContentSearch(page: page, title: title, leads: leads, visitor: visitor, proxy: proxy, renew: renew, border: border, reader: reader)
     }

@@ -53,6 +53,7 @@ const tests = {
     const before = windows();
     same((await find('a1', 'a', [link('one.zip', { text: 'One' }), link('two.pdf')], { done: false })).taken, true, 'answer');
     await until('two finds', async () => (await press('a')).names?.length === 2); check((await press('a')).isLooking, 'has stopped listening to the browser');
+    await until('its word about the browser', async () => (await press('a')).doing === 'Looking through the page in your browser');
     same((await find('a1', 'a', [link('three.zip')])).taken, true, 'second answer');
     const s = await shows('a', 3); same([...s.names].sort(), ['one.zip', 'three.zip', 'two.pdf'], 'names'); same([s.title, s.windows, windows() - before], ['Test page', 1, 1], 'title and windows');
   },
