@@ -64,7 +64,7 @@ function sendFile(req, res, content, name, extra = {}) {
 const page = (body, title = 'Test page') => `<!doctype html><meta charset=utf-8><title>${title}</title><style>body{font:16px system-ui;margin:40px}a,button{display:inline-block;margin:8px}</style>${body}`;
 const site = http.createServer(async (req, res) => {
   const u = new URL(req.url, `http://${req.headers.host}`), cookies = req.headers.cookie ?? '';
-  seen.push({ path: u.pathname, headers: req.headers, method: req.method });
+  seen.push({ path: u.pathname, url: req.url, headers: req.headers, method: req.method });
   const html = (s, h = {}) => { res.writeHead(200, { 'content-type': 'text/html', ...h }); res.end(s); };
   switch (u.pathname) {
     case '/': return html(page(`<a id=plain href=/files/plain.zip>plain</a><a id=private href=/private/report.pkg>private</a><a id=once href=/once/ticket.zip>once</a><a id=moved href=/go>moved</a>
@@ -102,6 +102,20 @@ const site = http.createServer(async (req, res) => {
     case '/plays': return html(page(`<video width=300 height=168 autoplay muted loop src=/video/src360.mp4></video><br><video id=v width=640 height=360 autoplay muted controls src=/video/src720.mp4></video><video id=w width=320 height=180 preload=metadata controls src=/video/src360.mp4></video><a id=never href=/files/never.zip>zip</a>`, 'Two videos'));
     // Browsers fetch a file only once, also for several tabs. So each of these has an address of its own.
     case '/far': return html(page(`<video id=v width=640 height=360 autoplay muted controls loop src=/video/src720.mp4?far></video><div style="height:4000px"></div>`));
+    // A bank that somebody is signed in to, and a page of someone else that would like to use that.
+    case '/signin': return html(page('signed in'), { 'set-cookie': ['strict=1; SameSite=Strict; HttpOnly; Path=/', 'lax=2; SameSite=Lax; Path=/', 'plain=3; Path=/', 'none=4; SameSite=None; Secure; Path=/'] });
+    case '/transfer': return html('done');
+    case '/cats': return html(page(`<video id=v width=640 height=360 autoplay muted controls src=/video/src720.mp4?cats><source src="http://localhost:${port}/transfer?to=me&x=.m3u8"></video><script>fetch('http://localhost:${port}/video/ts/master.m3u8?cats', { mode: 'no-cors', credentials: 'include' })</script>`, 'Cats'));
+    case '/endless': return html(page(`<div id=feed></div><script>window.refs = []; window.step = async n => { feed.insertAdjacentHTML('beforeend', '<div style="height:700px"><video width=640 height=360 controls preload=metadata src="/video/sound.m4a?endless=' + n + '"></video></div>'); refs.push(new WeakRef(feed.lastChild.firstChild)); while (feed.children.length > 3) feed.firstChild.remove(); scrollTo({ top: 1e6, behavior: 'instant' }); await new Promise(r => setTimeout(r, 120)); }</script>`));
+    // The page has something of its own where the button would be. The film behind a front page only gets one when it is pointed at.
+    case '/share': return html(page(`<div style="position:relative;width:640px;height:360px"><video id=v width=640 height=360 autoplay muted src=/video/src720.mp4?share></video><button id=share style="position:absolute;top:0;right:0;width:44px;height:44px;margin:4px" onclick="window.shared = (window.shared ?? 0) + 1">S</button></div>`));
+    case '/hero': return html(page(`<button id=nav style="position:fixed;top:4px;right:4px;width:44px;height:44px;margin:0;z-index:9">N</button><video id=v autoplay muted loop src=/video/src720.mp4?hero style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover"></video>`));
+    case '/unseen': return html(page(`<div style="position:relative;width:640px;height:360px"><video id=v width=640 height=360 autoplay muted src="/video/src720.mp4?unseen=${u.search.slice(1)}" style="${u.search === '?faint' ? 'opacity:0' : ''}"></video>${u.search === '?sheet' ? '<div style="position:absolute;inset:0;background:#fff">An article to read</div>' : ''}</div>`));
+    case '/spy': return html(`<script>window.heard = []; for (const t of ['pointerover', 'pointerenter', 'pointermove', 'pointerdown', 'pointerup', 'mouseover', 'mousemove', 'mousedown', 'mouseup', 'click', 'wheel', 'keydown', 'keyup', 'focusin']) for (const place of [window, document]) place.addEventListener(t, e => { if (e.target.localName === 'downpour-button') heard.push(t); }, true);</script>` + page(`<video id=v width=640 height=360 autoplay muted controls src=/video/src720.mp4?spy></video>`));
+    case '/posts': return html(page(`${[1, 2, 3].map(n => `<article style="height:420px"><video id=v${n} width=600 height=338 controls muted preload=metadata src=/video/src360.mp4?post=${n}></video></article>`).join('')}<video id=small width=200 height=112 controls muted preload=metadata src=/video/src360.mp4?post=small></video>`));
+    // Two pages, each with something to search for. The second notes what happens to it.
+    case '/one': return html(page(`<h2>One</h2><a href=/files/of-one.zip>The first archive</a><a id=go href=/two>on</a><script>fetch('/video/ts/master.m3u8?one')</script><div style="height:9000px"></div>`, 'One'));
+    case '/two': return html(page(`<h2>Two</h2><a href=/files/of-two.zip>The second archive</a><button id=mine>Mine</button><script>window.moves = 0; addEventListener('scroll', () => moves++); fetch('/video/ts/master.m3u8?two')</script><div style="height:9000px"></div>`, 'Two'));
     case '/decoration': return html(page(`<video id=v width=300 height=168 autoplay muted loop src=/video/src360.mp4?decoration></video>`));
     case '/closed': return html(page(`<div id=corner></div><script>corner.attachShadow({ mode: 'closed' }).innerHTML = '<video width=640 height=360 autoplay muted controls src=/video/src720.mp4></video>'</script>`));
     case '/radio': return html(page(`<h2>Radio</h2><script>const a = new Audio('/video/sound.m4a?radio'); a.play()</script>`, 'Radio'));
@@ -271,7 +285,7 @@ const tests = {
     const n = seen.filter(q => q.path.startsWith('/brief/second/') && q.path.endsWith('.ts')).length; check(n === 7, `${n} of 12 pieces`); return 'six pieces kept';
   },
   async 'video button: choose a quality'() {
-    const p = await front(base + '/watch'); await see(p, 'the button', s => s.kind === 'button'); await choose(p, '.main');
+    const p = await front(base + '/watch'), v = await boxOf(p, 'v'); await p.move(v.left + 200, v.top + 150); await see(p, 'the button', s => s.kind === 'button'); await choose(p, '.main');
     const s = await see(p, 'the qualities', s => /720p/.test(s.rows) && !/Looking/.test(s.menu)); check(/^MP4 file 3 MB$/m.test(s.rows.join('\n')) && s.rows.filter(r => /^720p 0:24/.test(r)).length === 1 && s.rows.length === 3, s.rows.join('|'));
     await choose(p, '.row', '720p');
     const f = path.join(ours, 'Rainy day.mp4'); await landed(ours, path.basename(f)); const info = sheet(f);
@@ -382,9 +396,10 @@ const tests = {
     const p = await browser.page(base + '/clip'); await sleep(900);
     const tab = await worker.evaluate(`chrome.tabs.query({}).then(l => l.find(t => t.url?.endsWith('/clip')).id)`);
     const popup = await browser.page(`chrome-extension://${id}/popup.html?tab=${tab}`);
-    // At once, while the engine is still busy.
-    const text = await until('the list', async () => { const t = await popup.evaluate('document.body.innerText'); return /MP4 file/.test(t) && /Connected/.test(t) && t; }); check(/Looking for more/.test(text), text);
-    await until('the engine', async () => !/Looking/.test(await popup.evaluate('document.body.innerText')));
+    // At once, and without troubling the engine before that is asked for.
+    const says = () => popup.evaluate('document.body.innerText'), text = await until('the list', async () => { const t = await says(); return /MP4 file/.test(t) && /Connected/.test(t) && t; }); check(/Look for more/.test(text), text);
+    const pages = () => told('inspect').filter(m => m.kind === 'page' && m.url === base + '/clip'); await sleep(500); check(!pages().length, 'asked the engine by itself');
+    await popup.evaluate(`document.querySelector('.further').click()`); await until('the engine', async () => pages().length === 1 && !/Look(ing)? for/.test(await says()));
     if (process.env.SHOTS) for (const mode of ['light', 'dark']) { await popup.run('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: mode }] }); await popup.screenshot(path.join(process.env.SHOTS, `popup-${mode}.png`), { x: 0, y: 0, width: 330, height: await popup.evaluate('document.body.scrollHeight') }); }
     const finds = () => told('find').filter(m => m.url === base + '/clip'); await popup.evaluate(`document.getElementById('find').click()`); await until('the search', () => finds().length === 2);
     await worker.evaluate(`chrome.tabs.get(${tab}).then(t => chrome.contextMenus.onClicked.dispatch({ menuItemId: 'find' }, t))`); await until('the same from the right-click menu', () => finds().length === 4 && new Set(finds().map(m => m.key)).size === 2);

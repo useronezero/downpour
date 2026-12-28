@@ -40,6 +40,57 @@ export function willBeSaved({ type, statusCode, header }) {
 }
 const mimeOf = header => (header('content-type') ?? '').split(';')[0].trim().toLowerCase();
 
+// ---------------------------------------------------------------- Cookies
+
+const isUnder = (host, parent) => !!parent && (host === parent || host.endsWith('.' + parent));
+
+/** A cookie in short: enough to recognise it by, without keeping what is in it. */
+function markOf(name, value) {
+  let hash = 2166136261;
+  for (let i = 0; i < value.length; i++) hash = Math.imul(hash ^ value.charCodeAt(i), 16777619);
+  return `${name}=${(hash >>> 0).toString(36)}`;
+}
+/** The same for all that the browser has sent with a request. */
+export const marksIn = header => (header ?? '').split(/;\s*/).filter(Boolean).slice(0, 300).map(c => { const i = c.indexOf('='); return i < 0 ? markOf('', c) : markOf(c.slice(0, i), c.slice(i + 1)); });
+/** Only the names of those that an answer sets. Some servers hand out a pass with a playlist, and want to see it for every piece. */
+export const namesSet = headers => (headers ?? []).filter(h => h.name.toLowerCase() === 'set-cookie').flatMap(h => (h.value ?? '').split('\n')).slice(0, 100).map(c => c.split(/[=;]/, 1)[0].trim() + '=');
+
+/**
+ * Whether a browser would send a cookie along when a page asks for an address. "Strict" and "lax" ones stay at home if
+ * the page is on another site, unless the user goes there, which "lax" ones allow.
+ * @param {object} by { pages: the page in the tab, and the one in a frame if it asks; site: that of the tab; isLink; isFirefox }
+ */
+function goesAlong(cookie, url, { pages = [], site, isLink, isFirefox }) {
+  const { protocol, hostname: host } = new URL(url), kept = cookie.partitionKey?.topLevelSite;
+  // Kept apart for one site, where it was set inside a page.
+  if (kept !== undefined) return isUnder(isLink ? host : hostOf(pages[0]), hostOf(kept));
+  const isHome = pages.every(page => {
+    const from = new URL(page);
+    if (from.protocol !== protocol || from.hostname === host) return from.protocol === protocol;
+    // Chrome says what belongs to the same site. Elsewhere, only what is certain counts.
+    if (site) return isUnder(from.hostname, hostOf(site)) && isUnder(host, hostOf(site));
+    return from.hostname.includes('.') && isUnder(host, from.hostname) || !cookie.hostOnly && isUnder(from.hostname, cookie.domain.replace(/^\./, ''));
+  });
+  // Firefox never sends these from one site to another.
+  return isHome || (isLink ? cookie.sameSite !== 'strict' : !isFirefox && cookie.sameSite === 'no_restriction');
+}
+
+/** Of all the cookies there are for an address, those that go there: what the browser has sent, or else what it would send. */
+export function cookiesToSend(all, url, sent, by) {
+  if (!sent) return all.filter(c => goesAlong(c, url, by));
+  const marks = new Set(sent), same = all.filter(c => marks.has(markOf(c.name, c.value)));
+  // Some have a new value since, or have only come with the answer.
+  const names = new Set(sent.map(m => m.slice(0, m.lastIndexOf('='))));
+  return [...same, ...all.filter(c => names.has(c.name) && !same.some(s => s.name === c.name) && goesAlong(c, url, by))];
+}
+
+/** What a browser says about the page to another address: all of it at home, only the site elsewhere. */
+export function referrerFor(page, url) {
+  if (!isWeb(page)) return '';
+  const from = new URL(page), to = new URL(url);
+  return from.origin === to.origin ? page.split('#')[0] : from.protocol === 'https:' && to.protocol === 'http:' ? '' : from.origin + '/';
+}
+
 // ---------------------------------------------------------------- Recognising video and audio
 
 const words = text => new Set(text.split(' '));
@@ -47,12 +98,16 @@ const SOUNDS = words('mp3 m4a m4b flac wav ogg oga opus aac aif aiff wma mka web
 const FILES = words('mp4 m4v mov webm mkv flv f4v avi wmv mpg mpeg ogv 3gp 3g2 mts ' + [...SOUNDS].join(' '));
 const PIECES = words('ts m4s m4f cmfv cmfa cmft m2ts vtt key');
 const NEITHER = words('json webmanifest js mjs css map htm html svg png jpg jpeg gif webp avif ico woff woff2 ttf wasm');
+/** Of those, the ones that scripts have little reason to ask for, which makes them a good disguise. */
+const COSTUMES = words('css svg png jpg jpeg gif webp ico woff woff2 html htm');
 /** What to call a file of which only the type is known. */
 const TYPES = {
   'video/webm': 'webm', 'video/quicktime': 'mov', 'video/x-matroska': 'mkv', 'video/x-flv': 'flv', 'video/x-msvideo': 'avi', 'video/x-ms-wmv': 'wmv', 'video/mpeg': 'mpg', 'video/ogg': 'ogv', 'video/3gpp': '3gp',
   'audio/mpeg': 'mp3', 'audio/mp3': 'mp3', 'audio/mp4': 'm4a', 'audio/x-m4a': 'm4a', 'audio/aac': 'aac', 'audio/ogg': 'ogg', 'audio/opus': 'opus', 'audio/webm': 'webm', 'audio/flac': 'flac', 'audio/x-flac': 'flac',
   'audio/wav': 'wav', 'audio/x-wav': 'wav', 'audio/wave': 'wav', 'audio/aiff': 'aiff', 'audio/x-aiff': 'aiff', 'application/ogg': 'ogg',
 };
+/** What pieces of streams are called. */
+const PIECE = /(seg|segment|chunk|frag|fragment|part|init)s?[-_.]?\d|^init\b/i;
 /** Types that servers give to files they know nothing about. */
 const VAGUE = /^((application|binary)\/(octet-stream|(x-|force-)?download)|text\/plain)?$/;
 /** The sounds that pages make themselves. */
@@ -61,14 +116,15 @@ const EFFECT = /(^|[^a-z])(beep|bell|bleep|blip|chime|click|ding|notif[a-z]*|ale
 /**
  * Recognises video and audio in what a page loads. Returns null for everything else. One that is `unsure` may turn
  * out to be nothing, so it is only worth showing once the app has had a look at it.
+ * @param {string} dest what the browser wants it for, such as "audio", if it says so
  */
-export function classify({ url, type, statusCode, header }) {
+export function classify({ url, type, statusCode, header, dest }) {
   if (statusCode < 200 || statusCode >= 300 || url.length > 8192) return null;
   const { pathname, search, searchParams, hostname } = new URL(url);
   const ext = extensionOf(pathname), mime = mimeOf(header), length = +(header('content-length') ?? 0) || 0;
   const name = pathname.split('/').pop().replace(/([a-z])([A-Z])/g, '$1 $2');
 
-  if (mime.includes('mpegurl') || ext === 'm3u8' || ext === 'm3u') return { kind: 'stream' };
+  if (/mpegurl|[/-]hls\b/.test(mime) || ext === 'm3u8' || ext === 'm3u') return { kind: 'stream' };
   if (mime === 'application/dash+xml' || ext === 'mpd') return { kind: 'stream' };
   // Vimeo has a format of its own.
   if (onHost(hostname, ['vimeocdn.com']) && /\/(playlist|master)\.json$/.test(pathname)) return { kind: 'stream' };
@@ -76,22 +132,29 @@ export function classify({ url, type, statusCode, header }) {
   // Pieces of a stream are useless on their own. The playlist they belong to is what counts.
   if (PIECES.has(ext) || mime === 'video/mp2t' && ext !== 'mts' || mime === 'text/vtt') return null;
 
-  const isPlain = VAGUE.test(mime), isMedia = /^(video|audio)\//.test(mime) || /^application\/(mp4|ogg)$/.test(mime) || FILES.has(ext) && isPlain;
-  if (!isMedia) {
+  const total = +(/\/(\d+|\*)\s*$/.exec(header('content-range') ?? '')?.[1] ?? length) || 0; // 0: it doesn't say
+  const isPlain = VAGUE.test(mime), isText = isPlain || /\/xml$/.test(mime), isInFrame = ['main_frame', 'sub_frame'].includes(type);
+  if (!(/^(video|audio)\//.test(mime) || /^application\/(mp4|ogg)$/.test(mime) || isPlain && FILES.has(ext))) {
     // Some sites hide their playlists behind another name and type. None is this long, and pieces have numbers.
-    if (['main_frame', 'sub_frame'].includes(type) || NEITHER.has(ext) || length > 3e6 || /(seg|segment|chunk|frag|fragment|part)s?[-_.]?\d/i.test(name)) return null;
-    const isText = isPlain || /\/xml$/.test(mime);
-    if (/(^|[^a-z\d])(m3u8|mpd)([^a-z\d]|$)/i.test(pathname + search) && (isText || mime === 'text/html')) return isText ? { kind: 'stream' } : { kind: 'stream', unsure: true };
-    return isText && type !== 'other' && /manifest|playlist/i.test(pathname + search) ? { kind: 'stream', unsure: true } : null;
+    const isAsked = ['xmlhttprequest', 'media'].includes(type), isShort = total < (type === 'media' ? 100e3 : 500e3) && (type !== 'media' || total > 0);
+    if (!isInFrame && !NEITHER.has(ext) && total < 3e6 && !PIECE.test(name)) {
+      if (/(^|[^a-z\d])(m3u8|mpd)([^a-z\d]|$)/i.test(pathname + search) && (isText || mime === 'text/html')) return isText ? { kind: 'stream' } : { kind: 'stream', unsure: true };
+      // Without a telling name, any short text that a script or a player asks for could be one.
+      if (isAsked && (isPlain && isShort || isText && /manifest|playlist/i.test(pathname + search) || mime === 'text/html' && /player|stream|hls|video/i.test(pathname))) return { kind: 'stream', unsure: true };
+    }
+    // Or one that goes as a picture or a style sheet.
+    if (type === 'xmlhttprequest' && isShort && COSTUMES.has(ext) && (isPlain || /^(image|font)\/|css|html/.test(mime))) return { kind: 'stream', unsure: true };
+    // What a player asks for is something to play, even if the server doesn't know what it is.
+    if (type !== 'media' || !isPlain || NEITHER.has(ext)) return null;
   }
   if (onHost(hostname, ['googlevideo.com'])) return null;
   if (['bytestart', 'range', 'sq'].some(k => searchParams.has(k)) || /\/range\//.test(pathname)) return null;
 
-  const total = +(/\/(\d+|\*)\s*$/.exec(header('content-range') ?? '')?.[1] ?? length) || 0; // 0: it doesn't say
-  const isSound = mime.startsWith('audio/') || !mime.startsWith('video/') && SOUNDS.has(ext);
+  const isSound = mime.startsWith('audio/') || !mime.startsWith('video/') && (SOUNDS.has(ext) || !FILES.has(ext) && dest === 'audio');
   // Without compression, the same few seconds take ten times the room.
   const scale = /wav|aif/.test(mime + ext) ? 10 : 1;
-  if (total ? total < (isSound ? 60e3 * scale : 100e3) : type !== 'media') return null;
+  // A script can be fetching all of it, without being told how much that is.
+  if (total ? total < (isSound ? 60e3 * scale : 100e3) : type !== 'media' && (statusCode !== 200 || isInFrame || PIECE.test(name))) return null;
   if (isSound && total < 300e3 * scale && EFFECT.test(name)) return null;
   return { kind: 'file', size: total || undefined, mime, ext: FILES.has(ext) ? ext : TYPES[mime] ?? (isSound ? 'mp3' : 'mp4') };
 }
@@ -109,13 +172,18 @@ export function mayMention({ url, type, method, statusCode, header }) {
 
 // ---------------------------------------------------------------- What a tab has loaded
 
-const originOf = url => { try { return new URL(url).origin; } catch { return ''; } };
-
-/** Two ways in which pieces of the same stream resemble each other: by folder, and by all but the numbers. */
-function kinOf(url) {
+/**
+ * What an address has in common with others: its server, its folder, everything but its numbers, and those numbers.
+ * Worked out once for each find, because a page can have a hundred of them, each as long as it likes.
+ */
+export function kinOf(url) {
   const { origin, pathname } = new URL(url);
-  return [origin + pathname.slice(0, pathname.lastIndexOf('/') + 1), origin + pathname.replace(/[\da-f]+/gi, run => /\d/.test(run) ? '#' : run)];
+  return { origin, folder: origin + pathname.slice(0, pathname.lastIndexOf('/') + 1), shape: origin + pathname.replace(/[\da-f]+/gi, run => /\d/.test(run) ? '#' : run),
+    numbers: pathname.split(/[^\da-z]+/i).filter(w => w.length > 5 && /\d/.test(w)).slice(0, 12) };
 }
+
+/** Much faster than `startsWith` where long addresses only differ at their ends. */
+const isIn = (folder, url) => url.slice(0, folder.length) === folder;
 
 /**
  * Adds something that `classify` has recognised to what is known of a tab: { finds, pieces }. Players that fetch many
@@ -124,16 +192,16 @@ function kinOf(url) {
  */
 export function remember(tab, item) {
   if (tab.finds.some(i => i.key === item.key)) return false;
-  const isPlaylist = i => i.kind === 'stream' && !i.unsure, isFetched = (i, s) => i.kind === 'file' && i.scripted && originOf(i.url) === originOf(s.url);
+  item.kin = kinOf(item.url);
+  const isPlaylist = i => i.kind === 'stream' && !i.unsure, isFetched = (i, s) => i.kind === 'file' && i.scripted && i.kin.origin === s.kin.origin;
   // What a script fetches from where a playlist came from is a piece of that stream.
   if (tab.finds.some(s => isPlaylist(s) && isFetched(item, s))) return false;
   // Other things a script fetches could be one as well. So could a file next to a playlist, for a browser that plays
   // streams by itself, but then only if there are more that differ by nothing but a number.
-  const folders = tab.finds.filter(isPlaylist).map(s => kinOf(s.url)[0]);
+  const folders = tab.finds.filter(isPlaylist).map(s => s.kin.folder);
   const kin = i => {
-    const [folder, shape] = kinOf(i.url);
-    if (i.kind === 'file' ? i.scripted : i.unsure) return [folder, shape];
-    return i.kind === 'file' && folders.some(f => i.url.startsWith(f)) ? [shape] : [];
+    if (i.kind === 'file' ? i.scripted : i.unsure) return [i.kin.folder, i.kin.shape];
+    return i.kind === 'file' && folders.some(f => isIn(f, i.url)) ? [i.kin.shape] : [];
   };
   const mine = kin(item);
   if (mine.some(k => tab.pieces.includes(k))) return false;
@@ -142,10 +210,13 @@ export function remember(tab, item) {
   if (isPlaylist(item)) tab.finds = tab.finds.filter(i => !isFetched(i, item));
   if (mine.length) {
     const all = tab.finds.map(i => [i, kin(i)]), pieces = mine.filter(k => all.filter(([, theirs]) => theirs.includes(k)).length >= 4);
-    tab.finds = all.filter(([, theirs]) => !theirs.some(k => pieces.includes(k))).map(([i]) => i);
+    const same = all.filter(([, theirs]) => theirs.some(k => pieces.includes(k))).map(([i]) => i);
+    // If nobody knows what they are, the first of them could be the playlist that the others are from.
+    tab.finds = tab.finds.filter(i => !same.includes(i) || i === same[0] && i.unsure);
     tab.pieces = [...tab.pieces, ...pieces].slice(-50);
   }
-  tab.finds = tab.finds.slice(-100);
+  // There is only room for so many. What may be nothing goes first.
+  while (tab.finds.length > 100) tab.finds.splice(Math.max(0, tab.finds.findIndex(i => i.unsure)), 1);
   return true;
 }
 
@@ -156,8 +227,7 @@ export function remember(tab, item) {
  */
 export function tally(finds) {
   const streams = [], files = finds.filter(i => i.kind === 'file'), sounds = files.filter(isSound).length;
-  const numbers = url => new URL(url).pathname.split(/[^\da-z]+/i).filter(w => w.length > 5 && /\d/.test(w));
-  const isPart = (i, of) => i.url.startsWith(kinOf(of.url)[0]) || i.frame === of.frame && i.time - of.time < 3000 && (hostOf(i.url) !== hostOf(of.url) || numbers(i.url).some(n => numbers(of.url).includes(n)));
+  const isPart = (i, of) => isIn(of.kin.folder, i.url) || i.frame === of.frame && i.time - of.time < 3000 && (i.kin.origin !== of.kin.origin || i.kin.numbers.some(n => of.kin.numbers.includes(n)));
   for (const i of finds) if (i.kind === 'stream' && !i.unsure && !streams.some(s => isPart(i, s))) streams.push(i);
   return { videos: files.length - sounds + streams.length, sounds };
 }
@@ -168,10 +238,15 @@ export function summary({ videos, sounds }) {
   return n ? `${n} ${what}${n === 1 ? '' : 's'} found` : '';
 }
 
+/** Some sites have their pages behind a "#/". Elsewhere, that part is a place within the page. */
+const routeOf = url => /^#[!/]/.test(url.hash) ? url.hash : '';
+/** The address of a page, without what doesn't matter to it. */
+export function addressOf(page) { try { const u = new URL(page); return u.origin + u.pathname + u.search + routeOf(u); } catch { return ''; } }
+
 /** Sites change the address of a page without leaving it: for a place in the video, or to drop where you came from. */
 export function isSamePage(a, b) {
   const [x, y] = [a, b].map(u => { try { return new URL(u); } catch { return null; } });
-  if (!x || !y || x.origin + x.pathname !== y.origin + y.pathname) return false;
+  if (!x || !y || x.origin + x.pathname + routeOf(x) !== y.origin + y.pathname + routeOf(y)) return false;
   return [...x.searchParams].every(([k, v]) => !y.searchParams.has(k) || y.searchParams.get(k) === v);
 }
 
