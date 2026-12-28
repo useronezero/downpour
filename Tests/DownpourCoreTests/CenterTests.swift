@@ -56,6 +56,28 @@ final class MiniServer: @unchecked Sendable {
     }
 }
 
+/// A small second disk to fill up: DOWNPOUR_TEST_VOLUME=/Volumes/Something. Tests run side by side, so it goes to one at a time.
+final class SmallDisk {
+    let url: URL
+    private let turn: Int32
+    private var ballast: URL { url.appendingPathComponent("ballast") }
+
+    init() throws {
+        guard let path = ProcessInfo.processInfo.environment["DOWNPOUR_TEST_VOLUME"] else { throw XCTSkip("no second disk") }
+        url = URL(fileURLWithPath: path)
+        turn = open(path + "/.turn", O_RDWR | O_CREAT, 0o600)
+        flock(turn, LOCK_EX)
+    }
+    /// Fills the disk until there is only this much room.
+    func leave(_ room: Int) throws {
+        try? FileManager.default.removeItem(at: ballast)
+        let free = try XCTUnwrap(URL(fileURLWithPath: url.path).resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity)
+        try Data(count: max(0, free - room)).write(to: ballast)
+    }
+    func makeRoom() { try? FileManager.default.removeItem(at: ballast) }
+    func giveBack() { makeRoom(); close(turn) }
+}
+
 @MainActor
 final class CenterTests: XCTestCase {
     private var home: URL!
@@ -730,10 +752,10 @@ final class CenterTests: XCTestCase {
         XCTAssertEqual(c.settings.queues[0].schedule.stop, 7 * 60)
     }
 
-    /// Needs a second disk: DOWNPOUR_TEST_VOLUME=/Volumes/Something
     func testAnotherDiskAndAFullOne() async throws {
-        guard let path = ProcessInfo.processInfo.environment["DOWNPOUR_TEST_VOLUME"] else { throw XCTSkip("no second disk") }
-        let volume = URL(fileURLWithPath: path), server = try MiniServer(size: 4_000_000), huge = try MiniServer(size: 80_000_000)
+        let disk = try SmallDisk()
+        defer { disk.giveBack() }
+        let volume = disk.url, path = volume.path, server = try MiniServer(size: 4_000_000), huge = try MiniServer(size: 80_000_000)
         server.speed = 400_000
         let c = center()
         let d = c.add(.init(request: RequestSpec(url: server.url)), provisional: true)
