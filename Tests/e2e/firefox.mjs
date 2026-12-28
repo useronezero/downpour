@@ -86,7 +86,9 @@ export async function launch({ binary, profile, env, host, downloads, replace = 
     async load() { return uuid; },
     /** @param {boolean} inFront in a window of its own, because pages behind another one stand still */
     async page(url, { inFront = false } = {}) {
-      const { context } = await call('browsingContext.create', { type: inFront ? 'window' : 'tab' });
+      // Right after the start there is no window yet that could take a tab.
+      const create = (tries = 20) => call('browsingContext.create', { type: inFront ? 'window' : 'tab' }).catch(async e => { if (!tries || !/tabBrowser is undefined/.test(e.message)) throw e; await sleep(250); return create(tries - 1); });
+      const { context } = await create();
       // On a busy Mac, a new tab can still be on its way to its first page, which then gets in the way of this.
       await call('browsingContext.navigate', { context, url, wait: 'complete' }).catch(e => { if (!/BINDING_ABORTED/.test(e.message)) throw e; return call('browsingContext.navigate', { context, url, wait: 'complete' }); });
       return {
