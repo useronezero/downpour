@@ -749,6 +749,24 @@ final class FinderTests: XCTestCase {
         }
     }
 
+    /// Small pages that are meant to take all of the memory, or to keep the Mac busy for an hour.
+    func testNastyPagesDoNotTakeForEver() {
+        let long = String(repeating: "ä", count: 100_000), sizes = String(repeating: "a.jpg 9w,", count: 1000), begun = Date()
+        for page in ["<img alt='\(long)' srcset='\(sizes)'>", "<img width='1\(long)' height='1\(long)' srcset='\(sizes)'>"] {
+            let found = PageScan.html(page, at: here, most: 30_000).references
+            XCTAssertEqual(found.count, 1000)
+            XCTAssertLessThanOrEqual(found.compactMap { $0.text?.utf8.count }.max() ?? 0, 1000, "each of them has a copy of it")
+        }
+        XCTAssertEqual(PageScan.html("<a title='\(long)' href=a.zip>x</a>", at: here).references.first?.text?.contains("\u{FFFD}"), false, "cut in the middle of a letter")
+        // What isn't closed in one place ends there.
+        let styles = PageScan.html(String(repeating: "<p style='/*'>", count: 60_000) + "<p style='background:url(b.jpg)'>", at: here, most: 30_000)
+        XCTAssertEqual(styles.references.map(\.url.lastPathComponent), ["b.jpg"])
+        let many = "<style>" + String(repeating: "url(a)", count: 50_000) + "</style>" + String(repeating: "<script>http://a.b/c.gz</script>", count: 9000)
+        XCTAssertLessThanOrEqual(PageScan.html(many, at: here, most: 1000).references.count, 1000)
+        XCTAssertEqual(PageScan.html(many, at: here).references.count, 59_000, "a copy of the page needs all of them")
+        XCTAssertLessThan(Date().timeIntervalSince(begun), 10) // a fraction of that when optimised
+    }
+
     /// Pages can say anything, and nothing they say may stop the app. Put together at random from what these functions look
     /// for, and from what has gone wrong before, such as the digits of other scripts.
     func testGarbage() {
@@ -1169,6 +1187,19 @@ final class FinderTests: XCTestCase {
         task.cancel()
         let found = await task.value
         XCTAssertLessThan(found, count / 2, "nobody waits for it any more")
+        let few = (0..<300).map { "https://a.com/\($0)" + String(repeating: "x", count: 1500) }.joined(separator: " ")
+        let slow = Task { () -> Int in try? await Task.sleep(for: .seconds(9)); return PageScan.addresses(in: few, at: page).count }
+        slow.cancel()
+        let some = await slow.value
+        XCTAssertLessThan(some, 150, "a few long ones take as much time as many short ones")
+        // The same for a page. But a copy of one mustn't lack anything because somebody has pressed "Pause" in the middle of it.
+        for (body, most) in [(String(repeating: "<a href=a.zip>a</a>", count: count), 1 << 20), ("<style>" + String(repeating: "url(a) ", count: count) + "</style>", 1 << 20)] {
+            let scans = [most, .max].map { most in Task { () -> Int in try? await Task.sleep(for: .seconds(9)); return PageScan.html(body, at: page, most: most).references.count } }
+            scans.forEach { $0.cancel() }
+            let (search, copy) = (await scans[0].value, await scans[1].value)
+            XCTAssertLessThan(search, count / 2)
+            XCTAssertEqual(copy, count)
+        }
         let brackets = Date()
         _ = PageScan.addresses(in: String(repeating: "https://a.com/" + String(repeating: ")", count: 7000) + " ", count: 140), at: here)
         XCTAssertLessThan(Date().timeIntervalSince(brackets), 5)
