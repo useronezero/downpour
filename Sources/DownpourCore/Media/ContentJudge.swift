@@ -297,7 +297,10 @@ extension ContentFinder {
         case "youtu.be": return first.utf8.count == 11 ? named("youtube", first) : nil
         case "vimeo.com": return named("vimeo", steps.last(where: { number($0) != nil && $0.count > 5 }))
         case "player.vimeo.com": return first == "video" ? named("vimeo", number(second)) : nil
-        case "dailymotion.com", "geo.dailymotion.com": return named("dailymotion", first == "video" ? second : first == "embed" && steps.count > 2 ? steps[2] : parameter("video"))
+        case "dailymotion.com", "geo.dailymotion.com":
+            // The engine passes on what follows the address in the page as well: "x8abcd\"><".
+            let id = (first == "video" ? second : first == "embed" && steps.count > 2 ? steps[2] : parameter("video") ?? "").prefix { $0.isLetter || $0.isNumber }
+            return id.isEmpty ? nil : named("dailymotion", String(id))
         case "dai.ly": return named("dailymotion", first)
         case "tiktok.com": return second == "video" && steps.count > 2 ? named("tiktok", number(steps[2])) : nil
         case "twitch.tv": return first == "videos" ? named("twitchvod", number(second).map { "v" + $0 }) : nil

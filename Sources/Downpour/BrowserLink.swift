@@ -160,7 +160,7 @@ final class BrowserLink {
     @ObservationIgnored private let marker = DownloadCenter.defaultHome.appendingPathComponent("browser-connected")
 
     /// The browser keeps its own copy of a download going until we confirm that ours works.
-    private struct Question { var client: SocketServer.Client; var id: Any; var mime: String?; var size: Int64?; var isFreshLink = false }
+    private struct Question { var client: SocketServer.Client; var id: Any; var mime: String?; var size: Int64?; var isFreshLink = false, isFirst = false }
     @ObservationIgnored private var questions: [UUID: Question] = [:]
     /// What to do with a link that was tried for an old download, if it doesn't lead to the same file.
     @ObservationIgnored private var otherwise: [UUID: () -> Void] = [:]
@@ -264,10 +264,11 @@ final class BrowserLink {
         guard let id = m["id"], let request = request(m) else { return client.send(["type": "answer", "id": m["id"] ?? NSNull(), "taken": false]) }
         let offer = DownloadCenter.Offer(request: request, name: m["name"] as? String, size: number(m["size"]), page: page(m))
         let fresh = center.claimFreshLink(offer), d = fresh ?? center.add(offer, provisional: true)
-        questions[d.id] = Question(client: client, id: id, mime: m["mime"] as? String, size: offer.size, isFreshLink: fresh != nil)
+        let isFirst = m["isFirst"] as? Bool == true
+        questions[d.id] = Question(client: client, id: id, mime: m["mime"] as? String, size: offer.size, isFreshLink: fresh != nil, isFirst: isFirst)
         if fresh != nil { windows.showProgress(d) } else { center.begin(d) }
-        // The browser won't wait for ever before asking its own questions.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 11) { [weak self] in MainActor.assumeIsolated { self?.decline(d, "The server didn't answer in time.") } }
+        // The browser won't wait for ever before asking its own questions. If it hasn't started yet, there is more time.
+        DispatchQueue.main.asyncAfter(deadline: .now() + (isFirst ? 15 : 11)) { [weak self] in MainActor.assumeIsolated { self?.decline(d, "The server didn't answer in time.") } }
     }
 
     /// The engine reached the server. Is it really the file the browser was about to save?
@@ -275,13 +276,20 @@ final class BrowserLink {
         otherwise[d.id] = nil
         guard let q = questions[d.id] else { return }
         if let expected = q.size, let total = info.total, expected != total { return decline(d, "The server sent something else.") }
+        if q.isFirst {
+            // Nobody has seen the answer yet. A page is something for the browser, and so are a few words in place of a file.
+            let isPage = info.mime?.lowercased().contains("html") == true, isShort = info.total ?? 0 < 100_000
+            if isPage || isShort && Self.isMessage(info.mime) && !Self.texts.contains(d.record.request.url.pathExtension.lowercased()) { return decline(d, "The server sent a page instead of a file.") }
+            if let total = info.total, total < center.settings.captureMinimum { return decline(d, "The file is smaller than you want them.") }
+        }
         // Links that work once, or only with a login we don't have, usually lead to a web page or a message.
-        if Self.isMessage(info.mime), !Self.isMessage(q.mime) { return decline(d, "The server sent a message instead of the file.") }
+        if !q.isFirst, Self.isMessage(info.mime), !Self.isMessage(q.mime) { return decline(d, "The server sent a message instead of the file.") }
         questions[d.id] = nil
         q.client.send(["type": "answer", "id": q.id, "taken": true])
         if !q.isFreshLink { present(d) }
     }
 
+    private static let texts: Set = ["txt", "md", "csv", "tsv", "json", "xml", "log", "srt", "vtt"]
     private static func isMessage(_ mime: String?) -> Bool {
         guard let mime = mime?.split(separator: ";").first?.trimmingCharacters(in: .whitespaces).lowercased() else { return false }
         return ["text/html", "application/xhtml+xml", "application/json", "application/problem+json", "application/xml", "text/xml", "text/plain"].contains(mime)

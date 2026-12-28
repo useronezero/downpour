@@ -67,9 +67,11 @@ final class WebMTests: XCTestCase {
             p.seconds = nil; s.seconds = nil
             return (p, s)
         }
-        for (late, early, count, seconds) in [(1500, 0, 80, 9.5), (0, 700, 80, 8.7), (0, 0, 200, 20.0), (0, 0, 20, 8.0), (7000, 0, 80, 15.0), (300, 200, 80, 8.3)] {
+        for (late, early, count, seconds) in [(1500, 0, 80, 9.5), (0, 700, 80, 8.7), (0, 0, 200, 20.0), (0, 0, 20, 8.0), (7000, 0, 80, 15.0), (300, 200, 80, 8.1), (8000, 8500, 80, 8.5)] {
             let (picture, sound) = make(Int64(late), Int64(early), count: count), film = try joined(picture.file, sound.file).film
-            try check(film, picture, sound, "\(late), \(early)")
+            // Nobody wants to look at nothing until the first of them begins.
+            let first = min(late, early), (a, b) = make(Int64(late - first), Int64(early - first), count: count)
+            try check(film, a, b, "\(late), \(early)")
             XCTAssertEqual(film.seconds, seconds, accuracy: 0.001)
         }
         // Counted from when the broadcast began. Both move by the same amount, so they stay in step.

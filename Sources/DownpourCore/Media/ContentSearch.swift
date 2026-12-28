@@ -103,6 +103,9 @@ final class ContentSearch: @unchecked Sendable {
     var others: [Tip]? = []
     /// Links to videos that the engine is being asked about anyway. They count if it doesn't get anywhere.
     var spares: [String: Tip] = [:]
+    /// Players that the engine is being asked about right now, and what to do if that gets nowhere. What it says about the page
+    /// names the same ones.
+    var players: [String: () -> Void] = [:]
 
     init(page: URL, title: String?, leads: [ContentFinder.Lead], visitor: RequestSpec?, proxy: ProxySettings?, renew: (@Sendable () async -> Bool)?, border: Border, reader: @escaping ContentFinder.Reader) {
         self.page = page
@@ -182,7 +185,7 @@ final class ContentSearch: @unchecked Sendable {
 
     private func tip(_ lead: ContentFinder.Lead) -> Tip {
         let text = lead.text.flatMap { $0.isEmpty ? nil : String($0.prefix(300)) }
-        return Tip(url: lead.url, way: lead.way, text: text, headers: lead.headers, page: lead.page ?? page, picture: lead.picture)
+        return Tip(url: lead.url, way: lead.way, text: text, headers: lead.headers, listener: Site(lead.url), page: lead.page ?? page, picture: lead.picture)
     }
 
     // From here on, "with the lock" means that whoever calls has it.
@@ -296,7 +299,7 @@ final class ContentSearch: @unchecked Sendable {
     func spec(for tip: Tip, led to: URL? = nil, all: [URL]? = nil) -> RequestSpec {
         let jar = (tip.isForeign ? outside : inside).jar
         var r = visitor(isForeign: tip.isForeign).aimed(at: tip.url, from: tip.page)
-        if !tip.headers.isEmpty {
+        if !tip.headers.isEmpty, tip.listener == Site(tip.url) {
             func said(_ name: String) -> String? { tip.headers.first { $0.key.lowercased() == name }?.value }
             r.headers = tip.headers.filter { !["referer", "user-agent", "cookie"].contains($0.key.lowercased()) }
             r.referrer = said("referer") ?? r.referrer
@@ -663,7 +666,9 @@ final class ContentSearch: @unchecked Sendable {
         lock.withLock {
             // Of several sizes that the page shows, the largest is enough. Links are there to be chosen from.
             if tip.way != .link, verdict.kind == .picture, finds.place(of: ContentFinder.key(tip.url)) == nil, let version = note.version, let id = finds.picture(like: version) {
-                if version.rank > finds.notes[id].version?.rank ?? 0 { finds.replace(id, with: find, note); if !finds.list[id].isGone { check(id) } }
+                guard version.rank > finds.notes[id].version?.rank ?? 0 else { return finds.keep(tip.spare ?? tip.url, rank: version.rank, behind: id) }
+                finds.replace(id, with: find, note)
+                if !finds.list[id].isGone { check(id) }
                 return
             }
             if let id = add(find, note, or: verdict.kind == .video || verdict.kind == .audio ? ownName(find) : nil), !finds.notes[id].isAsked, !finds.list[id].isGone { check(id) }
@@ -702,9 +707,14 @@ final class ContentSearch: @unchecked Sendable {
         // asked for with the user's login.
         let isOwn = note.tip.isForeign && !tip.isForeign, isExact = note.isMissing && !tip.headers.isEmpty && note.tip.headers.isEmpty && note.origin == .file
         guard isOwn || isExact else { return }
-        finds.note(id) { $0.tip.page = tip.page; $0.tip.isForeign = $0.tip.isForeign && tip.isForeign; if isExact { $0.tip.headers = tip.headers } }
+        finds.note(id) {
+            $0.tip.page = tip.page
+            $0.tip.isForeign = $0.tip.isForeign && tip.isForeign
+            // Its address is the right one as well. The other can have had a signature that has run out.
+            if isExact { ($0.tip.url, $0.tip.headers, $0.tip.listener) = (tip.url, tip.headers, tip.listener) }
+        }
         let request = request(for: finds.notes[id])
-        finds.change(id) { $0.request = request }
+        finds.change(id) { $0.url = request.url; $0.request = request }
         if note.isMissing { finds.note(id) { $0.isAsked = false }; finds.regain(id) }
     }
 
@@ -825,9 +835,8 @@ final class ContentSearch: @unchecked Sendable {
                 if let other = finds.place(of: key), other != id { finds.join(id, to: other) } else { finds.alias(key, of: id) }
             case .playlist(let answer): finds.lose(id); put(.inspect(tip, answer), .playlists)
             case .gone, .page, .refused:
-                guard let spare = finds.takeSpare(id) else { if case .refused = outcome { finds.lose(id, isRefused: true) } else { finds.lose(id) }; return }
+                guard let spare = finds.fallBack(id) else { if case .refused = outcome { finds.lose(id, isRefused: true) } else { finds.lose(id) }; return }
                 // The original isn't where it should be, so the version on the page has to do.
-                finds.note(id) { $0.tip.url = spare }
                 finds.alias(ContentFinder.key(spare), of: id)
                 let request = spec(for: finds.notes[id].tip)
                 finds.change(id) { $0.url = spare; $0.request = request }
