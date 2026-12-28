@@ -45,7 +45,7 @@ The form asks for these:
 | `nativeMessaging` | To reach the app |
 | `webRequest`, access to all websites | A file has to be requested the way the browser did it, and downloads can start on any site. Also to find the video on a page |
 | `cookies` | Files behind a login need the cookies of the site they are on |
-| `scripting` | To list the links on a page when the user asks for that |
+| `scripting` | To list the links on a page, or everything on it that can be downloaded, when the user asks for that |
 | `contextMenus` | "Download with Downpour" |
 | `storage` | To remember the settings |
 
