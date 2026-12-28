@@ -75,6 +75,7 @@ extension ContentFinder {
     private static func kind(ofType mime: String) -> Kind? {
         for (start, kind) in [("video/", Kind.video), ("audio/", .audio), ("image/", .picture)] where mime.hasPrefix(start) { return kind }
         if mime == "application/ogg" { return .audio }
+        if mime == "application/x-executable" { return .program }
         guard !isVague(mime), !isPage(mime), !isMessage(mime), let ext = FileNaming.preferredExtension(mime) else { return nil }
         return kinds[ext]
     }
@@ -104,6 +105,10 @@ extension ContentFinder {
         }
         // In the middle of a long number, a few digits mean nothing either.
         return name.count < 20 ? rest.joined(separator: " ") : ""
+    }
+    /// What a video could be called, going by its address: ".../angel-one-hls/master.m3u8" → "angel-one-hls".
+    static func ownName(_ url: URL) -> String? {
+        url.pathComponents.suffix(3).reversed().lazy.map { ($0 as NSString).deletingPathExtension }.first { $0.count > 3 && $0.count < 80 && remains(of: $0) == nil && $0.filter(\.isLetter).count > $0.count / 2 }
     }
     private static func words(_ s: String) -> Set<String> { Set(s.split(separator: " ").map(String.init)) }
     private static let dull = words("video videos movie clip audio sound track file files media stream master playlist index manifest main source src default original orig output out final download downloads get view play player content asset untitled unknown test hls dash mp4 mp3 m4a webm web mobile desktop high low medium hd sd hq lq fhd uhd 4k full h264 x264 hevc avc aac vp9 av1")
@@ -152,7 +157,7 @@ extension ContentFinder {
         for (word, type) in [("ID3", "audio/mpeg"), ("fLaC", "audio/flac"), ("OggS", "audio/ogg"), ("MThd", "audio/midi"), ("FLV", "video/x-flv"), ("%PDF", "application/pdf"), ("PK\u{3}\u{4}", "application/zip"),
                              ("Rar!", "application/vnd.rar"), ("7z", "application/x-7z-compressed"), ("BZh", "application/x-bzip2"), ("GIF8", "image/gif"), ("xar!", "application/x-xar"), ("MZ", "application/x-msdownload"), ("{\\rtf", "application/rtf")] where has(word) { return type }
         for (word, type) in [([0x1F, 0x8B], "application/gzip"), ([0xFD, 0x37, 0x7A, 0x58], "application/x-xz"), ([0xFF, 0xD8, 0xFF], "image/jpeg"), ([0x89, 0x50, 0x4E, 0x47], "image/png"), ([0, 0, 1, 0xBA], "video/mpeg"),
-                             ([0x30, 0x26, 0xB2, 0x75], "video/x-ms-asf"), ([0xD0, 0xCF, 0x11, 0xE0], "application/msword")] as [([UInt8], String)] where b.starts(with: word) { return type }
+                             ([0x30, 0x26, 0xB2, 0x75], "video/x-ms-asf"), ([0xD0, 0xCF, 0x11, 0xE0], "application/msword"), ([0x7F, 0x45, 0x4C, 0x46], "application/x-executable"), ([0xCF, 0xFA, 0xED, 0xFE], "application/x-executable"), ([0xCA, 0xFE, 0xBA, 0xBE], "application/x-executable")] as [([UInt8], String)] where b.starts(with: word) { return type }
 
         let text = String(decoding: b, as: UTF8.self).drop { $0.isWhitespace || $0 == "\u{FEFF}" }
         if text.hasPrefix("#EXTM3U") { return playlist }
@@ -385,8 +390,10 @@ extension ContentFinder {
         let steps = url.path.lowercased().split(separator: "/"), names = (steps.last.map { String($0) } ?? "" as String)
         if steps.dropLast().contains(where: { ["icons", "icon", "sprites", "emoji", "emojis", "smilies", "smileys", "spacer"].contains($0) }) { return true }
         let all = (names as NSString).deletingPathExtension.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init), spoken = all.filter { $0.contains(where: \.isLetter) }
-        let marks: Set<String> = ["icon", "icons", "favicon", "sprite", "sprites", "spacer", "spinner", "emoji"], empty: Set<String> = ["blank", "pixel", "transparent", "loading", "loader", "clear", "empty", "placeholder", "arrow", "button", "bullet", "1x1", "gif", "img", "image"]
-        return marks.contains(spoken.first ?? "") || marks.contains(spoken.last ?? "") || !spoken.isEmpty && spoken.allSatisfy(empty.contains) && spoken != ["image"] && spoken != ["img"]
+        let empty: Set<String> = ["blank", "pixel", "transparent", "loading", "loader", "clear", "empty", "placeholder", "arrow", "button", "bullet", "spacer", "1x1", "gif"]
+        // Photographs of an icon of fashion are JPEGs. The other icons hardly ever are.
+        let isDrawn = !["jpg", "jpeg"].contains(url.pathExtension.lowercased())
+        return isDrawn && spoken.contains { ["icon", "icons", "favicon", "sprite", "sprites", "spacer", "spinner", "emoji"].contains($0) } || !spoken.isEmpty && spoken.allSatisfy(empty.contains)
     }
 
     // MARK: Local addresses

@@ -37,7 +37,8 @@ final class FinderTests: XCTestCase {
     func testFindsFilesWhereverTheyHide() async throws {
         let video = file("video/mp4"), sound = file("audio/mpeg"), pdf = file("application/pdf"), zip = file("application/zip"), photo = file("image/jpeg")
         let playlist = text("#EXTM3U\n#EXT-X-TARGETDURATION:9\n#EXTINF:9,\n1.ts\n#EXTINF:9,\n2.ts\n#EXT-X-ENDLIST", "application/vnd.apple.mpegurl")
-        /// The way it is hidden, what is written in the page, and the name it should be found under.
+        /// The way it is hidden, what is written in the page, and the name it should be found under. Two of them have no good
+        /// name, and share the title of the page among them, so they are recognised by their address.
         let places: [(how: String, markup: String, name: String, files: [String: PageServer.Reply])] = [
             ("a link", "<a href='/f/link.zip'>Archive</a>", "link.zip", ["/f/link.zip": zip]),
             ("a link that names the file", "<a href='/get/7' download='manual.pdf'>x</a>", "manual.pdf", ["/get/7": pdf]),
@@ -47,7 +48,7 @@ final class FinderTests: XCTestCase {
             ("a player", "<video src='/f/in-player.mp4' poster='/f/poster.jpg'></video>", "in-player.mp4", ["/f/in-player.mp4": video]),
             ("its poster", "", "poster.jpg", ["/f/poster.jpg": photo]),
             ("a source", "<audio><source src='f/in-source.mp3'></audio>", "in-source.mp3", ["/f/in-source.mp3": sound]),
-            ("a player without a file name", "<video src='/play?id=31'></video>", "Hiding places.mp4", ["/play?id=31": video]),
+            ("a player without a file name", "<video src='/play?id=31'></video>", "/play", ["/play?id=31": video]),
             ("a picture that loads later", "<img src='data:,' data-src='/f/later.jpg'>", "later.jpg", ["/f/later.jpg": photo]),
             ("the largest of several", "<img src='/f/s.jpg' srcset='/f/s.jpg 300w, /f/largest.jpg 1200w'>", "largest.jpg", ["/f/largest.jpg": photo]),
             ("a style", "<div style=\"background:url('/f/style.jpg')\">", "style.jpg", ["/f/style.jpg": photo]),
@@ -75,7 +76,7 @@ final class FinderTests: XCTestCase {
             ("a script of its own", "<script src='/app.js'></script>", "named.mp4", ["/app.js": text("var a={v:\"/f/named.mp4\",c:\"/data/list.json\"}", "text/javascript"), "/f/named.mp4": video]),
             ("data that this script loads", "", "listed.zip", ["/data/list.json": text("{\"files\":[\"\\/f\\/listed.zip\",\"beside.pdf\"],\"stream\":\"\\/live\\/hidden.m3u8\"}", "application/json"), "/f/listed.zip": zip]),
             ("next to that data", "", "beside.pdf", ["/data/beside.pdf": pdf]),
-            ("a stream in that data", "", "Hiding places (2).mp4", ["/live/hidden.m3u8": playlist]),
+            ("a stream in that data", "", "/live/hidden.m3u8", ["/live/hidden.m3u8": playlist]),
             ("a feed", "<link rel=alternate type='application/rss+xml' href='/feed'>", "First episode.mp3", ["/feed": text("<rss><channel><item><title><![CDATA[First episode]]></title><enclosure url='/f/8231.mp3' length='7000000' type='audio/mpeg'/></item></channel></rss>", "application/rss+xml"), "/f/8231.mp3": sound]),
         ]
         var replies: [String: PageServer.Reply] = [:]
@@ -87,10 +88,11 @@ final class FinderTests: XCTestCase {
         while let r = body.range(of: #"BASE64\[.*?\](?=')"#, options: .regularExpression) { body.replaceSubrange(r, with: base64(String(body[r].dropFirst(7).dropLast()))) }
         let page = try PageServer(["/": html(body)])
         let (progress, left, gone) = try await finish(finder(page.base.appendingPathComponent("/")))
-        for p in places { XCTAssertTrue(left.contains { $0.name == p.name }, "not found: \(p.how) (\(p.name))") }
+        for p in places { XCTAssertTrue(left.contains { [$0.name, $0.url.path].contains(p.name) }, "not found: \(p.how) (\(p.name))") }
+        XCTAssertTrue(left.contains { $0.name == "Hiding places.mp4" })
         XCTAssertGreaterThanOrEqual(places.count, 25)
         XCTAssertNil(progress.problem)
-        XCTAssertEqual(left.count, places.count, "and nothing else: \(left.map(\.name).filter { n in !places.contains { $0.name == n } }), gone: \(gone.map(\.name))")
+        XCTAssertEqual(left.count, places.count, "and nothing else: \(left.filter { f in !places.contains { [f.name, f.url.path].contains($0.name) } }.map(\.name)), gone: \(gone.map(\.name))")
     }
     // MARK: What the browser says
 
@@ -137,7 +139,7 @@ final class FinderTests: XCTestCase {
         XCTAssertEqual(left.first { $0.title == "Thunder" }?.name, "Thunder.mp4", "a playlist under another name")
         XCTAssertEqual(left.first { $0.title == "Only sound" }.map { [$0.name, $0.kind.rawValue, $0.choices[0].label] }, ["Only sound.m4a", "audio", "Audio only"])
         XCTAssertEqual(Set(left.map(\.name)), ["Rain on a roof.mp4", "Thunder.mp4", "Only sound.m4a", "something.mp3"])
-        XCTAssertEqual(progress.note, DownloadError.protected.message)
+        XCTAssertEqual(progress.note?.contains("DRM"), true)
     }
 
     func testAsksTheWayTheBrowserDid() async throws {
@@ -537,7 +539,7 @@ final class FinderTests: XCTestCase {
         ] { XCTAssertEqual(version(small).original?.absoluteString, original) }
         func isDecoration(_ s: String, _ w: Int? = nil, _ h: Int? = nil) -> Bool { ContentFinder.isDecoration(URL(string: "https://a.com/" + s)!, width: w, height: h) }
         for s in ["favicon.png", "img/search-icon.svg", "sprites.png", "pixel.gif", "blank.gif", "icons/fast.png", "loading.gif"] { XCTAssertTrue(isDecoration(s), s) }
-        for s in ["iconic-buildings.jpg", "loading-dock.jpg", "image.jpg", "photo.jpg", "arrow-poster-1.jpg"] { XCTAssertFalse(isDecoration(s), s) }
+        for s in ["iconic-buildings.jpg", "icon-of-the-seas.jpg", "loading-dock.jpg", "image.jpg", "photo.jpg", "arrow-poster-1.jpg"] { XCTAssertFalse(isDecoration(s), s) }
         XCTAssertTrue(isDecoration("a.jpg", 1, 1) && isDecoration("a.jpg", 32, 32) && isDecoration("a.jpg", 900, 1) && !isDecoration("a.jpg", 300, 200) && !isDecoration("a.jpg", nil, 200))
     }
 

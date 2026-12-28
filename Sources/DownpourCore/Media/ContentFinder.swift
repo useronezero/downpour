@@ -725,7 +725,7 @@ private final class Search: @unchecked Sendable {
         var find = find
         find.id = found.count
         // Several videos on a page would otherwise all be called the same.
-        if find.kind == .video || find.kind == .audio { find.name = free(find.name) }
+        if find.kind == .video || find.kind == .audio { find.name = free(find.name, or: note.origin == .engine ? nil : ContentFinder.ownName(find.url)) }
         found.append(find)
         notes.append(note)
         changed.insert(find.id)
@@ -735,11 +735,12 @@ private final class Search: @unchecked Sendable {
         return find.id
     }
 
-    /// "Film.mp4" → "Film (2).mp4" if there is one already. With the lock.
-    private func free(_ name: String) -> String {
+    /// If there is a "Film.mp4" already, this returns the other name, or "Film (2).mp4". With the lock.
+    private func free(_ name: String, or other: String? = nil) -> String {
         guard found.contains(where: { $0.name == name && !$0.isGone }) else { return name }
-        let taken = Set(found.lazy.filter { !$0.isGone }.map(\.name))
-        return (2...).lazy.map { ContentFinder.file((name as NSString).deletingPathExtension + " (\($0))", (name as NSString).pathExtension) }.first { !taken.contains($0) } ?? name
+        let taken = Set(found.lazy.filter { !$0.isGone }.map(\.name)), ext = (name as NSString).pathExtension
+        if let other = other.map({ ContentFinder.file($0, ext) }), !taken.contains(other) { return other }
+        return (2...).lazy.map { ContentFinder.file((name as NSString).deletingPathExtension + " (\($0))", ext) }.first { !taken.contains($0) } ?? name
     }
 
     /// With the lock.
@@ -829,7 +830,7 @@ private final class Search: @unchecked Sendable {
         // The browser says that this is a picture, or a video. If the server can't tell, that will do.
         if verdict.kind == .other, tip.way == .media || tip.way == .file, (verdict.name as NSString).pathExtension.isEmpty { verdict.kind = .video; verdict.name += ".mp4" }
         // Too small to be what it says it is: an empty stand-in, or a message.
-        let least: Int64 = switch verdict.kind { case .video: 20_000; case .audio: 4000; case .picture: tip.way == .link || tip.spare != nil ? 1 : 1500; default: 1 }
+        let least: Int64 = switch verdict.kind { case .video: 20_000; case .audio: 4000; case .picture: tip.way == .link || tip.spare != nil ? 1 : tip.way == .mention ? 8000 : 1500; default: 1 }
         if let size = info.total, size < least { return .gone }
         return .file(verdict, info)
     }
@@ -938,15 +939,16 @@ private final class Search: @unchecked Sendable {
         guard var best = offer.choices.first else { return lock.withLock { remark(offer.problem) } }
         var choices = offer.choices
         if isSound { best.label = "Audio only"; best.ext = "m4a"; choices = [best] }
-        let find = Found(id: 0, kind: isSound ? .audio : .video, name: ContentFinder.file(name(for: tip) ?? ContentFinder.judge(address, wanted: nil)?.name ?? address.host ?? "Video", best.ext), title: tip.text, url: tip.url, page: tip.page,
+        let find = Found(id: 0, kind: choices.allSatisfy { ["m4a", "mp3"].contains($0.ext) } ? .audio : .video, name: ContentFinder.file(name(for: tip) ?? ContentFinder.judge(address, wanted: nil)?.name ?? address.host ?? "Video", best.ext), title: tip.text, url: tip.url, page: tip.page,
                          size: best.size, detail: best.detail, picture: tip.picture.flatMap { border.isOpen($0) ? $0 : nil }, choices: choices, request: self.spec(for: tip, led: address))
         let note = Note(tip: tip, origin: .stream, parts: parts)
         lock.withLock { if isSingle { singles.append((find, note)) } else { list(find, note) } }
     }
 
-    /// Notes why there is a video that isn't in the list, if the reason is one that somebody can understand. With the lock.
+    /// Notes why there is a video that isn't in the list. With the lock.
     private func remark(_ problem: String?) {
-        if problem == DownloadError.protected.message || progress.note == nil && problem?.contains("live stream") == true { progress.note = problem }
+        if problem == DownloadError.protected.message { progress.note = "A video on this page is protected by DRM and can’t be downloaded." }
+        else if progress.note == nil, problem?.contains("live stream") == true { progress.note = "There is a live stream on this page. Only finished videos can be downloaded." }
     }
 
     /// The same video can turn up in several ways. Keeps the one with more to offer. With the lock.
