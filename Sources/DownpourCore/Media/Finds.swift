@@ -28,6 +28,9 @@ struct Tip: Sendable {
     var depth = 0
     /// Another address to try if this one leads nowhere.
     var spare: URL?
+    /// Named by somebody else than the searched website, such as an advert in a frame. That must not have anything fetched
+    /// there with the user's login.
+    var isForeign = false
 }
 
 /// What has been found on a page: everything once, the best version of it, and under a name of its own.

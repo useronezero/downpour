@@ -18,6 +18,7 @@ const seen = [], contents = {}, content = name => contents[name] ??= crypto.rand
 const site = http.createServer((q, r) => {
   const u = new URL(q.url, 'http://x'), name = path.basename(u.pathname);
   seen.push({ path: u.pathname, host: q.headers.host.split(':')[0], cookie: q.headers.cookie ?? '', referrer: q.headers.referer, key: q.headers['x-key'], agent: q.headers['user-agent'] });
+  if (u.pathname.endsWith('.m3u8')) { r.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' }); return r.end('#EXTM3U\n#EXT-X-TARGETDURATION:9\n#EXTINF:9,\n1.ts\n#EXT-X-ENDLIST\n'); }
   if (!u.pathname.startsWith('/files/')) { r.writeHead(200, { 'content-type': 'text/html' }); return r.end('<title>Test page</title>'); }
   const b = content(name), m = /bytes=(\d+)-(\d*)/.exec(q.headers.range ?? ''), from = m ? +m[1] : 0, to = m?.[2] ? Math.min(+m[2], b.length - 1) : b.length - 1;
   r.writeHead(m ? 206 : 200, { 'content-type': 'application/octet-stream', 'content-length': to - from + 1, 'accept-ranges': 'bytes', etag: '"1"', ...(m ? { 'content-range': `bytes ${from}-${to}/${b.length}` } : {}) });
@@ -73,6 +74,13 @@ const tests = {
     same((await shows('c', 1)).names, ['good.zip'], 'names');
     await find('c2', 'many', Array.from({ length: 6000 }, (_, i) => link(`${i}.zip`))); await shows('many', 5000); await press('many', 'close');
     for (const odd of [{ leads: 'x' }, { leads: null, title: 5, done: 'yes' }]) { same((await find('odd' + next, 'odd' + next, [], odd)).taken, true, JSON.stringify(odd)); }
+  },
+  async 'pages on the internet can’t have it look into the user’s own network'() {
+    const look = (name, more) => ask({ type: 'inspect', kind: 'stream', url: `${base}/${name}.m3u8`, headers: {}, exact: false, userAgent: 'Test browser', cookies: [], ...more }), asked = name => seen.filter(s => s.path === `/${name}.m3u8`).length;
+    const inside = await look('mine', { page: page('mine') }); same([inside.choices.length, asked('mine')], [1, 1], 'a page that is there itself');
+    for (const [name, more] of [['theirs', { page: 'https://example.com/a' }], ['referred', { referrer: 'https://example.com/a' }], ['nobodys', {}]]) { const o = await look(name, more); same([o.choices.length, !!o.problem, asked(name)], [0, true, 0], name); }
+    // Google's store has a rule about this one.
+    const o = await ask({ type: 'inspect', kind: 'page', url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', page: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', noYouTube: true, headers: {}, cookies: [] }); same([o.choices.length, o.problem], [0, 'This extension can’t save videos from this site.'], 'YouTube');
   },
   async 'says no when there is no window for it'() {
     const before = windows();
