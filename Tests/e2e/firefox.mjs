@@ -90,7 +90,8 @@ export async function launch({ binary, profile, env, host, downloads, replace = 
       const create = (tries = 20) => call('browsingContext.create', { type: inFront ? 'window' : 'tab' }).catch(async e => { if (!tries || !/tabBrowser is undefined/.test(e.message)) throw e; await sleep(250); return create(tries - 1); });
       const { context } = await create();
       // On a busy Mac, a new tab can still be on its way to its first page, which then gets in the way of this.
-      await call('browsingContext.navigate', { context, url, wait: 'complete' }).catch(e => { if (!/BINDING_ABORTED/.test(e.message)) throw e; return call('browsingContext.navigate', { context, url, wait: 'complete' }); });
+      const go = (tries = 8) => call('browsingContext.navigate', { context, url, wait: 'complete' }).catch(async e => { if (!tries || !/BINDING_ABORTED/.test(e.message)) throw e; await sleep(250); return go(tries - 1); });
+      await go();
       return {
         context, evaluate: e => evaluate(context, e),
         async click(selector, { modifiers = 0 } = {}) {

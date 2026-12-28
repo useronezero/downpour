@@ -243,6 +243,10 @@ test('a link to a file leaves the page as it is, whatever the browser does with 
   await b.load({ url: 'https://site.test/table.csv', type: 'main_frame', isSaved: true }, {}, { 'Content-Type': 'text/csv' }); assert.equal((await b.connect({ tabId: 1 }, popup)).at(-1).problem, '1 video found');
   await b.fire('updated', 1, { status: 'loading' }); assert.equal((await b.connect({ tabId: 1 }, popup)).at(-1).problem, '1 video found', 'nor does anything else in it');
   await b.load({ url: page, type: 'main_frame' }, {}, { 'Content-Type': 'text/html' }); assert.equal((await b.connect({ tabId: 1 }, popup)).at(-1).problem, 'Nothing found yet');
+  // Firefox can say that the page is there before it says that something has arrived.
+  const f = await start({ isFirefox: true }), all = { requestId: 'p', url: page, method: 'GET', type: 'main_frame', tabId: 1, frameId: 0, statusCode: 200 }; await f.load({ url: film(2) });
+  await f.fire('updated', 1, { status: 'loading' }); await f.fire('onSendHeaders', { ...all, requestHeaders: [] }); await f.fire('updated', 1, { status: 'loading', url: page }); await f.load({ url: film(1) }); await f.fire('onResponseStarted', { ...all, responseHeaders: [] });
+  await f.fire('updated', 1, { status: 'complete', url: page + '#more' }); assert.equal((await f.connect({ tabId: 1 }, { url: 'chrome-extension://downpour/popup.html' })).at(-1).problem, '1 video found');
   // A video that is opened by itself is its own page.
   await b.load({ url: 'https://site.test/a.mp4', type: 'main_frame' }, {}, video); assert.deepEqual(await listed(b), ['MP4 file']);
 });

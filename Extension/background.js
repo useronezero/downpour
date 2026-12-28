@@ -124,6 +124,7 @@ chrome.webRequest.onSendHeaders.addListener(d => {
   // Of the cookies, only a mark of each is kept, to tell later which ones the browser has sent.
   for (const h of d.requestHeaders ?? []) if (h.name.toLowerCase() === 'cookie') seen.cookies = marksIn(h.value ?? new TextDecoder().decode(new Uint8Array(h.binaryValue ?? []))); else headers[h.name] = h.value;
   sent.set(d.requestId, seen);
+  if (d.type === 'main_frame' && d.documentLifecycle !== 'prerender' && !isPrefetch(headers)) coming.set(d.tabId, { id: d.requestId, url: d.url, isPosted: d.method !== 'GET', known: nothing() });
   if (d.type === 'main_frame' || d.type === 'sub_frame' || d.type === 'other') {
     recent.delete(d.url);
     recent.set(d.url, seen);
@@ -133,6 +134,8 @@ chrome.webRequest.onSendHeaders.addListener(d => {
 
 for (const event of [chrome.webRequest.onCompleted, chrome.webRequest.onErrorOccurred]) event.addListener(d => sent.delete(d.requestId), { urls: WEB, types: TYPES });
 
+/** Whether it is only fetched in case the user goes there. */
+const isPrefetch = headers => Object.entries(headers).some(([k, v]) => /^(sec-)?purpose$/i.test(k) && /prefetch/i.test(v));
 const isPrivate = h => /^(cookie|user-agent|referer|host|content-length|content-type|range|accept-encoding|if-|sec-|connection)/i.test(h);
 const withoutPrivate = headers => Object.fromEntries(Object.entries(headers ?? {}).filter(([k]) => !isPrivate(k)));
 const originOf = url => { try { return new URL(url).origin; } catch { return 'null'; } };
@@ -357,7 +360,7 @@ function turn(tabId, url, next) {
   if (known || there?.finds.length) changed(tabId);
 }
 
-const coming = new Map(); // tabId → { url, isPosted, known }: a page that has arrived. If it is a file to be saved, the tab stays as it is
+const coming = new Map(); // tabId → { id, url, isPosted, known }: a page that has been asked for. If it is a file to be saved, the tab stays as it is
 const ahead = new Map(); // frame → what is known of the page that it is in, which the browser has loaded in case the user goes there
 
 chrome.webRequest.onResponseStarted.addListener(async d => {
@@ -367,10 +370,11 @@ chrome.webRequest.onResponseStarted.addListener(async d => {
   await restored;
   const isAhead = d.documentLifecycle === 'prerender'; let known; // of a page that isn't there yet
   if (d.type === 'main_frame') {
-    known = nothing();
+    const next = coming.get(d.tabId);
+    // In Firefox, the tab can show the page by now.
+    known = next?.id === d.requestId ? next.known : isAhead || isPrefetch(seen?.headers ?? {}) ? nothing() : undefined;
     // When the tab shows a page that was loaded ahead, that looks like going back to it.
     if (isAhead) earlier.set(nameOfEarlier(d.tabId, d.url), known);
-    else if (!/prefetch/i.test(said('sec-purpose') ?? said('purpose') ?? '')) coming.set(d.tabId, { url: d.url, isPosted: d.method !== 'GET', known });
   } else if (isAhead) known = ahead.get(d.type === 'sub_frame' ? d.parentFrameId : d.frameId) ?? nothing();
   if (isAhead && d.type.endsWith('_frame')) { ahead.set(d.frameId, known); if (ahead.size > 50) ahead.delete(ahead.keys().next().value); }
   if (isFromStore && storeForbids(d.url)) return;
@@ -405,8 +409,8 @@ chrome.tabs.onUpdated.addListener(async (tabId, { status, url }) => {
   if (!url && status !== 'loading') return;
   await restored;
   const here = pages.get(tabId), next = coming.get(tabId), name = addressOf(url ?? here?.url);
-  // Without an address, it is the same page once more.
-  if (next && addressOf(next.url) === name) { coming.delete(tabId); return turn(tabId, next.url, next); }
+  // In Chrome, it says no address if that is the same as before. Firefox does so before it has asked for anything.
+  if (next && (url || !isFirefox) && addressOf(next.url) === name) { coming.delete(tabId); return turn(tabId, next.url, next); }
   if (!url) return;
   if (!here) newPage(tabId, url);
   else if (here.names.has(name) || isSamePage(here.url, url) && !earlier.has(nameOfEarlier(tabId, url)) || await isOurDoing(tabId, here)) {
