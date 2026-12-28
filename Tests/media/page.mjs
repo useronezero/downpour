@@ -173,6 +173,12 @@ const tests = {
     let w; w = await world('long', () => info(picture(w.url, { format_id: 'hls', protocol: 'm3u8_native', acodec: 'mp4a', url: w.url + '/long.m3u8' })), { serve: (u, q, r) => { r.writeHead(200); r.write('#EXTM3U\n'); const b = Buffer.alloc(1 << 20, '#EXTINF:2,\na.ts\n'), more = () => { while (r.write(b)); r.once('drain', more); }; r.on('error', () => {}); more(); return true; } });
     const r = await w.run(['--pick', '720p', '-o', out('long.mp4')]); w.close(); gaveUp(r, 'too long');
   },
+  async 'a playlist that doesn’t say where it ends'() {
+    // The page knows how long the video is, and the playlist is as long. Otherwise, it could be a broadcast that goes on.
+    let w, more = { duration: 24 }; w = await world('open', () => ({ info: { title: 'Rain', ...more, formats: [picture(w.url, { format_id: 'hls', protocol: 'm3u8_native', acodec: 'mp4a', url: w.url + '/open.m3u8' })] } }), { serve: (u, q, r) => { if (u.pathname !== '/open.m3u8') return; r.end(fs.readFileSync(path.join(root, 'ts/720.m3u8'), 'utf8').replace(/#EXT-X-(ENDLIST|PLAYLIST-TYPE:VOD)\n/g, '').replace(/^(\d+-\d+\.ts)$/gm, 'ts/$1')); return true; } });
+    done(await w.run(['--pick', '720p', '-o', out('open.mp4')])); check(asks(w) === 'ask', asks(w)); more = { is_live: false }; done(await w.run(['--pick', '720p', '-o', out('open2.mp4')]));
+    for (more of [{}, { duration: 600 }]) gaveUp(await w.run(['--pick', '720p', '-o', out('open3.mp4')]), 'live stream'); w.close(); return good(out('open.mp4'));
+  },
   async 'HLS behind a page'() {
     let w; w = await world('hls', () => info(sound(w.url, { protocol: 'm3u8_native', ext: 'mp4', acodec: null, url: w.url + '/fmp4/a.m3u8' }), picture(w.url, { protocol: 'm3u8_native', url: w.url + '/fmp4/v.m3u8' })));
     const r = await w.run(['--pick', '720p', '-o', out('hls.mp4')]); check(r.includes('"finished"'), r); check(w.calls.length === 1, 'asked twice'); w.close(); return good(out('hls.mp4'));

@@ -189,7 +189,8 @@ extension StreamPlan {
         return StreamPlan(tracks: tracks)
     }
 
-    static func hlsTrack(_ url: URL, isVideo: Bool, _ fetcher: Fetcher) async throws -> Track {
+    /// - Parameter seconds: how long the video is, if somebody knows. Then the playlist doesn't have to say where it ends.
+    static func hlsTrack(_ url: URL, isVideo: Bool, lasting seconds: Double? = nil, _ fetcher: Fetcher) async throws -> Track {
         let (text, base) = try await fetcher.text(url)
         var list = try HLSPlaylist(text, base: base)
         if list.isMaster, let best = list.variants.max(by: { $0.bandwidth < $1.bandwidth }) {
@@ -197,7 +198,7 @@ extension StreamPlan {
             list = try HLSPlaylist(inner, base: innerBase)
         }
         if list.isProtected { throw DownloadError.protected }
-        if list.isLive { throw DownloadError.unsupported("This is a live stream. Only finished videos can be downloaded.") }
+        if list.isLive, seconds.map({ list.duration < $0 * 0.9 }) ?? true { throw DownloadError.unsupported("This is a live stream. Only finished videos can be downloaded.") }
 
         var parts: [Part] = []
         var currentMap: HLSPlaylist.Map?

@@ -187,18 +187,20 @@ extension StreamPlan {
         let ids = format.split(separator: "+").map(String.init)
         // YouTube sometimes offers less than it has.
         for attempt in 0..<3 {
-            let isFresh = isFresh || attempt > 0, option: MediaInspector.Option?
+            let isFresh = isFresh || attempt > 0, info: [String: Any]
             do {
-                let info = try await EngineRoom.shared.read(page, as: visitor, ["--no-playlist", "--playlist-items", "1"], isFresh: isFresh)
-                option = MediaInspector.option(ids, quality, in: (info["entries"] as? [[String: Any]])?.first ?? info)
+                let answer = try await EngineRoom.shared.read(page, as: visitor, ["--no-playlist", "--playlist-items", "1"], isFresh: isFresh)
+                info = (answer["entries"] as? [[String: Any]])?.first ?? answer
             } catch let problem as EngineRoom.Problem { throw problem.asDownloadError }
-            guard let option else { continue }
+            guard let option = MediaInspector.option(ids, quality, in: info) else { continue }
+            // How long it is, or nil if it may still be going on.
+            let isLive = info["is_live"] as? Bool, seconds = isLive == true ? nil : (info["duration"] as? NSNumber)?.doubleValue ?? (isLive == false ? 0 : nil)
 
             var plan = StreamPlan(tracks: [], isSoundOnly: option.isTakenOut, format: option.files.map(\.id).joined(separator: "+"), quality: option.id)
             do {
                 for f in option.files {
                     // For what is left to yt-dlp, it is enough to know what it is.
-                    let track = try await track(f, proxy: proxy)
+                    let track = try await track(f, lasting: seconds, proxy: proxy)
                     plan.isOurs = plan.isOurs && track != nil
                     plan.tracks.append(track ?? Track(isVideo: f.hasPicture, request: visitor, container: f.ext, id: f.id))
                 }
@@ -218,11 +220,11 @@ extension StreamPlan {
     }
 
     /// Nil if it is served in a way that isn't worth building in.
-    private static func track(_ f: PageFormat, proxy: ProxySettings?) async throws -> Track? {
+    private static func track(_ f: PageFormat, lasting seconds: Double?, proxy: ProxySettings?) async throws -> Track? {
         guard let url = (f.info["url"] as? String).flatMap(URL.init(string:)), ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return nil }
         let me = request(for: f.info, at: url)
         var track = Track(isVideo: f.hasPicture, request: me, container: f.isWebM ? "webm" : f.ext, id: f.id)
-        if f.isHLS { track = try await hlsTrack(url, isVideo: f.hasPicture, Fetcher(me, proxy: proxy)); track.id = f.id }
+        if f.isHLS { track = try await hlsTrack(url, isVideo: f.hasPicture, lasting: seconds, Fetcher(me, proxy: proxy)); track.id = f.id }
         else if f.way == "http_dash_segments" {
             let base = (f.info["fragment_base_url"] as? String).flatMap(URL.init(string:)), fragments = f.info["fragments"] as? [[String: Any]] ?? []
             track.parts = fragments.prefix(200_000).enumerated().compactMap { i, p in
