@@ -184,7 +184,7 @@ function isBypassed(tabId) {
   return true;
 }
 
-/** What the app couldn't get after a click. The browser is on its way to it now, and nobody needs to ask again. */
+/** What the app has waited for in vain after a click. The browser is on its way to it now, and nobody has to wait once more. */
 const declined = new Map(); // address → until when
 const isDeclined = (...urls) => urls.some(u => declined.get(u) > Date.now());
 
@@ -200,10 +200,11 @@ async function catchFirst({ url, name, isQuiet, isFar }, tab, sender) {
     ...await asBrowser([url], null, { ...visitor(tab, frame), isLink: isFar || !frame }), ...(isQuiet ? { referrer: '' } : {}),
   }, 18);
   if (answer?.taken === true) return true;
-  declined.set(url, Date.now() + 60000);
+  // If it was refused, it may still get the file when it asks exactly as the browser does, see `takeOver`.
+  if (!answer || answer.kind === 'late') declined.set(url, Date.now() + 60000);
   if (declined.size > 100) declined.delete(declined.keys().next().value);
   // Many pages go on to say thank you, and then there is nobody left to send the browser to the file.
-  if (page && pages.get(tab.id) !== page && !answer?.isPage) await saveHere(url, tab).catch(() => {});
+  if (page && pages.get(tab.id) !== page && answer?.kind !== 'page') await saveHere(url, tab).catch(() => {});
   return false;
 }
 
