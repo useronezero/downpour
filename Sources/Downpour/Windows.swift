@@ -18,10 +18,10 @@ final class WindowManager: NSObject, NSWindowDelegate {
     private var onClose: [String: () -> Void] = [:]
     private var cards: [UUID: CardState] = [:]
 
-    let tools: VideoTools
+    let engine: VideoEngine
     let updater: Updater
 
-    init(center: DownloadCenter, tools: VideoTools, updater: Updater) { self.center = center; self.tools = tools; self.updater = updater }
+    init(center: DownloadCenter, engine: VideoEngine, updater: Updater) { self.center = center; self.engine = engine; self.updater = updater }
 
     // MARK: Full windows
 
@@ -57,10 +57,6 @@ final class WindowManager: NSObject, NSWindowDelegate {
         guard let browser else { return }
         browser.problems = Browsers.register() // there may be a new browser since the app was opened
         window("browser", title: "Connect a browser", resizable: false) { BrowserSetupView(link: browser) { self.close("browser") } }
-    }
-
-    func showVideoTools() {
-        window("tools", title: "Video helper", resizable: false) { VideoToolsView(tools: self.tools) { self.close("tools") } }
     }
 
     func showUpdate() {
@@ -176,6 +172,12 @@ final class WindowManager: NSObject, NSWindowDelegate {
     }
 
     // MARK: Websites and lists
+
+    /// Shows everything on a page that can be downloaded, as it is found.
+    func showFinder(_ finder: ContentFinder) {
+        let key = "find-\(UUID())"
+        window(key, title: "Downloadable content", size: NSSize(width: 760, height: 560)) { FinderView(finder: finder, center: self.center, windows: self) { self.close(key) } }
+    }
 
     func showGrab(start: String = "", spec: RequestSpec? = nil) {
         let key = "grab-\(UUID())"

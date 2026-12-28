@@ -64,7 +64,7 @@ let inspecting = flag("--inspect"), pick = option("--pick"), viaTool = flag("--p
 var job: any DownloadJob = url.scheme?.hasPrefix("ftp") == true ? FTPDownload(spec: spec, part: output.appendingPathExtension("part"), state: output.appendingPathExtension("state"), options: options, limiters: [RateLimiter(bytesPerSecond: limit)]) : SegmentedDownload(spec: spec, part: output.appendingPathExtension("part"), state: output.appendingPathExtension("state"),
                                              options: options, limiters: [RateLimiter(bytesPerSecond: limit)])
 if inspecting || pick != nil {
-    let offer = await (viaTool ? MediaInspector.inspectPage(url) : MediaInspector.inspect(spec))
+    let offer = await (viaTool ? MediaInspector.inspectPage(url, as: spec) : MediaInspector.inspect(spec))
     if inspecting || offer.choices.isEmpty {
         for c in offer.choices { print("\(c.label) | \(c.detail ?? "-") | \(c.size ?? 0)") }
         if let problem = offer.problem { print("problem: \(problem)") }
@@ -74,7 +74,7 @@ if inspecting || pick != nil {
     let work = output.appendingPathExtension("work")
     let limiters = [RateLimiter(bytesPerSecond: limit)]
     if case .tool(let page, let format, let sort, let ext) = source {
-        job = ToolDownload(page: page, format: format, sort: sort, ext: ext, work: work, estimate: choice.size, options: options, limiters: limiters)
+        job = ToolDownload(page: page, as: spec, format: format, sort: sort, ext: ext, work: work, estimate: choice.size, options: options, limiters: limiters)
     } else {
         job = StreamDownload(spec: spec, source: source, work: work, options: options, limiters: limiters)
     }

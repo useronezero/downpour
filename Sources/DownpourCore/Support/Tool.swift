@@ -1,15 +1,14 @@
 import Foundation
 
-/// Runs optional command-line helpers (ffmpeg, yt-dlp) if the user has them.
+/// Runs other programs: the video engine, and ffmpeg if the user has it.
 public enum Tool {
-    /// Where Downpour puts the ones it fetched itself.
+    /// Where Downpour puts its own.
     static var folder: URL { DownloadCenter.defaultHome.appendingPathComponent("Tools", isDirectory: true) }
     static var managedTool: URL { folder.appendingPathComponent("yt-dlp/yt-dlp_macos") }
     static var managedEngine: URL { folder.appendingPathComponent("qjs") }
 
     /// Apps don't see the shell's PATH, so look where package managers put things.
     public static func find(_ name: String) -> URL? {
-        if name == "yt-dlp", FileManager.default.isExecutableFile(atPath: managedTool.path) { return managedTool }
         if ProcessInfo.processInfo.environment["DOWNPOUR_NO_TOOLS"] != nil { return nil } // for testing the built-in paths
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let folders = ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "\(home)/.local/bin", "\(home)/bin", "/run/current-system/sw/bin"]

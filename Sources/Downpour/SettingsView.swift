@@ -159,7 +159,12 @@ struct SettingsPane: View {
                 TextField("Websites", text: list($center.settings.skipHosts), prompt: Text("None"))
             }
             Section {
-                VideoToolsRow(tools: windows.tools)
+                LabeledContent {
+                    Button("Check now") { Task { await windows.engine.update() } }.disabled(windows.engine.isUpdating)
+                } label: {
+                    Text("Video engine")
+                    Text(windows.engine.isUpdating ? "Looking for a newer version" : "yt-dlp \(windows.engine.version ?? ""), kept up to date")
+                }
             } header: { Text("Videos from YouTube and similar sites") }
             Section {
                 LabeledContent(windows.browser?.names.isEmpty == false ? "Connected to \(windows.browser!.names.formatted())" : "No browser connected") { Button("Connect a browser…") { windows.showBrowserSetup() } }

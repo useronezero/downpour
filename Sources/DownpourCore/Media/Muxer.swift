@@ -6,7 +6,9 @@ enum Muxer {
     struct Input { var url: URL; var container: String; var isVideo: Bool }
 
     /// Returns the finished file, whose extension says what it turned out to be.
-    static func mux(_ inputs: [Input], in work: URL) async throws -> URL {
+    static func mux(_ given: [Input], in work: URL) async throws -> URL {
+        // Sites aren't always right about what they send.
+        let inputs = given.map { Input(url: $0.url, container: container(of: $0.url) ?? $0.container, isVideo: $0.isVideo) }
         let mp4 = work.appendingPathComponent("output.mp4")
         try? FileManager.default.removeItem(at: mp4)
 
@@ -25,13 +27,29 @@ enum Muxer {
             } catch { try? FileManager.default.removeItem(at: mp4) }
         }
 
+        if inputs.count > 1, inputs.allSatisfy({ $0.container == "webm" }) {
+            let webm = work.appendingPathComponent("output.webm")
+            try WebMJoiner.join(inputs.map(\.url), to: webm)
+            return webm
+        }
+
         guard inputs.count == 1 else {
-            throw DownloadError.unsupported("Joining this video's sound and picture needs ffmpeg. Install it with “brew install ffmpeg”, then resume.")
+            throw DownloadError.unsupported("The sound and picture of this video don’t fit together. Try another quality.")
         }
         let plain = work.appendingPathComponent("output." + inputs[0].container)
         try? FileManager.default.removeItem(at: plain)
         try FileManager.default.moveItem(at: inputs[0].url, to: plain)
         return plain
+    }
+
+    /// What a file really is, judging by how it begins.
+    static func container(of file: URL) -> String? {
+        guard let h = try? FileHandle(forReadingFrom: file), let head = try? h.read(upToCount: 377), head.count >= 12 else { return nil }
+        if head.starts(with: [0x1A, 0x45, 0xDF, 0xA3]) { return "webm" }
+        if ["ftyp", "styp", "moov", "moof", "sidx"].contains(String(decoding: head[4..<8], as: UTF8.self)) { return "mp4" }
+        if head.count == 377, head[0] == 0x47, head[188] == 0x47, head[376] == 0x47 { return "ts" }
+        if head[0] == 0xFF, head[1] & 0xF6 == 0xF0 { return "aac" }
+        return nil
     }
 
     private static func run(_ ffmpeg: URL, _ inputs: [Input], to output: URL, extra: [String]) async throws -> Bool {

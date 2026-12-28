@@ -185,7 +185,7 @@ final class BrowserLink {
     private func settingsMessage(_ type: String) -> [String: Any] {
         let s = center.settings
         return ["type": type, "captureOn": s.captureOn, "captureVideo": s.captureVideo, "captureMinimum": s.captureMinimum, "skipHosts": s.skipHosts,
-                "skipExtensions": s.skipExtensions, "hasTool": Tool.find("yt-dlp") != nil, "extensionVersion": Browsers.bundledVersion ?? ""]
+                "skipExtensions": s.skipExtensions, "extensionVersion": Browsers.bundledVersion ?? ""]
     }
 
     // MARK: - Messages
@@ -214,7 +214,6 @@ final class BrowserLink {
                 } else { fetch() }
             }
         case "inspect": return inspect(m, client)
-        case "tools": windows.showVideoTools()
         #if DEBUG
         // Lets the tests press these buttons.
         case "test-update":
@@ -222,9 +221,9 @@ final class BrowserLink {
             updater.check()
             Task { while updater.state == .looking { try? await Task.sleep(for: .milliseconds(50)) }; updater.install(); while updater.state != .ready, !updater.isFailed { try? await Task.sleep(for: .milliseconds(50)) }; Trace.note("update \(updater.state)") }
         case "test-await": center.downloads.filter { $0.record.error?.needsFreshLink == true }.forEach(center.awaitLink)
-        case "test-tools":
-            let tools = windows.tools
-            Task { let new = await tools.update(force: true); Trace.note("tools \(tools.state) \(tools.version ?? "-") \(new)") }
+        case "test-engine":
+            let engine = windows.engine
+            Task { let new = await engine.update(); Trace.note("engine \(engine.version ?? "-") \(new)") }
         #endif
         case "site": if let request = request(m) { windows.showGrab(start: request.url.absoluteString, spec: request) }
         case "grab": grab(m)
@@ -311,11 +310,11 @@ final class BrowserLink {
 
     private func inspect(_ m: [String: Any], _ client: SocketServer.Client) {
         guard let id = m["id"], let request = request(m) else { return }
-        let isPage = m["kind"] as? String == "page", proxy = center.settings.proxy, tools = windows.tools
+        let isPage = m["kind"] as? String == "page", proxy = center.settings.proxy, engine = windows.engine
         Task {
-            let offer = isPage ? await MediaInspector.inspectPage(request.url) { await tools.update(force: true) } : await MediaInspector.inspect(request, proxy: proxy)
+            let offer = isPage ? await MediaInspector.inspectPage(request.url, as: request) { await engine.renew() } : await MediaInspector.inspect(request, proxy: proxy)
             let choices = (try? JSONEncoder().encode(offer.choices)).flatMap { try? JSONSerialization.jsonObject(with: $0) } ?? []
-            client.send(["type": "offer", "id": id, "title": offer.title ?? NSNull(), "choices": choices, "problem": offer.problem ?? NSNull()])
+            client.send(["type": "offer", "id": id, "title": offer.title ?? NSNull(), "choices": choices, "problem": offer.problem ?? NSNull(), "note": offer.note ?? NSNull()])
         }
     }
 

@@ -21,9 +21,11 @@ public struct MediaOffer: Codable, Equatable, Sendable {
     public var choices: [MediaChoice]
     /// Why there is nothing to choose.
     public var problem: String?
+    /// Something worth knowing before choosing.
+    public var note: String?
 
-    public init(title: String? = nil, choices: [MediaChoice], problem: String? = nil) {
-        self.title = title; self.choices = choices; self.problem = problem
+    public init(title: String? = nil, choices: [MediaChoice], problem: String? = nil, note: String? = nil) {
+        self.title = title; self.choices = choices; self.problem = problem; self.note = note
     }
 }
 
@@ -111,7 +113,7 @@ public enum MediaInspector {
         return MediaOffer(choices: choices)
     }
 
-    // MARK: Sites that need yt-dlp
+    // MARK: Sites that hide their videos
 
     /// Sites whose addresses lead to a page with a video, and hardly ever to a file. The extension has the same
     /// list, in rules.js.
@@ -123,30 +125,22 @@ public enum MediaInspector {
         return GrabPlan.isPage(url) && url.path.count > 1
     }
 
-    /// Asks yt-dlp, if it is installed, what a page has to offer.
-    /// - Parameter refresh: gets a newer yt-dlp, and says whether there was one.
-    public static func inspectPage(_ page: URL, refresh: (@Sendable () async -> Bool)? = nil) async -> MediaOffer {
-        guard let tool = Tool.find("yt-dlp") else {
-            return MediaOffer(choices: [], problem: "This site needs the video helper. Add it in Downpour’s settings, under Browser.")
+    /// Reads the page itself, for sites that hide their videos.
+    /// - Parameters:
+    ///   - visitor: the browser's cookies, for videos that not everybody gets to see.
+    ///   - renew: gets a newer engine, and says whether there was one.
+    public static func inspectPage(_ page: URL, as visitor: RequestSpec? = nil, renew: (@Sendable () async -> Bool)? = nil) async -> MediaOffer {
+        for attempt in 0... {
+            do {
+                var info = try await EngineRoom.shared.read(page, as: visitor, ["--no-playlist", "--playlist-items", "1"])
+                if let first = (info["entries"] as? [[String: Any]])?.first { info = first }
+                return offer(info, page: page)
+            } catch let problem as EngineRoom.Problem {
+                if attempt == 0, !problem.isUnknownPage, let renew, await renew() { continue }
+                return MediaOffer(choices: [], problem: problem.text)
+            } catch { return MediaOffer(choices: [], problem: DownloadError(error).message) }
         }
-        let offer = await inspectPage(page, tool)
-        // More often than not, the site has changed and yt-dlp already knows about it.
-        if offer.choices.isEmpty, tool == Tool.managedTool, let refresh, await refresh() { return await inspectPage(page, Tool.managedTool) }
-        return offer
-    }
-
-    private static func inspectPage(_ page: URL, _ tool: URL) async -> MediaOffer {
-        do {
-            let result = try await Tool.run(tool, ["--ignore-config", "-J", "--no-playlist", "--playlist-items", "1", "--no-warnings", "--socket-timeout", "15"] + ToolDownload.engine(for: tool)
-                                            + (ProxySettings.current.map { ["--proxy", $0.address] } ?? []) + ["--", page.absoluteString])
-            guard result.status == 0, var info = try? JSONSerialization.jsonObject(with: result.output) as? [String: Any] else {
-                return MediaOffer(choices: [], problem: ToolDownload.explain(result.errors))
-            }
-            if let first = (info["entries"] as? [[String: Any]])?.first { info = first }
-            return offer(info, page: page, canConvert: Tool.find("ffmpeg") != nil)
-        } catch {
-            return MediaOffer(choices: [], problem: DownloadError(error).message)
-        }
+        fatalError("not reached")
     }
 
     /// - Parameter canConvert: whether ffmpeg is there. Without it, only what macOS can join itself is offered.

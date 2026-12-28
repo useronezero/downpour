@@ -74,9 +74,8 @@ enum Snapshots {
             let page = c.add(offer("/site/", "Field Guide.html"), provisional: true); c.begin(page); w.ask(about: page)
             w.showGrab(start: base + "/site/")
             w.check(finished[1])
-            w.showVideoTools()
             try? await Task.sleep(for: .seconds(2.5))
-            shoot("card-\(zip.id)", "card-zip"); shoot("card-\(twin.id)", "card-twin"); shoot("card-\(linked.id)", "card-linked"); shoot("card-\(page.id)", "card-page"); if let key = w.open.keys.first(where: { $0.hasPrefix("video-") }) { shoot(key, "video-page") }; shoot("check-\(finished[1].id)", "check"); shoot("tools", "tools")
+            shoot("card-\(zip.id)", "card-zip"); shoot("card-\(twin.id)", "card-twin"); shoot("card-\(linked.id)", "card-linked"); shoot("card-\(page.id)", "card-page"); if let key = w.open.keys.first(where: { $0.hasPrefix("video-") }) { shoot(key, "video-page") }; shoot("check-\(finished[1].id)", "check")
             if let key = w.open.keys.first(where: { $0.hasPrefix("grab-") }) { shoot(key, "grab") }
             // Two queues, and a data limit that has been reached.
             c.settings.queues.append(Queue(id: "night", name: "Overnight"))

@@ -20,22 +20,23 @@ struct VideoPageView: View {
                 Text(offer?.title ?? "Video on \(page.host ?? "a web page")").font(.title3.weight(.semibold)).lineLimit(2)
                 Text(page.absoluteString).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary).help(page.absoluteString)
             }
-            if windows.tools.state != .ready { VideoToolsRow(tools: windows.tools).padding(14).background(Palette.sky.opacity(0.7), in: RoundedRectangle(cornerRadius: 10, style: .continuous)) }
-            else if let offer, !offer.choices.isEmpty { choices(offer) }
+            if let offer, !offer.choices.isEmpty {
+                choices(offer)
+                if let note = offer.note { Text(note).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+            }
             else if let problem = offer?.problem { Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Palette.lightning).fixedSize(horizontal: false, vertical: true) }
             else if isLooking { ProgressView { Text("Looking for the video").foregroundStyle(.secondary) }.frame(maxWidth: .infinity) }
             HStack {
                 Button("Save the page itself") { close(); windows.showNew(for: .init(request: RequestSpec(url: page), name: (page.host ?? "page") + ".html")) }
                 Spacer()
                 Button("Close", action: close).keyboardShortcut(.cancelAction)
-                if windows.tools.state == .ready, !isLooking, offer?.choices.isEmpty != false { Button(offer == nil ? "Find the video" : "Try again", action: look).primary() }
+                if !isLooking, offer?.choices.isEmpty != false { Button(offer == nil ? "Find the video" : "Try again", action: look).primary() }
             }
         }
         .padding(22)
         .frame(width: 440)
         .tint(Palette.water)
         .onAppear { if startsAtOnce { look() } }
-        .onChange(of: windows.tools.state) { if windows.tools.state == .ready { look() } }
     }
 
     private func choices(_ offer: MediaOffer) -> some View {
@@ -50,12 +51,12 @@ struct VideoPageView: View {
     }
 
     private func look() {
-        guard windows.tools.state == .ready, !isLooking else { return }
+        guard !isLooking else { return }
         isLooking = true
         offer = nil
-        let tools = windows.tools
+        let engine = windows.engine
         Task {
-            offer = await MediaInspector.inspectPage(page) { await tools.update(force: true) }
+            offer = await MediaInspector.inspectPage(page) { await engine.renew() }
             isLooking = false
         }
     }

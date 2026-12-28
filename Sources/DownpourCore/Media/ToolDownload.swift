@@ -1,10 +1,12 @@
 import Foundation
 
-/// Downloads through yt-dlp, for sites whose video can't be found by watching the network.
+/// Has yt-dlp do the fetching as well as the looking. It is slower at that than Downpour, but knows a few protocols
+/// that aren't worth building in.
 public final class ToolDownload: DownloadJob, @unchecked Sendable {
     public var onEvent: ((JobEvent) -> Void)?
 
     private let page: URL
+    private let visitor: RequestSpec?
     private let format: String
     private let sort: String?
     private let ext: String
@@ -22,8 +24,8 @@ public final class ToolDownload: DownloadJob, @unchecked Sendable {
     private var stopping: [() -> Void] = []
     private var restarting = false
 
-    public init(page: URL, format: String, sort: String?, ext: String, work: URL, estimate: Int64?, options: EngineOptions = .init(), limiters: [RateLimiter] = []) {
-        self.page = page; self.format = format; self.sort = sort; self.ext = ext
+    public init(page: URL, as visitor: RequestSpec? = nil, format: String, sort: String?, ext: String, work: URL, estimate: Int64?, options: EngineOptions = .init(), limiters: [RateLimiter] = []) {
+        self.page = page; self.visitor = visitor; self.format = format; self.sort = sort; self.ext = ext
         self.work = work; self.estimate = estimate; self.limiters = limiters
         connections = options.connections
         proxy = options.proxy
@@ -75,49 +77,29 @@ public final class ToolDownload: DownloadJob, @unchecked Sendable {
     public func snapshot() -> JobSnapshot { lock.withLock { state } }
 
     private func run() async throws -> URL {
-        guard let tool = Tool.find("yt-dlp") else {
-            throw DownloadError.unsupported("This download needs the video helper. Add it in Settings > Browser, then resume.")
-        }
-        let ffmpeg = Tool.find("ffmpeg")
+        try await EngineRoom.shared.ready()
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
-        var arguments = [
-            "--ignore-config", "--no-playlist", "--playlist-items", "1", "--newline", "--no-color", "--no-mtime", "--continue", "--no-warnings",
-            // Without ffmpeg, picture and sound stay two files, which are joined further down.
-            "-N", "\(lock.withLock { connections })", "-f", ffmpeg == nil ? format.replacingOccurrences(of: "+", with: ",") : format,
-            "-o", work.appendingPathComponent(ffmpeg == nil ? "video.%(format_id)s.%(ext)s" : "video.%(ext)s").path, "--progress",
+        var options = [
+            "--no-playlist", "--playlist-items", "1", "--newline", "--no-color", "--no-mtime", "--continue", "--no-warnings",
+            // Picture and sound stay two files, which are joined further down.
+            "-N", "\(lock.withLock { connections })", "-f", format.replacingOccurrences(of: "+", with: ","), "-o", work.appendingPathComponent("video.%(format_id)s.%(ext)s").path, "--progress",
             "--progress-template", "download:DP|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s",
             "--progress-template", "postprocess:PP|%(progress.status)s",
         ]
-        if let sort { arguments += ["-S", sort] }
-        if ext == "mp4", ffmpeg != nil { arguments += ["--merge-output-format", "mp4/mkv"] }
-        if let ffmpeg { arguments += ["--ffmpeg-location", ffmpeg.deletingLastPathComponent().path] }
-        arguments += Self.engine(for: tool)
-        if let proxy { arguments += ["--proxy", proxy.address] }
-        if let limit = limiters.map(\.limit).filter({ $0 > 0 }).min() { arguments += ["-r", "\(limit)"] }
-        arguments += ["--", page.absoluteString]
+        if let sort { options += ["-S", sort] }
+        if let limit = limiters.map(\.limit).filter({ $0 > 0 }).min() { options += ["-r", "\(limit)"] }
 
         lock.withLock { earlier = 0 }
-        let result = try await Tool.run(tool, arguments, onLine: { [weak self] in self?.progress($0) })
-        guard result.status == 0 else { throw DownloadError.unsupported(Self.explain(result.errors)) }
+        let result = try await EngineRoom.run(page, as: visitor, options, proxy: proxy, onLine: { [weak self] in self?.progress($0) })
+        guard result.status == 0 else { throw DownloadError.unsupported(EngineRoom.explain(result.errors).text) }
 
         let files = ((try? FileManager.default.contentsOfDirectory(at: work, includingPropertiesForKeys: nil)) ?? [])
             .filter { $0.lastPathComponent.hasPrefix("video.") && !["part", "ytdl"].contains($0.pathExtension) }
-        guard let file = files.first else { throw DownloadError.unsupported("yt-dlp finished without producing a file.") }
-        if files.count == 1, !Self.isTransportStream(file) { return file }
+        guard let file = files.first else { throw DownloadError.unsupported("The video engine finished without producing a file.") }
+        if files.count == 1, Muxer.container(of: file) != "ts" { return file }
         lock.withLock { state.phase = .processing("Joining video"); state.fraction = 1; state.speed = 0 }
-        let inputs = files.map { Muxer.Input(url: $0, container: Self.isTransportStream($0) ? "ts" : "mp4", isVideo: !["m4a", "mp3", "aac"].contains($0.pathExtension)) }
+        let inputs = files.map { Muxer.Input(url: $0, container: $0.pathExtension == "webm" ? "webm" : "mp4", isVideo: !["m4a", "mp3", "aac", "opus", "ogg"].contains($0.pathExtension)) }
         return try await Muxer.mux(inputs.sorted { $0.isVideo && !$1.isVideo }, in: work)
-    }
-
-    /// Sites like YouTube need a JavaScript engine. The user's own yt-dlp finds the user's own engine.
-    static func engine(for tool: URL) -> [String] {
-        tool == Tool.managedTool && FileManager.default.isExecutableFile(atPath: Tool.managedEngine.path) ? ["--js-runtimes", "quickjs:" + Tool.managedEngine.path] : []
-    }
-
-    /// Some sites deliver one under the name of an MP4, and leave the conversion to ffmpeg.
-    private static func isTransportStream(_ file: URL) -> Bool {
-        guard let h = try? FileHandle(forReadingFrom: file), let head = try? h.read(upToCount: 377), head.count == 377 else { return false }
-        return head[0] == 0x47 && head[188] == 0x47 && head[376] == 0x47
     }
 
     private func progress(_ line: String) {
@@ -137,17 +119,5 @@ public final class ToolDownload: DownloadJob, @unchecked Sendable {
             if f[1] == "finished" { earlier = earlier.plus(max(whole, now)) }
         }
         if announce { onEvent?(.ready(ResourceInfo(finalURL: page, total: nil, mime: ext == "m4a" ? "audio/mp4" : "video/mp4", dispositionName: nil, etag: nil, lastModified: nil))) }
-    }
-
-    /// yt-dlp's last error line, without its prefixes.
-    static func explain(_ errors: String) -> String {
-        guard let line = errors.split(whereSeparator: \.isNewline).last(where: { $0.contains("ERROR") }) else { return "yt-dlp couldn't read this page." }
-        var text = String(line)
-        if let r = text.range(of: "ERROR: ") { text = String(text[r.upperBound...]) }
-        if text.hasPrefix("["), let i = text.firstIndex(of: "]") { text = text[text.index(after: i)...].trimmingCharacters(in: .whitespaces) }
-        if let r = text.range(of: #"^[\w-]{6,}: "#, options: .regularExpression) { text.removeSubrange(r) }
-        if text.contains("Unsupported URL") { return "No downloadable video was found on this page." }
-        if let r = text.range(of: "; please report") { text = String(text[..<r.lowerBound]) }
-        return "yt-dlp says: " + String(text.prefix(220))
     }
 }

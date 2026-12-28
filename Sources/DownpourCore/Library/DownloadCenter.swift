@@ -282,7 +282,7 @@ public final class DownloadCenter {
         case nil:
             job = SegmentedDownload(spec: d.record.request, part: d.record.part, state: state(d), options: options, limiters: limiters)
         case .tool(let page, let format, let sort, let ext):
-            job = ToolDownload(page: page, format: format, sort: sort, ext: ext, work: d.record.part, estimate: d.record.total, options: options, limiters: limiters)
+            job = ToolDownload(page: page, as: d.record.request, format: format, sort: sort, ext: ext, work: d.record.part, estimate: d.record.total, options: options, limiters: limiters)
         case .site(let plan):
             job = SiteCopy(spec: d.record.request, plan: plan, work: d.record.part, options: options, limiters: limiters)
         case .some(let source):

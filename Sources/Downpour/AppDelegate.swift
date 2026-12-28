@@ -6,9 +6,9 @@ import SwiftUI
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let center = DownloadCenter(startsWorking: false)
-    let tools = VideoTools()
+    let engine = VideoEngine()
     let updater = Updater()
-    lazy var windows = WindowManager(center: center, tools: tools, updater: updater)
+    lazy var windows = WindowManager(center: center, engine: engine, updater: updater)
     lazy var browser = BrowserLink(center: center, windows: windows)
     private var statusItem: StatusItem?
     private var clipboard: ClipboardWatcher?
@@ -39,8 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.updateDock() } }
 
-        tools.onReady = { [unowned self] in browser.sendSettings() }
-        tools.updateIfOld()
+        engine.prepare()
         updater.start(center)
         browser.problems = Browsers.register()
         let quiet = CommandLine.arguments.contains("--background") || launchedAtLogin
