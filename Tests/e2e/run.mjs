@@ -30,7 +30,7 @@ function pretendEngine(base) {
     same: { title: 'The same', formats: [{ format_id: '0', ext: 'mp4', url: base + '/video/src720.mp4?key=2' }] },
     // As YouTube has them.
     ten: { title: 'Ten', duration: 635, formats: [{ format_id: 'a', ext: 'm4a', vcodec: 'none', acodec: 'mp4a', filesize: 1e7 }, { format_id: 'b', ext: 'webm', vcodec: 'none', acodec: 'opus', filesize: 1e7 }, ...[2160, 1440, 1080, 720, 480, 360, 240, 144].map(h => ({ format_id: 'v' + h, ext: h > 1080 ? 'webm' : 'mp4', vcodec: h > 1080 ? 'vp9' : 'avc1', acodec: 'none', height: h, fps: h > 480 ? 60 : 30, filesize: h * 3e5 }))] } };
-  fs.writeFileSync(path.join(at, 'yt-dlp_macos'), `#!/bin/bash\nfor page; do :; done; sleep 1.5\ncase "$page" in ${Object.entries(known).map(([n, a]) => `*/${n}) echo '${JSON.stringify(a)}';;`).join(' ')} *) echo "ERROR: Unsupported URL: $page" >&2; exit 1;; esac\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(at, 'yt-dlp_macos'), `#!/bin/bash\nread page; sleep 1.5\ncase "$page" in ${Object.entries(known).map(([n, a]) => `*/${n}) echo '${JSON.stringify(a)}';;`).join(' ')} *) echo "ERROR: Unsupported URL: $page" >&2; exit 1;; esac\n`, { mode: 0o755 });
 }
 // The extension, with one more site that has posts below each other. Those are asked about one by one.
 const extension = path.join(dir, 'Extension'), source = path.resolve(import.meta.dirname, '../../Extension');
@@ -138,7 +138,7 @@ pretendEngine(base);
 // ------------------------------------------------------------ The app and the browser
 let downpour;
 async function startApp() {
-  downpour = spawn(path.join(app, 'Contents/MacOS/Downpour'), ['--background'], { env: { ...process.env, DOWNPOUR_HOME: home, DOWNPOUR_TRACE: trace }, stdio: 'ignore' });
+  downpour = spawn(path.join(app, 'Contents/MacOS/Downpour'), ['--background'], { env: { ...process.env, DOWNPOUR_HOME: home, DOWNPOUR_TRACE: trace, DOWNPOUR_FENCE_ALSO: '/bin' }, stdio: 'ignore' });
   await until('the app', () => fs.existsSync(path.join(home, 'bridge.sock')));
 }
 /** Also stops a copy that the browser's helper opened, which isn't our child. */
