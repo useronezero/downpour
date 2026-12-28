@@ -55,6 +55,26 @@ final class Border: @unchecked Sendable {
     ///   what it does for certain websites, and not go wherever a page or a post leads.
     func options(isRead: Bool) -> [String] { leavesOutYouTube ? ["--use-extractors", "default,-youtube.*" + (isRead ? "" : ",-generic")] : [] }
 
+    // MARK: The video engine
+
+    /// Whether the video engine may see a page. It goes wherever that leads, and knows nothing of all this. So every video, sound
+    /// and page that is built into it has to be somewhere it may go.
+    func isHarmless(_ text: String, at page: URL) async -> Bool {
+        if leavesOutYouTube, Self.hasYouTube(text, at: page) { return false }
+        await prepare()
+        if lock.withLock({ isHomeInside == true }) { return true }
+        let most = 30_000, scan = PageScan.html(text, at: page, most: most), named = PageScan.addresses(in: text, at: page, most: most).map(\.url)
+        // With as many as that, there is no telling what else is there.
+        guard !Task.isCancelled, max(scan.references.count, scan.extras.count, named.count) < most else { return false }
+        let built = (scan.references + scan.extras).filter { [.media, .frame].contains($0.kind) }.map(\.url) + named.filter { ContentFinder.isPlaylist($0) || [.video, .audio].contains(ContentFinder.kind(of: $0)) }
+        let servers = Dictionary(built.map { ($0.host?.lowercased() ?? "", $0) }) { first, _ in first }
+        guard servers.count <= 50 else { return false }
+        return await withTaskGroup(of: Bool.self) { group in
+            for url in servers.values { group.addTask { await self.mayPass(url) } }
+            return await group.allSatisfy { $0 }
+        }
+    }
+
     // MARK: The user's own network
 
     /// Going by the address as it is written.
