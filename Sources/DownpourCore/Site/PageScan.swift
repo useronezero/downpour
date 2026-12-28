@@ -180,6 +180,8 @@ enum PageScan {
                 else if ["og:video:secure_url", "og:audio:url", "og:audio:secure_url", "twitter:player:stream", "contenturl"].contains(name) { extra(value("content"), .media) }
                 else if ["twitter:player", "embedurl"].contains(name) { extra(value("content"), .frame) }
                 else if name == "og:title", page.heading == nil { page.heading = value("content").flatMap { tidy(Array($0.utf8)) } }
+                // "5; url=/next.html": the page goes there by itself after a while.
+                else if label("http-equiv")?.lowercased() == "refresh", let content = value("content"), let r = content.range(of: "url=", options: .caseInsensitive) { extra(content[r.upperBound...].trimmingCharacters(in: CharacterSet(charactersIn: " '\"")), .frame) }
             default: break
             }
             // Players that a script puts in place only know the number of their video.
@@ -196,11 +198,22 @@ enum PageScan {
                 if tag == "script" {
                     add("src", .script)
                     if page.references.count < most { page.references += mentions(b, in: i..<stop) }
+                    // What the page says about its videos for search engines.
+                    if label("type")?.lowercased().contains("ld+json") == true, let notes = try? JSONSerialization.jsonObject(with: Data(b[i..<stop])) {
+                        for (name, kind) in [("contentUrl", Kind.media), ("embedUrl", .frame)] { for address in values(of: name, in: notes) { extra(address, kind) } }
+                    }
                 }
                 i = stop
             }
         }
         return page
+    }
+
+    /// Everything with this name, however deep it is.
+    private static func values(of name: String, in notes: Any) -> [String] {
+        if let list = notes as? [Any] { return list.flatMap { values(of: name, in: $0) } }
+        guard let object = notes as? [String: Any] else { return [] }
+        return (object[name] as? String).map { [$0] } ?? object.values.flatMap { values(of: name, in: $0) }
     }
 
     /// Of the pictures in a group, only the largest counts. If that says nothing, it is the last, which every browser can show.
