@@ -313,7 +313,7 @@ function inspect(kind, item, tab, open) {
   const key = [kind, item.url, tab.incognito, tab.cookieStoreId].join(' '), known = answers.get(key);
   if (known && Date.now() < known.until) return known.answer;
   const entry = { until: Infinity }, look = async () => {
-    const offer = await ask({ type: 'inspect', open, kind, url: item.url, ...await asBrowser([item.url, tab.url], { headers: item.headers }, visitor(tab)) }, kind === 'page' ? 45 : 20);
+    const offer = await ask({ type: 'inspect', open, kind, url: item.url, page: tab.url, ...await asBrowser([item.url, tab.url], { headers: item.headers }, visitor(tab)) }, kind === 'page' ? 45 : 20);
     // Reading a page takes seconds, so once is enough. Playlists change, and what didn't work may work soon.
     entry.until = Date.now() + (!offer ? 0 : !offer.choices?.length ? 1 : kind === 'page' ? 15 : 2) * 60e3;
     return offer && { ...offer, choices: offer.choices ?? [], url: item.url, item };
