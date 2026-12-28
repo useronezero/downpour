@@ -185,16 +185,19 @@ extension StreamPlan {
     /// - Parameter isFresh: ask the page again, because the addresses it gave have expired.
     static func page(_ page: URL, _ format: String, _ quality: String, as visitor: RequestSpec, isFresh: Bool, proxy: ProxySettings?) async throws -> StreamPlan {
         let ids = format.split(separator: "+").map(String.init), wanted = quality.hasPrefix("max") ? Int(quality.dropFirst(3)) : nil
+        /// What there was at first, if that was less than wanted. It is better than nothing.
+        var less: (option: MediaInspector.Option, info: [String: Any])?
         // YouTube sometimes offers less than it has.
         for attempt in 0..<3 {
-            let isFresh = isFresh || attempt > 0, info: [String: Any]
+            let isFresh = isFresh || attempt > 0
+            var found = less
             do {
-                let answer = try await EngineRoom.shared.read(page, as: visitor, ["--no-playlist", "--playlist-items", "1"], isFresh: isFresh)
-                info = (answer["entries"] as? [[String: Any]])?.first ?? answer
-            } catch let problem as EngineRoom.Problem { throw problem.asDownloadError }
-            guard let option = MediaInspector.option(ids, quality, in: info) else { continue }
+                let answer = try await EngineRoom.shared.read(page, as: visitor, ["--no-playlist", "--playlist-items", "1"], isFresh: isFresh), info = (answer["entries"] as? [[String: Any]])?.first ?? answer
+                if let option = MediaInspector.option(ids, quality, in: info) { found = (option, info) }
+            } catch let problem as EngineRoom.Problem { if less == nil { throw problem.asDownloadError } }
+            guard let (option, info) = found else { continue }
             let lines = option.picture?.lines
-            if attempt == 0, let wanted, let lines, lines < wanted { continue }
+            if attempt == 0, let wanted, let lines, lines < wanted { less = found; continue }
             // How long it is, or nil if it may still be going on.
             let isLive = info["is_live"] as? Bool, seconds = isLive == true ? nil : (info["duration"] as? NSNumber)?.doubleValue ?? (isLive == false ? 0 : nil)
 
