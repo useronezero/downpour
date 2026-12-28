@@ -327,8 +327,8 @@ final class StreamReader {
             if !new.contains(where: { s in type(s) == main || known.contains { name($0) == name(s) } }) { l.kinds[current].sets += new; l.sets = []; return }
             sets += known.filter { k in !sets.contains { name($0) == name(k) } && type(k) != main }
         }
-        guard Set(sets.map(type)).isSuperset(of: format == .hevc ? [32, 33, 34] : [7, 8]) else { return } // the rest is still to come
-        guard isKey, l.kinds.count < 200 else { throw DownloadError.unsupported("The pictures of this video change in a way that can’t be joined.") }
+        guard Set(sets.map(type)).isSuperset(of: format == .hevc ? [32, 33, 34] : [7, 8]) || l.sets.count > 500 else { return } // the rest is still to come
+        guard isKey, l.kinds.count < 200, l.sets.count < 500 else { throw DownloadError.unsupported("The pictures of this video change in a way that can’t be joined.") }
         l.kind = l.kinds.firstIndex { k in k.format == format && l.sets.allSatisfy(k.sets.contains) } ?? l.kinds.count
         if l.kind == l.kinds.count { l.kinds.append(Kind(format: format, sets: current == nil || Set(l.sets.map(type)).count > 1 ? l.sets : sets)) }
         l.sets = []
@@ -504,7 +504,9 @@ final class StreamTrack: MP4Joiner.Track {
             if let l = MP4Joiner.language(lane.language) { t.language = l }
             t.kinds = try lane.kinds.map { kind in
                 guard let made = kind.format.isPicture ? kind.pictureEntry : kind.soundEntry.map({ ($0, .zero) }) else { throw DownloadError.unsupported("Downpour can’t join a video of this kind.") }
-                if t.look.suffix(8) == Data(count: 8), kind.format.isPicture { t.look = t.look.prefix(36) + MP4Joiner.be(UInt32(made.1.width * 65536)) + MP4Joiner.be(UInt32(made.1.height * 65536)) }
+                // The stream can claim any size.
+                func side(_ v: CGFloat) -> Data { MP4Joiner.be(UInt32(clamping: Int64(checked: v * 65536) ?? 0)) }
+                if t.look.suffix(8) == Data(count: 8), kind.format.isPicture { t.look = t.look.prefix(36) + side(made.1.width) + side(made.1.height) }
                 return made.0
             }
         }

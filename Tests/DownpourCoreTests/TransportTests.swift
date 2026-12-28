@@ -271,6 +271,23 @@ final class TransportTests: XCTestCase {
         XCTAssertGreaterThan(broken, 20)
     }
 
+    /// The decoder's settings come from outside, too. Whatever they claim, there has to be an error or a file.
+    func testAbsurdSettings() throws {
+        var g = Generator(seed: 12), whole = 0, clip = Clip(seconds: 1)
+        clip.pictures = Array(clip.pictures[..<3]); clip.sounds = Array(clip.sounds[..<3])
+        for n in 0..<1500 {
+            clip.settings = n % 2 == 0 ? Clip.usual : Clip.large
+            for _ in 0..<Int.random(in: 1...6, using: &g) { let i = Int.random(in: 1..<clip.settings[0].count, using: &g); clip.settings[0][i] = UInt8.random(in: 0...255, using: &g) }
+            if (try? joined(clip.packed())) != nil { whole += 1 }
+        }
+        XCTAssertGreaterThan(whole, 100)
+        // Settings that never get complete must not fill the memory.
+        var stream = Packer()
+        stream.tables(map: 0x1000, [(0x1B, 0x100, Data())])
+        for i in 0..<2000 { stream.packet(of: 0x100, 0xE0, Data([0, 0, 1, 0x67, 0x64, 0, 0x1E]) + Data(repeating: UInt8(1 + i % 250), count: 100) + Data([UInt8(1 + i / 250)]), shown: Int64(i) * 3000) }
+        XCTAssertThrowsError(try joined(stream.data))
+    }
+
     // MARK: - What macOS makes of it
 
     /// Real pictures and real sound: a flash and a beep at every full second. After an advert and a missing piece, they still have to come together.
