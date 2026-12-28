@@ -679,10 +679,7 @@ public final class DownloadCenter {
             d.record.request = request
             d.record.request.separateLogin()
             // The old redirect target is what expired.
-            if let data = try? Data(contentsOf: state(d)), var saved = try? JSONDecoder().decode(SegmentedDownload.SavedState.self, from: data) {
-                saved.finalURL = request.url
-                try? JSONEncoder().encode(saved).write(to: state(d), options: .atomic)
-            }
+            SegmentedDownload.edit(state(d)) { $0.finalURL = request.url }
             begin(d)
         }
     }

@@ -271,22 +271,21 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         var evicted: Int?
         var from: Int64 = 0
         var to: Int64?
-        let limited = isLimited && sendRangeHeader
         // Under a speed limit, ask for about a second's worth at a time. Otherwise the server would
         // pour megabytes into network buffers before the limit could take effect.
-        let piece = limited ? min(max(tightestLimit / Int64(max(1, allowed)), 32 << 10), 4 << 20) : .max
-        let overlap = limited ? min(Self.overlap, piece / 32) : Self.overlap
+        let second = isLimited ? min(max(tightestLimit / Int64(max(1, allowed)), 32 << 10), 4 << 20) : .max
+        let piece = sendRangeHeader ? min(second, options.largestRequest ?? .max) : .max, overlap = min(Self.overlap, piece / 32)
 
         let found: Bool = lock.withLock {
             guard map != nil else { // first request: ask for everything
-                if limited { to = piece }
+                if piece < .max { to = piece }
                 return true
             }
             func take(_ s: SegmentMap.Segment) {
                 // Start a little early and end a little late, to check the joins on both sides.
                 from = s.written - min(overlap, s.written - s.start)
                 to = min(map!.total, s.end + overlap)
-                if limited { to = min(to!, s.written + piece) }
+                if piece < .max { to = min(to!, from + piece) }
             }
             if let mine = map!.segment(ownedBy: c.index), !mine.isDone { take(mine); return true }
             map!.release(c.index)
@@ -809,6 +808,13 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         saved = state
         lock.withLock { map = state.map }
         if state.map.isComplete { queue.async { self.finish() } }
+    }
+
+    /// Changes what a paused download has noted down.
+    static func edit(_ state: URL, _ change: (inout SavedState) -> Void) {
+        guard let data = try? Data(contentsOf: state), var saved = try? JSONDecoder().decode(SavedState.self, from: data) else { return }
+        change(&saved)
+        try? JSONEncoder().encode(saved).write(to: state, options: .atomic)
     }
 
     private func removeSavedState() {

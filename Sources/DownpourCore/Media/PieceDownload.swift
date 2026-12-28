@@ -1,0 +1,510 @@
+import CommonCrypto
+import CryptoKit
+import Foundation
+
+/// Fetches what is served as many small pieces: HLS and DASH video, and stretches of a ZIP archive. The pieces come in any
+/// order. When its turn has come, each is added to the file of its track, so nothing is on the disk twice.
+///
+/// Next to that file is a ledger. It says what the pieces are, and then has a line with the size of each piece that is in
+/// the file. After a crash, whatever the ledger doesn't know of is cut off again.
+final class PieceDownload: PartJob, @unchecked Sendable {
+    private enum Piece: Equatable { case waiting, active, here(Int64), added(Int64), missing }
+    private struct Place: Hashable { var track: Int, index: Int }
+
+    /// So little that nobody minds fetching it again.
+    static let little: Int64 = 1 << 20
+    private static let most = 32
+    private static let largest: Int64 = 2 << 30
+
+    private let tracks: [StreamPlan.Track]
+    private let parts: [[StreamPlan.Part]]
+    private let work: URL
+    private let limiters: [RateLimiter]
+    private let proxy: ProxySettings?
+    private let keys: KeyCache
+    private let began = monotonicNow()
+
+    private let lock = NSLock()
+    // Guarded by `lock`.
+    private var connections: Int
+    private var workers: [Worker] = []
+    private var pieces: [[Piece]] = []
+    /// How many of each track are in its file, or never will be.
+    private var added: [Int] = []
+    /// How many are still to be fetched.
+    private var left = 0
+    private var received: Int64 = 0
+    private var meter = SpeedMeter()
+    /// What didn't come, how often, and when to try again.
+    private var trouble: [Place: (tries: Int, again: Double)] = [:]
+    /// When something last came, from anywhere.
+    private var alive: Double?
+    /// How many connections the server puts up with, as far as we know. The first one has to work before others join.
+    private var allowed = 1, proven = 1, growAt = 0.0
+    private var isOffline = false
+
+    /// - Parameter tracks: all for the same visitor.
+    init(_ tracks: [StreamPlan.Track], work: URL, connections: Int, proxy: ProxySettings?, limiters: [RateLimiter]) {
+        self.tracks = tracks; self.work = work; self.connections = connections; self.proxy = proxy; self.limiters = limiters
+        parts = tracks.map { $0.parts ?? [] }
+        keys = KeyCache(Fetcher(tracks[0].request, proxy: proxy))
+    }
+
+    func setConnections(_ count: Int) { lock.withLock { connections = count } }
+    func limitChanged() {}
+    func reconnect() { lock.withLock { workers }.forEach { $0.abort() } }
+
+    /// - Parameter onReady: called once it is clear that what is there already can be used.
+    /// - Returns: a file for each track.
+    func run(onReady: () throws -> Void) async throws -> [URL] {
+        try restore()
+        let jar = URLSessionConfiguration.ephemeral.httpCookieStorage, who = tracks[0].request
+        who.fill(jar)
+        let crew = (0..<Self.most).map { Worker(who, index: $0, configuration: .download(jar: jar, proxy: proxy, perHost: 1), limiters: limiters) }
+        lock.withLock { workers = crew }
+        defer { crew.forEach { $0.close() } }
+        let ticker = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                self?.tick()
+            }
+        }
+        defer { ticker.cancel() }
+
+        try await compare(using: crew[0])
+        try onReady()
+        do {
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                for worker in crew { group.addTask { try await self.keepFetching(worker) } }
+                group.addTask { try await self.keepAdding() }
+                // Not `waitForAll`: that would leave the others waiting for work after one has failed.
+                while try await group.next() != nil {}
+            }
+        } catch DownloadError.diskFull(let needed) {
+            let s = snapshot()
+            throw DownloadError.diskFull(needed: max(needed, (s.total ?? 0) - s.received))
+        }
+        return tracks.indices.map(file)
+    }
+
+    private func tick() {
+        lock.withLock {
+            let now = monotonicNow()
+            meter.sample(received, at: now)
+            workers.forEach { $0.meter.sample($0.bytes, at: now) }
+            proven = max(proven, workers.count { $0.isReceiving })
+            // After a refusal, test now and then whether the server will allow one more.
+            if allowed < Self.most, now > growAt, alive != nil { allowed += 1; growAt = now + 8 }
+        }
+    }
+
+    // MARK: - On the disk
+
+    private func file(_ t: Int) -> URL { work.appendingPathComponent(tracks[t].name + ".part") }
+    private func ledger(_ t: Int) -> URL { work.appendingPathComponent(tracks[t].name + ".ledger") }
+    private func file(_ place: Place) -> URL { work.appendingPathComponent(tracks[place.track].name + String(format: ".%06d", place.index)) }
+    private static func size(_ file: URL) -> Int64? { try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int64 }
+
+    /// What has to be the same for the pieces of an earlier run to be of any use. Their addresses are no help: many sites give
+    /// out new ones every time.
+    private func layout(_ t: Int) -> String {
+        var hash = SHA256()
+        for p in parts[t] { hash.update(data: Data("\(p.duration) \(p.range?.lowerBound ?? 0) \(p.range?.upperBound ?? 0) \(p.isHead)\n".utf8)) }
+        return "\(tracks[t].container) \(parts[t].count) " + hash.finalize().prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Finds out what an earlier run has left behind.
+    private func restore() throws {
+        var found: [[Piece]] = []
+        for t in tracks.indices {
+            let layout = layout(t), noted = (try? String(contentsOf: ledger(t), encoding: .utf8)) ?? ""
+            // Without its end, a line may be cut off.
+            var lines = noted.split(separator: "\n", omittingEmptySubsequences: false).dropLast().map(String.init)
+            if lines.first != layout {
+                try clear(t)
+                lines = []
+            }
+            let there = Self.size(file(t)) ?? 0
+            var list: [Piece] = [], end: Int64 = 0
+            for line in lines.dropFirst().prefix(parts[t].count) {
+                let size = Int64(line)
+                guard end + (size ?? 0) <= there else { break }
+                end += size ?? 0
+                list.append(size.map(Piece.added) ?? .missing)
+            }
+            let file = try PartFile(url: file(t), size: nil, startOver: false)
+            file.truncate(to: end)
+            do { try ([layout] + list.map(Self.line)).map { $0 + "\n" }.joined().write(to: ledger(t), atomically: true, encoding: .utf8) } catch { throw DownloadError.cannotWrite(error.localizedDescription) }
+            added.append(list.count)
+            for i in list.count..<parts[t].count { list.append(Self.size(self.file(Place(track: t, index: i))).map(Piece.here) ?? .waiting) }
+            found.append(list)
+        }
+        lock.withLock {
+            pieces = found
+            left = found.reduce(0) { $0 + $1.count { $0 == .waiting } }
+            received = found.reduce(0) { $0 + Self.sum($1) }
+        }
+    }
+
+    /// Throws away what belongs to something else. Unless it is so much that the user should decide.
+    private func clear(_ t: Int) throws {
+        let files = ((try? FileManager.default.contentsOfDirectory(at: work, includingPropertiesForKeys: nil)) ?? []).filter { $0.lastPathComponent.hasPrefix(tracks[t].name + ".") }
+        guard files.reduce(0, { $0 + (Self.size($1) ?? 0) }) < Self.little else { throw DownloadError.fileChanged }
+        files.forEach { try? FileManager.default.removeItem(at: $0) }
+    }
+
+    private static func line(_ p: Piece) -> String { if case .added(let size) = p { "\(size)" } else { "-" } }
+    private static func sum(_ list: [Piece]) -> Int64 { list.reduce(0) { switch $1 { case .here(let n), .added(let n): $0 + n; default: $0 } } }
+
+    /// What is continued has to be the same video in the same quality. Neither the number of its pieces nor their names tell,
+    /// so one of them is fetched once more. An archive has checksums for that.
+    private func compare(using worker: Worker) async throws {
+        for t in tracks.indices where tracks[t].entries.isEmpty {
+            guard let i = parts[t].indices.last(where: { i in if case .waiting = pieces[t][i] { false } else { pieces[t][i] != .missing && !parts[t][i].isHead } }) else { continue }
+            let again = work.appendingPathComponent(tracks[t].name + ".again"), place = Place(track: t, index: i)
+            defer { try? FileManager.default.removeItem(at: again) }
+            _ = try await load(place, to: again, using: worker) { [self] _ in lock.withLock(hear) }
+            let fresh = try Data(contentsOf: again), isAdded = i < added[t], old = try PartFile(url: isAdded ? file(t) : file(place), size: nil, startOver: false)
+            let at = isAdded ? Self.sum(Array(pieces[t][..<i])) : 0, size = Self.sum([pieces[t][i]])
+            if Int64(fresh.count) == size, old.matches(fresh, at: at) { continue }
+            try? FileManager.default.removeItem(at: again)
+            try clear(t)
+            added = []
+            return try restore()
+        }
+    }
+
+    /// Adds pieces to the file of their track, for as long as there are any to come.
+    private func keepAdding() async throws {
+        while true {
+            let isLast = lock.withLock { left == 0 }
+            for t in tracks.indices { try add(t) }
+            if isLast { return }
+            try await Task.sleep(for: .milliseconds(300))
+        }
+    }
+
+    private func add(_ t: Int) throws {
+        let start = lock.withLock { added[t] }, (next, before) = lock.withLock {
+            (pieces[t][start...].prefix { switch $0 { case .here, .missing: true; default: false } }, Self.sum(Array(pieces[t][..<start])))
+        }
+        guard !next.isEmpty else { return }
+        let output = try PartFile(url: file(t), size: nil, startOver: false)
+        var end = before, new: [Piece] = []
+        for (i, piece) in zip(next.indices, next) {
+            try Task.checkCancellation()
+            guard case .here = piece else { new.append(.missing); continue }
+            let data = try Data(contentsOf: file(Place(track: t, index: i)))
+            try output.write(data, count: data.count, at: end)
+            end += Int64(data.count)
+            new.append(.added(Int64(data.count)))
+        }
+        // The bytes must reach the disk before the note that says they did.
+        output.barrier()
+        let notes = try FileHandle(forWritingTo: ledger(t))
+        defer { try? notes.close() }
+        try notes.seekToEnd()
+        do { try notes.write(contentsOf: Data(new.map { Self.line($0) + "\n" }.joined().utf8)) } catch { throw DownloadError.diskFull(needed: 0) }
+        lock.withLock {
+            pieces[t].replaceSubrange(next.indices, with: new)
+            added[t] += new.count
+        }
+        for i in next.indices { try? FileManager.default.removeItem(at: file(Place(track: t, index: i))) }
+    }
+
+    // MARK: - Fetching
+
+    private func keepFetching(_ worker: Worker) async throws {
+        while let place = try await next(for: worker) {
+            var counted: Int64 = 0
+            do {
+                let size = try await load(place, to: file(place), using: worker) { [self] n in
+                    lock.withLock {
+                        received += Int64(n); counted += Int64(n)
+                        hear()
+                    }
+                }
+                lock.withLock { pieces[place.track][place.index] = .here(size); trouble[place] = nil; left -= 1 }
+            } catch {
+                try lock.withLock { received -= counted; try failed(place, error) }
+            }
+        }
+    }
+
+    /// Something has come, so the others can join. With the lock.
+    private func hear() {
+        if alive == nil { allowed = Self.most }
+        alive = monotonicNow()
+    }
+
+    /// Waits until there is something to do. Nil once everything is there.
+    private func next(for worker: Worker) async throws -> Place? {
+        while true {
+            try Task.checkCancellation()
+            let isOnline = Reachability.shared.isOnline, now = monotonicNow()
+            let (place, isDone): (Place?, Bool) = lock.withLock {
+                isOffline = !isOnline
+                guard left > 0 else { return (nil, true) }
+                guard isOnline, worker.index < min(connections, allowed) else { return (nil, false) }
+                for t in pieces.indices {
+                    for i in added[t]..<pieces[t].count where pieces[t][i] == .waiting {
+                        let place = Place(track: t, index: i)
+                        if let again = trouble[place]?.again, again > now { continue }
+                        pieces[t][i] = .active
+                        return (place, false)
+                    }
+                }
+                return (nil, false)
+            }
+            if place != nil || isDone { return place }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+    }
+
+    /// Decides what a failure means. Throws if there is no point in going on. With the lock.
+    private func failed(_ place: Place, _ error: Error) throws {
+        pieces[place.track][place.index] = .waiting
+        if Task.isCancelled { throw CancellationError() }
+        guard Reachability.shared.isOnline else { return }
+        let e = DownloadError(error), now = monotonicNow(), tries = (trouble[place]?.tries ?? 0) + 1
+        trouble[place] = (tries, now + min(10, 0.25 * pow(2, Double(tries))))
+        // Others are getting through, so it isn't the address, and the server just has a limit.
+        let othersWork = alive.map { now - $0 < 3 } ?? false
+        switch e {
+        case .http(404) where canDoWithout(place):
+            guard tries > 3 else { return }
+            // One lost piece is a small jump in the picture. Many means something is wrong.
+            let list = pieces[place.track]
+            guard list.count(where: { $0 == .missing }) < max(1, list.count / 100) else { throw e }
+            pieces[place.track][place.index] = .missing
+            left -= 1
+            return
+        case .http:
+            proven = max(proven, workers.count { $0.isReceiving })
+            allowed = max(1, othersWork ? min(allowed, proven) : allowed / 2)
+            growAt = now + 8
+            if othersWork, tries < 8 { return }
+        case .network, .sizeMismatch: break
+        default: throw e
+        }
+        // As long as the regular engine would keep trying. Nobody wants to wait minutes for a server that doesn't exist.
+        if e.isPermanent || tries > 3 && now - (alive ?? began) > (received > 0 ? 180 : 10) { throw e }
+    }
+
+    /// The first and the only one are too much to lose, and an archive has to be complete.
+    private func canDoWithout(_ place: Place) -> Bool {
+        let parts = parts[place.track], first = parts.firstIndex { !$0.isHead } ?? 0
+        return tracks[place.track].entries.isEmpty && !parts[place.index].isHead && place.index > first
+    }
+
+    private func load(_ place: Place, to target: URL, using worker: Worker, onBytes: @escaping (Int) -> Void) async throws -> Int64 {
+        let part = parts[place.track][place.index], fm = FileManager.default
+        if let bytes = part.bytes {
+            do { try bytes.write(to: target, options: .atomic) } catch { throw DownloadError.diskFull(needed: Int64(bytes.count)) }
+            onBytes(bytes.count)
+            return Int64(bytes.count)
+        }
+        let scratch = target.appendingPathExtension("tmp")
+        defer { try? fm.removeItem(at: scratch) }
+        let request = tracks[0].request.urlRequest(to: part.url, range: part.range.map { "bytes=\($0.lowerBound)-\($0.upperBound - 1)" })
+        try await worker.fetch(request, to: scratch, range: part.range, most: Self.largest, onBytes: onBytes)
+        // Some sites send a page when they have had enough.
+        if Muxer.isWebPage(scratch) { throw DownloadError.http(403) }
+        if let key = part.key { try decrypt(scratch, key: try await keys.key(key.url), iv: key.iv) }
+        try? fm.removeItem(at: target)
+        try fm.moveItem(at: scratch, to: target)
+        return Self.size(target) ?? 0
+    }
+
+    /// The standard's own encryption, whose key is served next to the video.
+    private func decrypt(_ file: URL, key: Data, iv: Data) throws {
+        let input = try Data(contentsOf: file)
+        guard key.count == kCCKeySizeAES128, iv.count == kCCBlockSizeAES128 else { throw DownloadError.protected }
+        for padding in [CCOptions(kCCOptionPKCS7Padding), 0] {
+            var output = Data(count: input.count + kCCBlockSizeAES128)
+            var size = 0
+            let capacity = output.count
+            let status = output.withUnsafeMutableBytes { o in input.withUnsafeBytes { i in key.withUnsafeBytes { k in iv.withUnsafeBytes { v in
+                CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES), padding, k.baseAddress, key.count, v.baseAddress,
+                        i.baseAddress, input.count / 16 * 16, o.baseAddress, capacity, &size)
+            } } } }
+            if status == kCCSuccess {
+                try output.prefix(size).write(to: file, options: .atomic)
+                return
+            }
+        }
+        throw DownloadError.unsupported("Couldn't decrypt part of the video.")
+    }
+
+    // MARK: - Progress
+
+    /// Known when every piece is a range of bytes.
+    private lazy var exactTotal: Int64? = {
+        let sizes = parts.flatMap { $0 }.map { p in p.bytes.map { Int64($0.count) } ?? (p.key == nil ? p.range.map { Int64($0.count) } : nil) }
+        return sizes.contains(nil) ? nil : sizes.reduce(Int64(0)) { $0.plus($1!) }
+    }()
+
+    func snapshot() -> JobSnapshot {
+        lock.withLock {
+            var s = JobSnapshot()
+            s.phase = isOffline ? .offline : alive == nil ? .connecting : !trouble.isEmpty && monotonicNow() - alive! > 5 ? .retrying : .downloading
+            s.received = received
+            s.resumable = true
+            s.totalIsExact = exactTotal != nil
+            s.speed = meter.rate
+            s.connections = workers.prefix(min(connections, Self.most)).map(\.info)
+            guard !pieces.isEmpty else { return s }
+
+            let all = pieces.flatMap { $0 }, count = Double(max(1, all.count))
+            if let exactTotal { s.total = exactTotal }
+            else {
+                let known = pieces.map { list in (sum: Self.sum(list), count: list.count { switch $0 { case .here, .added: true; default: false } }) }
+                if zip(known, pieces).allSatisfy({ $0.count > 0 || $1.isEmpty }) {
+                    s.total = max(received, zip(known, pieces).reduce(Int64(0)) { $0.plus(Int64(checked: Double($1.0.sum) * Double($1.1.count) / Double(max(1, $1.0.count))) ?? 0) })
+                }
+                s.fraction = Double(all.count { switch $0 { case .waiting, .active: false; default: true } }) / count
+            }
+            // Neighbouring pieces in the same state are drawn as one.
+            var i = 0
+            while i < all.count {
+                func kind(_ p: Piece) -> Int { switch p { case .waiting: 0; case .active: 1; default: 2 } }
+                var j = i
+                while j < all.count, kind(all[j]) == kind(all[i]), kind(all[i]) != 1 || j == i { j += 1 }
+                s.spans.append(Stretch(start: Double(i) / count, filled: Double(kind(all[i]) == 2 ? j : i) / count, end: Double(j) / count, active: kind(all[i]) == 1))
+                i = j
+            }
+            return s
+        }
+    }
+}
+
+/// Fetches one piece at a time into a file, over its own connection.
+private final class Worker: SessionGuard, URLSessionDataDelegate, @unchecked Sendable {
+    let index: Int
+    private let limiters: [RateLimiter]
+    private var session: URLSession!
+    private let lock = NSLock()
+    private var task: URLSessionDataTask?
+    private var waiter: CheckedContinuation<Void, Error>?
+    private var handle: FileHandle?
+    private var failure: DownloadError?
+    private var onBytes: ((Int) -> Void)?
+    private var answered = false
+    private var range: Range<Int64>?
+    /// How many more bytes there may be.
+    private var room: Int64 = 0
+    private let interrupt = DispatchSemaphore(value: 0)
+
+    // Guarded by the job's lock, except for being bumped here.
+    private(set) var bytes: Int64 = 0
+    var meter = SpeedMeter()
+
+    init(_ spec: RequestSpec, index: Int, configuration: URLSessionConfiguration, limiters: [RateLimiter]) {
+        self.index = index
+        self.limiters = limiters
+        super.init(spec)
+        let q = OperationQueue()
+        q.maxConcurrentOperationCount = 1
+        session = URLSession(configuration: configuration, delegate: self, delegateQueue: q)
+    }
+
+    var isReceiving: Bool { lock.withLock { task != nil && answered } }
+    var info: ConnectionInfo {
+        let (busy, answered) = lock.withLock { (task != nil, self.answered) }
+        return ConnectionInfo(id: index, received: bytes, speed: busy ? meter.rate : 0, status: !busy ? .idle : answered ? .receiving : .connecting)
+    }
+
+    func close() { session.invalidateAndCancel(); interrupt.signal() }
+    func abort() { lock.withLock { task }?.cancel(); interrupt.signal() }
+
+    /// - Parameter range: what was asked for, if that isn't all of it.
+    func fetch(_ request: URLRequest, to file: URL, range: Range<Int64>?, most: Int64, onBytes: @escaping (Int) -> Void) async throws {
+        guard FileManager.default.createFile(atPath: file.path, contents: nil) else { throw DownloadError.cannotWrite("the folder isn't writable") }
+        let handle = try FileHandle(forWritingTo: file)
+        defer { try? handle.close() }
+        var request = request
+        request.timeoutInterval = 25
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+                let t = session.dataTask(with: request)
+                let cancelled: Bool = lock.withLock {
+                    if Task.isCancelled { return true }
+                    task = t; waiter = c; self.handle = handle; failure = nil; self.onBytes = onBytes; answered = false; self.range = range; room = range.map { Int64($0.count) } ?? most
+                    return false
+                }
+                if cancelled { c.resume(throwing: CancellationError()) } else { t.resume() }
+            }
+        } onCancel: { settle(CancellationError(), cancel: true) }
+        guard range == nil || lock.withLock({ room == 0 }) else { throw DownloadError.network("The connection was lost.") }
+    }
+
+    private func settle(_ error: Error?, cancel: Bool = false) {
+        let (c, t): (CheckedContinuation<Void, Error>?, URLSessionDataTask?) = lock.withLock {
+            defer { waiter = nil; task = nil; handle = nil; onBytes = nil }
+            return (waiter, task)
+        }
+        if cancel { t?.cancel(); interrupt.signal() }
+        if let error { c?.resume(throwing: error) } else { c?.resume() }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        let http = response as? HTTPURLResponse, status = http?.statusCode ?? 0
+        let ok = lock.withLock { () -> Bool in
+            answered = true
+            if let range {
+                // A server that ignores the range would hand us the whole file for every piece.
+                if status == 200 { failure = .unsupported("This server only sends whole files, so Downpour can’t take parts of one.") }
+                else if status == 206 { if ContentRange(http?.value(forHTTPHeaderField: "Content-Range"))?.start != range.lowerBound { failure = .network("The server sent the wrong part of the file.") } }
+                else { failure = .http(status) }
+            } else if !(200..<300).contains(status) { failure = .http(status) }
+            return failure == nil
+        }
+        completionHandler(ok ? .allow : .cancel)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let (h, report) = lock.withLock { () -> (FileHandle?, ((Int) -> Void)?) in
+            guard dataTask === task else { return (nil, nil) }
+            room -= Int64(data.count)
+            if room < 0 { failure = .network("The server sent more than it was asked for.") }
+            return (handle, onBytes)
+        }
+        guard let h else { return }
+        guard lock.withLock({ failure == nil }) else { return dataTask.cancel() }
+        do { try h.write(contentsOf: data) } catch {
+            lock.withLock { failure = .diskFull(needed: Int64(data.count)) }
+            dataTask.cancel()
+            return
+        }
+        bytes += Int64(data.count)
+        report?(data.count)
+        let wait = limiters.map { $0.charge(data.count) }.max() ?? 0
+        if wait > 0.005 {
+            while interrupt.wait(timeout: .now()) == .success {}
+            _ = interrupt.wait(timeout: .now() + min(wait, 20))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task finished: URLSessionTask, didCompleteWithError error: Error?) {
+        guard lock.withLock({ finished === task }) else { return }
+        let why = lock.withLock { failure }
+        // An abort (after sleep, say) is a reason to try again, not to give up.
+        let cancelled = (error as NSError?)?.code == NSURLErrorCancelled
+        settle(why ?? (cancelled ? DownloadError.network("The connection was reset.") : error))
+    }
+}
+
+/// Encryption keys are small and shared by many pieces, so each is fetched once.
+private actor KeyCache {
+    private let fetcher: Fetcher
+    private var keys: [URL: SharedWork<Data>] = [:]
+    init(_ fetcher: Fetcher) { self.fetcher = fetcher }
+
+    func key(_ url: URL) async throws -> Data {
+        let work = keys[url] ?? SharedWork { [fetcher] in try await fetcher.get(url).0 }
+        keys[url] = work
+        // One that didn't come is asked for again with the next piece.
+        do { return try await work.value() } catch { if keys[url] === work { keys[url] = nil }; throw error }
+    }
+}

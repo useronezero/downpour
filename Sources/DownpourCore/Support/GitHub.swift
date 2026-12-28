@@ -53,20 +53,7 @@ extension GitHubRelease.Asset {
         let job = SegmentedDownload(spec: RequestSpec(url: url), part: part, state: state, options: options)
         let ticker = Task { while !Task.isCancelled { progress(job.snapshot().received); try? await Task.sleep(for: .milliseconds(200)) } }
         defer { ticker.cancel() }
-        let answer = Answer<URL>()
-        let result: URL = try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { c in
-                answer.wait(c)
-                job.onEvent = { event in
-                    switch event {
-                    case .ready: break
-                    case .finished(let url): answer.give(.success(url))
-                    case .failed(let error): answer.give(.failure(error))
-                    }
-                }
-                job.start()
-            }
-        } onCancel: { job.stop { answer.give(.failure(CancellationError())) } }
+        let result = try await job.run()
         progress(size)
         guard try await Checksum.sha256.compute(result) == digest.dropFirst(7).lowercased() else {
             try? FileManager.default.removeItem(at: result)

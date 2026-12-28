@@ -1055,7 +1055,7 @@ private final class Search: @unchecked Sendable {
             } else if e.isList { lock.withLock { put(.ask(Question(address: address, page: q.page)), .asking, 1) } }
             else if e.isGuess { consider(Tip(url: Self.plain(address), way: .media, text: e.title, page: q.page, picture: e.picture)) }
             else {
-                let id = list(e, Self.usual(e, address), address, q)
+                let id = list(e, MediaInspector.standardChoices(for: address, seconds: e.seconds, soundOnly: e.isMusic), address, q)
                 // A few can be asked about one by one. For the rest of a long list, that would take minutes.
                 if let id, entries.count <= 6 || e.id != nil && e.id == watched || e.title == nil { lock.withLock { put(.ask(Question(address: address, page: q.page, isOnlyVideo: true, find: id)), .asking, 1) } }
             }
@@ -1067,7 +1067,7 @@ private final class Search: @unchecked Sendable {
         guard let id = ContentFinder.video(at: tip.url), lock.withLock({ videos.insert(id).inserted }) else { return }
         let e = Entry(info: ["title": name(for: tip) as Any, "thumbnail": tip.picture?.absoluteString as Any]), q = Question(address: tip.url, page: tip.page)
         // Without a title it needs one, and before anybody asks about players that may have nothing to play.
-        if let find = list(e, Self.usual(e, tip.url), tip.url, q, named: id.replacingOccurrences(of: ":", with: " ")), e.title == nil { lock.withLock { put(.ask(Question(address: tip.url, page: tip.page, isOnlyVideo: true, find: find)), .asking, 1) } }
+        if let find = list(e, MediaInspector.standardChoices(for: tip.url, seconds: e.seconds, soundOnly: e.isMusic), tip.url, q, named: id.replacingOccurrences(of: ":", with: " ")), e.title == nil { lock.withLock { put(.ask(Question(address: tip.url, page: tip.page, isOnlyVideo: true, find: find)), .asking, 1) } }
     }
 
     /// A video as yt-dlp describes it, briefly in a list or with everything about it.
@@ -1102,15 +1102,6 @@ private final class Search: @unchecked Sendable {
 
     /// Without what yt-dlp has attached to it for itself.
     private static func plain(_ address: URL) -> URL { address.absoluteString.range(of: "#__youtubedl_smuggle").flatMap { URL(string: String(address.absoluteString[..<$0.lowerBound])) } ?? address }
-
-    /// The usual qualities, for videos that nobody has asked about yet. Those that a video doesn't have become the next best.
-    private static func usual(_ e: Entry, _ address: URL) -> [MediaChoice] {
-        func offer(_ formats: [[String: Any]]) -> [MediaChoice] { MediaInspector.offer(["formats": formats, "duration": e.seconds as Any], page: address).choices }
-        let sound: [String: Any] = ["vcodec": "none", "acodec": "mp4a", "ext": "m4a"], any: [String: Any] = ["vcodec": "avc1", "acodec": "mp4a", "ext": "mp4"]
-        if e.isMusic { return offer([sound]) }
-        let best = offer([any, sound])
-        return best.prefix(1) + offer([1080, 720, 480].map { any.merging(["height": $0]) { $1 } }).filter { $0.ext == "mp4" } + best.dropFirst()
-    }
 
     @discardableResult
     private func list(_ e: Entry, _ choices: [MediaChoice], _ address: URL, _ q: Question, isOnly: Bool = false, named: String? = nil) -> Int? {

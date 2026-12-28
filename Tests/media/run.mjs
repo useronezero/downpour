@@ -101,7 +101,7 @@ const tests = {
     const a = [s.url + '/ts/master.m3u8', '--pick', '720p', '-n', '2', '-o', out('res.mp4')];
     const r = await cliRun([...a, '--stop-after', '3000000']); check(r.includes('stopped'), r);
     await cliRun(a);
-    const twice = Object.entries(s.stats.hits).filter(([k, n]) => k.endsWith('.ts') && n > 1).length; check(twice <= 2, `${twice} pieces fetched again`);
+    const twice = Object.entries(s.stats.hits).filter(([k, n]) => k.endsWith('.ts') && n > 1).length; check(twice <= 3, `${twice} pieces fetched again`); // the two that were under way, and one to see that it is the same video
     return good(out('res.mp4'));
   },
 };
