@@ -1,35 +1,32 @@
 import Foundation
 
 /// Makes one ordinary MP4 file of a picture and a sound that have a file each, or of a video that came in many small
-/// pieces. Nothing is re-encoded. macOS can do this too, but it leaves out everything after a missing piece, and it
-/// starts sound and picture together even when one of them should come later.
+/// pieces, whether those are MP4 themselves or a transport stream. Nothing is re-encoded. macOS can do this too, but it
+/// leaves out everything after a missing piece, and it starts sound and picture together even when one of them should
+/// come later.
 ///
 /// MP4 is made of nested boxes: a length, four letters that say what it is, and the contents. The pictures and the
 /// moments of sound ("samples") lie somewhere in the file, and tables say where. A file in pieces has a small table in
 /// front of each of them.
 enum MP4Joiner {
     /// Ticks in a second, for the times that sound and picture share.
-    private static let second: Int64 = 90_000
+    static let second: Int64 = 90_000
 
     /// - Parameters:
     ///   - inputs: one file with everything, or one with the picture and one with the sound.
     ///   - soundOnly: leaves out the picture.
     /// - Returns: the new file, in the folder `work`.
     static func join(_ inputs: [URL], in work: URL, soundOnly: Bool = false) throws -> URL {
-        let tracks = soundOnly ? Array(try inputs.lazy.compactMap { try Track($0, isPicture: false) }.prefix(1)) : try JoinInput.pick(inputs) { try Track($0, isPicture: $1) }
-        guard !tracks.isEmpty else { throw DownloadError.unsupported("This video has no sound.") }
-        // The pieces of a stream count from when that began, which can be days ago.
-        let zero = tracks.map(\.begin).min()!
-
-        // Half a second of the picture, then half a second of the sound, and so on.
-        var chunks: [Chunk] = [], next = tracks.map { _ in 0 }
-        while let t = tracks.indices.filter({ next[$0] < tracks[$0].samples.count }).min(by: { tracks[$0].due(next[$0]) < tracks[$1].due(next[$1]) }) {
-            let track = tracks[t], samples = track.samples, start = next[t]
-            var size = 0
-            repeat { size += Int(samples[next[t]].size); next[t] += 1 }
-            while next[t] < samples.count && samples[next[t]].time - samples[start].time < track.scale / 2 && samples[next[t]].kind == samples[start].kind
-            chunks.append(Chunk(track: t, samples: start..<next[t], size: size))
+        func isStream(_ url: URL) -> Bool { Muxer.container(of: url) != "mp4" }
+        func open(_ url: URL, _ isPicture: Bool) throws -> Track? {
+            try isStream(url) ? StreamTrack.open(url, only: isPicture).first : FileTrack(url, isPicture: isPicture)
         }
+        let tracks = soundOnly ? Array(try inputs.lazy.compactMap { try open($0, false) }.prefix(1)) : inputs.count == 1 && isStream(inputs[0]) ? try StreamTrack.open(inputs[0]) : try JoinInput.pick(inputs, open)
+        guard !tracks.isEmpty else { throw DownloadError.unsupported("This video has no sound.") }
+        lineUp(tracks)
+        // The pieces of a stream count from when that began, which can be days ago. A video begins with its first picture, not with
+        // a black one, even if the sound is a blink ahead. That is where encoders get going.
+        let first = tracks.map(\.begin).min()!, zero = tracks[0].begin - first < second / 8 ? tracks[0].begin : first, chunks = plan(tracks)
 
         // A table that names the same bytes again and again could fill the disk.
         let size = chunks.reduce(0) { $0 + $1.size }
@@ -45,15 +42,44 @@ enum MP4Joiner {
         for d in [type, tables, data] { try out.write(d) }
         for c in chunks {
             try Task.checkCancellation()
-            var stretch = 0..<0
-            for s in tracks[c.track].samples[c.samples] {
-                if s.at != stretch.upperBound { try out.copy(stretch, of: tracks[c.track].file); stretch = s.at..<s.at }
-                stretch = stretch.lowerBound..<s.at + Int(s.size)
-            }
-            try out.copy(stretch, of: tracks[c.track].file)
+            try tracks[c.track].copy(c.samples, to: out)
         }
         try out.finish()
         return result
+    }
+
+    /// Half a second of the picture, then half a second of the sound, and so on. What comes out of one stream stays in its order.
+    private static func plan(_ tracks: [Track]) -> [Chunk] {
+        var chunks: [Chunk] = [], next = tracks.map { _ in 0 }
+        func left(but not: Int? = nil) -> [Int] { tracks.indices.filter { $0 != not && next[$0] < tracks[$0].samples.count } }
+        while let t = left().min(by: { tracks[$0].order(next[$0]) < tracks[$1].order(next[$1]) }) {
+            let track = tracks[t], samples = track.samples, start = next[t], end = track.isInOrder ? left(but: t).map { tracks[$0].order(next[$0]) }.min() : nil
+            var size = 0
+            repeat { size += Int(samples[next[t]].size); next[t] += 1 }
+            while next[t] < samples.count && samples[next[t]].time - samples[start].time < track.scale / 2 && samples[next[t]].kind == samples[start].kind && end.map({ track.order(next[t]) < $0 }) ?? true
+            chunks.append(Chunk(track: t, samples: start..<next[t], size: size))
+        }
+        return chunks
+    }
+
+    /// After an advert, the clock can be another one. This puts the parts with a clock of their own one after the other.
+    /// Picture and sound move by the same amount, so that they stay together.
+    private static func lineUp(_ tracks: [Track]) {
+        // The clock of a stream has nothing to do with that of an ordinary file.
+        let isMixed = Set(tracks.map(\.isInPieces)).count > 1, isOneClock = !isMixed && tracks.allSatisfy(\.hasClock) && Set(tracks.map(\.parts.count)).count == 1
+        for group in isOneClock ? [tracks] : tracks.map({ [$0] }) {
+            var end: Int64 = 0
+            for n in group[0].parts.indices {
+                let spans = group.compactMap { $0.span(n) }
+                guard let start = spans.map(\.lowerBound).min(), let stop = spans.map(\.upperBound).max() else { continue }
+                let move = n == 0 ? 0 : end - start
+                group.forEach { $0.move(n, by: move) }
+                end = stop + move
+            }
+        }
+        tracks.forEach { $0.arrange() }
+        // Then both begin at the beginning. And some sound doesn't say when it begins. It does that with the picture.
+        for t in tracks where isMixed ? t.isInPieces : !t.hasClock { t.begin = isMixed ? 0 : tracks[0].begin }
     }
 
     /// Whether it is an ordinary file already, with one table for everything.
@@ -87,6 +113,40 @@ enum MP4Joiner {
         return found.isSuperset(of: [32, 33, 34]) ? kind.prefix(4) + Data("hvc1".utf8) + kind.dropFirst(8) : nil
     }
 
+    /// A silent moment of AAC for as many loudspeakers. It says what there is for each of them, and that there is nothing in it.
+    static func silence(for layout: Int) -> Data? {
+        // One loudspeaker, a pair, or the deep one.
+        guard let parts = [1: [0], 2: [1], 3: [0, 1], 4: [0, 1, 0], 5: [0, 1, 1], 6: [0, 1, 1, 3], 7: [0, 1, 1, 1, 3]][layout] else { return nil }
+        var bits: [Bool] = [], used = [0, 0, 0, 0]
+        func add(_ v: Int, _ n: Int) { for i in (0..<n).reversed() { bits.append(v >> i & 1 == 1) } }
+        for p in parts {
+            add(p, 3)
+            add(used[p], 4)
+            used[p] += 1
+            // Its loudness, a long window without any bands, and no extras.
+            add(0, p == 1 ? 45 : 22)
+        }
+        add(7, 3)
+        return Data(stride(from: 0, to: bits.count, by: 8).map { i in (0..<8).reduce(UInt8(0)) { $0 << 1 | (i + $1 < bits.count && bits[i + $1] ? 1 : 0) } })
+    }
+
+    /// The same for sound that an MP4 describes like this. Nil if it is something else.
+    private static func silence(like kind: Data) -> Data? {
+        // Behind a 4, there is what kind of sound it is, and behind a 5, what its decoder has to know.
+        guard kind.dropFirst(4).starts(with: Data("mp4a".utf8)), let start = kind.range(of: Data("esds".utf8))?.upperBound else { return nil }
+        let about = [UInt8](kind[start...])
+        for i in about.indices.dropLast(16) where about[i] == 4 {
+            var at = i + 1
+            while at < about.count, about[at] & 0x80 != 0 { at += 1 }
+            guard at + 16 < about.count, about[at + 1] == 0x40, about[at + 14] == 5 else { continue }
+            at += 15
+            while at < about.count, about[at] & 0x80 != 0 { at += 1 }
+            guard at + 2 < about.count, about[at + 1] >> 3 != 31, (about[at + 1] & 7) << 1 | about[at + 2] >> 7 != 15 else { return nil }
+            return silence(for: Int(about[at + 2] >> 3 & 15))
+        }
+        return nil
+    }
+
     /// The same for a file that otherwise stays as it is.
     static func makePlayable(_ url: URL) {
         guard let file = try? JoinInput(url) else { return }
@@ -106,13 +166,11 @@ enum MP4Joiner {
     }
 
     /// Samples of one track that lie next to each other.
-    private struct Chunk { var track: Int; var samples: Range<Int>; var size: Int }
-
-    // MARK: - Reading
+    struct Chunk { var track: Int; var samples: Range<Int>; var size: Int }
 
     /// One picture, or a moment of sound.
-    private struct Sample {
-        /// Where it is in the file, and when it is decoded.
+    struct Sample {
+        /// Where it is in its source, and when it is decoded. What fills a gap is nowhere. It has the place of the next one, as a negative number.
         var at: Int, time: Int64
         var size: UInt32
         /// How much later it is shown. Some pictures are made from ones that come after them.
@@ -122,32 +180,183 @@ enum MP4Joiner {
         var isKey: Bool
     }
 
-    private final class Track {
-        let file: JoinInput, isPicture: Bool
+    // MARK: - A track
+
+    /// The picture or a sound of the new file: its samples, when each of them plays, and how they are encoded.
+    class Track {
+        let isPicture: Bool
         private(set) var samples: [Sample] = []
         /// How it is encoded. Usually there is one description.
-        private(set) var kinds: [Data] = []
+        final var kinds: [Data] = []
+        /// For sound: a silent moment of each kind, if there is a simple one.
+        final var silences: [Data?] = []
         /// Ticks in a second, for the times of this track.
-        private(set) var scale: Int64 = 0
-        /// Copied as they are: the language, and the size and rotation of the picture.
-        private(set) var language = Data(), look = Data()
-        /// Which stretches of it are played, as the file has it. Nothing is played when `from` is negative.
-        private var edits: [(length: Int64, from: Int64)] = [], isInPieces = false
-        /// When the next sample begins, and how much later that is than the file says.
-        private var clock: Int64 = 0, moved: Int64 = 0, seen = 0, isCut = false, isInterrupted = false
-        /// Where a piece is missing.
-        private var holes: [Range<Int64>] = []
-        // What the last header says: which track is ours, its ticks and descriptions, and for each track, what goes for samples
-        // that say nothing.
-        private var id: UInt64 = 0, ticks: Int64 = 1, known: [UInt8] = [], usual: [UInt64: [UInt64]] = [:]
+        final var scale: Int64 = 0
+        /// The language, and the size and rotation of the picture, as they are in the tables.
+        final var language = Data([0x55, 0xC4]), look = be(UInt32(0x10000)) + Data(count: 12) + be(UInt32(0x10000)) + Data(count: 12) + be(UInt32(1 << 30)) + Data(count: 8)
+        /// Which stretches of it are played, as its source has it. Nothing is played when `from` is negative. A file in pieces doesn't know yet how long they will be.
+        final var edits: [(length: Int64, from: Int64)] = [], isInPieces = false
+        /// Some sound doesn't say when it begins.
+        final var hasClock = true
+        /// When the next sample begins.
+        private(set) var clock: Int64 = 0
+        /// The parts that have a clock of their own: the first sample, and when the last one ends.
+        private(set) var parts: [(first: Int, end: Int64)] = []
+        /// Moments of sound that don't end when the next one begins, and how long they are.
+        private var ends: [(sample: Int, length: Int64)] = []
 
         /// More than half a day of video. The tables are in memory, so there has to be a limit.
         static let most = 3_000_000
 
+        init(isPicture: Bool) { self.isPicture = isPicture }
+
+        /// Writes these samples. They are asked for in their order.
+        func copy(_ range: Range<Int>, to out: JoinOutput) throws { throw DownloadError.damaged }
+        /// Whether its samples have to be written in the order of their source, together with those of other tracks.
+        var isInOrder: Bool { false }
+        /// What has the smallest number is written first.
+        final func order(_ i: Int) -> Int64 { isInOrder ? Int64(samples[i].at < 0 ? -samples[i].at : samples[i].at) : due(i) }
+
+        /// What comes next begins at this time.
+        /// - Parameter part: another number means that the clock isn't the same as before.
+        final func begin(_ time: Int64, part: Int) {
+            let isAnew = parts.count <= part
+            if !isPicture, let last = samples.last, isAnew || abs(time - clock) > scale / 500 { ends.append((samples.count - 1, clock - last.time)) }
+            while parts.count <= part {
+                if !parts.isEmpty { parts[parts.count - 1].end = clock }
+                parts.append((samples.count, 0))
+            }
+            clock = time
+        }
+
+        final func add(at: Int = 0, _ size: Int, for length: Int64, shift: Int64, kind: UInt8, isKey: Bool) throws {
+            guard samples.count < Self.most else { throw DownloadError.unsupported("This video is too long to be joined.") }
+            if parts.isEmpty { parts = [(0, 0)] }
+            // Pieces can overlap a little. Time never goes backwards, but what is shown stays in its place.
+            let time = parts[parts.count - 1].first == samples.count ? clock : max(clock, samples[samples.count - 1].time + 1)
+            samples.append(Sample(at: at, time: time, size: UInt32(size), shift: Int32(clamping: isPicture ? clock + shift - time : shift), kind: kind, isKey: isKey))
+            clock += length
+        }
+
+        // MARK: When it plays
+
+        /// When the track begins in the video, and what is played from then on, in the ticks that sound and picture share.
+        fileprivate(set) var begin: Int64 = 0, stretches: [(length: Int64, from: Int64)] = []
+
+        /// The samples of a part, and when the last one ends.
+        private func content(_ n: Int) -> (samples: Range<Int>, stop: Int64) {
+            n + 1 < parts.count ? (parts[n].first..<parts[n + 1].first, parts[n].end) : (parts[n].first..<samples.count, clock)
+        }
+
+        /// From when to when this part is shown. Nil if the track has nothing in it.
+        fileprivate final func span(_ n: Int) -> Range<Int64>? {
+            let (range, stop) = content(n)
+            guard !range.isEmpty else { return nil }
+            var first = Int64.max, last = Int64.min
+            for i in range {
+                let shown = samples[i].time + Int64(samples[i].shift)
+                first = min(first, shown)
+                last = max(last, shown + max(0, (i + 1 < range.upperBound ? samples[i + 1].time : stop) - samples[i].time))
+            }
+            return shared(first)..<shared(max(first, last))
+        }
+
+        fileprivate final func move(_ n: Int, by time: Int64) {
+            let by = MP4Joiner.convert(time, from: second, to: scale), (range, stop) = content(n)
+            guard let last = range.last else { return }
+            let length = max(0, stop - samples[last].time)
+            for i in range {
+                let time = max(samples[i].time + by, i > 0 ? samples[i - 1].time + 1 : .min), late = time - samples[i].time - by
+                samples[i].time = time
+                // The first pictures of a part can be decoded while the last of the part before are still to be shown.
+                if isPicture { samples[i].shift = Int32(clamping: Int64(samples[i].shift) - late) }
+            }
+            if last == samples.count - 1 { clock = samples[last].time + length }
+        }
+
+        /// Works out what is played, once every sample has its time.
+        fileprivate final func arrange() {
+            let breaks = isPicture || ends.isEmpty ? [] : closeGaps()
+            // Pictures aren't always shown in the order in which they are decoded.
+            let start = samples[0].time
+            var shown = samples.map { $0.time + Int64($0.shift) }, first = shown.min()! - start
+            let raise = max(0, -first)
+            if raise > 0 {
+                // Nothing can be shown before it is decoded. Then all of them are said to be shown later, and the track to begin earlier.
+                for i in samples.indices { samples[i].shift = Int32(clamping: Int64(samples[i].shift) + raise) }
+                shown = samples.map { $0.time + Int64($0.shift) }
+                first = max(0, shown.min()! - start)
+            }
+            let end = samples.indices.map { shown[$0] + length($0) }.max()! - start
+            for e in edits {
+                if e.from < 0 { if stretches.isEmpty { begin += e.length } else { stretches.append((e.length, -1)) }; continue }
+                // It can begin before there is anything to show.
+                let early = shared(max(0, start + first - raise - e.from)), from = max(first, e.from - start + raise), rest = shared(max(0, end - from))
+                if stretches.isEmpty { begin += early }
+                if rest > 0 { stretches.append((isInPieces || e.length <= early ? rest : min(rest, e.length - early), from)) }
+                if isInPieces { break }
+            }
+            if !stretches.contains(where: { $0.from >= 0 }) { (begin, stretches) = (shared(start + first - raise), [(shared(end - first), first)]) }
+            for b in breaks {
+                let last = stretches[stretches.count - 1], before = shared(b.time - start) - shared(last.from)
+                guard last.from >= 0, before > 0, before < last.length else { continue }
+                stretches[stretches.count - 1].length = before
+                stretches += [(b.length, -1), (last.length - before, b.time - start)]
+            }
+        }
+
+        /// Players run through sound without a break. macOS doesn't notice when a moment of it should come later than the one
+        /// before ends, and is early from then on. So gaps are filled with silence, and what overlaps is left out.
+        /// - Returns: where that doesn't work. There the list of what is played has to say so. macOS does it right then, but ffmpeg
+        ///   plays the beginning of the film.
+        private func closeGaps() -> [(time: Int64, length: Int64)] {
+            let old = samples, end = clock
+            var breaks: [(time: Int64, length: Int64)] = [], next = 0, late: Int64 = 0
+            samples = []
+            clock = old[0].time
+            for i in old.indices {
+                if i > 0, next < ends.count, ends[next].sample == i - 1 {
+                    let step = max(1, ends[next].length), silence = old[i].kind < silences.count ? silences[Int(old[i].kind)] : nil
+                    late += old[i].time - old[i - 1].time - ends[next].length
+                    next += 1
+                    if let silence, late > scale / 50, late / step < Self.most / 2 - samples.count {
+                        for _ in 0..<(late + step / 2) / step { samples.append(Sample(at: -old[i].at, time: clock, size: UInt32(silence.count), shift: 0, kind: old[i].kind, isKey: true)); clock += step; late -= step }
+                    } else if late > scale / 20, breaks.count < 10_000 {
+                        breaks.append((clock, shared(late)))
+                        late = 0
+                    }
+                }
+                let length = next < ends.count && ends[next].sample == i ? ends[next].length : (i + 1 < old.count ? old[i + 1].time : end) - old[i].time
+                if late < -scale / 20, late + length < scale / 100 { late += length; continue }
+                samples.append(old[i])
+                samples[samples.count - 1].time = clock
+                clock += length
+            }
+            return breaks
+        }
+
+        /// How long the sample is there. The last one stays until the end.
+        final func length(_ i: Int) -> Int64 { (i + 1 < samples.count ? samples[i + 1].time : max(clock, samples[i].time)) - samples[i].time }
+        final var length: Int64 { samples.last!.time + length(samples.count - 1) - samples[0].time }
+        /// When it is needed.
+        final func due(_ i: Int) -> Int64 { begin + shared(samples[i].time - samples[0].time) - shared(stretches[0].from) }
+        private func shared(_ t: Int64) -> Int64 { MP4Joiner.convert(t, from: scale, to: second) }
+    }
+
+    // MARK: - Reading
+
+    /// A track of an MP4 file.
+    private final class FileTrack: Track {
+        let file: JoinInput
+        private var seen = 0, isCut = false, isInterrupted = false
+        // What the last header says: which track is ours, its ticks and descriptions, and for each track, what goes for samples
+        // that say nothing.
+        private var id: UInt64 = 0, ticks: Int64 = 1, known: [UInt8] = [], usual: [UInt64: [UInt64]] = [:]
+
         /// Nil if there is none of the kind in this file.
         init?(_ url: URL, isPicture: Bool) throws {
             file = try JoinInput(url)
-            self.isPicture = isPicture
+            super.init(isPicture: isPicture)
             var at = 0
             while let b = try file.box(at, file.count) {
                 try Task.checkCancellation()
@@ -157,8 +366,18 @@ enum MP4Joiner {
                 at = b.contents.upperBound
             }
             if kinds.isEmpty { return nil }
-            guard !samples.isEmpty else { throw DownloadError.damaged }
-            arrange()
+            // The end of the file can be missing, but not half of it.
+            guard !samples.isEmpty, samples.count > seen / 10 * 9 else { throw DownloadError.damaged }
+        }
+
+        override func copy(_ range: Range<Int>, to out: JoinOutput) throws {
+            var stretch = 0..<0
+            for s in samples[range] {
+                if s.at < 0 { try out.copy(stretch, of: file); stretch = 0..<0; try out.write(silences[Int(s.kind)] ?? Data()); continue }
+                if s.at != stretch.upperBound { try out.copy(stretch, of: file); stretch = s.at..<s.at }
+                stretch = stretch.lowerBound..<s.at + Int(s.size)
+            }
+            try out.copy(stretch, of: file)
         }
 
         /// There can be another one later on, when a video that comes in pieces was interrupted by an advert.
@@ -178,7 +397,7 @@ enum MP4Joiner {
                     guard d.type != "encv", d.type != "enca" else { throw DownloadError.protected }
                     guard d.contents.count < 1 << 20, kinds.count < 200 else { throw DownloadError.damaged }
                     let said = try file.data(d.whole), kind = MP4Joiner.renamed(said) ?? said, n = kinds.firstIndex(of: kind) ?? kinds.count
-                    if n == kinds.count { kinds.append(kind) }
+                    if n == kinds.count { kinds.append(kind); silences.append(isPicture ? nil : MP4Joiner.silence(like: kind)) }
                     known.append(UInt8(n))
                 }
                 guard scale == 0 else { isInterrupted = true; return }
@@ -254,7 +473,7 @@ enum MP4Joiner {
                 }
                 let take = reader(tfhd, given, 8)
                 let base = try take(0x01, 8).map { Int(clamping: $0) } ?? (given & 0x2_0000 != 0 ? moof.start : end), kind = try take(0x02, 4) ?? usual[0], length = try take(0x08, 4) ?? usual[1], size = try take(0x10, 4) ?? usual[2], flags = try take(0x20, 4) ?? usual[3]
-                if isOurs, let tfdt = parts.first(where: { $0.type == "tfdt" }) { begin(convert(Int64(clamping: try file.number(tfdt, 4, file.isLong(tfdt) ? 8 : 4)), from: ticks, to: scale)) }
+                if isOurs, let tfdt = parts.first(where: { $0.type == "tfdt" }) { start(convert(Int64(clamping: try file.number(tfdt, 4, file.isLong(tfdt) ? 8 : 4)), from: ticks, to: scale)) }
                 var at = base
                 for trun in parts where trun.type == "trun" {
                     let given = try file.number(trun, 0), take = reader(trun, given, 8), count = try file.number(trun, 4)
@@ -276,12 +495,9 @@ enum MP4Joiner {
 
         /// Every piece says when it begins. If one is missing, the last picture stays until the next one. After an advert,
         /// the count can start anew.
-        private func begin(_ time: Int64) {
-            let step = time + moved - clock
-            if samples.isEmpty { clock = time } else if isInterrupted || step < -scale || step > min(60 * scale, 1 << 31) { moved = clock - time } else if !isCut {
-                if step > scale / 10 { holes.append(clock..<clock + step) }
-                clock += step
-            }
+        private func start(_ time: Int64) {
+            let step = time - clock
+            if !isCut { begin(time, part: parts.isEmpty || !(isInterrupted || step < -scale || step > min(60 * scale, 1 << 31)) ? max(0, parts.count - 1) : parts.count) }
             isInterrupted = false
         }
 
@@ -290,50 +506,16 @@ enum MP4Joiner {
             guard seen < Self.most else { throw DownloadError.unsupported("This video is too long to be joined.") }
             seen += 1
             // The end of the file can be missing.
-            if at < 0 || at > file.count || size > UInt64(file.count - at) { isCut = true }
+            if at < 0 || at > file.count || size > UInt64(file.count - at) || size > UInt32.max { isCut = true }
             guard !isCut else { return }
-            let late = Int64(Int32(truncatingIfNeeded: shift))
-            samples.append(Sample(at: at, time: max(clock, samples.last.map { $0.time + 1 } ?? clock), size: UInt32(size), shift: Int32(clamping: late.signum() * convert(abs(late), from: ticks, to: scale)), kind: known[Int(kind) - 1], isKey: isKey))
-            clock += min(convert(length, from: ticks, to: scale), 1 << 30)
+            try add(at: at, Int(size), for: min(convert(length, from: ticks, to: scale), 1 << 30), shift: convert(Int64(Int32(truncatingIfNeeded: shift)), from: ticks, to: scale), kind: known[Int(kind) - 1], isKey: isKey)
         }
-
-        // MARK: What to make of it
-
-        /// When the track begins in the video, and what is played from then on, in the ticks that sound and picture share.
-        private(set) var begin: Int64 = 0, stretches: [(length: Int64, from: Int64)] = []
-
-        private func arrange() {
-            // Pictures aren't always shown in the order in which they are decoded.
-            let start = samples[0].time, shown = samples.map { $0.time + Int64($0.shift) }, first = shown.min()! - start, end = samples.indices.map { shown[$0] + length($0) }.max()! - start
-            for e in edits {
-                if e.from < 0 { if stretches.isEmpty { begin += e.length } else { stretches.append((e.length, -1)) }; continue }
-                // It can begin before there is anything to show. A file in pieces doesn't know yet how long it will be.
-                let early = shared(max(0, start + first - e.from)), from = max(first, e.from - start), rest = shared(end - from)
-                if stretches.isEmpty { begin += early }
-                if rest > 0 { stretches.append((isInPieces || e.length <= early ? rest : min(rest, e.length - early), from)) }
-                if isInPieces { break }
-            }
-            if !stretches.contains(where: { $0.from >= 0 }) { (begin, stretches) = (shared(start + first), [(shared(end - first), first)]) }
-            // QuickTime plays sound without a break, unless it is told to be silent for a while.
-            for hole in isPicture ? [] : holes.prefix(10_000) {
-                let last = stretches[stretches.count - 1], from = shared(hole.lowerBound - start), to = shared(hole.upperBound - start), before = from - shared(last.from)
-                guard before > 0, last.length > before + to - from else { continue }
-                stretches[stretches.count - 1].length = before
-                stretches += [(to - from, -1), (last.length - before - (to - from), hole.upperBound - start)]
-            }
-        }
-
-        /// How long the sample is there. The last one stays until the end.
-        func length(_ i: Int) -> Int64 { (i + 1 < samples.count ? samples[i + 1].time : max(clock, samples[i].time)) - samples[i].time }
-        var length: Int64 { samples.last!.time + length(samples.count - 1) - samples[0].time }
-        /// When it is needed.
-        func due(_ i: Int) -> Int64 { begin + shared(samples[i].time - samples[0].time) - shared(stretches[0].from) }
-        private func shared(_ t: Int64) -> Int64 { convert(max(0, t), from: scale, to: second) }
     }
 
     /// Between two ways of counting time. Nothing real is as long as the limit, which keeps the numbers from overflowing.
-    private static func convert(_ t: Int64, from a: Int64, to b: Int64) -> Int64 {
-        a == b ? min(t, 1 << 60) : min(t / a, (1 << 60) / b) * b + (t % a * b + a / 2) / a
+    static func convert(_ t: Int64, from a: Int64, to b: Int64) -> Int64 {
+        if t < 0 { return t == .min ? -(1 << 60) : -convert(-t, from: a, to: b) }
+        return a == b ? min(t, 1 << 60) : min(t / a, (1 << 60) / b) * b + (t % a * b + a / 2) / a
     }
 
     // MARK: - Writing
@@ -378,10 +560,14 @@ enum MP4Joiner {
 
             var edits = track.stretches
             if track.begin > zero { edits.insert((track.begin - zero, -1), at: 0) }
+            let early = zero - track.begin
+            if early > 0, edits[0].length > early { edits[0] = (edits[0].length - early, edits[0].from + convert(early, from: second, to: track.scale)) }
             // The beginning of a stretch is counted in the track's own ticks, and with a sign.
             let whole = edits.reduce(0) { $0 + $1.length }, isLong = whole > UInt32.max, isLongInside = track.length > UInt32.max, isLongEdit = isLong || edits.contains { $0.from > Int32.max }
             all = max(all, whole)
-            return box("trak", box("tkhd", head(isLong, 7), time(0, isLong), time(0, isLong), be(UInt32(t + 1)), be(UInt32(0)), time(whole, isLong), Data(count: 12), be(UInt16(track.isPicture ? 0 : 0x100)), be(UInt16(0)), track.look),
+            // Of several sounds, such as languages, only the first plays, and a menu has the others.
+            let isSpare = !track.isPicture && t > 0 && !tracks[t - 1].isPicture, group = UInt16(!track.isPicture && tracks.count { !$0.isPicture } > 1 ? 1 : 0)
+            return box("trak", box("tkhd", head(isLong, isSpare ? 6 : 7), time(0, isLong), time(0, isLong), be(UInt32(t + 1)), be(UInt32(0)), time(whole, isLong), Data(count: 10), be(group), be(UInt16(track.isPicture ? 0 : 0x100)), be(UInt16(0)), track.look),
                        box("edts", box("elst", head(isLongEdit), be(UInt32(edits.count)), edits.reduce(into: Data()) { $0 += time($1.length, isLongEdit) + time($1.from, isLongEdit) + be(UInt32(0x10000)) })),
                        box("mdia", box("mdhd", head(isLongInside), time(0, isLongInside), time(0, isLongInside), be(UInt32(track.scale)), time(track.length, isLongInside), track.language, be(UInt16(0))),
                            box("hdlr", be(UInt64(0)), Data((track.isPicture ? "vide" : "soun").utf8), Data(count: 13)),
@@ -391,9 +577,9 @@ enum MP4Joiner {
         return box("moov", box("mvhd", head(isLong), time(0, isLong), time(0, isLong), be(UInt32(second)), time(all, isLong), be(UInt32(0x10000)), be(UInt16(0x100)), Data(count: 10), square, Data(count: 24), be(UInt32(tracks.count + 1))), traks.reduce(Data(), +))
     }
 
-    private static func be<T: FixedWidthInteger>(_ v: T) -> Data { withUnsafeBytes(of: v.bigEndian) { Data($0) } }
+    static func be<T: FixedWidthInteger>(_ v: T) -> Data { withUnsafeBytes(of: v.bigEndian) { Data($0) } }
 
-    private static func box(_ type: String, _ contents: Data...) -> Data { be(UInt32(8 + contents.reduce(0) { $0 + $1.count })) + Data(type.utf8) + contents.reduce(Data(), +) }
+    static func box(_ type: String, _ contents: Data...) -> Data { be(UInt32(8 + contents.reduce(0) { $0 + $1.count })) + Data(type.utf8) + contents.reduce(Data(), +) }
 }
 
 private struct Box {

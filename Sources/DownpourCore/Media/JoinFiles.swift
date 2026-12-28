@@ -6,7 +6,8 @@ final class JoinInput {
     let count: Int
     private let fd: Int32
     /// The part of the file that is in memory, and where that begins.
-    private var window: [UInt8], start = 0, filled = 0
+    private let window: UnsafeMutableRawBufferPointer
+    private var start = 0, filled = 0
 
     init(_ url: URL) throws {
         fd = open(url.path, O_RDONLY | O_CLOEXEC)
@@ -14,10 +15,13 @@ final class JoinInput {
         var info = stat()
         fstat(fd, &info)
         count = Int(info.st_size)
-        window = [UInt8](repeating: 0, count: min(1 << 20, max(16, count)))
+        window = .allocate(byteCount: min(1 << 20, max(16, count)), alignment: 16)
     }
 
-    deinit { close(fd) }
+    deinit {
+        close(fd)
+        window.deallocate()
+    }
 
     /// Makes sure that these bytes are in memory. Returns where.
     private func load(_ at: Int, _ n: Int) throws -> Int {
@@ -26,7 +30,7 @@ final class JoinInput {
         start = at
         filled = 0
         while filled < n {
-            let got = window.withUnsafeMutableBytes { pread(fd, $0.baseAddress! + filled, $0.count - filled, off_t(at + filled)) }
+            let got = pread(fd, window.baseAddress! + filled, window.count - filled, off_t(at + filled))
             if got < 0, errno == EINTR { continue }
             guard got > 0 else { throw got < 0 ? DownloadError.unsupported("Couldn’t read what was downloaded: \(String(cString: strerror(errno))).") : .damaged }
             filled += got
@@ -35,6 +39,12 @@ final class JoinInput {
     }
 
     func byte(_ at: Int) throws -> UInt8 { window[try load(at, 1)] }
+
+    /// A stretch of at most a megabyte, right where it was read. The next call to any of these functions can replace it.
+    func view(_ at: Int, _ n: Int) throws -> UnsafeRawBufferPointer {
+        let i = try load(at, n)
+        return UnsafeRawBufferPointer(rebasing: window[i..<i + n])
+    }
 
     /// A number of up to eight bytes, the largest digit first.
     func number(_ at: Int, _ size: Int) throws -> UInt64 {
@@ -47,7 +57,7 @@ final class JoinInput {
         var at = range.lowerBound
         while at < range.upperBound {
             let i = try load(at, 1), n = min(range.upperBound - at, start + filled - at)
-            try window.withUnsafeBytes { try use(UnsafeRawBufferPointer(rebasing: $0[i..<i + n])) }
+            try use(UnsafeRawBufferPointer(rebasing: window[i..<i + n]))
             at += n
         }
     }
@@ -90,7 +100,7 @@ final class JoinOutput {
 
     var count: Int { written + waiting.count }
 
-    func write(_ d: Data) throws {
+    func write(_ d: some Sequence<UInt8>) throws {
         waiting.append(contentsOf: d)
         if waiting.count >= 4 << 20 { try flush() }
     }
