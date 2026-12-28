@@ -216,12 +216,13 @@ async function add(url, tab, name) {
 // ---------------------------------------------------------------- What a tab has loaded
 
 /**
- * tabId → { finds, pieces, requests }. `finds` are playlists and media files: [{ key, kind, url, size, ext, mime,
- * headers, scripted, unsure, frame, time }], see `remember` in rules.js. `requests` could say more: [{ url, headers, frame }].
+ * tabId → { finds, pieces, requests, frames }. `finds` are playlists and media files: [{ key, kind, url, size, ext,
+ * mime, headers, scripted, unsure, frame, time }], see `remember` in rules.js. `requests` could say more: [{ url,
+ * headers, frame }]. `frames` are the pages inside the page: [[id, address]].
  */
 const caught = new Map();
-const at = tabId => caught.get(tabId) ?? caught.set(tabId, { finds: [], pieces: [], requests: [] }).get(tabId);
-chrome.storage.session.get('caught').then(s => { for (const [k, v] of s.caught ?? []) if (!caught.has(k)) caught.set(k, { ...v, requests: [] }); });
+const at = tabId => caught.get(tabId) ?? caught.set(tabId, { finds: [], pieces: [], requests: [], frames: [] }).get(tabId);
+chrome.storage.session.get('caught').then(s => { for (const [k, v] of s.caught ?? []) if (!caught.has(k)) caught.set(k, { ...v, requests: [], frames: [] }); });
 
 let saving = 0;
 function changed(tabId) {
@@ -242,6 +243,7 @@ chrome.webRequest.onResponseStarted.addListener(async d => {
   // A download leaves the page where it is, and so does a page that is only fetched in case it is wanted.
   const isAhead = d.documentLifecycle === 'prerender' || Object.entries(seen?.headers ?? {}).some(([k, v]) => /^(sec-)?purpose$/i.test(k) && /prefetch/i.test(v));
   if (d.type === 'main_frame' && !isAhead && d.statusCode !== 204 && !willBeSaved(answer)) { forget(d.tabId); pages.set(d.tabId, d.url); }
+  if (d.type === 'sub_frame' && d.tabId >= 0) { const tab = at(d.tabId); tab.frames = [...tab.frames.filter(([id]) => id !== d.frameId), [d.frameId, d.url]].slice(-100); }
 
   const found = classify(answer);
   if (!found && !mayMention(answer)) return;
@@ -415,20 +417,25 @@ async function grabSite(tab) {
 
 // ---------------------------------------------------------------- The deep search
 
-/** Runs a function in the page. Whatever goes wrong or takes too long, others shouldn't have to wait for it. */
+/** Runs a function of dig.js in the page. Whatever goes wrong or takes too long, others shouldn't have to wait for it. */
 const run = (tab, frame, func, seconds, world = 'ISOLATED') => Promise.race([
   Promise.resolve().then(() => chrome.scripting.executeScript({ target: { tabId: tab.id, ...frame }, func, injectImmediately: true, ...(world === 'MAIN' ? { world } : {}) })).catch(() => []),
   sleep(seconds * 1000).then(() => []),
 ]);
+
+/** The page and those inside it: frame → address. If one of them hangs, the ones that have been loaded are known all the same. */
+async function framesOf(tab) {
+  const found = await run(tab, { allFrames: true }, () => location.href, 2);
+  return new Map([[0, tab.url], ...found.length ? found.map(f => [f.frameId, f.result]) : caught.get(tab.id)?.frames ?? []]);
+}
 
 /** Everything that can be learned about a tab: what its frames contain, what their players know, and what has been loaded. */
 async function everything(tab, frames, seconds) {
   const { finds = [], requests = [] } = caught.get(tab.id) ?? {}, page = frame => frame ? frames.get(frame) : undefined;
   const found = finds.map(f => ({ url: f.url, way: f.unsure ? 'request' : f.kind, page: page(f.frame), headers: withoutPrivate(f.headers) }));
   const lead = ({ url, way, text, picture }, frame) => ({ url, way, text, picture, page: page(frame) });
-  await Promise.all([...frames].map(async ([id, address]) => {
+  await Promise.all([...frames.keys()].map(async id => {
     const inFrame = { frameIds: [id] }, [[mine], [theirs]] = await Promise.all([run(tab, inFrame, dig, seconds), run(tab, inFrame, digPlayers, seconds, 'MAIN')]);
-    if (id) found.push({ url: address, way: 'frame' });
     for (const i of list(theirs?.result)) found.push(lead(i, id));
     for (const i of list(mine?.result?.items)) found.push(lead(i, id));
     for (const url of list(mine?.result?.frames)) found.push({ url, way: 'frame', page: page(id) });
@@ -437,6 +444,25 @@ async function everything(tab, frames, seconds) {
   return isFromStore ? found.filter(f => !storeForbids(f.url) && !storeForbids(f.page)) : found;
 }
 const list = v => Array.isArray(v) ? v.filter(Boolean) : [];
+
+const hushed = new Map(); // tabId → timer that lets the tab be heard again
+
+/** Has a page load what it only loads when needed. That starts its players for a moment, which nobody should hear. */
+async function wakeUp(tab) {
+  const { audible, mutedInfo } = await chrome.tabs.get(tab.id);
+  if (audible) return; // somebody is listening to it
+  const isOurs = hushed.has(tab.id) || !mutedInfo?.muted;
+  clearTimeout(hushed.get(tab.id));
+  try {
+    await chrome.tabs.update(tab.id, { muted: true });
+    // Frames further down only load once the page has been there.
+    await run(tab, { frameIds: [0] }, wake, 8);
+    await Promise.all([...(await framesOf(tab)).keys()].filter(id => id).map(id => run(tab, { frameIds: [id] }, wake, 8)));
+  } finally {
+    // For another five seconds, players that start late are stopped again.
+    if (isOurs) hushed.set(tab.id, setTimeout(() => { hushed.delete(tab.id); chrome.tabs.update(tab.id, { muted: false }).catch(() => {}); }, 5500));
+  }
+}
 
 const searching = new Map(); // tabId → whether the app has opened its window, once that is known
 
@@ -450,15 +476,14 @@ function find(tab) {
 async function search(tab) {
   const key = crypto.randomUUID(), known = new Map([[tab.url.split('#')[0], 'link']]);
   const round = async (seconds, done) => {
-    const frames = await run(tab, { allFrames: true }, () => location.href, 2);
-    const leads = leadsFrom(await everything(tab, new Map([[0, tab.url], ...frames.map(f => [f.frameId, f.result])]), seconds), known);
+    const leads = leadsFrom(await everything(tab, await framesOf(tab), seconds), known);
     const hosts = new Map();
     for (const url of [tab.url, ...leads.map(l => l.url)]) if (hosts.size < 40 && !hosts.has(hostOf(url))) hosts.set(hostOf(url), url);
     return deliver({ type: 'find', key, url: tab.url, title: tab.title, leads, done, ...await asBrowser([...hosts.values()], null, visitor(tab)) });
   };
   // The app's window should open at once. What takes longer to find comes later.
-  const isThere = await round(2, false);
-  const rest = async () => { await run(tab, { allFrames: true }, wake, 8); await round(6, true); };
+  const isThere = await round(3, false);
+  const rest = async () => { await wakeUp(tab).catch(() => {}); await round(6, true); };
   if (isThere) rest().catch(() => {}).then(() => searching.delete(tab.id)); else searching.delete(tab.id);
   return isThere;
 }

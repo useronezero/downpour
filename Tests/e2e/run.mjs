@@ -32,15 +32,10 @@ function pretendEngine(base) {
     ten: { title: 'Ten', duration: 635, formats: [{ format_id: 'a', ext: 'm4a', vcodec: 'none', acodec: 'mp4a', filesize: 1e7 }, { format_id: 'b', ext: 'webm', vcodec: 'none', acodec: 'opus', filesize: 1e7 }, ...[2160, 1440, 1080, 720, 480, 360, 240, 144].map(h => ({ format_id: 'v' + h, ext: h > 1080 ? 'webm' : 'mp4', vcodec: h > 1080 ? 'vp9' : 'avc1', acodec: 'none', height: h, fps: h > 480 ? 60 : 30, filesize: h * 3e5 }))] } };
   fs.writeFileSync(path.join(at, 'yt-dlp_macos'), `#!/bin/bash\nfor page; do :; done; sleep 1.5\ncase "$page" in ${Object.entries(known).map(([n, a]) => `*/${n}) echo '${JSON.stringify(a)}';;`).join(' ')} *) echo "ERROR: Unsupported URL: $page" >&2; exit 1;; esac\n`, { mode: 0o755 });
 }
-// What looks through pages is tested by itself, so simple stand-ins will do.
-const digger = `
-export function dig() { return { items: [...document.querySelectorAll('a[href]')].map(a => ({ url: a.href, way: 'link', text: a.textContent })), frames: [...document.querySelectorAll('iframe')].map(f => f.src), title: document.title }; }
-export function digPlayers() { return (window.setup ?? []).map(url => ({ url, way: 'media', text: 'from the player' })); }
-export async function wake() { document.body.insertAdjacentHTML('beforeend', '<a href="/files/woken.zip">woken</a>'); await new Promise(r => setTimeout(r, 300)); }`;
+// The extension, with one more site that has posts below each other. Those are asked about one by one.
 const extension = path.join(dir, 'Extension'), source = path.resolve(import.meta.dirname, '../../Extension');
-// One of the sites with posts below each other, which are asked about one by one.
 const rules = fs.readFileSync(path.join(source, 'rules.js'), 'utf8').replace("'youtube.com', 'youtu.be', 'vimeo.com'", "'feed.localhost', $&");
-fs.cpSync(source, extension, { recursive: true }); for (const [n, text] of [['dig.js', digger], ['rules.js', rules]]) fs.writeFileSync(path.join(extension, n), text);
+fs.cpSync(source, extension, { recursive: true }); fs.writeFileSync(path.join(extension, 'rules.js'), rules);
 /** A helper for a browser that notes everything the browser tells the app: [its path, a function to look that up by type]. */
 function noting(name) {
   const notes = path.join(dir, name), helper = notes + '.sh';
@@ -117,8 +112,13 @@ const site = http.createServer(async (req, res) => {
     case '/app': case '/app/2': return html(page(`<h2>An app</h2><a id=zip href=/files/app.zip>zip</a><script>fetch('/video/ts/master.m3u8')</script>`, 'App'));
     case '/worker/': return html(page(`<h2>Worker</h2><script>navigator.serviceWorker.register('/worker/sw.js'); navigator.serviceWorker.oncontrollerchange = () => fetch('/video/ts/master.m3u8')</script>`));
     case '/worker/sw.js': res.writeHead(200, { 'content-type': 'text/javascript' }); return res.end(`addEventListener('install', () => skipWaiting()); addEventListener('activate', e => e.waitUntil(clients.claim())); addEventListener('fetch', e => e.respondWith(fetch(e.request.url)))`);
-    case '/deep': return html(page(`<h2>Deep</h2><a href=/files/deep.zip>a link</a><iframe src="http://localhost:${port}/inner" width=300 height=100></iframe><script>window.setup = [location.origin + '/video/hidden.mp4']; const headers = { 'X-Key': '7' }; fetch('/video/ts/master.m3u8', { headers }); fetch('/films.json', { headers })</script>`, 'Deep'), { 'set-cookie': 'theme=dark; Path=/' });
-    case '/inner': return html(page(`<a href=/files/inner.zip>inside</a><script>fetch('/films.json?inner')</script>`));
+    // Some of it is only told to a player, some comes when the page is scrolled, and some when a player starts.
+    case '/deep': return html(page(`<h2>Deep</h2><a href=/files/deep.zip>The storm of March</a><div data-video="${Buffer.from(base + '/video/secret.mp4').toString('base64')}"></div>
+      <iframe src="http://localhost:${port}/inner" width=300 height=100></iframe><video id=v width=480 height=270></video><div style="height:4000px"></div><iframe loading=lazy src="http://localhost:${port}/lazy" width=300 height=100></iframe><p id=end>The end</p>
+      <script>window.jwplayer = n => n ? undefined : { getPlaylist: () => [{ file: '/video/hidden.mp4', title: 'Hidden rain' }], getPlaylistItem() {} }; const headers = { 'X-Key': '7' }; fetch('/video/ts/master.m3u8', { headers }); fetch('/films.json', { headers });
+      v.onplay = () => fetch('/video/enc/index.m3u8'); new IntersectionObserver(([e]) => { if (e.isIntersecting && end.id) { end.removeAttribute('id'); document.body.insertAdjacentHTML('beforeend', '<a href=/files/' + ['wo', 'ken'].join('') + '.zip>What the scrolling woke</a>'); } }).observe(end)</script>`, 'Deep'), { 'set-cookie': 'theme=dark; Path=/' });
+    case '/inner': return html(page(`<a href=/files/inner.zip>The storm of April</a><script>fetch('/films.json?inner')</script>`));
+    case '/lazy': return html(page(`<a href=/files/lazy.zip>The storm of May</a>`));
     case '/embeds': return html(page(`<a href=/files/fine.zip>fine</a><a href="http://youtube.localhost:${port}/watch?v=1">theirs</a><iframe src="http://youtube.localhost:${port}/closed" width=700 height=420></iframe><script>fetch('/video/ts/master.m3u8')</script>`, 'Embeds'));
     case '/films.json': res.writeHead(200, { 'content-type': 'application/json' }); return res.end('{}');
   }
@@ -152,7 +152,7 @@ const tellApp = m => new Promise((resolve, reject) => { const s = net.connect(pa
 process.on('exit', () => { try { execFileSync('pkill', ['-KILL', '-f', path.join(app, 'Contents/MacOS/Downpour')]); } catch {} });
 await startApp();
 const isFirefox = /firefox/i.test(binary);
-const browser = await (isFirefox ? firefox : chromium).launch({ binary, profile: path.join(dir, 'profile'), env: { DOWNPOUR_HOME: home }, host: helper, downloads: theirs, replace: { 'dig.js': digger, 'rules.js': rules } });
+const browser = await (isFirefox ? firefox : chromium).launch({ binary, profile: path.join(dir, 'profile'), env: { DOWNPOUR_HOME: home }, host: helper, downloads: theirs, replace: { 'rules.js': rules } });
 const id = await browser.load(extension);
 const worker = await browser.worker();
 await until('the browser to connect', () => fs.existsSync(path.join(home, 'browser-connected')));
@@ -249,7 +249,7 @@ const tests = {
     await p.move(at.left + 16, at.top + 16); await see(p, 'it to grow', s => !s.small && s.at.right - s.at.left > 90);
     await p.move(w.left + 100, w.top + 90); await see(p, 'it to move to the other video', s => isOn(s.at, w)); await p.move(5, 5); await see(p, 'it to go back to the one that plays', s => isOn(s.at, v), 8);
     const listed = await p.evaluate(`document.body.querySelectorAll('downpour-button').length + ' ' + (document.querySelector('downpour-button').shadowRoot === null)`); check(listed === '0 true', listed);
-    if (!isFirefox) { await p.evaluate(`v.requestFullscreen()`); await goes(p, 'it to leave the full screen alone'); await p.evaluate(`document.exitFullscreen()`); await see(p, 'it to come back', s => s.kind === 'button'); }
+    if (!isFirefox) { await until('the full screen', async () => { await p.run('Page.bringToFront'); return p.evaluate(`v.requestFullscreen().then(() => true, () => false)`); }); await goes(p, 'it to leave the full screen alone'); await p.evaluate(`document.exitFullscreen()`); await see(p, 'it to come back', s => s.kind === 'button'); }
     await p.close();
   },
   async 'video button: choose a quality'() {
@@ -320,17 +320,19 @@ const tests = {
   },
   async 'the deep search tells the app everything'() {
     const p = await front(base + '/deep'); await see(p, 'the bar', s => s.kind === 'bar'); await choose(p, '.main'); await choose(p, '.find');
-    const mine = () => told('find').filter(m => m.url === base + '/deep'); await until('both messages', () => mine().length === 2); await sleep(500);
+    const mine = () => told('find').filter(m => m.url === base + '/deep'), isMuted = () => worker.evaluate(`chrome.tabs.query({}).then(l => l.find(t => t.url === '${base}/deep').mutedInfo.muted)`);
+    await until('the app to be told', () => mine().length === 1); if (!isFirefox) await until('the tab to be silent', isMuted, 3); await until('both messages', () => mine().length === 2, 25); await sleep(500);
     const [a, b, ...more] = mine(), lead = (m, address) => m.leads.find(l => l.url === address), local = `http://localhost:${port}`;
     check(!more.length && a.key.length > 20 && a.key === b.key && a.done === false && b.done === true && a.open === true && a.title === 'Deep' && a.referrer === base + '/deep' && a.userAgent.includes('Mozilla'), JSON.stringify({ ...a, leads: 0, cookies: 0 }));
     const link = lead(a, base + '/files/deep.zip'), inner = lead(a, local + '/files/inner.zip'), stream = lead(a, base + '/video/ts/master.m3u8'), json = lead(a, base + '/films.json'), theirs = lead(a, local + '/films.json?inner'), hidden = lead(a, base + '/video/hidden.mp4');
-    check(link?.way === 'link' && link.text === 'a link' && !link.page && !link.headers, 'link: ' + JSON.stringify(link)); check(inner?.way === 'link' && inner.page === local + '/inner' && lead(a, local + '/inner')?.way === 'frame', 'in the frame: ' + JSON.stringify(inner));
+    check(link?.way === 'link' && link.text === 'The storm of March' && !link.page && !link.headers && lead(a, base + '/video/secret.mp4')?.way === 'mention', 'link: ' + JSON.stringify(link)); check(inner?.way === 'link' && inner.page === local + '/inner' && lead(a, local + '/inner')?.way === 'frame', 'in the frame: ' + JSON.stringify(inner));
     const key = l => Object.entries(l?.headers ?? {}).find(([k]) => k.toLowerCase() === 'x-key')?.[1];
     check(stream?.way === 'stream' && key(stream) === '7' && json?.way === 'request' && key(json) === '7' && theirs?.way === 'request' && theirs.page === local + '/inner', 'what was loaded: ' + JSON.stringify([stream, json, theirs]));
-    if (!isFirefox) check(hidden?.way === 'media' && hidden.text === 'from the player', 'what the player knows: ' + JSON.stringify(hidden)); // Firefox can do this since version 128
+    if (!isFirefox) check(hidden?.way === 'media' && hidden.text === 'Hidden rain', 'what the player knows: ' + JSON.stringify(hidden)); // Firefox can do this since version 128
     check(a.cookies.some(c => c.name === 'theme') && !/cookie|user-agent|"referer/i.test(JSON.stringify([a.leads, b.leads])), 'cookies');
-    check(b.leads.map(l => l.url).sort().join() === [base + '/files/woken.zip', local + '/files/woken.zip'].sort().join(), 'not only news: ' + JSON.stringify(b.leads)); await see(p, 'the menu to close', s => !s.menu); await p.close();
-    return `${a.leads.length} leads, then ${b.leads.length}`;
+    const late = lead(b, local + '/files/lazy.zip'); check(lead(b, base + '/files/woken.zip')?.text === 'What the scrolling woke' && late?.page === local + '/lazy' && lead(b, base + '/video/enc/index.m3u8')?.way === 'stream', 'slept on: ' + JSON.stringify(b.leads));
+    check(!b.leads.some(l => a.leads.some(k => k.url === l.url && k.way === l.way)), 'told twice: ' + JSON.stringify(b.leads)); await see(p, 'the menu to close', s => !s.menu); check(await p.evaluate('scrollY + " " + v.paused') === '0 true', 'the page isn’t as it was');
+    if (!isFirefox) await until('the tab to be heard again', async () => !await isMuted()); await p.close(); return `${a.leads.length} leads, then ${b.leads.length}`;
   },
   async 'the copy from the Chrome Web Store leaves YouTube alone'() {
     if (isFirefox) return 'only in Chrome';
