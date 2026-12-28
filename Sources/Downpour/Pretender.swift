@@ -15,7 +15,7 @@ final class Pretender: PageSearch {
 
     func start() {}
     func stop() {}
-    func add(_ leads: [ContentFinder.Lead]) {}
+    func add(_ leads: [ContentFinder.Lead], cookies: [BrowserCookie]) {}
     func add(_ more: [ContentFinder.Found]) { finds += more }
     func news() -> (ContentFinder.Progress, [ContentFinder.Found]) { defer { finds = [] }; return (progress, finds) }
 }
@@ -24,17 +24,19 @@ final class Pretender: PageSearch {
 /// `DOWNPOUR_FINDER=leads` puts it to work.
 final class Echo: PageSearch {
     static let isWanted = ProcessInfo.processInfo.environment["DOWNPOUR_FINDER"] == "leads"
-    private let page: URL, visitor: RequestSpec
+    private let page: URL
+    private var visitor: RequestSpec
     private var count = 0, finds: [ContentFinder.Found] = []
 
     init(_ page: URL, _ leads: [ContentFinder.Lead], _ visitor: RequestSpec) {
         (self.page, self.visitor) = (page, visitor)
-        add(leads)
+        add(leads, cookies: [])
     }
 
     func start() {}
     func stop() {}
-    func add(_ leads: [ContentFinder.Lead]) {
+    func add(_ leads: [ContentFinder.Lead], cookies: [BrowserCookie]) {
+        visitor.cookies += cookies.filter { !visitor.cookies.contains($0) }
         for l in leads {
             let page = l.page ?? page
             var request = visitor.aimed(at: l.url, from: page)

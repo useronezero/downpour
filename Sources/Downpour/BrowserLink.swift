@@ -351,10 +351,10 @@ final class BrowserLink {
         let leads = (m["leads"] as? [Any] ?? []).prefix(5000).compactMap { ($0 as? [String: Any]).flatMap(lead) }, isAll = m["done"] as? Bool ?? true
         if let known = searches[key] {
             guard let model = known.model, windows.isOpen(model) else { return false }
-            model.add(leads, isAll: isAll)
+            model.add(leads, cookies: request.cookies, isAll: isAll)
             return true
         }
-        searches[key] = Search(model: windows.showFinder(on: request.url, title: (m["title"] as? String).map { String($0.prefix(300)) }, leads: leads, visitor: request, isAll: isAll))
+        searches[key] = Search(model: windows.showFinder(on: request.url, title: (m["title"] as? String).map { String($0.prefix(300)) }, leads: leads, visitor: request, isAll: isAll, leavesOutYouTube: m["noYouTube"] as? Bool == true))
         return true
     }
 

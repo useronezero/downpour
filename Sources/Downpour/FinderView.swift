@@ -5,7 +5,7 @@ import SwiftUI
 protocol PageSearch: AnyObject {
     func start()
     func stop()
-    func add(_ leads: [ContentFinder.Lead])
+    func add(_ leads: [ContentFinder.Lead], cookies: [BrowserCookie])
     func news() -> (ContentFinder.Progress, [ContentFinder.Found])
 }
 extension ContentFinder: PageSearch {}
@@ -57,6 +57,7 @@ final class FinderModel {
     @ObservationIgnored private var leads: [ContentFinder.Lead] = []
     @ObservationIgnored private var search: (any PageSearch)?
     @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var leavesOutYouTube = false
     /// Until when the browser may still have something to say.
     @ObservationIgnored private var listensUntil = Date.distantPast
     /// What is on screen is from the search before, and stays there until this one has something to show.
@@ -79,12 +80,14 @@ final class FinderModel {
     ///   - leads: what the browser has come across on the page.
     ///   - visitor: who to be: the browser's cookies, for pages that need a login.
     ///   - isAll: false if the browser is still going through the page, and more will come.
-    func look(at page: URL, title: String? = nil, leads: [ContentFinder.Lead] = [], visitor: RequestSpec? = nil, isAll: Bool = true) {
+    ///   - leavesOutYouTube: for the extension from Google's store.
+    func look(at page: URL, title: String? = nil, leads: [ContentFinder.Lead] = [], visitor: RequestSpec? = nil, isAll: Bool = true, leavesOutYouTube: Bool = false) {
         search?.stop()
         self.page = page
         self.title = title.flatMap { $0.isEmpty ? nil : $0 }
         self.leads = leads
         self.visitor = visitor
+        self.leavesOutYouTube = leavesOutYouTube
         progress = ContentFinder.Progress()
         startsOver = true
         thumbnails = Thumbnails(on: page, proxy: center.settings.proxy)
@@ -94,7 +97,7 @@ final class FinderModel {
         // The page is made up, but its pictures come from this Mac.
         if search != nil, let demo = ProcessInfo.processInfo.environment["DOWNPOUR_DEMO"].flatMap(URL.init(string:)) { thumbnails = Thumbnails(on: demo) }
         #endif
-        search = search ?? ContentFinder(page: page, title: self.title, leads: leads, visitor: visitor, proxy: center.settings.proxy) { [engine] in await engine.renew() }
+        search = search ?? ContentFinder(page: page, title: self.title, leads: leads, visitor: visitor, proxy: center.settings.proxy, leavesOutYouTube: leavesOutYouTube) { [engine] in await engine.renew() }
         search?.start()
         listen(isAll)
     }
@@ -102,13 +105,14 @@ final class FinderModel {
     /// From the beginning, or if the user has stopped it, from there.
     func lookAgain() {
         if wasStopped, let search { search.start(); listen(true) }
-        else if let page { look(at: page, title: title, leads: leads, visitor: visitor) }
+        else if let page { look(at: page, title: title, leads: leads, visitor: visitor, leavesOutYouTube: leavesOutYouTube) }
     }
 
     /// More from the browser, which is going through the page while this does the same.
-    func add(_ more: [ContentFinder.Lead], isAll: Bool) {
+    func add(_ more: [ContentFinder.Lead], cookies: [BrowserCookie] = [], isAll: Bool) {
         if leads.count < 20_000 { leads += more }
-        search?.add(more)
+        if let old = visitor?.cookies { visitor?.cookies = old + cookies.filter { !old.contains($0) }.prefix(5000) }
+        search?.add(more, cookies: cookies)
         // Nobody wants to see more after pressing "Stop". It is there when they want to go on.
         if !wasStopped { listen(isAll) }
     }
