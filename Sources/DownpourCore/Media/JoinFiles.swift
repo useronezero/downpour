@@ -68,6 +68,23 @@ final class JoinInput {
         return d
     }
 
+    /// Where these bytes are the next time. `isRight` can have a look at what comes there.
+    func find(_ bytes: [UInt8], from start: Int, _ isRight: (Int) throws -> Bool) throws -> Int? {
+        var at = max(0, start)
+        while count - at >= bytes.count {
+            let some = try view(at, min(count - at, window.count)), n = some.count
+            guard let found = bytes.withUnsafeBytes({ memmem(some.baseAddress!, n, $0.baseAddress!, $0.count) }) else {
+                if at + n == count { return nil }
+                at += n - bytes.count + 1
+                continue
+            }
+            at += some.baseAddress!.distance(to: UnsafeRawPointer(found))
+            if try isRight(at) { return at }
+            at += 1
+        }
+        return nil
+    }
+
     /// Finds the picture and the sound: both in the same file, or each in one of two, whichever comes first.
     /// - Parameter open: gives nil when a file doesn't have what is looked for.
     static func pick<T>(_ inputs: [URL], _ open: (URL, _ isPicture: Bool) throws -> T?) throws -> [T] {

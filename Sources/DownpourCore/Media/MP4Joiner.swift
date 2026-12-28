@@ -238,6 +238,17 @@ enum MP4Joiner {
             clock += length
         }
 
+        /// What there is so far, to come back to when something turns out to be damaged.
+        final var state: (samples: Int, clock: Int64, parts: Int, ends: Int) {
+            get { (samples.count, clock, parts.count, ends.count) }
+            set {
+                samples.removeLast(samples.count - newValue.samples)
+                parts.removeLast(parts.count - newValue.parts)
+                ends.removeLast(ends.count - newValue.ends)
+                clock = newValue.clock
+            }
+        }
+
         // MARK: When it plays
 
         /// When the track begins in the video, and what is played from then on, in the ticks that sound and picture share.
@@ -357,17 +368,27 @@ enum MP4Joiner {
         init?(_ url: URL, isPicture: Bool) throws {
             file = try JoinInput(url)
             super.init(isPicture: isPicture)
-            var at = 0
-            while let b = try file.box(at, file.count) {
+            // Where the last piece is, and what there was before it. And how much makes no sense, in bytes.
+            var at = 0, last = 0, before = state, pieces = 0, damaged = 0, lost = 0
+            while at < file.count {
                 try Task.checkCancellation()
-                // The end of the file can be missing.
-                if b.type == "moov", !b.isCut { try readHeader(b) }
-                if b.type == "moof", !b.isCut { try readPiece(b) }
-                at = b.contents.upperBound
+                do {
+                    guard let b = try file.box(at, file.count), !isInPieces || b.isLikely else { throw DownloadError.damaged }
+                    // The end of the file can be missing.
+                    if b.type == "moov", !b.isCut { try readHeader(b) }
+                    if b.type == "moof", !b.isCut { (last, before, pieces, isCut) = (at + 8, state, pieces + 1, false); try readPiece(b) }
+                    if b.type == "mdat" { last = b.contents.lowerBound }
+                    at = b.contents.upperBound
+                } catch DownloadError.damaged where isInPieces {
+                    // One bad piece is no reason to lose the others.
+                    guard let next = try file.find([UInt8]("moof".utf8), from: last + 8, { try $0 + 16 <= file.count && file.data($0 + 8..<$0 + 12) == Data("mfhd".utf8) }) else { lost += file.count - last; break }
+                    // The data of the last one ran into it. So either that was cut short, or something came twice.
+                    if next - 4 < at { state = before }
+                    (damaged, lost, last, at) = (damaged + 1, lost + max(0, next - 4 - at), next, next - 4)
+                }
             }
             if kinds.isEmpty { return nil }
-            // The end of the file can be missing, but not half of it.
-            guard !samples.isEmpty, samples.count > seen / 10 * 9 else { throw DownloadError.damaged }
+            guard !samples.isEmpty, samples.count > seen / 10 * 9, damaged <= max(1, pieces / 10), lost <= file.count / 8 else { throw DownloadError.damaged }
         }
 
         override func copy(_ range: Range<Int>, to out: JoinOutput) throws {
@@ -589,6 +610,8 @@ private struct Box {
     /// The file ends before it does.
     var isCut = false
     var whole: Range<Int> { start..<contents.upperBound }
+    /// Damaged data hardly ever has a name that somebody could have thought of. Only the last piece's data can be cut short.
+    var isLikely: Bool { type.utf8.count == 4 && type.utf8.allSatisfy { (97...122).contains($0) || (65...90).contains($0) || (48...57).contains($0) || $0 == 32 } && (!isCut || type == "mdat") }
 }
 
 private extension JoinInput {

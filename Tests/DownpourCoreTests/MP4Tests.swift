@@ -145,6 +145,23 @@ final class MP4Tests: XCTestCase {
         try check(joined(picture.inPieces, Reel.sound().inPieces).tracks[0], picture)
     }
 
+    /// One bad piece is no reason to lose what comes after it, and certainly not to lose it without a word.
+    func testDamagedPieces() throws {
+        let picture = Reel.picture(size: 100..<400), whole = picture.inPieces, starts = whole.ranges(of: Data("moof".utf8)).map { $0.lowerBound - 4 } + [whole.count]
+        func harmed(_ which: Set<Int>, _ harm: (Data) -> Data) -> Data { (0..<starts.count - 1).reduce(whole[..<starts[0]]) { d, n in let p = Data(whole[starts[n]..<starts[n + 1]]); return d + (which.contains(n) ? harm(p) : p) } }
+        let noise: (Data) -> Data = { Data($0.enumerated().map { $0.offset > 3 ? $0.element ^ 0x5A : $0.element }) }
+        for (name, harm, isLost) in [("cut short", { $0.prefix($0.count * 3 / 5) }, true), ("the beginning twice", { $0.prefix(900) + $0 }, false), ("noise", noise, true), ("nothing but zeros", { Data(count: $0.count) }, true)] as [(String, (Data) -> Data, Bool)] {
+            var left = picture
+            if isLost { left.missing = [7] }
+            let film = try joined(harmed([7], harm), Reel.sound().inPieces)
+            try check(film.tracks[0], left, name)
+            XCTAssertEqual(film.seconds, 12, accuracy: 0.03, name)
+        }
+        // If it is a lot, that isn't a video any more.
+        XCTAssertThrowsError(try joined(harmed(Set(18..<36), noise), Reel.sound().inPieces)) { XCTAssertEqual($0 as? DownloadError, .damaged) }
+        XCTAssertThrowsError(try joined(harmed(Set(stride(from: 3, to: 36, by: 5)), noise), Reel.sound().inPieces)) { XCTAssertEqual($0 as? DownloadError, .damaged) }
+    }
+
     func testAdvertsInBetween() throws {
         // Another size, another clock that starts anew, and then the video goes on.
         let film = Reel.picture()
