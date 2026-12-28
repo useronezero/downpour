@@ -53,6 +53,9 @@ final class PieceDownload: PartJob, @unchecked Sendable {
         keys = KeyCache(Fetcher(tracks[0].request, proxy: proxy))
     }
 
+    /// How many pieces the server didn't have, and of how many.
+    var lost: (Int, of: Int) { lock.withLock { let all = pieces.joined(); return (all.count { $0 == .missing }, all.count) } }
+
     func setConnections(_ count: Int) { lock.withLock { connections = count } }
     func limitChanged() {}
     func reconnect() { lock.withLock { workers }.forEach { $0.abort() } }
@@ -287,7 +290,9 @@ final class PieceDownload: PartJob, @unchecked Sendable {
             let (place, isDone): (Place?, Bool) = lock.withLock {
                 isOffline = !isOnline
                 guard left > 0 else { return (nil, true) }
-                guard isOnline, worker.index < min(connections, allowed) else { return (nil, false) }
+                // Everybody waits after what they got, so with many a low speed limit would come too late.
+                let few = limiters.map(\.limit).filter { $0 > 0 }.min().map { max(1, Int($0 / (48 << 10))) } ?? .max
+                guard isOnline, worker.index < min(connections, allowed, few) else { return (nil, false) }
                 for t in pieces.indices {
                     for i in added[t]..<pieces[t].count where pieces[t][i] == .waiting {
                         let place = Place(track: t, index: i)

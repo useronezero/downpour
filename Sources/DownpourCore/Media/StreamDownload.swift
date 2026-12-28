@@ -161,6 +161,8 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
                     if s.totalIsExact, let total = s.total { try PartFile.makeSure(of: total - s.received + tracks.flatMap(\.entries).reduce(0) { $0.plus($1.size) }, in: work) }
                     if n == 0 { announce() }
                 }
+                let (lost, all) = job.lost
+                if lost > 0 { lock.withLock { note = [note, lost == 1 ? "One of \(all) pieces isn’t on the server any more, so there is a short gap." : "\(lost) of \(all) pieces aren’t on the server any more, so there are short gaps."].compactMap { $0 }.joined(separator: " ") } }
             }
             for (from, to) in zip(made, group.map { files[$0] }) { try FileManager.default.moveItem(at: from, to: to) }
             lock.withLock { current = nil; parts[n] = Self.finished(whole.map { files[$0] }) }

@@ -103,7 +103,8 @@ const tests = {
     const no = await cliRun([s.url + '/ts/master.m3u8', '--inspect']); check(no.includes('refused'), no);
     await cliRun([s.url + '/ts/master.m3u8', '--pick', '720p', '--header', 'Referer=https://site.example/watch', '-o', out('ref.mp4')]); return good(out('ref.mp4'));
   },
-  async 'one piece missing'() { const s = await serve({ missing: ['720-005.ts'] }); const r = await cliRun([s.url + '/ts/master.m3u8', '--pick', '720p', '-o', out('gap.mp4')]); check(r.includes('"finished"'), r); return 'finished with a gap'; },
+  async 'one piece missing'() { const s = await serve({ missing: ['720-005.ts'] }); const r = await cliRun([s.url + '/ts/master.m3u8', '--pick', '720p', '-o', out('gap.mp4')]); check(r.includes('"finished"') && /One of 12 pieces isn’t/.test(r), r); return 'finished with a gap, and says so'; },
+  async 'a speed limit'() { const s = await serve(), t = Date.now(), r = await cliRun([s.url + '/fmp4/master.m3u8', '--pick', 'Audio only', '-l', '40000', '-o', out('slow.m4a')]), took = (Date.now() - t) / 1000; check(r.includes('"finished"') && took > 7.5, `${took}s for 390 KB at 40 KB/s: ${r}`); return `${took.toFixed(1)}s for 390 KB`; },
   // Without these, the rest is worth nothing. A video of 0 bytes, or without its picture, isn't finished.
   async 'the piece that describes the others is lost, for a moment'() { const s = await serve({ stumble: { 'v-init.mp4': [404, 404] } }); const r = await cliRun([s.url + '/fmp4/master.m3u8', '--pick', '720p', '-o', out('init.mp4')], noTools); check(r.includes('"finished"'), r); return good(out('init.mp4')); },
   async 'the first, the only one, or too many pieces are lost'() {
