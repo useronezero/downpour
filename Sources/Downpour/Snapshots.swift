@@ -155,7 +155,9 @@ enum Snapshots {
         for i in [6, 9, 10, 14] { pictures.setTicked(i, true) }
         narrow.tickAll()
         filtered.words = "marsh"
-        try? await Task.sleep(for: .seconds(2.5))
+        try? await Task.sleep(for: .seconds(1.5))
+        // With everything else that is going on, this can take a while to get anywhere.
+        for _ in 0..<80 where many.download(of: 2)?.progress ?? 0 < 0.3 { try? await Task.sleep(for: .seconds(0.1)) }
         for (key, name) in [(looking, "looking"), (start, "start"), (nothing, "nothing"), (problem, "problem"), (full, "many"), (grid, "pictures"), (small, "small"), (few, "filter"), (asking, "asking")] { shoot(key, "finder-\(name)-\(end)") }
         w.open.keys.filter { $0.hasPrefix("find-") }.forEach(w.close)
     }
