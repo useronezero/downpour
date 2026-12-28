@@ -246,10 +246,11 @@ extension ContentFinder {
     private static let marks = words("fbclid gclid dclid msclkid yclid igshid mc_cid mc_eid _ga _gl ref_src ref_url")
 
     /// The end of an address, from the number that only this video has. That stays the same on another server, or behind
-    /// another signature: "/s=81f0/8f3a9c21/1.ts" → "8f3a9c21/1.ts". Without one, it takes all of it, and the website.
+    /// another signature: "/s=81f0/8f3a9c21/1.ts" → "8f3a9c21/1.ts". Without one, it takes all of it, and the website. Every
+    /// video there can have a "stream_0" or a "1080p_5000k", so those say nothing.
     static func trail(_ url: URL) -> String {
         let steps = url.path.split(separator: "/").map(String.init)
-        guard let i = steps.dropLast().lastIndex(where: { $0.utf8.count >= 8 && $0.contains(where: \.isNumber) }) else { return GrabPlan.domain(url.host?.lowercased() ?? "") + url.path }
+        guard let i = steps.dropLast().lastIndex(where: { UUID(uuidString: $0) != nil || isRandom($0, 8) || $0.utf8.count > 8 && $0.allSatisfy { $0.isASCII && $0.isNumber } }) else { return GrabPlan.domain(url.host?.lowercased() ?? "") + url.path }
         return steps[i...].joined(separator: "/")
     }
 
