@@ -5,7 +5,10 @@ struct Tip: Sendable {
     var url: URL
     var way: ContentFinder.Lead.Way
     var text: String?
+    /// What the browser said when it asked for this itself, and to which server. No other gets to hear that, also when it
+    /// turns out that this stands for an address somewhere else.
     var headers: [String: String] = [:]
+    var listener: Site?
     /// The page it is on, which can be one inside the main page.
     var page: URL
     /// What addresses on that page are relative to, if that isn't the page itself.

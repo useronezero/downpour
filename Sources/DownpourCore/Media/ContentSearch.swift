@@ -182,7 +182,7 @@ final class ContentSearch: @unchecked Sendable {
 
     private func tip(_ lead: ContentFinder.Lead) -> Tip {
         let text = lead.text.flatMap { $0.isEmpty ? nil : String($0.prefix(300)) }
-        return Tip(url: lead.url, way: lead.way, text: text, headers: lead.headers, page: lead.page ?? page, picture: lead.picture)
+        return Tip(url: lead.url, way: lead.way, text: text, headers: lead.headers, listener: Site(lead.url), page: lead.page ?? page, picture: lead.picture)
     }
 
     // From here on, "with the lock" means that whoever calls has it.
@@ -296,7 +296,7 @@ final class ContentSearch: @unchecked Sendable {
     func spec(for tip: Tip, led to: URL? = nil, all: [URL]? = nil) -> RequestSpec {
         let jar = (tip.isForeign ? outside : inside).jar
         var r = visitor(isForeign: tip.isForeign).aimed(at: tip.url, from: tip.page)
-        if !tip.headers.isEmpty {
+        if !tip.headers.isEmpty, tip.listener == Site(tip.url) {
             func said(_ name: String) -> String? { tip.headers.first { $0.key.lowercased() == name }?.value }
             r.headers = tip.headers.filter { !["referer", "user-agent", "cookie"].contains($0.key.lowercased()) }
             r.referrer = said("referer") ?? r.referrer
@@ -704,9 +704,14 @@ final class ContentSearch: @unchecked Sendable {
         // asked for with the user's login.
         let isOwn = note.tip.isForeign && !tip.isForeign, isExact = note.isMissing && !tip.headers.isEmpty && note.tip.headers.isEmpty && note.origin == .file
         guard isOwn || isExact else { return }
-        finds.note(id) { $0.tip.page = tip.page; $0.tip.isForeign = $0.tip.isForeign && tip.isForeign; if isExact { $0.tip.headers = tip.headers } }
+        finds.note(id) {
+            $0.tip.page = tip.page
+            $0.tip.isForeign = $0.tip.isForeign && tip.isForeign
+            // Its address is the right one as well. The other can have had a signature that has run out.
+            if isExact { ($0.tip.url, $0.tip.headers, $0.tip.listener) = (tip.url, tip.headers, tip.listener) }
+        }
         let request = request(for: finds.notes[id])
-        finds.change(id) { $0.request = request }
+        finds.change(id) { $0.url = request.url; $0.request = request }
         if note.isMissing { finds.note(id) { $0.isAsked = false }; finds.regain(id) }
     }
 

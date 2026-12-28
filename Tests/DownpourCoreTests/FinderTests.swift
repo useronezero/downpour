@@ -159,6 +159,34 @@ final class FinderTests: XCTestCase {
         XCTAssertEqual(video.size, 30_000)
     }
 
+    /// "/unfurl?url=https://elsewhere/cat.jpg": the page has asked its own server for something about a picture on another one.
+    func testNobodyElseHearsWhatTheBrowserSaid() async throws {
+        let elsewhere = try PageServer(["/cat.jpg": file("image/jpeg", 50_000)]), away = elsewhere.base.absoluteString
+        let site = try PageServer(["/": html("<title>Chat</title>"), "/unfurl?url=\(away)/cat.jpg": file("image/jpeg", 9000), "/unfurl?url=\(away)/gone.jpg": file("image/jpeg", 9000)]), page = URL(string: site.base.absoluteString + "/?room=secret")!
+        let said = ["Authorization": "Basic " + base64("me:token"), "X-CSRF-Token": "abc", "Referer": page.absoluteString]
+        let leads = ["cat", "gone"].map { Lead(url: URL(string: site.base.absoluteString + "/unfurl?url=\(away)/\($0).jpg")!, way: .request, headers: said) }
+        let (_, left, _) = try await finish(finder(page, title: "Chat", leads))
+        XCTAssertEqual(Set(elsewhere.requests), ["/cat.jpg", "/gone.jpg"])
+        XCTAssertEqual(elsewhere.logins, [], "the key to the page's own server")
+        XCTAssertEqual(elsewhere.referrers["/cat.jpg"], site.base.absoluteString + "/")
+        XCTAssertEqual(left.first { $0.url.host == elsewhere.base.host && $0.url.path == "/cat.jpg" }?.request.headers, [:], "the download would do the same")
+        // Where the picture isn't there, the page's own server has to do, and that one is asked as before.
+        XCTAssertEqual(left.first { $0.url.path == "/unfurl" }?.request.headers["X-CSRF-Token"], "abc")
+        XCTAssertEqual(site.logins, ["me:token"])
+    }
+
+    /// The page still has an old address of a video. By the time the browser plays it, it has got a new one.
+    func testTheAddressThatTheBrowserUsed() async throws {
+        let site = try PageServer(["/": html("<title>Film</title><video src='/film.mp4?expires=1&signature=old'></video>"), "/film.mp4?expires=2&signature=new": file("video/mp4", 60_000)]), page = site.base.appendingPathComponent("/")
+        let f = finder(page), first = try await finish(f)
+        XCTAssertEqual(first.left, [])
+        f.add([Lead(url: URL(string: site.base.absoluteString + "/film.mp4?expires=2&signature=new")!, way: .file, headers: ["Accept": "video/*"])])
+        var news: [Found] = []
+        while true { let (p, n) = f.news(); news += n; if p.isDone { break }; try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(news.last.map { [$0.url.query, $0.request.url.query, $0.size.map(String.init)] }, ["expires=2&signature=new", "expires=2&signature=new", "60000"])
+        XCTAssertEqual(news.last?.isGone, false)
+    }
+
     func testGoesOnWithMoreLeads() async throws {
         let site = try PageServer(["/": html("<a href=/one.zip>1</a>"), "/one.zip": file("application/zip"), "/two.zip": file("application/zip", 40_000)])
         let f = finder(site.base.appendingPathComponent("/"))
