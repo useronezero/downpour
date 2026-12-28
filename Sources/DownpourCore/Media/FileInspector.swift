@@ -15,7 +15,9 @@ extension MediaInspector {
             case .header(let h):
                 let choice = MediaChoice(id: spec.url.absoluteString, label: label(height: h.height, width: h.width, fps: nil) ?? "Video", detail: clock(h.seconds), size: size, ext: "mp4", url: spec.url)
                 return MediaOffer(choices: [choice], seconds: h.seconds)
-            case .further(let bytes): at = at.plus(bytes)
+            case .further(let bytes):
+                at = at.plus(bytes)
+                if let size, at >= size { return MediaOffer(choices: []) }
             case .nowhere: return MediaOffer(choices: [])
             }
         }

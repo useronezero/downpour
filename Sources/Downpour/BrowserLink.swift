@@ -284,9 +284,11 @@ final class BrowserLink {
             // Nobody has seen the answer yet. A page is something for the browser, and so are a few words in place of a file.
             if got == 2 || got == 1 && isShort && !Self.texts.contains(d.record.request.url.pathExtension.lowercased()) { return decline(d, "The server sent a page instead of a file.", .page) }
             if let total = info.total, total < center.settings.captureMinimum { return decline(d, "The file is smaller than you want them.") }
-        // Links that work once, or only with a login we don't have, usually lead to a web page or a message. Next to a text
-        // of unknown size, only its length gives a message away.
-        } else if got > Self.vagueness(of: q.mime) || got > 0 && q.size == nil && isShort { return decline(d, "The server sent a message instead of the file.") }
+        } else if got > Self.vagueness(of: q.mime) || got > 0 && q.size == nil && isShort {
+            // Links that work once, or only with a login we don't have, usually lead to a web page or a message. Next to a
+            // text of unknown size, only its length gives a message away.
+            return decline(d, "The server sent a message instead of the file.")
+        }
         questions[d.id] = nil
         q.client.send(["type": "answer", "id": q.id, "taken": true])
         if !q.isFreshLink { present(d) }

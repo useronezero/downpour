@@ -194,9 +194,9 @@ async function pageOf(tabId) {
 // ---------------------------------------------------------------- Taking over downloads
 
 let bypass = null; // { time, tabId }: Option was held for the next download from that tab
-/** Whether that is this one. Servers can take long to answer, so it goes by when they were asked. */
+/** Whether that is this one. Servers can take long to answer, so it goes by when they were asked: right after the click. */
 function isBypassed(tabId, time = now()) {
-  if (!bypass || time < bypass.time - 500 || time > bypass.time + 4000 || tabId >= 0 && tabId !== bypass.tabId) return false;
+  if (!bypass || time < bypass.time - 100 || time > bypass.time + 4000 || tabId >= 0 && tabId !== bypass.tabId) return false;
   bypass = null;
   return true;
 }
@@ -206,7 +206,7 @@ const declined = new Map(); // address → until when
 const isDeclined = (...urls) => urls.some(u => declined.get(u) > Date.now());
 
 /**
- * A click on a file, which the browser hasn't asked for yet, see catch.js. Resolves with whether the app has it.
+ * A click on a file, which the browser hasn't asked for yet, see catch.js. Resolves with whether that is taken care of.
  * @param isFar it would have opened in a window of its own, so it doesn't belong to the frame it was in
  */
 async function catchFirst({ url, name, isQuiet, isFar }, tab, sender) {
@@ -221,8 +221,8 @@ async function catchFirst({ url, name, isQuiet, isFar }, tab, sender) {
   if (!answer || answer.kind === 'late') declined.set(url, Date.now() + 60000);
   if (declined.size > 100) declined.delete(declined.keys().next().value);
   // Many pages go on to say thank you, and then there is nobody left to send the browser to the file.
-  if (page && pages.get(tab.id) !== page && answer?.kind !== 'page') await saveHere(url, tab).catch(() => {});
-  return false;
+  // One that has only changed its address is still there, and mustn't do it as well.
+  return !!page && pages.get(tab.id) !== page && answer?.kind !== 'page' && saveHere(url, tab).then(() => true, () => false);
 }
 
 /** Has the browser save something. In Chrome, what an extension downloads never belongs to a private window, so that gets a tab. */
@@ -281,7 +281,7 @@ if (isFirefox) chrome.webRequest.onHeadersReceived.addListener(async d => {
 // It can hold a request back before it is sent as well. That is for what scripts do, which catch.js only hears of in newer
 // versions. Only for what the browser would save anyway: an address of a film could also have been opened to watch it.
 if (isFirefox) chrome.webRequest.onBeforeRequest.addListener(async d => {
-  if (d.method !== 'GET' || !globalThis.downpourFiles.isSaved(d.url, settings) || isDeclined(d.url) || bypass?.tabId === d.tabId && Date.now() < bypass.until) return {};
+  if (d.method !== 'GET' || !globalThis.downpourFiles.isSaved(d.url, settings) || isDeclined(d.url) || bypass?.tabId === d.tabId && now() < bypass.time + 4000) return {};
   const tab = await chrome.tabs.get(d.tabId).catch(() => null), page = await pageOf(d.tabId);
   if (!tab || !await catchFirst({ url: d.url, isFar: d.type === 'main_frame' }, { ...tab, url: page.url, title: page.title }, { frameId: d.type === 'main_frame' ? 0 : 1, url: d.originUrl }).catch(() => false)) return {};
   closeEmpty(d.tabId);
@@ -774,7 +774,7 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
     switch (m.type) {
       case 'bypass':
         // In Chrome, Option-click saves a link. In Firefox it does nothing, so do it here.
-        if (!isFirefox || !isWeb(m.url)) bypass = { time: now(), tabId: tab?.id };
+        if (!isFirefox || !isWeb(m.url)) bypass = { time: now() - (Date.now() - m.at), tabId: tab?.id }; // a busy page can take long to say so
         else await chrome.downloads.download({ url: m.url, incognito: tab.incognito, cookieStoreId: tab.cookieStoreId, headers: [{ name: 'Referer', value: referrerFor(isWeb(sender.url) ? sender.url : tab.url, m.url) }].filter(h => h.value) });
         return true;
       case 'catch': return catchFirst(m, tab, sender);

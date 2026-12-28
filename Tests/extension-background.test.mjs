@@ -143,10 +143,12 @@ test('a click on a file is asked for as the browser would, and only once', async
 test('a click isn’t lost if the page has moved on in the meantime', async () => {
   const click = async (answer, movesOn) => {
     let done; const b = await start({ app: m => m.type === 'download' ? sleep(80).then(() => answer) : {} }), url = 'https://files.test/a.zip'; await b.load({ url: page, type: 'main_frame' });
-    const waits = b.ask({ type: 'catch', url }).then(v => { done = v; }); if (movesOn) b.load({ url: 'https://site.test/thanks', type: 'main_frame' }); await waits; return [done, b.calls];
+    const waits = b.ask({ type: 'catch', url }).then(v => { done = v; }); if (movesOn) b[movesOn](...movesOn === 'load' ? [{ url: 'https://site.test/thanks', type: 'main_frame' }] : ['updated', 1, { status: 'loading', url: 'https://site.test/thanks' }]); await waits; return [done, b.calls];
   };
-  assert.deepEqual(await click({ taken: false }, true), [false, [['download', { url: 'https://files.test/a.zip' }]]]); assert.deepEqual(await click({ taken: false }, false), [false, []]);
-  assert.deepEqual(await click({ taken: false, kind: 'page' }, true), [false, []]); assert.deepEqual(await click({ taken: true }, true), [true, []]);
+  // If only the address has changed, the page is still there. It must not do that once more.
+  for (const movesOn of ['load', 'fire']) assert.deepEqual(await click({ taken: false }, movesOn), [true, [['download', { url: 'https://files.test/a.zip' }]]]);
+  assert.deepEqual(await click({ taken: false }), [false, []]);
+  assert.deepEqual(await click({ taken: false, kind: 'page' }, 'load'), [false, []]); assert.deepEqual(await click({ taken: true }, 'load'), [true, []]);
 });
 
 test('in Firefox, a script is stopped before its request is sent', async () => {
@@ -253,10 +255,11 @@ test('a text that was cut inside an emoji doesn’t spoil a message', async () =
 });
 
 test('Option counts however long the server thinks, and only for the next download', async () => {
-  const real = performance.now.bind(performance), url = n => `https://site.test/${n}.zip`, b = await start(), ask = n => b.fire('onSendHeaders', { requestId: `${n}`, url: url(n), method: 'GET', tabId: 1, type: 'main_frame', requestHeaders: [] }), wait = ms => { const from = real(); performance.now = () => real() + ms + 0 * from; };
+  const real = performance.now.bind(performance), url = n => `https://site.test/${n}.zip`, b = await start(), ask = n => b.fire('onSendHeaders', { requestId: `${n}`, url: url(n), method: 'GET', tabId: 1, type: 'main_frame', requestHeaders: [] }), later = ms => { performance.now = () => real() + ms; };
   const answer = async n => { await b.fire('naming', { id: n, url: url(n), filename: `${n}.zip`, totalBytes: 5e6 }, () => {}); await sleep(20); return b.told.some(m => m.type === 'download' && m.url === url(n)); };
   try {
-    await ask(1); wait(2000); await b.ask({ type: 'bypass' }); await ask(2); wait(9000); await ask(3);
+    // The page was busy, and says it a second after the click.
+    await ask(1); later(2000); const at = Date.now(); await ask(2); later(3000); await b.ask({ type: 'bypass', at: at - 1000 }); later(9000); await ask(3);
     assert.deepEqual([await answer(1), await answer(2), await answer(3)], [true, false, true]);
   } finally { performance.now = real; }
 });

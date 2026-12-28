@@ -8,7 +8,7 @@
 
   const send = message => { try { return chrome.runtime.sendMessage(message).catch(() => null); } catch { return Promise.resolve(null); } };
 
-  addEventListener('click', e => { if (e.altKey && e.isTrusted) send({ type: 'bypass', url: e.composedPath().find(n => n.localName === 'a')?.href }); }, true);
+  addEventListener('click', e => { if (e.altKey && e.isTrusted) send({ type: 'bypass', at: Date.now(), url: e.composedPath().find(n => n.localName === 'a')?.href }); }, true);
 
   let host, root, wrap, pill, main, words, count, menu;
 
