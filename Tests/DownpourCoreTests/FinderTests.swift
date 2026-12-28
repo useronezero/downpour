@@ -1042,6 +1042,26 @@ final class FinderTests: XCTestCase {
         XCTAssertEqual(left.count, 22, "\(left.map(\.url.absoluteString))")
         XCTAssertEqual(left.filter { $0.url.path.hasPrefix("/clips/") }.count, 4)
         XCTAssertTrue(left.allSatisfy { !($0.name as NSString).pathExtension.isEmpty }, "\(left.map(\.name))")
+
+        // Made by the same program, which puts every quality into a folder that is called the same.
+        for folder in ["stream_0", "1080p_5000k", "hls_1080p", "20261228"] {
+            var clips: [String: PageServer.Reply] = [:]
+            let names = ["jump", "swim", "run", "sleep"]
+            for n in names {
+                clips["/\(n)/master.m3u8"] = text("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=1280x720\n\(folder)/index.m3u8", list)
+                clips["/\(n)/\(folder)/index.m3u8"] = text("#EXTM3U\n#EXT-X-TARGETDURATION:15\n#EXTINF:15,\n0.ts\n#EXTINF:15,\n1.ts\n#EXT-X-ENDLIST", list)
+            }
+            clips["/"] = html("<title>Clips</title>" + names.map { "<video src=/\($0)/master.m3u8></video>" }.joined())
+            let site = try PageServer(clips), page = site.base.appendingPathComponent("/")
+            let (_, apart, _) = try await finish(finder(page))
+            XCTAssertEqual(apart.count, 4, folder)
+            // The engine only knows one video there, and it isn't clear which.
+            let (_, more, _) = try await finish(finder(page) { _, _, _ in Self.film("7", "Our film", heights: [720], at: "https://tube.example/7", seconds: 30) })
+            XCTAssertEqual(more.count, 5, folder)
+        }
+        func trail(_ path: String) -> String { ContentFinder.trail(URL(string: "https://cdn2.a.com" + path)!) }
+        for path in ["/s=81f0/8f3a9c21/1.ts", "/x/8d6e3a00-02c9-11f2-abcf-c1c05d62fe1b/720p/1.ts", "/v/1234567890/1.ts", "/x/dQw4w9WgXcQ/hls_1080p/1.ts"] { XCTAssertEqual(trail(path), path.split(separator: "/").dropFirst().joined(separator: "/")) }
+        XCTAssertEqual(trail("/jump/stream_0/1.ts"), "a.com/jump/stream_0/1.ts")
     }
 
     func testGoingOnAfterStopping() async throws {
