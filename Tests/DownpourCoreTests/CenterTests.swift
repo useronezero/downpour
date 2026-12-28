@@ -446,7 +446,8 @@ final class CenterTests: XCTestCase {
         let d = c.add(.init(request: RequestSpec(url: site.base.appendingPathComponent("list.txt"), headers: ["X-Token": "1"])))
         c.enqueue([d])
         c.startQueue()
-        try await wait { d.status == .finished && FileManager.default.fileExists(atPath: d.record.file.path) && !c.isRunning(queue: Queue.main) }
+        // The file is there a moment before the download knows it.
+        try await wait { d.status == .finished && d.record.ready == nil && !c.isRunning(queue: Queue.main) }
         XCTAssertEqual(d.record.request.headers, ["X-Token": "1"], "still needed for the next look")
         let asked = site.requests.count
         c.startQueue()
@@ -455,7 +456,7 @@ final class CenterTests: XCTestCase {
 
         d.record.request.url = newer.base.appendingPathComponent("list.txt")
         c.startQueue()
-        try await wait { !c.isRunning(queue: Queue.main) && (try? Data(contentsOf: d.record.file))?.count == 7000 }
+        try await wait { !c.isRunning(queue: Queue.main) && d.record.ready == nil && (try? Data(contentsOf: d.record.file))?.count == 7000 }
         XCTAssertEqual(d.record.name, "list.txt", "the new version takes the old one's place")
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: d.record.folder.path), ["list.txt"])
         XCTAssertEqual(thrownAway, [], "the old version isn't missed")
@@ -465,7 +466,7 @@ final class CenterTests: XCTestCase {
         d.record.request.url = site.base.appendingPathComponent("list.txt")
         try await wait { d.record.ready == nil }
         c.startQueue()
-        try await wait { !c.isRunning(queue: Queue.main) && (try? Data(contentsOf: d.record.file))?.count == 5000 }
+        try await wait { !c.isRunning(queue: Queue.main) && d.record.ready == nil && (try? Data(contentsOf: d.record.file))?.count == 5000 }
         XCTAssertEqual(thrownAway, ["list.txt"])
     }
 
