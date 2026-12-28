@@ -184,6 +184,8 @@ final class FinderModel {
         showsCurrent = false
         if count == 2 {
             list.tick([id], !list.ticked.contains(id)) // as it was before the first click
+            // One that is on its way already isn't wanted a second time.
+            if let d = download(of: id) { return showProgress(d) }
             return download([id], .atOnce)
         }
         guard count < 2 else { return }
@@ -193,16 +195,21 @@ final class FinderModel {
     }
 
     func setTicked(_ id: Int, _ on: Bool) { list.tick([id], on); current = id }
-    func tickAll() { list.tick(list.selectable(of: shown), true) }
+    func tickAll() {
+        // What the user has removed from the list of downloads isn't theirs any more.
+        list.setTaken(downloads.keys.filter { download(of: $0) == nil }, false)
+        list.tick(list.selectable(of: shown), true)
+    }
     func tickNone() { list.tick(shown, false) }
     var allAreTicked: Bool { !shown.isEmpty && list.ticked.isSuperset(of: list.selectable(of: shown)) }
 
     func choose(_ choice: MediaChoice, for id: Int) { list.choose(choice, for: id) }
     func choose(_ quality: FinderList.Quality) { list.choose(quality, for: list.ticked) }
 
-    /// Moves the keyboard's place. Pressing an arrow key for the first time only shows where that is.
-    func move(by step: Int) {
+    /// Moves the keyboard's place. Pressing an arrow key for the first time only shows where that is, but a leap is one.
+    func move(by step: Int, isLeap: Bool = false) {
         guard !shown.isEmpty else { return }
+        if isLeap { showsCurrent = true; current = current ?? shown[0] }
         let now = current.flatMap(shown.firstIndex(of:))
         current = shown[now.map { showsCurrent ? min(max($0 + step, 0), shown.count - 1) : $0 } ?? 0]
         showsCurrent = true
@@ -226,7 +233,7 @@ final class FinderModel {
         list.setTaken(offers.map(\.0))
         switch when {
         case .atOnce: added.forEach(center.begin)
-        case .inTurn: center.enqueue(added); center.startQueue()
+        case .inTurn: center.download(added)
         case .later: center.enqueue(added)
         }
     }
@@ -362,7 +369,7 @@ struct FinderView: View {
             ContentUnavailableView {
                 Label(model.progress.problem == nil ? "Nothing found" : "This page couldn’t be read", systemImage: "drop")
             } description: {
-                Text(model.progress.problem ?? "If there is a video, start it in your browser and look again. If the page needs a login, log in there first.")
+                Text(model.progress.problem ?? "If there is a video, start it in your browser, and use Downpour’s button there. If the page needs a login, log in there first.")
             } actions: {
                 Button("Open the page") { if let page = model.page { NSWorkspace.shared.open(page) } }
             }
@@ -382,8 +389,8 @@ struct FinderView: View {
             }
             ViewThatFits(in: .horizontal) {
                 if size.bytes > 0 {
-                    Text((size.isAll ? "" : "at least ") + Words.size(size.bytes)).fixedSize()
-                    Text(Words.size(size.bytes)).font(.callout).fixedSize()
+                    Text((size.isAll ? "" : "over ") + Words.size(size.bytes)).fixedSize()
+                    Text((size.isAll ? "" : "> ") + Words.size(size.bytes)).font(.callout).fixedSize()
                 }
                 Color.clear.frame(width: 0, height: 0)
             }
@@ -423,9 +430,10 @@ private struct FilterField: NSViewRepresentable {
 
         func controlTextDidChange(_ notification: Notification) { model.words = (notification.object as? NSSearchField)?.stringValue ?? "" }
 
-        /// Escape shows everything again. The down arrow goes on in the list.
+        /// Escape shows everything again. The down arrow and Return go on in the list. Return must not download yet: it
+        /// would also take what the filter hides.
         func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
-            guard [#selector(NSResponder.cancelOperation(_:)), #selector(NSResponder.moveDown(_:))].contains(command) else { return false }
+            guard [#selector(NSResponder.cancelOperation(_:)), #selector(NSResponder.moveDown(_:)), #selector(NSResponder.insertNewline(_:))].contains(command) else { return false }
             if command == #selector(NSResponder.cancelOperation(_:)) { model.words = "" }
             model.takeKeyboard()
             return true

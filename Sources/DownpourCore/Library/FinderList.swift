@@ -82,8 +82,9 @@ public struct FinderList: Sendable {
         if on { ticked.formUnion(ids.filter { finds[$0] != nil }) } else { ticked.subtract(ids) }
     }
 
-    /// These are among the user's downloads now, so they have been dealt with.
-    public mutating func setTaken(_ ids: some Sequence<Int>) {
+    /// These are among the user's downloads now, so they have been dealt with. Or they aren't any more.
+    public mutating func setTaken(_ ids: some Sequence<Int>, _ on: Bool = true) {
+        guard on else { return taken.subtract(ids) }
         taken.formUnion(ids)
         ticked.subtract(ids)
     }
