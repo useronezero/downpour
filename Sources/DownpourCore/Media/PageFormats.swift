@@ -21,9 +21,11 @@ struct PageFormat {
     /// Nil for everything that can't be saved as a video or as sound.
     init?(_ f: [String: Any], duration: Double?) {
         func number(_ key: String) -> Double? { (f[key] as? NSNumber)?.doubleValue }
-        guard let id = f["format_id"] as? String, let ext = f["ext"] as? String, ext != "mhtml", f["has_drm"] as? Bool != true else { return nil }
+        // The page has a say in what this is called, so nothing but pictures and sound gets through. "Film.command"
+        // would be a program.
+        guard let id = f["format_id"] as? String, let ext = (f["ext"] as? String)?.lowercased(), Self.types.contains(ext), f["has_drm"] as? Bool != true else { return nil }
         self.id = id
-        self.ext = ext.lowercased()
+        self.ext = ext
         way = f["protocol"] as? String ?? "https"
         picture = f["vcodec"] as? String
         sound = f["acodec"] as? String
@@ -35,6 +37,9 @@ struct PageFormat {
         rate = (number("tbr") ?? 0).within(0...10_000_000)
         size = number("filesize") ?? number("filesize_approx") ?? (rate > 0 ? duration.map { $0 * rate * 125 } : nil)
     }
+
+    static let types: Set<String> = ["mp4", "m4v", "mov", "webm", "mkv", "3gp", "3g2", "flv", "f4v", "avi", "wmv", "asf", "ts", "mts", "m2ts", "mpg", "mpeg", "ogv", "divx",
+                                      "m4a", "m4b", "mp3", "aac", "ogg", "oga", "opus", "weba", "wav", "flac", "aif", "aiff", "mka", "wma", "ac3", "eac3", "ape", "caf"]
 
     var hasPicture: Bool { picture != "none" }
     var hasSound: Bool { sound != "none" }
@@ -143,7 +148,7 @@ extension StreamPlan {
             do {
                 let info = try await EngineRoom.shared.read(page, as: visitor, one + options, isFresh: isFresh)
                 return (info["entries"] as? [[String: Any]])?.first ?? info
-            } catch let problem as EngineRoom.Problem { throw DownloadError.unsupported(problem.text) }
+            } catch let problem as EngineRoom.Problem { throw problem.asDownloadError }
         }
         var info = try await read([]), files: [[String: Any]] = []
         // Usually the ones that were on offer a moment ago are still there.
@@ -159,7 +164,8 @@ extension StreamPlan {
             guard let url = (f["url"] as? String).flatMap(URL.init(string:)), ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { throw NotOurs() }
             let me = request(for: f, at: url), fetcher = Fetcher(me, proxy: proxy)
             who = who ?? me
-            let isVideo = f["vcodec"] as? String != "none", ext = f["ext"] as? String ?? "mp4", id = f["format_id"] as? String ?? ""
+            let isVideo = f["vcodec"] as? String != "none", ext = (f["ext"] as? String ?? "mp4").lowercased(), id = f["format_id"] as? String ?? ""
+            guard PageFormat.types.contains(ext) else { throw DownloadError.unsupported("This isn’t a video.") }
             switch f["protocol"] as? String ?? "https" {
             case "http", "https":
                 tracks.append(Track(isVideo: isVideo, parts: try await slices(of: url, fetcher), container: ext, id: id))
@@ -186,7 +192,8 @@ extension StreamPlan {
     static func request(for f: [String: Any], at url: URL) -> RequestSpec {
         var headers = f["http_headers"] as? [String: String] ?? [:]
         func take(_ name: String) -> String? { headers.first { $0.key.lowercased() == name }.flatMap { headers.removeValue(forKey: $0.key) } }
-        let agent = take("user-agent"), referrer = take("referer")
+        // The engine tells every server the whole address of the page. Browsers don't.
+        let agent = take("user-agent"), referrer = take("referer").flatMap(URL.init(string:)).flatMap { RequestSpec.referrer(from: $0, to: url) }
         return RequestSpec(url: url, referrer: referrer, userAgent: agent, headers: headers, cookies: (f["cookies"] as? String).map(cookies) ?? [])
     }
 

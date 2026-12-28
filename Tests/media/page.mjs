@@ -30,14 +30,14 @@ async function world(name, answer, o = {}) {
   await new Promise(f => server.listen(0, '127.0.0.1', f));
   const url = `http://127.0.0.1:${server.address().port}`, tool = path.join(home, 'Tools/yt-dlp/yt-dlp_macos');
   const w = { url, home, calls, asked, peak: () => peak, close: () => { server.closeAllConnections(); server.close(); }, tool: engine(url),
-    run: async (args, env = {}) => { try { return (await sh(cli, [o.page ?? page, '--page', ...args], { timeout: 50000, env: { ...process.env, DOWNPOUR_HOME: home, DOWNPOUR_NO_TOOLS: '1', ...env } })).stdout.trim(); } catch (e) { return (e.stdout ?? '').trim() || String(e) + e.signal + e.code + (e.stderr ?? "").slice(0, 900); } } };
-  if (!o.isBare) { fs.mkdirSync(path.dirname(tool), { recursive: true }); fs.writeFileSync(tool, w.tool, { mode: 0o755 }); fs.writeFileSync(path.join(home, 'Tools/qjs'), '', { mode: 0o755 }); }
+    run: async (args, env = {}) => { try { return (await sh(cli, [o.page ?? page, '--page', ...args], { timeout: 50000, env: { ...process.env, DOWNPOUR_HOME: home, DOWNPOUR_NO_TOOLS: '1', DOWNPOUR_ENGINE: path.join(home, 'engine'), DOWNPOUR_FENCE_ALSO: path.dirname(path.dirname(fs.realpathSync(process.execPath))), ...env } })).stdout.trim(); } catch (e) { return (e.stdout ?? '').trim() || String(e) + e.signal + e.code + (e.stderr ?? "").slice(0, 900); } } };
+  if (!o.isBare) { fs.mkdirSync(path.dirname(tool), { recursive: true }); fs.writeFileSync(tool, w.tool, { mode: 0o755 }); fs.mkdirSync(path.join(home, 'engine')); fs.writeFileSync(path.join(home, 'engine/qjs'), '', { mode: 0o755 }); }
   return w;
 }
-const engine = url => `#!${process.execPath}
-const fs = require('fs'), args = process.argv.slice(2), after = n => args[args.indexOf(n) + 1], jar = args.includes('--cookies') ? after('--cookies') : null;
+const engine = url => `#!${fs.realpathSync(process.execPath)}
+const fs = require('fs'), page = process.argv.includes('--batch-file') ? fs.readFileSync(0, 'utf8').trim() : null, args = process.argv.slice(2), after = n => args[args.indexOf(n) + 1], jar = args.includes('--cookies') ? after('--cookies') : null;
 if (args[0] === '--version') { console.log('1'); process.exit(); }
-fetch('${url}/engine', { method: 'POST', body: JSON.stringify({ args, jar: jar && { file: jar, mode: (fs.statSync(jar).mode & 0o777).toString(8), text: fs.readFileSync(jar, 'utf8') } }) }).then(r => r.json()).then(a => {
+fetch('${url}/engine', { method: 'POST', body: JSON.stringify({ args, page, jar: jar && { file: jar, mode: (fs.statSync(jar).mode & 0o777).toString(8), text: fs.readFileSync(jar, 'utf8') } }) }).then(r => r.json()).then(a => {
   if (a.error) { console.error('ERROR: ' + a.error); process.exit(1); }
   for (const [id, ext, from] of a.files ?? []) { fs.copyFileSync(from, after('-o').replace('%(format_id)s', id).replace('%(ext)s', ext)); console.log('DP|finished|100|100|NA|50'); }
   if (a.info) console.log(JSON.stringify(a.info));
@@ -63,8 +63,8 @@ const tests = {
     const list = await w.run(['--inspect']); check(/^720p \| 0:24 \| 9400000\nAudio only \| 0:24 \| 400000$/.test(list), list);
     const r = await w.run(['--pick', '720p', '-o', out('own.mp4')]); check(r.includes('"finished"'), r);
     check(w.calls.length === 2, `asked yt-dlp ${w.calls.length} times`); check(w.peak() >= 4, `only ${w.peak()} connections`);
-    const h = w.asked.at(-1).headers; check(h['user-agent'] === 'Engine/1' && h.referer === page && h.cookie === 'pass=yes' && h['accept-language'] === 'en-us', JSON.stringify(h));
-    check(w.calls[0].args.join(' ').includes('--js-runtimes quickjs:') && w.calls[0].args.slice(-2).join() === '--,' + page, w.calls[0].args.join(' ')); w.close();
+    const h = w.asked.at(-1).headers; check(h['user-agent'] === 'Engine/1' && h.referer === undefined && h.cookie === 'pass=yes' && h['accept-language'] === 'en-us', JSON.stringify(h));
+    check(w.calls[0].args.join(' ').includes('--js-runtimes quickjs:') && w.calls[0].page === page && !w.calls[0].args.join().includes(page), w.calls[0].args.join(' ')); w.close();
     return `${await good(out('own.mp4'))}, ${w.peak()} connections`;
   },
   async 'addresses that expire'() {
@@ -116,6 +116,17 @@ const tests = {
     w = await world('tube', c => c.jar ? info(sound(w.url), picture(w.url)) : { error: '[youtube] 1: Sign in to confirm your age' }, { page: 'https://www.youtube.com/watch?v=1' });
     const r = await w.run(['--inspect', ...cookie]); check(r.startsWith('720p') && w.calls.length === 2 && !w.calls[0].jar && w.calls[1].jar, r + JSON.stringify(w.calls)); w.close();
   },
+  async 'it can’t get at the user’s files'() {
+    // The stand-in tries to read and write where it has no business, and to start another program.
+    const w = await world('fence', c => ({ info: { title: JSON.stringify(c.tried), formats: [{ format_id: '1', ext: 'mp4', url: 'http://127.0.0.1:9/' }] } })), tool = path.join(w.home, 'Tools/yt-dlp/yt-dlp_macos');
+    fs.writeFileSync(tool, w.tool.replace("fetch('", `const tried = {}; const attempt = (n, f) => { try { f(); tried[n] = 'done'; } catch (e) { tried[n] = e.code; } };
+attempt('list home', () => fs.readdirSync(${JSON.stringify(os.homedir())})); attempt('read', () => fs.readFileSync(${JSON.stringify(path.resolve(import.meta.dirname, 'page.mjs'))})); attempt('write', () => fs.writeFileSync(${JSON.stringify(path.join(dir, 'planted'))}, 'x')); attempt('start', () => { const r = require('child_process').spawnSync('/usr/bin/true'); if (r.error) throw r.error; });
+fetch('`).replace('{ args, page,', '{ args, tried, page,'), { mode: 0o755 });
+    await w.run(['--inspect']); const t = w.calls[0].tried; w.close(); check(Object.values(t).every(v => v === 'EPERM' || v === 'EACCES'), JSON.stringify(t)); return Object.keys(t).length + ' attempts refused';
+  },
+  async 'a page without an end'() {
+    const w = await world('endless', () => ({ info: { title: 'x', formats: [], filler: 'x'.repeat(70e6) } })), r = await w.run(['--inspect']); w.close(); check(r === 'problem: There is too much on this page.', r.slice(0, 200));
+  },
   async 'what went wrong, in words'() {
     let w; w = await world('wrong', () => ({ error: 'Unsupported URL: ' + page })); let r = await w.run(['--inspect']); check(r === 'problem: No downloadable video was found on this page.', r); w.close();
     w = await world('wrong2', () => ({ error: '[x] 12: This video is private; please report this issue on https://github.com' })); r = await w.run(['--inspect']); check(r === 'problem: The site says: This video is private', r); w.close();
@@ -123,12 +134,15 @@ const tests = {
   async 'the copy inside the app'() {
     const w = await world('bundle', () => info(sound('http://127.0.0.1:9'), picture('http://127.0.0.1:9')), { isBare: true }), tools = path.join(w.home, 'Tools');
     const pack = v => { const d = out('bundle' + v), s = path.join(d, 'src'); fs.mkdirSync(s, { recursive: true }); fs.writeFileSync(path.join(s, 'yt-dlp_macos'), w.tool + '// ' + v, { mode: 0o755 }); execFileSync('ditto', ['-c', '-k', s, path.join(d, 'yt-dlp.zip')]);
-      for (const a of ['arm64', 'x86_64']) fs.writeFileSync(path.join(d, 'qjs-' + a), v); fs.writeFileSync(path.join(d, 'versions.json'), JSON.stringify({ tool: v, engine: '1' })); for (const f of fs.readdirSync(d)) execFileSync('xattr', ['-w', 'com.apple.quarantine', '0081;0;Test;', path.join(d, f)]); return d; };
+      fs.writeFileSync(path.join(d, 'versions.json'), JSON.stringify({ tool: v })); for (const f of fs.readdirSync(d)) execFileSync('xattr', ['-w', 'com.apple.quarantine', '0081;0;Test;', path.join(d, f)]); return d; };
     const is = () => fs.readFileSync(path.join(tools, 'yt-dlp/yt-dlp_macos'), 'utf8').split('// ').at(-1), use = async v => { const r = await w.run(['--inspect'], { DOWNPOUR_ENGINE: pack(v) }); check(r.startsWith('720p'), r); };
-    await use('2026.05.05'); check(is() === '2026.05.05', is()); check((fs.statSync(path.join(tools, 'qjs')).mode & 0o111) !== 0, 'the JavaScript engine can’t be started');
-    for (const f of ['qjs', 'yt-dlp', 'yt-dlp/yt-dlp_macos']) check(!execFileSync('xattr', [path.join(tools, f)], { encoding: 'utf8' }).includes('quarantine'), f + ' is quarantined');
+    await use('2026.05.05'); check(is() === '2026.05.05', is());
+    for (const f of ['yt-dlp-2026.05.05', 'yt-dlp/yt-dlp_macos']) check(!execFileSync('xattr', [path.join(tools, f)], { encoding: 'utf8' }).includes('quarantine'), f + ' is quarantined');
     await use('2026.06.01'); check(is() === '2026.06.01', 'a newer app brings a newer engine'); await use('2026.01.01'); check(is() === '2026.06.01', 'never an older one');
-    check(fs.readdirSync(tools).sort().join() === 'installed.json,qjs,yt-dlp', fs.readdirSync(tools).join()); w.close();
+    // One that doesn't run here is no reason to lose the one that does.
+    fs.writeFileSync(path.join(dir, 'broken'), '#!/bin/sh\nexit 3\n', { mode: 0o755 }); const d = pack('2026.07.01'), s = path.join(d, 'src'); fs.copyFileSync(path.join(dir, 'broken'), path.join(s, 'yt-dlp_macos')); fs.rmSync(path.join(d, 'yt-dlp.zip')); execFileSync('ditto', ['-c', '-k', s, path.join(d, 'yt-dlp.zip')]);
+    const r = await w.run(['--inspect'], { DOWNPOUR_ENGINE: d }); check(r.startsWith('720p') && is() === '2026.06.01', r + is());
+    check(fs.readdirSync(tools).sort().join() === 'Desks,cache,installed.json,yt-dlp,yt-dlp-2026.05.05,yt-dlp-2026.06.01', fs.readdirSync(tools).join()); check(fs.readdirSync(path.join(tools, 'Desks')).length === 0, 'left something on a desk'); w.close();
   },
 };
 

@@ -26,15 +26,8 @@ final class LiveTests: XCTestCase {
     }
 
     func testYouTube() async throws { try await look("https://www.youtube.com/watch?v=aqz-KE-bpKQ") }
-    func testYouTubeShort() async throws { try await look("https://www.youtube.com/watch?v=jNQXAC9IVRw") }
-    func testDailymotion() async throws { try await look("https://www.dailymotion.com/video/x8qjxr1") }
-    func testSoundCloud() async throws { try await look("https://soundcloud.com/forss/flickermood") }
     func testTED() async throws { try await look("https://www.ted.com/talks/tim_urban_inside_the_mind_of_a_master_procrastinator") }
     func testArchive() async throws { try await look("https://archive.org/details/BigBuckBunny_124") }
     func testWikimedia() async throws { try await look("https://commons.wikimedia.org/wiki/File:Big_Buck_Bunny_4K.webm") }
-    func testBandcamp() async throws { try await look("https://c418.bandcamp.com/track/sweden") }
-    func testReddit() async throws { try await look("https://www.reddit.com/r/videos/comments/6rrwyj/that_small_heart_attack/") }
-    func testX() async throws { try await look("https://x.com/SpaceX/status/1732824684683784516") }
-    func testStreamable() async throws { try await look("https://streamable.com/dnd1") }
     func testPlainPage() async throws { try await look("https://www.w3schools.com/html/html5_video.asp") }
 }

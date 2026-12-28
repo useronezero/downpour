@@ -43,8 +43,9 @@ final class ToolDownload: @unchecked Sendable {
         if let limit = limiters.map(\.limit).filter({ $0 > 0 }).min() { options += ["-r", "\(limit)"] }
 
         lock.withLock { earlier = 0 }
-        let result = try await EngineRoom.run(page, as: visitor, options, proxy: proxy, onLine: { [weak self] in self?.progress($0) })
-        guard result.status == 0 else { throw DownloadError.unsupported(EngineRoom.explain(result.errors).text) }
+        let chosen = options
+        let result = try await EngineRoom.attempt(page, as: visitor) { [self] in try await EngineRoom.run(page, as: $0, chosen, in: work, proxy: proxy, onLine: { [weak self] in self?.progress($0) }) }
+        guard result.status == 0 else { throw EngineRoom.explain(result.errors).asDownloadError }
 
         let files = ((try? FileManager.default.contentsOfDirectory(at: work, includingPropertiesForKeys: nil)) ?? [])
             .filter { $0.lastPathComponent.hasPrefix("video.") && !["part", "ytdl"].contains($0.pathExtension) }

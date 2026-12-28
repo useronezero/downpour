@@ -64,7 +64,7 @@ enum Muxer {
         // disguised playlist from making ffmpeg open other files or addresses.
         var arguments = ["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
         for i in inputs {
-            let format = ["ts": "mpegts", "mp4": "mov", "webm": "matroska"][i.container] ?? i.container
+            guard let format = ["ts": "mpegts", "mp4": "mov", "webm": "matroska", "aac": "aac", "mp3": "mp3"][i.container] else { return false }
             arguments += ["-protocol_whitelist", "file", "-f", format, "-i", i.url.path]
         }
         arguments += inputs.count > 1 ? ["-map", "0:v:0", "-map", "1:a:0"] : ["-map", "0:v?", "-map", "0:a?"]
