@@ -22,18 +22,13 @@ enum Snapshots {
             c.settings.playSound = false
             setvbuf(stdout, nil, _IOLBF, 0)
             @MainActor func shoot(_ key: String, _ name: String) { if let w = w.open[key] { save(w, folder.appendingPathComponent(name + ".png")) } }
-            @MainActor func dark(_ on: Bool) async {
-                NSApp.appearance = NSAppearance(named: on ? .darkAqua : .aqua)
-                // SwiftUI forgets to tell pop-up buttons in a window that nobody can see.
-                func tell(_ v: NSView) { if let b = v as? NSPopUpButton { b.appearance = NSApp.appearance; b.contentTintColor = NSColor(Palette.water) }; v.subviews.forEach(tell) }
-                NSApp.windows.compactMap(\.contentView).forEach(tell)
-                try? await Task.sleep(for: .seconds(0.5))
-            }
-            let only = ProcessInfo.processInfo.environment["DOWNPOUR_APPEARANCE"]
-            await dark(only == "dark")
-            if ProcessInfo.processInfo.environment["DOWNPOUR_ONLY"] == "keys" { await keys(app, base); exit(0) }
-            if ProcessInfo.processInfo.environment["DOWNPOUR_ONLY"] == "finder" { await finder(app, base, only == nil ? [false, true] : [only == "dark"], shoot, dark); exit(0) }
-            shoot("main", "main-empty")
+            @MainActor func dark(_ on: Bool) async { NSApp.appearance = NSAppearance(named: on ? .darkAqua : .aqua); try? await Task.sleep(for: .seconds(0.5)) }
+            // One or the other for the whole run: in a window that nobody can see, some buttons don't notice a change.
+            let isDark = ProcessInfo.processInfo.environment["DOWNPOUR_APPEARANCE"] == "dark", end = isDark ? "dark" : "light", part = ProcessInfo.processInfo.environment["DOWNPOUR_ONLY"]
+            await dark(isDark)
+            if part == "keys" { await keys(app, base); exit(0) }
+            if part == "finder" { await finder(app, base, end, shoot); exit(0) }
+            if !isDark { shoot("main", "main-empty") }
 
             let finished = ["annual-report-2026.pdf": "/quick?size=4200000", "Field recordings.zip": "/quick?size=88000000", "Keynote handout.pages": "/quick?size=1900000"].map { c.add(offer($0.value, $0.key)) }
             finished.forEach(c.begin)
@@ -58,15 +53,13 @@ enum Snapshots {
             let panel = NSWindow(contentViewController: NSHostingController(rootView: MenuBarPanel(center: c, windows: w) {}))
             hide(panel)
             panel.orderFront(nil)
-            for on in only == nil ? [false, true] : [only == "dark"] {
-                await dark(on)
-                let end = on ? "dark" : "light"
-                shoot("main", "main-\(end)"); shoot("card-\(big.id)", "card-running-\(end)"); shoot("card-\(asked.id)", "card-asking-\(end)")
-                shoot("card-\(gone.id)", "card-expired-\(end)"); shoot("card-\(video.id)", "card-update-\(end)"); shoot("browser", "browser-\(end)")
-                save(panel, folder.appendingPathComponent("menubar-\(end).png"))
-            }
+            try? await Task.sleep(for: .seconds(0.5))
+            shoot("main", "main-\(end)"); shoot("card-\(big.id)", "card-running-\(end)"); shoot("card-\(asked.id)", "card-asking-\(end)")
+            shoot("card-\(gone.id)", "card-expired-\(end)"); shoot("card-\(video.id)", "card-update-\(end)"); shoot("browser", "browser-\(end)")
+            save(panel, folder.appendingPathComponent("menubar-\(end).png"))
+            await finder(app, base, end, shoot)
+            if isDark { exit(0) }
             // One card through its whole life. It should grow and shrink in place, not jump around.
-            await dark(false)
             let life = c.add(offer("/slow?size=130000000", "One window, three states.dmg"), provisional: true); c.begin(life); w.ask(about: life)
             let key = "card-\(life.id)"
             @MainActor func frame(_ when: String) { if let f = w.open[key]?.frame { print("\(when): top \(Int(f.maxY)) left \(Int(f.minX)) size \(Int(f.width))x\(Int(f.height))") } else { print("\(when): no window") } }
@@ -107,7 +100,6 @@ enum Snapshots {
             drop.orderFront(nil)
             try? await Task.sleep(for: .seconds(0.4))
             save(drop, folder.appendingPathComponent("drop.png"))
-            await finder(app, base, [false, true], shoot, dark)
             exit(0)
         }
         #endif
@@ -140,7 +132,7 @@ enum Snapshots {
         return list
     }
 
-    private static func finder(_ app: AppDelegate, _ base: String, _ appearances: [Bool], _ shoot: (String, String) -> Void, _ dark: (Bool) async -> Void) async {
+    private static func finder(_ app: AppDelegate, _ base: String, _ end: String, _ shoot: (String, String) -> Void) async {
         let w = app.windows, page = URL(string: "https://fieldguide.example/marsh")!, all = finds(base, on: page)
         @MainActor func open(_ search: Pretender, _ name: String) -> (FinderModel, String) {
             FinderModel.pretender = { _, _, _ in search }
@@ -163,11 +155,8 @@ enum Snapshots {
         narrow.tickAll()
         filtered.words = "marsh"
         try? await Task.sleep(for: .seconds(2.5))
-        for on in appearances {
-            await dark(on)
-            let end = on ? "dark" : "light"
-            for (key, name) in [(looking, "looking"), (start, "start"), (nothing, "nothing"), (problem, "problem"), (full, "many"), (grid, "pictures"), (small, "small"), (few, "filter"), (asking, "asking")] { shoot(key, "finder-\(name)-\(end)") }
-        }
+        for (key, name) in [(looking, "looking"), (start, "start"), (nothing, "nothing"), (problem, "problem"), (full, "many"), (grid, "pictures"), (small, "small"), (few, "filter"), (asking, "asking")] { shoot(key, "finder-\(name)-\(end)") }
+        w.open.keys.filter { $0.hasPrefix("find-") }.forEach(w.close)
     }
 
     private static func check(_ what: String, _ ok: Bool, _ why: @autoclosure () -> Any = "") { print(ok ? "ok   \(what)" : "FAIL \(what): \(why())") }
