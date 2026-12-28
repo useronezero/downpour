@@ -133,13 +133,7 @@ public enum FileNaming {
     public static func sanitize(_ raw: String) -> String {
         var name = (raw as NSString).lastPathComponent
         if name.contains("\\") { name = name.split(separator: "\\").last.map(String.init) ?? name }
-        name = String(name.unicodeScalars.map { scalar -> Character in
-            // Includes the invisible characters that can disguise "gpj.exe" as "exe.jpg".
-            let v = scalar.value
-            if v < 32 || v == 127 || scalar == "/" || scalar == ":" { return "_" }
-            if (0x202A...0x202E).contains(v) || (0x2066...0x2069).contains(v) || v == 0x200E || v == 0x200F { return "_" }
-            return Character(scalar)
-        })
+        name = String(visible(name).unicodeScalars.map { $0.value < 32 || $0.value == 127 || $0 == "/" || $0 == ":" ? "_" : Character($0) })
         name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         while name.hasPrefix(".") { name.removeFirst() }
         if name.isEmpty { return "download" }
@@ -151,6 +145,20 @@ public enum FileNaming {
             name = ext.isEmpty || ext.utf8.count > 20 ? stem : stem + "." + ext
         }
         return name
+    }
+
+    /// Without the characters that nobody sees. Some mark where a long word may be divided, and then nobody finds the file by
+    /// its name. Others turn the direction of what follows, which can disguise "gpj.exe" as "exe.jpg". Those that join letters
+    /// and emoji have to stay.
+    static func visible(_ text: String) -> String {
+        func isHidden(_ c: Unicode.Scalar) -> Bool {
+            switch c.value {
+            case 0xAD, 0x34F, 0x61C, 0x180E, 0x200B, 0x200E, 0x200F, 0x202A...0x202E, 0x2060...0x206F, 0x3164, 0xFEFF, 0xFFA0, 0xFFF9...0xFFFB: true
+            default: false
+            }
+        }
+        guard text.unicodeScalars.contains(where: isHidden) else { return text }
+        return String(String.UnicodeScalarView(text.unicodeScalars.filter { !isHidden($0) }))
     }
 
     /// File systems allow 255 bytes. This leaves room for " (12)" and the partial-file suffix.

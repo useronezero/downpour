@@ -84,8 +84,12 @@ extension ContentFinder {
         return Verdict(kind: kind, name: name)
     }
 
-    /// A title as the name of a file. Slashes in it are punctuation, not folders.
-    static func file(_ title: String, _ ext: String) -> String { FileNaming.sanitize(title.replacingOccurrences(of: "/", with: "-") + (ext.isEmpty ? "" : "." + ext)) }
+    /// A title as the name of a file. Slashes in it are punctuation, not folders, and the full stop at its end isn't wanted twice.
+    static func file(_ title: String, _ ext: String) -> String {
+        var name = FileNaming.visible(title).replacingOccurrences(of: "/", with: "-")
+        while let last = name.last, last == "." || last.isWhitespace { name.removeLast() }
+        return FileNaming.sanitize((name.isEmpty ? "download" : name) + (ext.isEmpty ? "" : "." + ext))
+    }
 
     static func bare(_ type: String?) -> String { type?.split(separator: ";").first.map { $0.trimmingCharacters(in: .whitespaces).lowercased() } ?? "" }
 
@@ -152,7 +156,7 @@ extension ContentFinder {
 
     /// "(3) Some film - SiteName" → "Some film"
     static func clean(_ title: String, on page: URL) -> String {
-        var text = title.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        var text = FileNaming.visible(title).split(whereSeparator: \.isWhitespace).joined(separator: " ")
         if text.hasPrefix("("), let end = text.firstIndex(of: ")"), text[..<end].dropFirst().allSatisfy(\.isNumber) { text = text[text.index(after: end)...].trimmingCharacters(in: .whitespaces) }
         func plain(_ s: some StringProtocol) -> String { String(s.lowercased().filter { $0.isLetter || $0.isNumber }) }
         let site = plain(GrabPlan.domain(page.host?.lowercased() ?? "").split(separator: ".").first ?? "")

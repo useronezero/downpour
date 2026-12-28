@@ -45,6 +45,8 @@ public final class ContentFinder: @unchecked Sendable {
         public var name: String
         /// What the page calls it.
         public var title: String?
+        /// Nobody has said yet what this video is called. So far, it goes by the page, or by a link to it.
+        public var needsTitle = false
         /// The file, or the page that a video is on.
         public var url: URL
         /// Where it was found.
