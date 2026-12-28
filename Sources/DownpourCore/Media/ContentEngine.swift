@@ -46,8 +46,10 @@ extension ContentSearch {
             do {
                 let reply = try await within(q.isMain ? 120 : 60) { [reader, who = visitor(isForeign: q.isForeign)] in Reply(info: try await reader(q.address, who.aimed(at: q.address), options)) }
                 return Task.isCancelled ? giveBack() : take(reply.info, q)
-            } catch let problem as EngineRoom.Problem {
+            } catch var problem as EngineRoom.Problem {
                 guard !Task.isCancelled else { return giveBack() }
+                // "Sign in to confirm you're not a bot" is about whoever asks, and no word against the video.
+                if ["not a bot", "robot", "captcha", "rate-limit"].contains(where: problem.text.localizedCaseInsensitiveContains) { problem.isTemporary = true }
                 if attempt == 0, q.isMain, !problem.isUnknownPage, let renew, await renew() { continue }
                 let isFinal = !problem.isUnknownPage && !problem.isTemporary
                 lock.withLock {

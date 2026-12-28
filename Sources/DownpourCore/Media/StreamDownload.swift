@@ -20,7 +20,7 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
     /// What there is to fetch, and which of it is being fetched now.
     private var parts: [JobSnapshot] = []
     private var current: (index: Int, job: any PartJob)?
-    private var isAnnounced = false, note: String?
+    private var isAnnounced = false, note: String?, title: String?
 
     /// - Parameter work: a folder for what arrives. It is kept when stopping, so the download can resume.
     public init(spec: RequestSpec, source: MediaSource, work: URL, options: EngineOptions = .init(), limiters: [RateLimiter] = []) {
@@ -119,7 +119,7 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
                 let plan = try await StreamPlan.make(source, as: spec, isFresh: isFresh, proxy: options.proxy)
                 try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
                 if isPage { try "\(plan.format)\n\(plan.quality)".write(to: choice, atomically: true, encoding: .utf8) }
-                lock.withLock { note = plan.note ?? note }
+                lock.withLock { note = plan.note ?? note; title = plan.title }
                 return plan
             } catch {
                 try Task.checkCancellation()
@@ -201,7 +201,7 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
     /// Everything is under way, and what was there from an earlier run belongs to it.
     private func announce() {
         guard lock.withLock({ defer { isAnnounced = true }; return !isAnnounced }) else { return }
-        onEvent?(.ready(ResourceInfo(finalURL: spec.url, total: nil, mime: source.isVideo ? "video/mp4" : nil, dispositionName: nil, etag: nil, lastModified: nil)))
+        onEvent?(.ready(ResourceInfo(finalURL: spec.url, total: nil, mime: source.isVideo ? "video/mp4" : nil, dispositionName: lock.withLock { title }, etag: nil, lastModified: nil)))
     }
 
     private func join(_ files: [URL], _ plan: StreamPlan) async throws -> URL {

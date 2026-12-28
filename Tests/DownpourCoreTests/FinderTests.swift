@@ -521,9 +521,11 @@ final class FinderTests: XCTestCase {
 
     /// Twenty videos on a site that the engine knows, each in a player.
     private static let lessons = (10...29).map { "abcdefghi\($0)" }
-    /// - Parameter waits: how long the engine takes for the page, and for each of its players.
-    private func watch(_ body: String, waits: (page: Int, player: Int) = (0, 0), _ reader: @escaping @Sendable (URL) throws -> [String: Any]) async throws -> ([Found], [URL]) {
-        let site = try PageServer(["/": html("<title>Lessons</title>" + body)]), engine = Engine { page, _ in try page.host == "127.0.0.1" ? Self.players(in: body, reader) : reader(page) }
+    /// - Parameters:
+    ///   - waits: how long the engine takes for the page, and for each of its players.
+    ///   - knowsPage: false if it can't make anything of the page.
+    private func watch(_ body: String, waits: (page: Int, player: Int) = (0, 0), knowsPage: Bool = true, _ reader: @escaping @Sendable (URL) throws -> [String: Any]) async throws -> ([Found], [URL]) {
+        let site = try PageServer(["/": html("<title>Lessons</title>" + body)]), engine = Engine { page, _ in try page.host == "127.0.0.1" ? Self.players(in: knowsPage ? body : "", reader) : reader(page) }
         return (try await finish(finder(site.base.appendingPathComponent("/")) { p, _, o in
             try await Task.sleep(for: .milliseconds(p.host == "127.0.0.1" ? waits.page : waits.player))
             return try await engine.read(p, o)
@@ -602,15 +604,17 @@ final class FinderTests: XCTestCase {
     func testMorePlayersThanQuestions() async throws {
         let numbers = (100...159).map { "abcdefgh\($0)" }, players = numbers.map { "<iframe src='https://www.youtube.com/embed/\($0)'></iframe>" }.joined()
         for knowsPage in [true, false] {
-            let (left, asked) = try await watch(players) { page in if !knowsPage, page.host == "127.0.0.1" { throw Engine.nothing }; return try Self.onYouTube(page) }
+            let (left, asked) = try await watch(players, knowsPage: knowsPage, Self.onYouTube)
             XCTAssertEqual(left.compactMap { $0.choices.isEmpty ? nil : ContentFinder.video(at: $0.url) }.sorted(), numbers.map { "youtube:" + $0 }, "\(asked.count) questions")
             XCTAssertLessThanOrEqual(asked.count, 53)
             // Those that it had time for have their own names, and the others know that theirs is only a guess.
             XCTAssertGreaterThanOrEqual(left.filter { $0.name.hasPrefix("Video ") }.count, 40)
             XCTAssertTrue(left.allSatisfy { $0.needsTitle != $0.name.hasPrefix("Video ") }, "\(left.map(\.name))")
         }
-        let (some, _) = try await watch(Self.lessons.map { "<iframe src='https://www.youtube.com/embed/\($0)'></iframe>" }.joined(), Self.onYouTube)
-        XCTAssertEqual(Set(some.map(\.name)), Set(Self.lessons.map { "Video \($0).mp4" }), "there is time for twenty")
+        for knowsPage in [true, false] {
+            let (some, _) = try await watch(Self.lessons.map { "<iframe src='https://www.youtube.com/embed/\($0)'></iframe>" }.joined(), knowsPage: knowsPage, Self.onYouTube)
+            XCTAssertEqual(Set(some.map(\.name)), Set(Self.lessons.map { "Video \($0).mp4" }), "there is time for twenty")
+        }
         // What a link says is good enough for the list, but it needn't be the title.
         let (links, asked) = try await watch("<a href='https://youtu.be/abcdefghijk'>Watch the first lesson.</a>", Self.onYouTube)
         XCTAssertEqual(links.map { "\($0.name) \($0.needsTitle)" }, ["Watch the first lesson.mp4 true"])
@@ -619,9 +623,9 @@ final class FinderTests: XCTestCase {
 
     /// Browsers don't show them, so nobody would find a file by its name.
     func testNobodySeesTheseCharacters() async throws {
-        let site = try PageServer(["/": html("<title>Open Cul\u{AD}ture. The best on the\u{200B} Web.</title><video src=/720.mp4></video><a href='/get/1'>for\u{AD}mer Euro Dis\u{AD}ney</a><a href=/d>Down&shy;load</a><a href='https://youtu.be/abcdefghijk'>Euro Dis&shy;ney</a>"), "/720.mp4": file("video/mp4"), "/get/1": file("application/pdf"), "/d": file("application/zip")])
+        let site = try PageServer(["/": html("<title>Open Cul\u{AD}ture. The best on the\u{200B} Web.</title><video src=/720.mp4></video><a href='/get/1'>for\u{AD}mer Euro Dis\u{AD}ney</a><a href=/d>Down&shy;load</a><a href='https://youtu.be/abcdefghijk'>Euro Dis&shy;ney</a><a href=/map.pdf>The old m\u{200B}ap</a>"), "/map.pdf": file("application/pdf"), "/720.mp4": file("video/mp4"), "/get/1": file("application/pdf"), "/d": file("application/zip")])
         let (_, left, _) = try await finish(finder(site.base.appendingPathComponent("/")))
-        XCTAssertEqual(Set(left.map { "\($0.name): \($0.title ?? "-")" }), ["Open Culture. The best on the Web. 720.mp4: -", "d.zip: Download", "Euro Disney.mp4: Euro Disney"])
+        XCTAssertEqual(Set(left.map { "\($0.name): \($0.title ?? "-")" }), ["Open Culture. The best on the Web. 720.mp4: -", "d.zip: Download", "Euro Disney.mp4: Euro Disney", "map.pdf: The old map"])
         XCTAssertEqual(["Web.", "To be continued ...", "...", "A.B", "Vol. 2"].map { ContentFinder.file($0, "mp4") }, ["Web.mp4", "To be continued.mp4", "download.mp4", "A.B.mp4", "Vol. 2.mp4"])
         for hidden in ["\u{AD}", "\u{200B}", "\u{2060}", "\u{FEFF}", "\u{202E}", "\u{200F}", "\u{2066}"] { XCTAssertEqual(FileNaming.sanitize("exe\(hidden).gpj"), "exe.gpj") }
         XCTAssertEqual(FileNaming.sanitize("\u{200B}..\u{200B}/\u{200B}.a"), "a")
@@ -633,6 +637,16 @@ final class FinderTests: XCTestCase {
         let (left, asked) = try await watch(Self.lessons.map { "<iframe src='https://www.youtube.com/embed/\($0)'></iframe>" }.joined()) { page in throw page.host == "www.youtube.com" ? EngineRoom.Problem(text: "HTTP Error 503", isTemporary: true) : Engine.nothing }
         XCTAssertEqual(left.compactMap { $0.choices.isEmpty ? nil : ContentFinder.video(at: $0.url) }.sorted(), Self.lessons.map { "youtube:" + $0 })
         XCTAssertLessThanOrEqual(asked.count, 13, "it isn't sent again for their names")
+        // After a few answers, the site wants to see a person. That is no word against the videos.
+        for (known, most) in [(0, 6), (7, 13)] {
+            let (all, asked) = try await watch(Self.lessons.map { "<iframe src='https://www.youtube.com/embed/\($0)'></iframe>" }.joined()) { page in
+                guard Self.lessons.prefix(known).contains(page.lastPathComponent) else { throw EngineRoom.explain("ERROR: [youtube] \(page.lastPathComponent): Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication.") }
+                return try Self.onYouTube(page)
+            }
+            XCTAssertEqual(all.compactMap { ContentFinder.video(at: $0.url) }.sorted(), Self.lessons.map { "youtube:" + $0 }, "\(known)")
+            XCTAssertEqual(all.filter { !$0.needsTitle }.count, known)
+            XCTAssertLessThanOrEqual(asked.count, 1 + max(12, most), "it isn't bothered for names")
+        }
         // Of these, only the engine knows that there is something to play. It had said so when it was asked about the page.
         let songs = (1...4).map { "<iframe src='https://w.soundcloud.com/player/?url=https%3A//api.soundcloud.com/tracks/\($0)'></iframe>" }.joined()
         for waits in [(0, 200), (200, 0)] {

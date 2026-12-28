@@ -218,6 +218,10 @@ final class FinderListTests: XCTestCase {
         XCTAssertEqual(two.source, film.choices[0].source)
         XCTAssertEqual([two.name, two.size.map(String.init)], ["Vol. 2.mp4", "300"])
         XCTAssertNil(two.folder)
+        XCTAssertFalse(two.needsTitle)
+        film.needsTitle = true
+        list.add([film])
+        XCTAssertEqual(list.offer(for: 1)?.needsTitle, true, "the download asks for it")
         XCTAssertEqual(two.request.headers, ["Accept": "*/*"])
         XCTAssertEqual(two.request.referrer, "https://fieldguide.example/")
         XCTAssertEqual(two.request.cookies, [cookie], "a cookie knows where it belongs")

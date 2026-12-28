@@ -167,8 +167,8 @@ final class FinderModel {
         guard !known.isEmpty else { return }
         for f in news where downloads[f.id] == nil {
             guard let offer = list.offer(for: f.id), let d = known[offer.request.url] else { continue }
-            // Several videos on one page share its address.
-            if case .tool = d.record.source, (d.record.name as NSString).deletingPathExtension != (f.name as NSString).deletingPathExtension { continue }
+            // Several videos on one page share its address. A player's belongs to a single one, whatever that is called by now.
+            if case .tool = d.record.source, offer.request.url == page, (d.record.name as NSString).deletingPathExtension != (f.name as NSString).deletingPathExtension { continue }
             downloads[f.id] = d
             list.setTaken([f.id])
         }

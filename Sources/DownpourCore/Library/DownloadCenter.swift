@@ -135,8 +135,10 @@ public final class DownloadCenter {
         public var page: URL?
         /// Where to save it, if not in the folder for its type.
         public var folder: URL?
-        public init(request: RequestSpec, name: String? = nil, size: Int64? = nil, source: MediaSource? = nil, page: URL? = nil, folder: URL? = nil) {
-            self.request = request; self.name = name; self.size = size; self.source = source; self.page = page; self.folder = folder
+        /// See `Record`.
+        public var needsTitle: Bool
+        public init(request: RequestSpec, name: String? = nil, size: Int64? = nil, source: MediaSource? = nil, page: URL? = nil, folder: URL? = nil, needsTitle: Bool = false) {
+            self.request = request; self.name = name; self.size = size; self.source = source; self.page = page; self.folder = folder; self.needsTitle = needsTitle
         }
     }
 
@@ -172,6 +174,7 @@ public final class DownloadCenter {
         record.part = source != nil ? home.appendingPathComponent("Streams/\(id.uuidString)", isDirectory: true) : freePart(name, in: folder, taken)
         taken.insert(record.part.path.lowercased())
         record.total = offer.size
+        record.needsTitle = offer.needsTitle
         return Download(record)
     }
 
@@ -195,6 +198,7 @@ public final class DownloadCenter {
         d.isProvisional = false
         let sameVolume = Self.volume(folder) == Self.volume(d.record.folder)
         d.record.name = FileNaming.sanitize(name)
+        d.record.needsTitle = false
         d.record.folder = folder
         d.record.category = settings.category(for: d.record.name).id
         dirty = true
@@ -347,7 +351,7 @@ public final class DownloadCenter {
                     if d.record.folder == settings.folder(for: settings.category(id: d.record.category)) { d.record.folder = settings.folder(for: category) }
                     d.record.category = category.id
                 }
-            }
+            } else if d.record.needsTitle, let title = info.dispositionName { rename(d, to: ContentFinder.file(title, (d.record.name as NSString).pathExtension)) }
             onReady?(d, info)
         case .finished(let file):
             finished(d, file)
@@ -600,6 +604,7 @@ public final class DownloadCenter {
 
     public func rename(_ d: Download, to name: String) {
         let clean = FileNaming.sanitize(name)
+        d.record.needsTitle = false
         guard clean != d.record.name else { return }
         if d.status == .finished {
             let target = FileNaming.unique(clean, in: d.record.folder)
