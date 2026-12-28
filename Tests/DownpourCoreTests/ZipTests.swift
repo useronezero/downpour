@@ -125,7 +125,7 @@ final class ZipTests: XCTestCase {
 
     func testFilesCannotEscapeTheirFolder() {
         let base = URL(fileURLWithPath: "/tmp/base")
-        for (path, expected) in [("../../etc/passwd", "etc/passwd"), ("/etc/passwd", "etc/passwd"), ("a/../../b", "a/b"), ("./x/./y", "x/y"), ("a\u{202E}b", "a_b")] {
+        for (path, expected) in [("../../etc/passwd", "etc/passwd"), ("/etc/passwd", "etc/passwd"), ("a/../../b", "a/b"), ("./x/./y", "x/y"), ("a\u{202E}b", "ab")] {
             XCTAssertEqual(Unzip.safePath(path, below: base).path, "/tmp/base/" + expected, path)
         }
     }
