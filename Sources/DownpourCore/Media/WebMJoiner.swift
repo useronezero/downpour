@@ -36,8 +36,8 @@ enum WebMJoiner {
 
         var next = try tracks.map { try $0.next() }
         guard next.allSatisfy({ $0 != nil }) else { throw DownloadError.damaged }
-        // The pieces of a broadcast can count from when that began, days ago.
-        let first = next.map { $0!.time }.min()!, zero = first > 10_000_000_000 ? first : 0
+        // The pieces of a stream count from when that began, which can be days ago.
+        let zero = next.map { $0!.time }.min()!
         var cues = Data(), cluster: (at: Int, time: Int64)?
         func close() throws { if let c = cluster { try out.fill(length(out.count - c.at - 12, width: 8), at: c.at + 4) } }
         let longest = min(5_000_000_000 / tick, Int64(Int16.max))

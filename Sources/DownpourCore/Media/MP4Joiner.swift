@@ -18,8 +18,8 @@ enum MP4Joiner {
     static func join(_ inputs: [URL], in work: URL, soundOnly: Bool = false) throws -> URL {
         let tracks = soundOnly ? Array(try inputs.lazy.compactMap { try Track($0, isPicture: false) }.prefix(1)) : try JoinInput.pick(inputs) { try Track($0, isPicture: $1) }
         guard !tracks.isEmpty else { throw DownloadError.unsupported("This video has no sound.") }
-        // The pieces of a broadcast can count from when that began, days ago.
-        let first = tracks.map(\.begin).min()!, zero = first > 10 * second ? first : 0
+        // The pieces of a stream count from when that began, which can be days ago.
+        let zero = tracks.map(\.begin).min()!
 
         // Half a second of the picture, then half a second of the sound, and so on.
         var chunks: [Chunk] = [], next = tracks.map { _ in 0 }
@@ -31,7 +31,10 @@ enum MP4Joiner {
             chunks.append(Chunk(track: t, samples: start..<next[t], size: size))
         }
 
-        let size = chunks.reduce(0) { $0 + $1.size }, isLarge = size > 4_000_000_000, isAV1 = tracks[0].kinds[0].dropFirst(4).starts(with: Data("av01".utf8))
+        // A table that names the same bytes again and again could fill the disk.
+        let size = chunks.reduce(0) { $0 + $1.size }
+        guard size <= PartFile.size(of: inputs) else { throw DownloadError.damaged }
+        let isLarge = size > 4_000_000_000, isAV1 = tracks[0].kinds[0].dropFirst(4).starts(with: Data("av01".utf8))
         let type = box("ftyp", Data("isom".utf8), be(UInt32(512)), Data(("isomiso2mp41mp42" + (isAV1 ? "av01" : "")).utf8))
         let data = isLarge ? be(UInt32(1)) + Data("mdat".utf8) + be(UInt64(size + 16)) : be(UInt32(size + 8)) + Data("mdat".utf8)
         // The tables come first. How long they are doesn't depend on the places that they tell.
@@ -134,8 +137,9 @@ enum MP4Joiner {
         private var clock: Int64 = 0, moved: Int64 = 0, seen = 0, isCut = false, isInterrupted = false
         /// Where a piece is missing.
         private var holes: [Range<Int64>] = []
-        // What the last header says: which track is ours, its ticks and descriptions, and what goes for samples that say nothing.
-        private var id: UInt64 = 0, ticks: Int64 = 1, known: [UInt8] = [], usual: [UInt64] = [1, 0, 0, 0]
+        // What the last header says: which track is ours, its ticks and descriptions, and for each track, what goes for samples
+        // that say nothing.
+        private var id: UInt64 = 0, ticks: Int64 = 1, known: [UInt8] = [], usual: [UInt64: [UInt64]] = [:]
 
         /// More than half a day of video. The tables are in memory, so there has to be a limit.
         static let most = 3_000_000
@@ -160,6 +164,10 @@ enum MP4Joiner {
         /// There can be another one later on, when a video that comes in pieces was interrupted by an advert.
         private func readHeader(_ moov: Box) throws {
             let parts = try file.boxes(moov.contents)
+            usual = [:]
+            for t in try parts.first(where: { $0.type == "mvex" }).map({ try file.boxes($0.contents) }) ?? [] where t.type == "trex" {
+                usual[try file.number(t, 4)] = try [8, 12, 16, 20].map { try file.number(t, $0) }
+            }
             for trak in parts where trak.type == "trak" {
                 guard let mdia = try file.find("mdia", in: trak), let hdlr = try file.find("hdlr", in: mdia), try file.number(hdlr, 8) == (isPicture ? 0x7669_6465 : 0x736F_756E), // "vide", "soun"
                       let tkhd = try file.find("tkhd", in: trak), let mdhd = try file.find("mdhd", in: mdia), let minf = try file.find("minf", in: mdia), let stbl = try file.find("stbl", in: minf), let stsd = try file.find("stsd", in: stbl) else { continue }
@@ -172,10 +180,6 @@ enum MP4Joiner {
                     let said = try file.data(d.whole), kind = MP4Joiner.renamed(said) ?? said, n = kinds.firstIndex(of: kind) ?? kinds.count
                     if n == kinds.count { kinds.append(kind) }
                     known.append(UInt8(n))
-                }
-                usual = [1, 0, 0, 0]
-                for t in try parts.first(where: { $0.type == "mvex" }).map({ try file.boxes($0.contents) }) ?? [] where t.type == "trex" {
-                    if try file.number(t, 4) == id { usual = try [8, 12, 16, 20].map { try file.number(t, $0) } }
                 }
                 guard scale == 0 else { isInterrupted = true; return }
 
@@ -230,12 +234,15 @@ enum MP4Joiner {
             }
         }
 
-        /// The table in front of a piece, and the samples in it.
+        /// The tables in front of a piece, one for each track, and the samples in it.
         private func readPiece(_ moof: Box) throws {
             isInPieces = true
+            // Where the data of the last table ends. If the next one doesn't say where its own is, it begins there.
+            var end = moof.start
             for traf in try file.boxes(moof.contents) where traf.type == "traf" {
                 let parts = try file.boxes(traf.contents)
-                guard let tfhd = parts.first(where: { $0.type == "tfhd" }), try file.number(tfhd, 4) == id, scale > 0 else { continue }
+                guard let tfhd = parts.first(where: { $0.type == "tfhd" }) else { continue }
+                let owner = try file.number(tfhd, 4), isOurs = owner == id && scale > 0, usual = usual[owner] ?? [1, 0, 0, 0], given = try file.number(tfhd, 0)
                 /// Tables only have the numbers that are announced at the front.
                 func reader(_ b: Box, _ given: UInt64, _ at: Int) -> (UInt64, Int) throws -> UInt64? {
                     var at = at
@@ -245,23 +252,25 @@ enum MP4Joiner {
                         return try file.number(b, at, width)
                     }
                 }
-                let take = reader(tfhd, try file.number(tfhd, 0), 8)
-                let base = try take(0x01, 8).map { Int(clamping: $0) } ?? moof.start, kind = try take(0x02, 4) ?? usual[0], length = try take(0x08, 4) ?? usual[1], size = try take(0x10, 4) ?? usual[2], flags = try take(0x20, 4) ?? usual[3]
-                if let tfdt = parts.first(where: { $0.type == "tfdt" }) { begin(convert(Int64(clamping: try file.number(tfdt, 4, file.isLong(tfdt) ? 8 : 4)), from: ticks, to: scale)) }
+                let take = reader(tfhd, given, 8)
+                let base = try take(0x01, 8).map { Int(clamping: $0) } ?? (given & 0x2_0000 != 0 ? moof.start : end), kind = try take(0x02, 4) ?? usual[0], length = try take(0x08, 4) ?? usual[1], size = try take(0x10, 4) ?? usual[2], flags = try take(0x20, 4) ?? usual[3]
+                if isOurs, let tfdt = parts.first(where: { $0.type == "tfdt" }) { begin(convert(Int64(clamping: try file.number(tfdt, 4, file.isLong(tfdt) ? 8 : 4)), from: ticks, to: scale)) }
                 var at = base
                 for trun in parts where trun.type == "trun" {
-                    let take = reader(trun, try file.number(trun, 0), 8)
+                    let given = try file.number(trun, 0), take = reader(trun, given, 8), count = try file.number(trun, 4)
                     if let offset = try take(0x01, 4) { at = base.addingReportingOverflow(Int(Int32(bitPattern: UInt32(offset)))).partialValue }
                     var first = try take(0x04, 4)
-                    for _ in 0..<(try file.number(trun, 4)) {
+                    if !isOurs, given & 0x200 == 0 { at = at.addingReportingOverflow(Int(count) * Int(size)).partialValue; continue }
+                    for _ in 0..<count {
                         let length = try take(0x100, 4) ?? length, size = try take(0x200, 4) ?? size, flags = try take(0x400, 4) ?? first ?? flags, shift = try take(0x800, 4) ?? 0
                         // It can't be the first to be decoded, or it depends on others.
                         let isKey = flags & (isPicture ? 0x101_0000 : 0x1_0000) == 0
-                        try add(at, size, for: Int64(length), shift: shift, kind: kind, isKey: isKey)
+                        if isOurs { try add(at, size, for: Int64(length), shift: shift, kind: kind, isKey: isKey) }
                         first = nil
                         at = at.addingReportingOverflow(Int(size)).partialValue
                     }
                 }
+                end = at
             }
         }
 
@@ -369,10 +378,11 @@ enum MP4Joiner {
 
             var edits = track.stretches
             if track.begin > zero { edits.insert((track.begin - zero, -1), at: 0) }
-            let whole = edits.reduce(0) { $0 + $1.length }, isLong = whole > UInt32.max, isLongInside = track.length > UInt32.max
+            // The beginning of a stretch is counted in the track's own ticks, and with a sign.
+            let whole = edits.reduce(0) { $0 + $1.length }, isLong = whole > UInt32.max, isLongInside = track.length > UInt32.max, isLongEdit = isLong || edits.contains { $0.from > Int32.max }
             all = max(all, whole)
             return box("trak", box("tkhd", head(isLong, 7), time(0, isLong), time(0, isLong), be(UInt32(t + 1)), be(UInt32(0)), time(whole, isLong), Data(count: 12), be(UInt16(track.isPicture ? 0 : 0x100)), be(UInt16(0)), track.look),
-                       box("edts", box("elst", head(isLong), be(UInt32(edits.count)), edits.reduce(into: Data()) { $0 += time($1.length, isLong) + time($1.from, isLong) + be(UInt32(0x10000)) })),
+                       box("edts", box("elst", head(isLongEdit), be(UInt32(edits.count)), edits.reduce(into: Data()) { $0 += time($1.length, isLongEdit) + time($1.from, isLongEdit) + be(UInt32(0x10000)) })),
                        box("mdia", box("mdhd", head(isLongInside), time(0, isLongInside), time(0, isLongInside), be(UInt32(track.scale)), time(track.length, isLongInside), track.language, be(UInt16(0))),
                            box("hdlr", be(UInt64(0)), Data((track.isPicture ? "vide" : "soun").utf8), Data(count: 13)),
                            box("minf", track.isPicture ? box("vmhd", be(UInt32(1)), Data(count: 8)) : box("smhd", Data(count: 8)), box("dinf", box("dref", be(UInt32(0)), be(UInt32(1)), box("url ", be(UInt32(1))))), box("stbl", stbl))))
