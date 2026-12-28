@@ -366,6 +366,47 @@ final class MP4Tests: XCTestCase {
         XCTAssertLessThan(peak - before, 300 << 20)
     }
 
+    /// Some pictures come after a key picture, but are shown before it. After a jump, macOS has to know that it can't decode them.
+    func testOpenGroups() throws {
+        var picture = Reel.picture()
+        // Every group begins with the key picture and three others that belong between the groups.
+        for i in picture.moments.indices { picture.moments[i].shift = (i % 30 == 0 ? 4 : i % 30 < 4 ? 0 : 1) * 512 }
+        let film = try joined(picture.inPieces, Reel.sound().inPieces)
+        XCTAssertEqual(film.tracks[0].roles, picture.moments.indices.map { $0 % 30 == 0 ? 0x60 : $0 % 30 < 4 ? 0x18 : 0x10 })
+        XCTAssertNil(film.tracks[1].roles)
+        XCTAssertNil(try joined(Reel.picture().inPieces).tracks[0].roles, "closed groups need no explanation")
+    }
+
+    /// Sums and products of numbers that are only just possible. None of them may stop the app.
+    func testNumbersAtTheEndOfTheRange() throws {
+        let sound = Reel.sound(count: 40).inPieces
+        // A list of what is played that goes on until the end of time, again and again.
+        for entry in [(Int64.max, Int64(0)), (.max, -1), (.max, .max), (1 << 60, 1 << 60), (0, .max), (-1, .min), (.min, 5)] {
+            for count in [1, 9, 1000] {
+                var picture = Reel.picture(count: 40)
+                (picture.isLong, picture.edits) = (true, [(Int64, Int64)](repeating: entry, count: count))
+                for i in picture.moments.indices { picture.moments[i].shift = [2, 5, 1, 0][i % 4] * 512 - 600 }
+                for file in [picture.ordinary, picture.inPieces] { _ = try? joined(file, sound) }
+            }
+        }
+        // One tick in a second, and pictures that stay for thirty years, on a clock that keeps beginning anew.
+        for scale in [1, 7, 90_000] as [Int64] {
+            var picture = Reel.picture(count: 400)
+            (picture.scale, picture.perPiece, picture.isLong) = (scale, 2, true)
+            for i in picture.moments.indices { picture.moments[i].time = i / 2 % 2 == 0 ? 0 : 1 << 58; picture.moments[i].length = 1 << 30 }
+            _ = try? joined(picture.inPieces, sound)
+            var other = Reel.sound(count: 400)
+            (other.scale, other.perPiece, other.isLong) = (scale, 2, true)
+            for i in other.moments.indices { other.moments[i].time = Int64(i / 2) << 50; other.moments[i].length = 1 << 30 }
+            _ = try? joined(Reel.picture(count: 40).inPieces, other.inPieces)
+        }
+        // Four billion samples of four billion bytes, in the table of the other track in front of ours.
+        var file = Reel.together(Reel.sound(count: 40), Reel.picture(count: 40), usesOffsets: true, isOldStyle: false)
+        for (n, at) in file.ranges(of: Data("trun".utf8)).map(\.upperBound).enumerated() where n % 2 == 0 { file.replaceSubrange(at..<at + 8, with: be([0, .max] as [UInt32])) }
+        for at in file.ranges(of: Data("trex".utf8)).map(\.upperBound) { file.replaceSubrange(at + 8..<at + 24, with: be([1, .max, .max, 0] as [UInt32])) }
+        _ = try? joined(file)
+    }
+
     /// A small file whose table names the same megabyte again and again.
     func testTheSameBytesAgainAndAgain() throws {
         var picture = Reel.picture(count: 1, size: 1 << 20..<1 << 20 + 1)
@@ -576,6 +617,8 @@ struct MP4Film {
     struct Track {
         var isPicture = false, scale = 0, look = Data(), language = 0, kinds: [Data] = []
         var data: [Data] = [], places: [Int] = [], kindOf: [Int] = [], lengths: [Int64] = [], isKey: [Bool] = []
+        /// What each picture depends on, if the file says so.
+        var roles: [UInt8]?
         /// When each of them plays, in seconds. What is in front of the first edit has negative times.
         var shown: [Double] = []
         var edits: [(length: Int, from: Int)] = []
@@ -631,6 +674,8 @@ struct MP4Film {
             guard i == count, count > 0 else { throw Nonsense(why: "\(i) of \(count) samples are in chunks") }
             t.isKey = [Bool](repeating: !stbl.contains { $0.type == "stss" }, count: count)
             if let stss = stbl.first(where: { $0.type == "stss" })?.body { for k in 0..<(try stss.number(4)) { t.isKey[try stss.number(8 + 4 * k) - 1] = true } }
+
+            if let sdtp = stbl.first(where: { $0.type == "sdtp" })?.body { t.roles = [UInt8](sdtp.dropFirst(4)); guard t.roles?.count == count else { throw Nonsense(why: "sdtp") } }
 
             let elst = try find("elst", DownpourCoreTests.boxes(find("edts", parts))), e = elst.first == 1 ? 8 : 4
             t.edits = try (0..<elst.number(4)).map { (try elst.number(8 + $0 * (2 * e + 4), e), try elst.signed(8 + e + $0 * (2 * e + 4), e)) }

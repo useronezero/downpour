@@ -24,8 +24,9 @@ final class StreamReader {
     /// One way in which samples are encoded.
     struct Kind {
         var format: Format
-        /// The settings of a picture's decoder.
+        /// The settings of a picture's decoder, and what they tell about the beginning of its slices.
         var sets: [[UInt8]] = []
+        fileprivate var layout = Layout()
         /// What the heads of all moments of sound have in common, and the first few of them.
         var mark: [UInt8] = [], start: [UInt8] = [], rate = 0, channels = 0
     }
@@ -37,12 +38,20 @@ final class StreamReader {
         fileprivate var kind: Int?
         /// The part it is in, and its last time there. If its clock has nothing to do with that of the others, by how much it is moved.
         fileprivate var part = -1, last: Int64 = 0, bias: Int64 = 0
-        /// Where the last picture or moment of sound was.
-        fileprivate var place = Stamp(time: 0, part: -1), step: Int64 = 3003
+        /// When the last picture was decoded, the last one that said so, how many have come since, and how far apart they are.
+        fileprivate var place = Stamp(time: 0, part: -1), timed = Stamp(time: 0, part: -1), since: Int64 = 0, step: Int64 = 3003
         /// Sound is counted from here on.
         fileprivate var anchor = Stamp(time: 0, part: -1), done: Int64 = 0, end = Int64.min
         /// Settings that belong to the next picture.
         fileprivate var sets: [[UInt8]] = []
+        /// When the key picture is shown that everything begins with. Those that are shown before it need others that aren't there.
+        fileprivate var first: Int64?
+        /// A picture of which only one half has come.
+        fileprivate var half: (moment: Moment, slice: Slice)?
+        /// Whether pictures are shown in another order than they come, and whether some didn't say when they are shown.
+        fileprivate var isShuffled = false, isGuessed = false
+        /// How many small packets there were, and how many of them are encrypted.
+        fileprivate var packets = 0, scrambled = 0
         fileprivate init(_ index: Int) { self.index = index }
     }
 
@@ -54,13 +63,15 @@ final class StreamReader {
         var format: Format?
         /// The encoder's packets are large. This is what has come of one, and with sound, what the one before has left.
         var data: [UInt8] = [], stamp: Stamp?, isOpen = false
-        /// How much of its head is still to come, and how many bytes in front belong to the packet before.
-        var head = 0, old = 0, isInStep = false
+        /// How much of its head is still to come, how many bytes in front belong to the packet before, and whether something is missing.
+        var head = 0, old = 0, isInStep = false, hasHole = false
+        /// The small packets are counted. This is what was in the last one, its number, and how many have come one after the other.
+        var last: [UInt8] = [], counter: UInt8 = 0, steps = 0
         init(_ lane: Lane, _ format: Format?) { self.lane = lane; self.format = format }
     }
 
-    /// What nobody could make anything of, in bytes.
-    private(set) var lost = 0
+    /// What nobody could make anything of, in bytes, and whether pictures or sound had holes.
+    private(set) var lost = 0, hasHoles = false
     /// Something came that isn't described. It could be sound.
     private(set) var hasDoubts = false
     /// How many moments have been read.
@@ -98,6 +109,7 @@ final class StreamReader {
             if isBare ? at < size : size - at >= 188 { try isBare ? readSound() : readPacket() } else {
                 isOver = true
                 try streams.sorted { $0.key < $1.key }.forEach { try finish($0.value) }
+                if let half = lanes[0].half { ready.append(half.moment) }
             }
         }
         next += 1
@@ -116,9 +128,10 @@ final class StreamReader {
         let p = try file.view(at, 188)
         guard isInStep, p[0] == 0x47 else { return try findStep() }
         at += 188
-        let number = Int(p[1] & 0x1F) << 8 | Int(p[2]), begins = p[1] & 0x40 != 0
-        // Damaged on the way, or nothing but a clock.
-        guard p[1] & 0x80 == 0, p[3] & 0x10 != 0 else { return }
+        let number = Int(p[1] & 0x1F) << 8 | Int(p[2]), begins = p[1] & 0x40 != 0, counter = p[3] & 15
+        // Damaged on the way, or nothing but a clock. Some servers count that as well.
+        guard p[1] & 0x80 == 0 else { return }
+        guard p[3] & 0x10 != 0 else { streams[number]?.counter = counter; return }
         let start = p[3] & 0x20 != 0 ? 5 + Int(p[4]) : 4
         guard start < 188 else { return }
         let body = UnsafeRawBufferPointer(rebasing: p[start...])
@@ -128,10 +141,24 @@ final class StreamReader {
             if let isUnknown = others[number] { hasDoubts = hasDoubts || isUnknown } else if number >= 0x20, number < 0x1FF0 { lost += 188 }
             return
         }
-        guard p[3] & 0xC0 == 0 else { throw DownloadError.protected }
+        s.lane.packets += 1
+        // A single one that says it is encrypted is only damaged.
+        guard p[3] & 0xC0 == 0 else {
+            (s.lane.scrambled, lost) = (s.lane.scrambled + 1, lost + 188)
+            if begins { try finish(s) } else { s.hasHole = true }
+            return
+        }
+        // They can be sent twice. When one is missing in between, there is a hole. But not every server counts.
+        let isNext = counter == (s.counter + 1) & 15
+        if counter == s.counter, body.elementsEqual(s.last) { return }
+        if !begins, !isNext, s.steps > 3 { s.hasHole = true }
+        (s.counter, s.steps) = (counter, isNext ? s.steps + 1 : 0)
+        s.last.removeAll(keepingCapacity: true)
+        s.last.append(contentsOf: body)
         if start > 5, p[5] & 0x80 != 0 { isTurn = true } // careful servers mark where the clock changes
         if begins {
             try finish(s)
+            s.hasHole = false
             guard body.count >= 9, body[0] == 0, body[1] == 0, body[2] == 1 else { return }
             s.isOpen = true
             s.head = 9 + Int(body[8])
@@ -174,7 +201,8 @@ final class StreamReader {
         var time = decoded
         if l.part == part {
             time = near(l.last, decoded + l.bias)
-            if time < l.last - 90_000 || time > l.last + (isTurn ? 45_000 : 20 * 90_000) { (part, l.bias, time) = (part + 1, 0, decoded) }
+            // Picture and sound from two files have to agree on this, and only one of them has the table that changed.
+            if time < l.last - 90_000 || time > l.last + (isTurn && only == nil ? 45_000 : 20 * 90_000) { (part, l.bias, time) = (part + 1, 0, decoded) }
             isTurn = false
         } else if let now {
             time = near(now, decoded)
@@ -258,6 +286,7 @@ final class StreamReader {
     private func finish(_ s: Stream) throws {
         guard s.isOpen else { return }
         s.isOpen = false
+        hasHoles = hasHoles || s.hasHole
         if s.lane.index == 0 { try readPicture(s) } else { try cut(s) }
         s.stamp = nil
     }
@@ -268,20 +297,48 @@ final class StreamReader {
     private func readPicture(_ s: Stream) throws {
         let l = s.lane, isHEVC = s.format == .hevc
         defer { s.data.removeAll(keepingCapacity: true) }
+        // After a missing picture, macOS goes on. At one with a hole, it stands still until the next key picture.
+        if s.hasHole { lost += s.data.count; return }
         guard var stamp = s.stamp ?? (l.place.part >= 0 ? Stamp(time: l.place.time + l.step, part: l.place.part) : nil) else { return }
         l.scale = 90_000
-        var body: [UInt8] = [], isKey = false
+        var body: [UInt8] = [], head: [UInt8] = [], isKey = false, isTimed = s.stamp != nil
         func end() throws {
             guard !body.isEmpty else { return }
-            defer { body = []; isKey = false; stamp.time += l.step; stamp.shift = 0 }
-            // The decoder's settings come with every picture that can stand alone.
-            if !l.sets.isEmpty { isKey = l.sets.contains { isHEVC ? $0[0] >> 1 & 63 == 33 : $0[0] & 31 == 7 } || isKey; try settle(l, isHEVC ? .hevc : .h264, isKey) }
+            defer { (body, head, isKey, isTimed) = ([], [], false, false); stamp.time += l.step; stamp.shift = 0 }
+            // A key picture says so, or it needs no other and brings the decoder's settings along. Some encoders send those with every picture.
+            if !l.sets.isEmpty {
+                if !isHEVC, !isKey, l.sets.contains(where: { $0[0] & 31 == 7 }) { isKey = Slice(head, Layout()).isAlone }
+                try settle(l, isHEVC ? .hevc : .h264, isKey)
+            }
             // Without one of those in front, nobody can make sense of the others.
             guard let kind = l.kind, l.place.part >= 0 || isKey else { return }
+            let slice = isHEVC || !l.kinds[kind].layout.canBeFields ? Slice() : Slice(head, l.kinds[kind].layout)
+            if var half = l.half {
+                l.half = nil
+                let isRest = slice.field == 1 - (half.slice.field ?? 0) && slice.number == half.slice.number && half.moment.kind == kind
+                if isRest { half.moment.data += body }
+                ready.append(half.moment)
+                if isRest { return }
+            }
+            // Without a time, it can only be guessed: right after the one before. But not if they are shown in another order.
+            if isTimed { l.isShuffled = l.isShuffled || stamp.shift != 0 } else { l.isGuessed = true }
+            if l.isShuffled, l.isGuessed { throw DownloadError.unsupported("This video doesn’t say when all of its pictures are shown.") }
+            // The film can begin with it, or it comes after an advert or a missing piece.
+            if isKey { l.first = stamp.part != l.place.part || stamp.time > l.place.time + l.step + 45_000 ? stamp.time + stamp.shift : nil }
+            else if let first = l.first {
+                if stamp.part == l.place.part, stamp.time + stamp.shift < first { return }
+                l.first = nil
+            }
             // Pictures that all come at once have no times that anybody could use.
-            if stamp.part == l.place.part { if stamp.time > l.place.time { l.step = min(stamp.time - l.place.time, 90_000) } else { lost += body.count } }
+            if stamp.part == l.place.part, stamp.time <= l.place.time { lost += body.count }
+            l.since += 1
+            if isTimed {
+                if stamp.part == l.timed.part, stamp.time > l.timed.time { l.step = min((stamp.time - l.timed.time) / l.since, 90_000) }
+                (l.timed, l.since) = (stamp, 0)
+            }
             l.place = stamp
-            ready.append(Moment(track: 0, data: body, time: stamp.time, length: l.step, shift: stamp.shift, kind: kind, part: stamp.part, isKey: isKey))
+            let moment = Moment(track: 0, data: body, time: stamp.time, length: l.step, shift: stamp.shift, kind: kind, part: stamp.part, isKey: isKey)
+            if slice.field != nil { l.half = (moment, slice) } else { ready.append(moment) }
         }
         try s.data.withUnsafeBytes { b in
             var start: Int?, i = 2
@@ -297,6 +354,7 @@ final class StreamReader {
                 case (true, 38), (false, 12): break // padding
                 default:
                     if isHEVC ? (16...21).contains(type) : type == 5 { isKey = true }
+                    if head.isEmpty, !isHEVC, type == 1 || type == 5 { head = Array(b[from..<min(to, from + 32)]) }
                     withUnsafeBytes(of: UInt32(to - from).bigEndian) { body.append(contentsOf: $0) }
                     body.append(contentsOf: b[from..<to])
                 }
@@ -330,8 +388,88 @@ final class StreamReader {
         guard Set(sets.map(type)).isSuperset(of: format == .hevc ? [32, 33, 34] : [7, 8]) || l.sets.count > 500 else { return } // the rest is still to come
         guard isKey, l.kinds.count < 200, l.sets.count < 500 else { throw DownloadError.unsupported("The pictures of this video change in a way that can’t be joined.") }
         l.kind = l.kinds.firstIndex { k in k.format == format && l.sets.allSatisfy(k.sets.contains) } ?? l.kinds.count
-        if l.kind == l.kinds.count { l.kinds.append(Kind(format: format, sets: current == nil || Set(l.sets.map(type)).count > 1 ? l.sets : sets)) }
+        if l.kind == l.kinds.count {
+            var new = Kind(format: format, sets: current == nil || Set(l.sets.map(type)).count > 1 ? l.sets : sets)
+            if format == .h264, let main = new.sets.first(where: { type($0) == main }) { new.layout = Layout(main) }
+            l.kinds.append(new)
+        }
         l.sets = []
+    }
+
+    /// Reads numbers that are only as long as they need to be, the way H.264 packs them.
+    private struct Bits {
+        private var bytes: [UInt8] = [], at = 0
+
+        /// Where the data would look like the mark between two units, there is a 3 that doesn't belong to it.
+        init(_ unit: [UInt8]) {
+            var zeros = 0
+            for b in unit.dropFirst() {
+                if zeros > 1, b == 3 { zeros = 0; continue }
+                bytes.append(b)
+                zeros = b == 0 ? zeros + 1 : 0
+            }
+        }
+
+        /// After the end, there are only zeros.
+        mutating func bits(_ n: Int) -> Int {
+            (0..<n).reduce(0) { v, _ in defer { at += 1 }; return v << 1 | (at / 8 < bytes.count ? Int(bytes[at / 8] >> (7 - at % 8) & 1) : 0) }
+        }
+        mutating func number() -> Int {
+            var zeros = 0
+            while zeros < 32, bits(1) == 0 { zeros += 1 }
+            return zeros < 32 ? 1 << zeros - 1 + bits(zeros) : 0
+        }
+        mutating func signed() -> Int { let v = number(); return v % 2 == 1 ? (v + 1) / 2 : -(v / 2) }
+    }
+
+    /// What the settings tell about the beginning of a slice.
+    fileprivate struct Layout {
+        var numberBits = 0, hasPlanes = false
+        /// Interlaced pictures can come as two fields, first one half of the lines and then the other.
+        var canBeFields = false
+
+        init() {}
+        init(_ settings: [UInt8]) {
+            var b = Bits(settings)
+            let profile = b.bits(8)
+            _ = (b.bits(16), b.number())
+            // The better ones have more to say about colours.
+            if [100, 110, 122, 244, 44, 83, 86, 118, 128, 134, 135, 138, 139].contains(profile) {
+                let colours = b.number()
+                if colours == 3 { hasPlanes = b.bits(1) == 1 }
+                _ = (b.number(), b.number(), b.bits(1))
+                if b.bits(1) == 1 {
+                    for i in 0..<(colours == 3 ? 12 : 8) where b.bits(1) == 1 {
+                        var last = 8, next = 8
+                        for _ in 0..<(i < 6 ? 16 : 64) where next != 0 { next = (last + b.signed()) & 255; if next != 0 { last = next } }
+                    }
+                }
+            }
+            numberBits = min(b.number() + 4, 16)
+            let order = b.number()
+            if order == 0 { _ = b.number() }
+            if order == 1 { _ = (b.bits(1), b.signed(), b.signed()); for _ in 0..<min(b.number(), 255) { _ = b.signed() } }
+            _ = (b.number(), b.bits(1), b.number(), b.number())
+            canBeFields = b.bits(1) == 0
+        }
+    }
+
+    /// The beginning of a slice, of which a picture has one or more.
+    fileprivate struct Slice {
+        /// It needs no other picture.
+        var isAlone = false
+        /// Which half of the lines it is, if it isn't all of them. Both halves have the same number.
+        var field: Int?, number = 0
+
+        init() {}
+        init(_ unit: [UInt8], _ layout: Layout) {
+            var b = Bits(unit)
+            _ = b.number()
+            isAlone = [2, 4].contains(b.number() % 5)
+            _ = (b.number(), layout.hasPlanes ? b.bits(2) : 0)
+            number = b.bits(layout.numberBits)
+            if layout.canBeFields, b.bits(1) == 1 { field = b.bits(1) }
+        }
     }
 
     // MARK: - Sound
@@ -352,6 +490,7 @@ final class StreamReader {
     /// Cuts sound into its moments. The last one can go on in the next packet.
     private func cut(_ s: Stream) throws {
         let l = s.lane, data = s.data
+        if s.hasHole { s.isInStep = false }
         // What was left over before an advert has nothing to do with what comes now.
         var i = s.stamp.map { $0.part != l.anchor.part } == true ? s.old : 0
         try data.withUnsafeBytes { b in
@@ -376,7 +515,7 @@ final class StreamReader {
                 while end + 10 <= b.count, let more = Self.frame(b, end, format), more.isMore { end += more.length }
                 guard end <= b.count else { break }
                 guard f.samples > 0 else { throw DownloadError.unsupported("Downpour can’t join sound of this kind.") }
-                s.isInStep = true
+                s.isInStep = !s.hasHole
                 defer { i = end }
                 if l.scale == 0 { l.scale = Int64(f.rate) }
 
@@ -491,8 +630,10 @@ final class StreamTrack: MP4Joiner.Track {
             track.begin(m.time, part: m.part)
             try track.add(at: n, m.data.count, for: m.length, shift: m.shift, kind: UInt8(m.kind), isKey: m.isKey)
         }
+        guard reader.lanes.allSatisfy({ $0.scrambled <= 1 + $0.packets / 10 }) else { throw DownloadError.protected }
         let used = all.filter { !$0.samples.isEmpty }
         guard !used.isEmpty else { throw DownloadError.damaged }
+        used[0].isDamaged = reader.hasHoles
         // Better no MP4 at all than one that has lost something without a word.
         guard reader.lost <= reader.size / 10, isPicture != nil || !reader.hasDoubts || used.contains(where: { !$0.isPicture }) else { throw DownloadError.unsupported("Downpour can’t make sense of some parts of this video.") }
         source.hasSeveral = used.count > 1
@@ -568,6 +709,8 @@ private extension StreamReader.Kind {
         // macOS goes by these names. It doesn't notice a sound that calls itself "mp4a" and turns out to be an MP3.
         case .mpeg: return entry(mark[0] >> 1 & 3 == 1 ? ".mp3" : ".mp2")
         case .aac:
+            // Zero means that the loudspeakers are named inside the sound. An MP4 would have to repeat that.
+            guard channels > 0 else { return nil }
             // Without a word from the parser, what the head of each moment says has to do.
             let index = mark[0] >> 2 & 15, plain = [3, 25, 0, 0, 0, 4, 17, 0x40, 0x15] + [UInt8](repeating: 0, count: 11) + [5, 2, ((mark[0] >> 6) + 1) << 3 | index >> 1, index << 7 | UInt8(channels) << 3, 6, 1, 2]
             return entry("mp4a", MP4Joiner.box("esds", Data(count: 4), told ?? Data(plain)))
