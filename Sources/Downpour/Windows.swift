@@ -188,14 +188,32 @@ final class WindowManager: NSObject, NSWindowDelegate {
         return model
     }
 
-    /// The same for a page that the user still has to name.
-    func showFinder() { show(FinderModel(center: center), "find-\(UUID())") }
+    /// The same for a page that the user still has to name. If they have just copied an address, it is probably that.
+    func showFinder() { show(FinderModel(center: center), "find-\(UUID())", address: Links.copied ?? "") }
 
-    private func show(_ model: FinderModel, _ key: String) {
+    func isOpen(_ model: FinderModel) -> Bool { finders.values.contains { $0 === model } }
+
+    private func show(_ model: FinderModel, _ key: String, address: String = "") {
         finders[key] = model
-        window(key, title: "Downloadable content", size: NSSize(width: 760, height: 560)) { FinderView(model: model, center: self.center, windows: self) }
+        window(key, title: "Downloadable content", size: NSSize(width: 760, height: 560)) { FinderView(model: model, center: self.center, windows: self, address: address) }
         onClose[key] = { [unowned self] in finders.removeValue(forKey: key)?.stop() }
     }
+
+    #if DEBUG
+    /// For the tests: does something in the window about a page, and says what it shows.
+    func tryFinder(on page: String?, _ action: String?) -> [String: Any] {
+        guard let (key, model) = finders.first(where: { $0.value.page?.absoluteString == page }) else { return ["windows": finders.count] }
+        switch action {
+        case "select all": model.tickAll()
+        case "download": model.download(model.picked, .inTurn)
+        case "stop": model.stop()
+        case "look again": model.lookAgain()
+        case "close": close(key)
+        default: break
+        }
+        return ["windows": finders.count, "title": model.title ?? "", "isLooking": model.isLooking, "names": model.shown.compactMap { model.list[$0]?.name }, "ticked": model.list.ticked.count, "taken": model.list.taken.count]
+    }
+    #endif
 
     func showGrab(start: String = "", spec: RequestSpec? = nil) {
         let key = "grab-\(UUID())"

@@ -125,6 +125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func showSettings() { windows.showSettings() }
     @objc func connectBrowser() { windows.showBrowserSetup() }
     @objc func checkForUpdates() { windows.showUpdate(); updater.check() }
+    @objc func findContent() { windows.showFinder() }
     @objc func grabSite() { windows.showGrab() }
     @objc func importList() { windows.importList() }
     @objc func exportList() { windows.export(center.visible.map(\.record)) }
@@ -193,7 +194,7 @@ enum MainMenu {
             item("Quit Downpour", #selector(NSApplication.terminate(_:)), "q", mine: false),
         ])
         _ = menu("File", [
-            item("Add links…", #selector(AppDelegate.addLink), "n"), item("Grab a website…", #selector(AppDelegate.grabSite), "n", [.command, .shift]), .separator(),
+            item("Add links…", #selector(AppDelegate.addLink), "n"), item("Find downloadable content…", #selector(AppDelegate.findContent), "f", [.command, .shift]), item("Grab a website…", #selector(AppDelegate.grabSite), "n", [.command, .shift]), .separator(),
             item("Import a list…", #selector(AppDelegate.importList), "o"), item("Export links…", #selector(AppDelegate.exportList), "e", [.command, .shift]), .separator(),
             item("Close window", #selector(NSWindow.performClose(_:)), "w", mine: false),
         ])

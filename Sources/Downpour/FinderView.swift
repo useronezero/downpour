@@ -57,7 +57,7 @@ final class FinderModel {
     @ObservationIgnored private var startsOver = false
 
     #if DEBUG
-    static var pretender: ((URL, [ContentFinder.Lead], RequestSpec) -> any PageSearch)?
+    static var pretender: ((URL, [ContentFinder.Lead], RequestSpec) -> any PageSearch)? = Echo.isWanted ? Echo.init : nil
     #endif
 
     init(center: DownloadCenter) {
@@ -108,7 +108,7 @@ final class FinderModel {
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.update() } }
     }
 
-    private func update() {
+    func update() {
         guard let (now, news) = search?.news() else { return }
         let isDone = now.isDone && Date() > listensUntil
         if startsOver, !news.isEmpty || isDone {
@@ -412,6 +412,16 @@ extension Links {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
         return find(in: text.contains("://") ? text : "https://" + text).first.flatMap { $0.host?.contains(".") == true || $0.host == "localhost" ? $0 : nil }
+    }
+
+    /// The address on the clipboard. Newer versions of macOS ask the user before an app may look there by itself, unless
+    /// they have allowed it for good. That would be more of a bother than pasting, so then it isn't even tried.
+    @MainActor static var copied: String? {
+        guard !Trace.isOn, !Snapshots.isRunning else { return nil }
+        if #available(macOS 15.4, *), NSPasteboard.general.accessBehavior != .alwaysAllow { return nil }
+        guard let text = NSPasteboard.general.string(forType: .string), text.count < 4000 else { return nil }
+        let links = find(in: text)
+        return links.count == 1 ? links[0].absoluteString : nil
     }
 }
 

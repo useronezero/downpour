@@ -22,7 +22,13 @@ enum Snapshots {
             c.settings.playSound = false
             setvbuf(stdout, nil, _IOLBF, 0)
             @MainActor func shoot(_ key: String, _ name: String) { if let w = w.open[key] { save(w, folder.appendingPathComponent(name + ".png")) } }
-            @MainActor func dark(_ on: Bool) async { NSApp.appearance = NSAppearance(named: on ? .darkAqua : .aqua); try? await Task.sleep(for: .seconds(0.5)) }
+            @MainActor func dark(_ on: Bool) async {
+                NSApp.appearance = NSAppearance(named: on ? .darkAqua : .aqua)
+                // SwiftUI forgets to tell pop-up buttons in a window that nobody can see.
+                func tell(_ v: NSView) { if let b = v as? NSPopUpButton { b.appearance = NSApp.appearance; b.contentTintColor = NSColor(Palette.water) }; v.subviews.forEach(tell) }
+                NSApp.windows.compactMap(\.contentView).forEach(tell)
+                try? await Task.sleep(for: .seconds(0.5))
+            }
             let only = ProcessInfo.processInfo.environment["DOWNPOUR_APPEARANCE"]
             await dark(only == "dark")
             if ProcessInfo.processInfo.environment["DOWNPOUR_ONLY"] == "keys" { await keys(app, base); exit(0) }
@@ -110,22 +116,6 @@ enum Snapshots {
     #if DEBUG
     // MARK: What is on a page
 
-    /// Takes the place of a search, and has found everything at once.
-    private final class Pretender: PageSearch {
-        private let progress: ContentFinder.Progress
-        private var finds: [ContentFinder.Found]
-        init(_ finds: [ContentFinder.Found], doing: String? = nil, problem: String? = nil) {
-            var p = ContentFinder.Progress()
-            (p.doing, p.isDone, p.problem) = (doing ?? "", doing == nil, problem)
-            (progress, self.finds) = (p, finds)
-        }
-        func start() {}
-        func stop() {}
-        func add(_ leads: [ContentFinder.Lead]) {}
-        func add(_ more: [ContentFinder.Found]) { finds += more }
-        func news() -> (ContentFinder.Progress, [ContentFinder.Found]) { defer { finds = [] }; return (progress, finds) }
-    }
-
     /// A page about birds, with some of everything.
     private static func finds(_ base: String, on page: URL) -> [ContentFinder.Found] {
         var list: [ContentFinder.Found] = []
@@ -180,13 +170,22 @@ enum Snapshots {
         }
     }
 
+    private static func check(_ what: String, _ ok: Bool, _ why: @autoclosure () -> Any = "") { print(ok ? "ok   \(what)" : "FAIL \(what): \(why())") }
+
     /// Uses the window the way a person would, with real key presses and clicks, and says what came of it.
     private static func keys(_ app: AppDelegate, _ base: String) async {
-        let w = app.windows, page = URL(string: "https://fieldguide.example/marsh")!, all = finds(base, on: page), search = Pretender(all, doing: "Reading the page")
+        struct Held { weak var model: FinderModel?; weak var window: NSWindow? }
+        let page = URL(string: "https://fieldguide.example/marsh")!, all = finds(base, on: page), search = Pretender(all, doing: "Reading the page")
         FinderModel.pretender = { _, _, _ in search }
-        let model = w.showFinder(on: page, title: "The marsh at dawn")
-        guard let window = w.open.first(where: { $0.key.hasPrefix("find-") })?.value else { return print("FAIL no window") }
-        func check(_ what: String, _ ok: Bool, _ why: @autoclosure () -> Any = "") { print(ok ? "ok   \(what)" : "FAIL \(what): \(why())") }
+        let held = Held(model: app.windows.showFinder(on: page, title: "The marsh at dawn"), window: app.windows.open.first { $0.key.hasPrefix("find-") }?.value)
+        guard held.model != nil, held.window != nil else { return print("FAIL no window") }
+        await use(held.window!, held.model!, search, all)
+        held.window?.close()
+        for _ in 0..<30 where held.model != nil { try? await Task.sleep(for: .seconds(0.1)) }
+        check("closing it lets go of everything", held.model == nil)
+    }
+
+    private static func use(_ window: NSWindow, _ model: FinderModel, _ search: Pretender, _ all: [ContentFinder.Found]) async {
         func wait(_ s: Double = 0.12) async { try? await Task.sleep(for: .seconds(s)) }
         func press(_ key: Character, _ code: UInt16 = 0, _ flags: NSEvent.ModifierFlags = []) async {
             for type in [NSEvent.EventType.keyDown, .keyUp] {
@@ -254,6 +253,25 @@ enum Snapshots {
         search.add([more, gone])
         for _ in 0..<8 { await wait(0.05) }
         check("rows stay where they are", model.list[900] != nil && model.list[3] == nil && abs(place(watched).minY - before) < 0.5, (before, place(watched).minY))
+
+        // A page with a lot on it.
+        func time(_ body: () -> Void) -> Double { let t = CACurrentMediaTime(); body(); window.contentView!.layoutSubtreeIfNeeded(); CATransaction.flush(); return (CACurrentMediaTime() - t) * 1000 }
+        func scrolling() -> String {
+            var each: [Double] = []
+            for i in 0..<150 { each.append(time { scroll.contentView.scroll(to: NSPoint(x: 0, y: 300 + i * 60)); scroll.reflectScrolledClipView(scroll.contentView) }) }
+            return String(format: "%.1f ms a step, %.1f at worst", each.reduce(0, +) / 150, each.max()!)
+        }
+        let crowd = (0..<2000).map { n -> ContentFinder.Found in var f = all[n % all.count]; f.id = 1000 + n; f.name = "\(n)-" + f.name; return f }
+        var added: [Double] = []
+        for n in stride(from: 0, to: 2000, by: 200) { search.add(Array(crowd[n..<n + 200])); added.append(time { model.update() }) }
+        print(String(format: "     adding 200: %.1f ms on average, %.1f at worst, %d finds", added.reduce(0, +) / 10, added.max()!, model.list.count))
+        print("     scrolling the list: \(scrolling())")
+        print(String(format: "     filtering: %.1f ms", time { model.words = "marsh" }), "for", model.shown.count)
+        model.words = ""
+        print(String(format: "     ticking everything: %.1f ms", time { model.tickAll() }), String(format: "a size arriving: %.1f ms", { var f = crowd[5]; f.size = 1; search.add([f]); return time { model.update() } }()))
+        model.kind = .picture
+        await wait(0.3)
+        print("     scrolling the grid: \(scrolling())")
     }
 
     private static func find<T: NSView>(_ type: T.Type, in view: NSView) -> T? {

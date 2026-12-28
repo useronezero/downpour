@@ -151,12 +151,12 @@ struct FindLine: View {
         case .title(let kind):
             Text(kind.title).font(.callout.weight(.medium)).foregroundStyle(.secondary).accessibilityAddTraits(.isHeader)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading).padding(.horizontal, Self.margin).padding(.bottom, 6)
-        case .find(let id): if let f = model.list[id] { FindRow(f: f, model: model).id(id) }
+        case .find(let id): if let f = model.list[id] { FindRow(f: f, model: model) }
         case .pictures(let ids):
             HStack(spacing: Self.gap) {
-                ForEach(ids, id: \.self) { id in if let f = model.list[id] { FindTile(f: f, model: model) } }
-                // The last line has the same columns as the others.
-                ForEach(ids.count..<max(ids.count, model.columns), id: \.self) { _ in Color.clear }
+                // By place rather than by picture, so that a line can be used again for others. The last line has the
+                // same places as the rest.
+                ForEach(0..<max(ids.count, model.columns), id: \.self) { n in if n < ids.count, let f = model.list[ids[n]] { FindTile(f: f, model: model) } else { Color.clear } }
             }
             .padding(.horizontal, Self.margin).padding(.top, 12)
         }
@@ -166,13 +166,14 @@ struct FindLine: View {
 private struct FindRow: View {
     let f: ContentFinder.Found
     let model: FinderModel
-    @State private var isHovered = false
+    /// The find that the pointer is on. While scrolling, this view is used for one after the other.
+    @State private var hovered: Int?
 
     var body: some View {
         let isTicked = model.list.ticked.contains(f.id), choice = model.list.choice(for: f.id), d = model.download(of: f.id), caption = FinderList.caption(of: f)
         HStack(spacing: 12) {
             Tick(name: f.name, isOn: Binding { isTicked } set: { model.setTicked(f.id, $0) })
-            Thumbnail(f: f, model: model).frame(width: 64, height: 40)
+            Thumbnail(f: f, model: model).id(f.id).frame(width: 64, height: 40)
             VStack(alignment: .leading, spacing: 3) {
                 Text(f.name).font(.body.weight(.medium)).foregroundStyle(.primary).lineLimit(1).truncationMode(.middle)
                 if d != nil || caption != nil {
@@ -186,13 +187,16 @@ private struct FindRow: View {
             Spacer(minLength: 0)
             if let choice, f.choices.count == 1 { Text(choice.label) }
             else if let choice {
-                Menu(choice.label) {
+                Menu {
                     Picker("Quality", selection: Binding { choice.id } set: { id in if let c = f.choices.first(where: { $0.id == id }) { model.choose(c, for: f.id) } }) {
                         ForEach(f.choices) { c in Text([c.label, c.size.map { Words.size($0) }].compactMap { $0 }.joined(separator: "   ")).tag(c.id) }
                     }
                     .pickerStyle(.inline).labelsHidden()
+                } label: {
+                    HStack(spacing: 4) { Text(choice.label).font(.body.weight(.medium)); Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold)) }
+                        .foregroundStyle(Palette.water).padding(.vertical, 8).contentShape(Rectangle())
                 }
-                .menuStyle(.borderlessButton).fixedSize().accessibilityLabel("Quality of \(f.name)")
+                .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().accessibilityLabel("Quality of \(f.name)")
             }
             Text(f.detail ?? choice?.detail ?? "").frame(width: 76, alignment: .trailing)
             Text(model.list.size(of: f.id).map { Words.size($0) } ?? "").frame(width: 60, alignment: .trailing)
@@ -200,9 +204,9 @@ private struct FindRow: View {
         }
         .font(.callout).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
         .padding(.leading, 16).padding(.trailing, 10).frame(maxHeight: .infinity)
-        .background { Highlight(isTicked: isTicked, isHovered: isHovered, isCurrent: model.showsCurrent && model.current == f.id).padding(.horizontal, 6).padding(.vertical, 1) }
+        .background { Highlight(isTicked: isTicked, isHovered: hovered == f.id, isCurrent: model.showsCurrent && model.current == f.id).padding(.horizontal, 6).padding(.vertical, 1) }
         .contentShape(Rectangle())
-        .modifier(FindActions(f: f, model: model, isHovered: $isHovered))
+        .modifier(FindActions(f: f, model: model, hovered: $hovered))
     }
 }
 
@@ -210,15 +214,15 @@ private struct FindRow: View {
 private struct FindTile: View {
     let f: ContentFinder.Found
     let model: FinderModel
-    @State private var isHovered = false
+    @State private var hovered: Int?
 
     var body: some View {
         let isTicked = model.list.ticked.contains(f.id), d = model.download(of: f.id)
         VStack(alignment: .leading, spacing: 5) {
-            Thumbnail(f: f, model: model)
+            Thumbnail(f: f, model: model).id(f.id)
                 .overlay { RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Palette.water, lineWidth: isTicked ? 3 : 0) }
                 .overlay(alignment: .topLeading) { Tick(name: f.name, isOn: Binding { isTicked } set: { model.setTicked(f.id, $0) }, isOnPicture: true).padding(7) }
-                .overlay(alignment: .bottomTrailing) { if isHovered || d != nil { FindButton(f: f, model: model, isTaken: d != nil).background(.regularMaterial, in: Circle()).padding(5) } }
+                .overlay(alignment: .bottomTrailing) { if hovered == f.id || d != nil { FindButton(f: f, model: model, isTaken: d != nil).background(.regularMaterial, in: Circle()).padding(5) } }
             VStack(alignment: .leading, spacing: 1) {
                 Text(f.name).truncationMode(.middle)
                 HStack {
@@ -235,7 +239,7 @@ private struct FindTile: View {
         .padding(-4)
         .contentShape(Rectangle())
         .help(FinderList.caption(of: f) ?? f.name)
-        .modifier(FindActions(f: f, model: model, isHovered: $isHovered))
+        .modifier(FindActions(f: f, model: model, hovered: $hovered))
     }
 }
 
@@ -245,11 +249,11 @@ private struct FindTile: View {
 private struct FindActions: ViewModifier {
     let f: ContentFinder.Found
     let model: FinderModel
-    @Binding var isHovered: Bool
+    @Binding var hovered: Int?
 
     func body(content: Content) -> some View {
         content
-            .onHover { isHovered = $0 }
+            .onHover { hovered = $0 ? f.id : nil }
             .onTapGesture {
                 let event = NSApp.currentEvent
                 model.click(f.id, count: event?.clickCount ?? 1, shift: event?.modifierFlags.contains(.shift) == true)

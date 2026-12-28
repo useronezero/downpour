@@ -27,7 +27,11 @@ struct VideoPageView: View {
             else if let problem = offer?.problem { Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Palette.lightning).fixedSize(horizontal: false, vertical: true) }
             else if isLooking { ProgressView { Text("Looking for the video").foregroundStyle(.secondary) }.frame(maxWidth: .infinity) }
             HStack {
-                Button("Save the page itself") { close(); windows.showNew(for: .init(request: RequestSpec(url: page), name: (page.host ?? "page") + ".html")) }
+                // There may be more than the one video. And now and then, somebody does want the page.
+                Menu("Find everything on this page") {
+                    Button("Save the page itself") { close(); windows.showNew(for: .init(request: RequestSpec(url: page), name: (page.host ?? "page") + ".html")) }
+                } primaryAction: { close(); windows.showFinder(on: page, title: offer?.title) }
+                .fixedSize()
                 Spacer()
                 Button("Close", action: close).keyboardShortcut(.cancelAction)
                 if !isLooking, offer?.choices.isEmpty != false { Button(offer == nil ? "Find the video" : "Try again", action: look).primary() }
