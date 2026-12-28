@@ -514,6 +514,22 @@ final class FinderTests: XCTestCase {
         }
     }
 
+    /// With one player on the page, the engine says everything about its video when it is asked about the page. What it says about
+    /// the player, whose owner may not want it on other sites, doesn't take that away.
+    func testThePagesAnswerIsEnough() async throws {
+        for problem in [nil, EngineRoom.Problem(text: "Playback on other websites has been disabled"), EngineRoom.Problem(text: "HTTP Error 503", isTemporary: true)] {
+            for waits in [(100, 300), (300, 100)] {
+                let site = try PageServer(["/": html("<title>Page</title><iframe src='https://www.youtube.com/embed/dQw4w9WgXcQ'></iframe><a href='https://youtu.be/dQw4w9WgXcQ'>Watch it there</a>")])
+                let (_, left, _) = try await finish(finder(site.base.appendingPathComponent("/")) { page, _, _ in
+                    try await Task.sleep(for: .milliseconds(page.host == "127.0.0.1" ? waits.0 : waits.1))
+                    if page.host != "127.0.0.1", let problem { throw problem }
+                    return try Self.onYouTube(URL(string: "https://www.youtube.com/embed/dQw4w9WgXcQ")!)
+                })
+                XCTAssertEqual(left.map(\.name), ["Video dQw4w9WgXcQ.mp4"], "\(problem?.text ?? "an answer"), \(waits)")
+            }
+        }
+    }
+
     /// The player has a list of videos in it, and the engine's word about the page only says that there is a player.
     func testAPlayerWithSeveralVideos() async throws {
         let list = "<iframe src='https://www.youtube.com/embed/videoseries?list=PL1'></iframe><iframe src='https://www.youtube.com/embed/\(Self.lessons[0])'></iframe>"
@@ -696,7 +712,7 @@ final class FinderTests: XCTestCase {
     func testKnowsVideosByTheirAddress() {
         for (s, id) in [("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=3", "youtube:dQw4w9WgXcQ"), ("https://youtu.be/dQw4w9WgXcQ?si=1", "youtube:dQw4w9WgXcQ"), ("https://www.youtube-nocookie.com/embed/dQw4w9WgXcQ", "youtube:dQw4w9WgXcQ"), ("https://m.youtube.com/shorts/dQw4w9WgXcQ", "youtube:dQw4w9WgXcQ"),
                         ("https://player.vimeo.com/video/22439234?h=1", "vimeo:22439234"), ("https://vimeo.com/channels/staffpicks/22439234", "vimeo:22439234"), ("https://www.dailymotion.com/video/x8abcd", "dailymotion:x8abcd"), ("https://www.dailymotion.com/embed/video/x8abcd%22%3E%3C", "dailymotion:x8abcd"), ("https://geo.dailymotion.com/player.html?video=x8abcd", "dailymotion:x8abcd"), ("https://www.tiktok.com/@a/video/7300000000000000000", "tiktok:7300000000000000000")] { XCTAssertEqual(ContentFinder.video(at: URL(string: s)!), id, s) }
-        for s in ["https://www.dailymotion.com/embed/video/", "https://www.dailymotion.com/", "https://www.youtube.com/", "https://www.youtube.com/@somebody", "https://www.youtube.com/embed/videoseries?list=PL1", "https://vimeo.com/features", "https://twitter.com/somebody", "https://www.facebook.com/page", "https://example.com/watch?v=dQw4w9WgXcQ"] { XCTAssertNil(ContentFinder.video(at: URL(string: s)!), s) }
+        for s in ["https://www.instagram.com/reel/", "https://dai.ly/", "https://www.bilibili.com/video/", "https://www.dailymotion.com/embed/video/", "https://www.dailymotion.com/", "https://www.youtube.com/", "https://www.youtube.com/@somebody", "https://www.youtube.com/embed/videoseries?list=PL1", "https://vimeo.com/features", "https://twitter.com/somebody", "https://www.facebook.com/page", "https://example.com/watch?v=dQw4w9WgXcQ"] { XCTAssertNil(ContentFinder.video(at: URL(string: s)!), s) }
         for (s, file) in [("https://github.com/a/b/blob/main/docs/x.pdf", "https://github.com/a/b/raw/main/docs/x.pdf"), ("https://www.dropbox.com/scl/fi/abc/x.zip?rlkey=1&dl=0", "https://www.dropbox.com/scl/fi/abc/x.zip?rlkey=1&dl=1"), ("https://drive.google.com/file/d/1AbC/view?usp=sharing", "https://drive.usercontent.google.com/download?id=1AbC&export=download&confirm=t")] {
             XCTAssertEqual(ContentFinder.file(behind: URL(string: s)!)?.absoluteString, file)
         }
