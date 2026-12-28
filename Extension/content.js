@@ -439,9 +439,9 @@
   // ------------------------------------------------------------ Choosing a quality
 
   /** What the menu is for. Streams don't say where they come from, but their running time gives them away. */
+  const about = m => ({ source: /^https?:/.test(m.currentSrc) ? m.currentSrc : undefined, age: begun.has(m) ? performance.now() - begun.get(m) : undefined });
   const playing = () => player ? {
-    on: player.localName, source: /^https?:/.test(player.currentSrc) ? player.currentSrc : undefined, duration: Number.isFinite(player.duration) ? player.duration : undefined,
-    age: begun.has(player) ? performance.now() - begun.get(player) : undefined, isEmpty: !player.currentSrc && !player.srcObject && players.size > 1,
+    on: player.localName, ...about(player), duration: Number.isFinite(player.duration) ? player.duration : undefined, isEmpty: !player.currentSrc && !player.srcObject && players.size > 1,
     versions: [...player.querySelectorAll('source[src]')].slice(0, 20).map(s => ({ url: s.src, type: s.type, height: +/\d{3,4}/.exec(s.getAttribute('size') ?? s.getAttribute('res') ?? s.getAttribute('label') ?? s.title) || undefined })),
     post: allowed?.hasPosts ? postOf(player) : undefined,
   } : {};
@@ -540,6 +540,7 @@
       setTimeout(() => { if (player) reply({ ...playing(), frame: window === top ? undefined : location.href }); }, player ? 0 : 250);
       return true;
     }
+    if (m.type === 'what-plays') { explore(); reply([...players.keys()].filter(p => p.isConnected && !p.paused).slice(0, 20).map(about)); }
     if (m.type === 'bar') {
       // What a player has shown already, or what is still there after scrolling, is no news.
       if (m.count === 0) isKnown = false; else if (m.count && !m.text) isKnown = true;
