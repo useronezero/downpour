@@ -26,6 +26,7 @@ enum Snapshots {
             // One or the other for the whole run: in a window that nobody can see, some buttons don't notice a change.
             let isDark = ProcessInfo.processInfo.environment["DOWNPOUR_APPEARANCE"] == "dark", end = isDark ? "dark" : "light", part = ProcessInfo.processInfo.environment["DOWNPOUR_ONLY"]
             await dark(isDark)
+            if let page = ProcessInfo.processInfo.environment["DOWNPOUR_PAGE"].flatMap(URL.init(string:)) { await visit(page, app, end, shoot); exit(0) }
             if part == "keys" { await keys(app, base); exit(0) }
             if part == "finder" { await finder(app, base, end, shoot); exit(0) }
             if !isDark { shoot("main", "main-empty") }
@@ -143,7 +144,7 @@ enum Snapshots {
         for i in [1, 3, 6] { early[i].size = nil }
         let (_, looking) = open(Pretender(early, doing: "Reading 3 of 8 scripts"), "a"), (_, start) = open(Pretender([], doing: "Reading the page"), "b"), (_, nothing) = open(Pretender([]), "c")
         let (_, problem) = open(Pretender([], problem: DownloadError.http(503).message), "d")
-        let (many, full) = open(Pretender(all), "e"), (pictures, grid) = open(Pretender(all), "f"), (narrow, small) = open(Pretender(all), "g"), (filtered, few) = open(Pretender(all), "h")
+        let (many, full) = open(Pretender(all), "e"), (pictures, grid) = open(Pretender(all), "f"), (narrow, small) = open(Pretender(all), "g"), (filtered, few) = open(Pretender(all, note: "A video on this page is protected by DRM and can’t be downloaded."), "h")
         w.showFinder()
         let asking = w.open.keys.first { $0.hasPrefix("find-") && ![looking, start, nothing, problem, full, grid, small, few].contains($0) } ?? ""
         w.open[small]?.setContentSize(NSSize(width: 620, height: 420))
@@ -160,6 +161,22 @@ enum Snapshots {
     }
 
     /// Gives it a few seconds, because the Mac may be busy with something else.
+    /// Pictures of a search through a real page. Only looks, and downloads nothing.
+    private static func visit(_ page: URL, _ app: AppDelegate, _ end: String, _ shoot: (String, String) -> Void) async {
+        let model = app.windows.showFinder(on: page), key = app.windows.open.keys.first { $0.hasPrefix("find-") } ?? "", start = Date()
+        func say() { print(String(format: "%5.1f s  %d finds, %d ticked, \(model.progress)", Date().timeIntervalSince(start), model.list.count, model.list.ticked.count)) }
+        for n in 0..<90 where n < 3 || model.isLooking {
+            try? await Task.sleep(for: .seconds(1))
+            if n % 5 == 2 { say() }
+            if n == 2 { shoot(key, "visit-early-\(end)") }
+        }
+        say()
+        for id in model.shown.prefix(60) { if let f = model.list[id] { print("  \(f.kind)  \(f.name)  |  \(FinderList.caption(of: f) ?? "-")  |  \(f.detail ?? "-")  \(model.list.size(of: id) ?? -1)  \(f.choices.map(\.label))") } }
+        try? await Task.sleep(for: .seconds(1.5))
+        shoot(key, "visit-done-\(end)")
+        if model.list.count(of: .picture) > 0 { model.kind = .picture; try? await Task.sleep(for: .seconds(8)); shoot(key, "visit-pictures-\(end)") }
+    }
+
     private static func check(_ what: String, _ ok: @autoclosure () -> Bool, _ why: @autoclosure () -> Any = "") async {
         for _ in 0..<60 where !ok() { try? await Task.sleep(for: .seconds(0.05)) }
         print(ok() ? "ok   \(what)" : "FAIL \(what): \(why())")
@@ -194,7 +211,6 @@ enum Snapshots {
         }
         let up = Character(UnicodeScalar(NSUpArrowFunctionKey)!), down = Character(UnicodeScalar(NSDownArrowFunctionKey)!), left = Character(UnicodeScalar(NSLeftArrowFunctionKey)!), right = Character(UnicodeScalar(NSRightArrowFunctionKey)!)
         let arrows: NSEvent.ModifierFlags = [.numericPad, .function]
-        window.ignoresMouseEvents = false
         // The first click on a window that isn't in use only brings it to the front.
         if let m = class_getInstanceMethod(NSHostingView<FindLine>.self, #selector(NSView.acceptsFirstMouse(for:))) { method_setImplementation(m, imp_implementationWithBlock({ _, _ in true } as @convention(block) (AnyObject, AnyObject?) -> Bool)) }
         await wait(1)
@@ -312,7 +328,7 @@ enum Snapshots {
     }
     #endif
 
-    /// Out of sight, but still being drawn.
+    /// Out of sight, but still being drawn. Real clicks go to whatever is behind it.
     static func hide(_ w: NSWindow) {
         w.alphaValue = 0
         w.ignoresMouseEvents = true

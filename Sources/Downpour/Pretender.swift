@@ -7,9 +7,9 @@ final class Pretender: PageSearch {
     private let progress: ContentFinder.Progress
     private var finds: [ContentFinder.Found]
 
-    init(_ finds: [ContentFinder.Found], doing: String? = nil, problem: String? = nil) {
+    init(_ finds: [ContentFinder.Found], doing: String? = nil, problem: String? = nil, note: String? = nil) {
         var p = ContentFinder.Progress()
-        (p.doing, p.isDone, p.problem) = (doing ?? "", doing == nil, problem)
+        (p.doing, p.isDone, p.problem, p.note) = (doing ?? "", doing == nil, problem, note)
         (progress, self.finds) = (p, finds)
     }
 

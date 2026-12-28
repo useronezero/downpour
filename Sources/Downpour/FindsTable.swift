@@ -238,9 +238,9 @@ private struct FindTile: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(f.name).truncationMode(.middle)
                 HStack {
-                    if let d { FindStatus(d: d, model: model) } else { Text(f.detail ?? "") }
-                    Spacer(minLength: 0)
-                    Text(model.list.size(of: f.id).map { Words.size($0) } ?? "")
+                    if let d { FindStatus(d: d, model: model) } else if let detail = f.detail { Text(detail) }
+                    if d != nil || f.detail != nil { Spacer(minLength: 0) }
+                    Text(model.list.size(of: f.id).map { Words.size($0) } ?? " ")
                 }
                 .foregroundStyle(.secondary).monospacedDigit()
             }
@@ -350,7 +350,11 @@ private struct Thumbnail: View {
 
     var body: some View {
         Group {
-            if let image { Color.clear.overlay { Image(nsImage: image).resizable().aspectRatio(contentMode: .fill) }.background(Palette.sky) }
+            if let image, image.size.width < 130, image.size.height < 100 {
+                // A logo or a button. Making it larger or cutting pieces off would do it no good.
+                Palette.sky.overlay { Image(nsImage: image).resizable().aspectRatio(contentMode: .fit).frame(maxWidth: image.size.width, maxHeight: image.size.height).padding(4) }
+            }
+            else if let image { Color.clear.overlay { Image(nsImage: image).resizable().aspectRatio(contentMode: .fill) }.background(Palette.sky) }
             else if f.kind == .picture { Palette.sky.overlay { Image(systemName: "photo").foregroundStyle(Palette.rain) } }
             else { Image(nsImage: IconCache.icon(for: f.name)).resizable().aspectRatio(contentMode: .fit).frame(width: 34, height: 34).frame(maxWidth: .infinity, maxHeight: .infinity) }
         }

@@ -31,10 +31,10 @@ public actor Thumbnails {
     /// - Parameter side: the most pixels it needs to be wide or high.
     public func picture(of f: ContentFinder.Found, side: Int) async -> CGImage? {
         guard let url = Self.address(for: f) else { return nil }
-        // Those that were asked for last are the ones on screen.
+        // In the order in which they come into view, so a page fills up from the top.
         if free > 0 { free -= 1 } else { await withCheckedContinuation { waiting.append($0) } }
-        defer { if let next = waiting.popLast() { next.resume() } else { free += 1 } }
-        // It may have scrolled out of view in the meantime.
+        defer { if waiting.isEmpty { free += 1 } else { waiting.removeFirst().resume() } }
+        // It may have scrolled out of view in the meantime. Then this takes no time.
         guard !Task.isCancelled, await border.mayPass(url), let data = await fetch(f.request.url == url ? f.request : f.request.aimed(at: url, from: f.page)) else { return nil }
         return Self.shrink(data, to: side)
     }

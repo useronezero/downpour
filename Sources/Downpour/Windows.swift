@@ -333,7 +333,8 @@ final class WindowManager: NSObject, NSWindowDelegate {
             place(p)
         }
         if Trace.isOn { return Trace.note("panel \(title)") }
-        if takesKeyboard { open[key]?.makeKeyAndOrderFront(nil) }
+        // While pictures are taken, somebody may be typing in another app.
+        if takesKeyboard, !Snapshots.isRunning { open[key]?.makeKeyAndOrderFront(nil) }
         open[key]?.orderFrontRegardless()
     }
 

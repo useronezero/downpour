@@ -91,6 +91,8 @@ final class FinderModel {
         search = nil
         #if DEBUG
         search = Self.pretender?(page, leads, visitor ?? RequestSpec(url: page))
+        // The page is made up, but its pictures come from this Mac.
+        if search != nil, let demo = ProcessInfo.processInfo.environment["DOWNPOUR_DEMO"].flatMap(URL.init(string:)) { thumbnails = Thumbnails(on: demo) }
         #endif
         search = search ?? ContentFinder(page: page, title: self.title, leads: leads, visitor: visitor, proxy: center.settings.proxy) { [engine] in await engine.renew() }
         search?.start()
@@ -293,6 +295,11 @@ struct FinderView: View {
         model.look(at: url)
     }
 
+    private func address(of page: URL?) -> String {
+        let text = page?.absoluteString ?? ""
+        return text.range(of: "://").map { String(text[$0.upperBound...]) } ?? text
+    }
+
     /// Fills up as more is found, quickly at first.
     private var level: Double { 0.1 + 0.7 * Double(model.list.count) / Double(model.list.count + 25) }
 
@@ -302,7 +309,8 @@ struct FinderView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(model.title ?? model.page?.host ?? "").font(.title3.weight(.semibold)).lineLimit(1)
                 HStack(spacing: 14) {
-                    Text(model.page?.host ?? "").layoutPriority(1)
+                    // Without a title, the name of the website takes its place. Then this says which page.
+                    Text(model.title == nil ? address(of: model.page) : model.page?.host ?? "").truncationMode(.middle).layoutPriority(model.title == nil ? 0 : 1)
                     if model.isLooking { Text(model.progress.doing.isEmpty ? "Looking" : model.progress.isDone ? "Looking through the page in your browser" : model.progress.doing) }
                 }
                 .foregroundStyle(.secondary).lineLimit(1)
