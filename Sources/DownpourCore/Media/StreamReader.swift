@@ -523,8 +523,8 @@ final class StreamReader {
                     s.stamp = nil
                     let time = MP4Joiner.convert(t.time, from: 90_000, to: l.scale), expected = l.anchor.time + count(l)
                     if t.part != l.anchor.part { (l.anchor, l.done, l.end) = (Stamp(time: time, part: t.part), 0, .min) }
-                    // It counts better than the clock does, until they are too far apart.
-                    else if abs(time - expected) > l.scale / 20 { (l.anchor.time, l.done) = (time, 0) }
+                    // Some clocks tremble a little. Everything else is for the joiner to make good, or it would add up.
+                    else if abs(time - expected) > l.scale / 200 { (l.anchor.time, l.done) = (time, 0) }
                 } else if l.anchor.part < 0 { l.anchor.part = 0 }
 
                 if l.kind.map({ l.kinds[$0].mark != f.mark || l.kinds[$0].format != format }) ?? true {
@@ -538,9 +538,9 @@ final class StreamReader {
                 let kind = l.kind!, time = l.anchor.time + count(l)
                 l.done += Int64(f.samples)
                 let stop = l.anchor.time + count(l)
-                // Pieces can overlap. What has been there already isn't needed twice.
-                guard (time + stop) / 2 > l.end else { lost += end - i; continue }
-                l.end = stop
+                // Pieces can overlap. What has been there long ago isn't needed twice. The rest is for the joiner to decide.
+                guard stop + l.scale / 10 > l.end else { lost += end - i; continue }
+                l.end = max(l.end, stop)
                 if l.kinds[kind].start.count < 4096 { l.kinds[kind].start += b[i..<end] }
                 ready.append(Moment(track: l.index, data: Array(b[i + f.head..<end]), time: time, length: stop - time, kind: kind, part: l.anchor.part))
             }
@@ -646,9 +646,9 @@ final class StreamTrack: MP4Joiner.Track {
             if let l = MP4Joiner.language(lane.language) { t.language = l }
             t.kinds = try lane.kinds.map { kind in
                 guard let made = kind.format.isPicture ? kind.pictureEntry : kind.soundEntry.map({ ($0, .zero) }) else { throw DownloadError.unsupported("Downpour can’t join a video of this kind.") }
-                // The stream can claim any size.
-                func side(_ v: CGFloat) -> Data { MP4Joiner.be(UInt32(clamping: Int64(checked: v * 65536) ?? 0)) }
-                if t.look.suffix(8) == Data(count: 8), kind.format.isPicture { t.look = t.look.prefix(36) + side(made.1.width) + side(made.1.height) }
+                // Not turned, and as large as the stream says. That can be anything.
+                func side(_ v: CGFloat) -> Int32 { Int32(clamping: Int64(checked: v * 65536) ?? 0) }
+                t.looks.append([0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 1 << 30, side(made.1.width), side(made.1.height)].reduce(Data()) { $0 + MP4Joiner.be($1 as Int32) })
                 return made.0
             }
         }
@@ -688,7 +688,11 @@ private extension StreamReader.Kind {
         entry.withUnsafeMutableBytes { _ = CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: $0.count, destination: $0.baseAddress!) }
         // It leaves open which file the pictures are in: this one.
         entry.replaceSubrange(14..<16, with: [0, 1])
-        return (entry, CMVideoFormatDescriptionGetPresentationDimensions(made, usePixelAspectRatio: true, useCleanAperture: true))
+        let size = CMVideoFormatDescriptionGetPresentationDimensions(made, usePixelAspectRatio: true, useCleanAperture: true), square = CMVideoFormatDescriptionGetPresentationDimensions(made, usePixelAspectRatio: false, useCleanAperture: true)
+        if size.width * 10 >= square.width, size.width <= square.width * 10 { return (entry, size) }
+        // Nobody has pixels that are so wide or so narrow. The picture would be a thin line.
+        if let at = entry.range(of: Data("pasp".utf8), options: .backwards)?.upperBound, at + 8 <= entry.count { entry.replaceSubrange(at..<at + 8, with: [0, 0, 0, 1, 0, 0, 0, 1]) }
+        return (entry, square)
     }
 
     /// A moment of silence, if there is a simple one.

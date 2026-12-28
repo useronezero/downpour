@@ -102,6 +102,13 @@ final class TransportTests: XCTestCase {
                 XCTAssertEqual(result.tracks[0].kindOf, [Int](repeating: 0, count: 150) + [Int](repeating: 1, count: 90) + [Int](repeating: 0, count: 150), name)
             }
         }
+        // One in front of the film. macOS shows everything in the shape of the first kind.
+        var front = Packer()
+        advert.pack(.init(), into: &front); film.pack(.init(), into: &front)
+        let shaped = try joined(front.data).tracks[0]
+        XCTAssertEqual(shaped.kindOf, [Int](repeating: 1, count: 90) + [Int](repeating: 0, count: 300))
+        XCTAssertNotNil(shaped.kinds[0].range(of: Clip.usual[0]))
+        XCTAssertEqual([UInt8](shaped.look.suffix(8)), [2, 128, 0, 0, 1, 104, 0, 0], "640 by 360")
         // One without sound. After it, both go on together.
         var stream = Packer(), shape = Clip.Shape()
         film.cut(0..<5).pack(shape, into: &stream)
@@ -114,6 +121,33 @@ final class TransportTests: XCTestCase {
         quiet.sounds = []
         try check(result, [film.cut(0..<5), quiet, film.cut(5..<10)])
         XCTAssertEqual(result.tracks[1].data.count { $0 == silence }, 152, accuracy: 2) // its last pictures are shown a little later
+    }
+
+    /// A loop hardly ever has a whole number of moments of sound. What is too much or too little adds up, and after an hour
+    /// nobody would speak in step any more. The sound may never be further off than one moment.
+    func testLoops() throws {
+        for count in [22, 23, 24, 25] { // in half a second, where there is room for 23.4
+            var clip = Clip(seconds: 60), shape = Clip.Shape(), n = 0
+            clip.sounds = (0..<120).flatMap { loop in (0..<count).map { i in n += 1; return Clip.Sound(time: Int64(loop) * 45_000 + Int64(i) * 1920, data: Data([1, UInt8(n >> 7 & 127 | 1 << 7), UInt8(n & 127 | 1 << 7)]) + Data(repeating: 9, count: 60)) } }
+            shape.perPacket = 1
+            let film = try joined(clip.packed(shape)), sound = film.tracks[1], times = Dictionary(uniqueKeysWithValues: clip.sounds.map { ($0.data, Double($0.time - clip.pictures[0].shown) / 90_000) })
+            let late = sound.data.indices.compactMap { i in times[sound.data[i]].map { sound.shown[i] - film.tracks[0].shown[0] - $0 } }
+            XCTAssertLessThan(late.map(abs).max()!, 0.0214, "\(count)")
+            XCTAssertGreaterThan(late.count, min(n - 1, 2811), "\(count): no more is left out than has to be")
+        }
+    }
+
+    /// Some servers note when something has arrived instead of when it plays. To fill and to cut each time would crackle.
+    func testAClockThatTrembles() throws {
+        for much in [15.0, 30] {
+            var clip = Clip(seconds: 30), g = Generator(seed: 3)
+            for i in stride(from: 5, to: clip.sounds.count, by: 5) { clip.sounds[i].time += Int64(Double.random(in: -much...much, using: &g) * 90) }
+            XCTAssertEqual(try joined(clip.packed()).tracks[1].data, clip.sounds.map(\.data), "\(much) ms")
+        }
+        // A single time that makes no sense doesn't cost more than that.
+        var clip = Clip()
+        clip.sounds[100].time += 90_000 / 2
+        XCTAssertEqual(try joined(clip.packed()).tracks[1].data, clip.sounds.map(\.data))
     }
 
     func testMissingPieces() throws {
@@ -146,6 +180,21 @@ final class TransportTests: XCTestCase {
             XCTAssertEqual(sound.lengths, [Int64](repeating: step, count: 250), name)
             if let box { XCTAssertEqual(sound.kinds[0].range(of: Data(box.utf8)).map { sound.kinds[0][$0.upperBound...] }, Data([0x10, 0x11, 0x40]), "what ffmpeg writes for it") }
         }
+    }
+
+    /// After an advert, the sound can be of another kind, whose moments last longer or shorter. Silence is one of those that follow.
+    func testAnotherKindOfSoundAfterAnAdvert() throws {
+        let clip = Clip(seconds: 4), frame = Data([0x0B, 0x77, 0, 0, 0x14, 0x40, 0x43, 0xE1]) + Data(repeating: 1, count: 760)
+        var stream = Packer(), shape = Clip.Shape()
+        stream.tables(map: 0x1000, [(0x1B, 0x100, Data()), (0x81, 0x101, Data())])
+        for m in clip.pictures { stream.packet(of: 0x100, 0xE0, clip.annexB(m, true), shown: m.shown, decoded: m.time) }
+        for n in 0..<110 { stream.packet(of: 0x101, 0xBD, frame, shown: Int64(n) * 2880) } // half a second less than the picture
+        shape.numbers = (0x1100, 0x200, 0x201)
+        clip.pack(shape, into: &stream)
+        let film = try joined(stream.data), sound = film.tracks[1], first = try XCTUnwrap(sound.data.firstIndex(of: clip.sounds[0].data))
+        XCTAssertGreaterThan(first, 110 + 20)
+        XCTAssertEqual(Set(sound.lengths[110..<first]), [1024])
+        XCTAssertEqual(sound.shown[first] - film.tracks[0].shown[120], Double(clip.sounds[0].time - clip.pictures[0].shown) / 90_000, accuracy: 0.0113)
     }
 
     /// Sound in pieces of its own, which say in a tag when they play.
@@ -441,6 +490,11 @@ final class TransportTests: XCTestCase {
             if (try? joined(clip.packed())) != nil { whole += 1 }
         }
         XCTAssertGreaterThan(whole, 100)
+        // Pixels that are 65535 times as wide as they are high. They count as square, or there would be nothing to see.
+        clip = Clip(seconds: 1, settings: [Clip.wide, Data([0x68, 0xCE, 0x0F, 0xC8])])
+        let wide = try joined(clip.packed()).tracks[0]
+        XCTAssertEqual([UInt8](wide.look.suffix(8)), [1, 64, 0, 0, 0, 180, 0, 0], "320 by 180")
+        XCTAssertNotNil(wide.kinds[0].range(of: Data("pasp".utf8) + [0, 0, 0, 1, 0, 0, 0, 1]))
         // Settings that never get complete must not fill the memory.
         var stream = Packer()
         stream.tables(map: 0x1000, [(0x1B, 0x100, Data())])
@@ -463,6 +517,8 @@ final class TransportTests: XCTestCase {
         try stream.data.write(to: input)
         let result = try MP4Joiner.join([input], in: folder), (flashes, beeps, pictures) = try await Self.watch(result)
         XCTAssertEqual(pictures, advert.pictures.count + film.pictures.count { $0.piece != 4 })
+        let shown = try await AVAssetImageGenerator(asset: AVURLAsset(url: result)).image(at: .zero).image
+        XCTAssertEqual([shown.width, shown.height], [320, 180], "the shape of the film, not that of the advert")
         XCTAssertEqual(flashes.count, 11, "\(flashes)")
         for (n, second) in [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11].enumerated() where n < flashes.count {
             XCTAssertEqual(flashes[n], Double(second), accuracy: 0.08)
@@ -573,6 +629,8 @@ struct Clip {
 
     /// Made by a real encoder: 640 by 360, and 1280 by 720.
     static let usual = [hex("6764001eacd940a02ff970110000030001000003003c0f162d96"), hex("68e938f2c8b0")], large = [hex("6764001facd9405005bb0110000003001000000303c0f1831960"), hex("68ebe3cb22c0")]
+    /// 320 by 180, but nobody has seen such pixels.
+    static let wide = hex("674d400deca0a0cfcfffffff800088000003000800000301e078a14cb000")
     /// 320 by 384, whose pictures can come as two fields.
     static let interlaced = [hex("674d001ee560a0c284000003000400000300ca10"), hex("68ce3880")]
     /// The beginning of a slice that is a field. Those settings give its number four bits.
