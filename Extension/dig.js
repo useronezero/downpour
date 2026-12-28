@@ -631,7 +631,11 @@ export function digPlayers() {
   return found;
 }
 
-/** Makes a page show what it only loads when needed: scrolls through it, and starts its players without sound. Takes at most 6 seconds, and leaves everything as it was. */
+/**
+ * Makes a page show what it only loads when needed: scrolls through it, and starts its players without sound. Takes at
+ * most 6 seconds, and leaves everything as it was. Setting `downpourIsTheirs` ends it early, which content.js does as
+ * soon as the user touches the page.
+ */
 export async function wake() {
   const end = performance.now() + 5500, left = () => end - performance.now();
   const rest = ms => new Promise(done => setTimeout(done, Math.max(0, Math.min(ms, left()))));
@@ -647,10 +651,10 @@ export async function wake() {
   const isAd = el => !!el.closest('ins, [id*="google_ads" i], [class*="advert" i], [class*="sponsor" i], [class~="ad" i], [class~="ads" i], [data-ad], [data-ad-slot]');
 
   // As soon as the user does something, the page is theirs again.
-  let isTheirs = false;
-  const signs = ['wheel', 'touchstart', 'pointerdown', 'keydown'], sign = e => { if (e.isTrusted) isTheirs = true; };
+  let isTheirs = false, isPressed = false;
+  const signs = ['wheel', 'touchstart', 'pointerdown', 'keydown'], sign = e => { if (e.isTrusted) { isTheirs = true; if (e.type !== 'wheel') isPressed = true; } };
   for (const name of signs) addEventListener(name, sign, { capture: true, passive: true });
-  const isOver = () => isTheirs || left() <= 0;
+  const isOver = () => isTheirs || globalThis.downpourIsTheirs || left() <= 0;
 
   const playing = new Set(all('video, audio').filter(p => !p.paused)), before = new Map();
   function adopt(player) { before.set(player, { time: player.currentTime, muted: player.muted, volume: player.volume }); player.muted = true; }
@@ -665,21 +669,22 @@ export async function wake() {
   /** What begins to play because of a click here is this one's to stop. */
   const watch = e => { const player = e?.target; for (const p of player instanceof HTMLMediaElement ? [player] : all('video, audio')) if (!p.paused && !playing.has(p) && !before.has(p) && !isTheirs) adopt(p); };
 
-  /** Large play buttons in the middle of a player that has loaded nothing yet. */
+  /**
+   * The large play buttons of players that are known, each in its own box. Anything else that looks like one could lead
+   * somewhere: to another page, or to an advertisement.
+   */
+  const BUTTONS = {
+    '.video-js': '.vjs-big-play-button', '.jwplayer': '.jw-icon-display', '.plyr': '.plyr__control--overlaid', '.mejs__container': '.mejs__overlay-button', '.mejs-container': '.mejs-overlay-button', '.flowplayer': '.fp-play',
+    '.shaka-video-container': '.shaka-play-button', '.bitmovinplayer-container': '.bmpui-ui-hugeplaybacktogglebutton', '.theoplayer-container': '.vjs-big-play-button', '.playkit-player': '.playkit-pre-playback-play-button',
+    '.art-video-player': '.art-state', '.wistia_embed': '.w-big-play-button', '[data-player]': '[data-poster] .play-wrapper', 'media-player': 'media-play-button', 'media-controller': 'media-play-button',
+  };
   function buttons() {
-    const said = el => `${el.getAttribute('class') ?? ''} ${el.id} ${el.getAttribute('aria-label') ?? ''} ${el.getAttribute('title') ?? ''}`, out = [];
-    for (const el of all('button, [role=button], [class*=play i], [aria-label*=play i]').slice(0, 500)) {
-      const b = el.getBoundingClientRect(), x = b.x + b.width / 2, y = b.y + b.height / 2, link = el.closest('a[href]');
-      if (b.width < 36 || b.height < 36 || !/(?:^|[\s_-])play(?:$|[\s_-]|button|btn|icon)/i.test(said(el)) || !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) continue;
-      // Not what leads away, sends something, opens something on top, or would bring in another site's player.
-      if (link && !/^(?:#!?|javascript:.*)$/i.test(link.getAttribute('href')) || el.closest('form') || isAd(el) || el.closest('lite-youtube, lite-vimeo, [videoid], [data-youtube-id], [data-vimeo-id]')) continue;
-      let box = el.parentElement, n = 0;
-      const isPlayer = b2 => b2.getBoundingClientRect().width >= 200 && b2.getBoundingClientRect().height >= 110 && (b2.querySelector('video, audio') || /(?:^|[\s_-])(?:video|player)/i.test(said(b2)));
-      while (box && n++ < 6 && !isPlayer(box)) box = box.parentElement;
-      if (!box || n > 6 || /modal|light-?box|fancybox|pop-?up/i.test(said(box) + said(el) + el.getAttributeNames().map(name => name + el.getAttribute(name)).join(' '))) continue;
-      const a = box.getBoundingClientRect();
-      if (Math.abs(x - a.x - a.width / 2) > a.width / 4 || Math.abs(y - a.y - a.height / 2) > a.height / 4 || box.querySelector('iframe') || [...box.querySelectorAll('video, audio')].some(p => p.currentSrc || p.srcObject)) continue;
-      if (!out.some(o => o.box === box)) out.push({ el, box });
+    const out = [];
+    for (const box of all(Object.keys(BUTTONS).join(', ')).slice(0, 40)) {
+      const el = Object.entries(BUTTONS).map(([name, button]) => box.matches(name) && box.querySelector(button)).find(Boolean), link = el?.closest('a[href]');
+      if (!el || out.includes(el) || !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) || link && !/^(?:#!?|javascript:.*)$/i.test(link.getAttribute('href')) || el.closest('form') || isAd(el)) continue;
+      // One that has loaded something has nothing more to tell.
+      if (!box.querySelector('iframe') && ![...box.querySelectorAll('video, audio')].some(p => p.currentSrc || p.srcObject)) out.push(el);
     }
     return out.slice(0, 5);
   }
@@ -687,17 +692,36 @@ export async function wake() {
   const canScroll = el => el.scrollHeight > el.clientHeight + 100, page = document.scrollingElement;
   const inner = [...document.querySelectorAll('div, main, section, ul')].slice(0, 20000).find(el => el.clientHeight > innerHeight / 2 && el.clientWidth > innerWidth / 2 && canScroll(el) && /auto|scroll/.test(getComputedStyle(el).overflowY));
   const places = [page, inner].filter(el => el && canScroll(el)).map(el => ({ el, left: el.scrollLeft, top: el.scrollTop }));
-  const goBack = () => { for (const { el, left, top } of places) if (el.scrollTop !== top || el.scrollLeft !== left) el.scrollTo({ left, top, behavior: 'instant' }); };
+  /** What the reader has near the top of the window. Pictures further up can load only now, and push everything down. */
+  function reading() {
+    if (!canScroll(page) || !page.scrollTop) return null;
+    for (let y = .03; y < .7; y += .03) for (const el of document.elementsFromPoint(innerWidth / 2, innerHeight * y)) {
+      if (el !== document.body && el !== page && el.localName !== 'downpour-button' && getComputedStyle(el).position !== 'fixed' && el.getBoundingClientRect().height < innerHeight) return el;
+    }
+    return null;
+  }
+  const mark = reading(), height = mark?.getBoundingClientRect().top;
+  function goBack() {
+    for (const { el, left, top } of places) if (el.scrollTop !== top || el.scrollLeft !== left) el.scrollTo({ left, top, behavior: 'instant' });
+    keepPlace();
+  }
+  function keepPlace() {
+    const moved = mark?.isConnected ? mark.getBoundingClientRect().top - height : 0;
+    if (Math.abs(moved) > 1 && !isTheirs && !globalThis.downpourIsTheirs) scrollBy({ top: moved, behavior: 'instant' });
+  }
   /** Players that load for a while can start by themselves later on. */
-  const hush = e => { if (before.has(e.target) && !isTheirs) e.target.pause(); };
+  const hush = e => { if (before.has(e.target) && !isPressed) e.target.pause(); };
 
   try {
     start();
     for (const { el } of places) for (let y = 0, step = Math.max(el.clientHeight * 0.9, el.scrollHeight / 28); y < el.scrollHeight && !isOver() && left() > 2300; y += step) { el.scrollTo({ top: y, behavior: 'instant' }); await rest(80); }
     if (!isOver()) start();
-    const clicks = isOver() ? [] : buttons();
+    let clicks = isOver() ? [] : buttons();
+    // For some seconds after a click of the user, the page may open windows. It mustn't do that because of this.
+    while (clicks.length && navigator.userActivation?.isActive && left() > 1200 && !isOver()) await rest(100);
+    if (navigator.userActivation?.isActive || isOver()) clicks = [];
     if (clicks.length) document.addEventListener('play', watch, true);
-    for (const { el } of clicks) el.click();
+    for (const el of clicks) el.click();
     // Long enough for a player to ask for its playlist.
     if (before.size || clicks.length) for (let n = 0; n < 15 && !isOver(); n++) { if (clicks.length) watch(); await rest(100); }
   } finally {
@@ -710,9 +734,10 @@ export async function wake() {
       player.muted = was.muted;
     }
     goBack();
-    setTimeout(() => { document.removeEventListener('play', hush, true); for (const name of signs) removeEventListener(name, sign, { capture: true }); }, 5000);
+    document.addEventListener('load', keepPlace, true); // of a picture further up
+    setTimeout(() => { document.removeEventListener('play', hush, true); document.removeEventListener('load', keepPlace, true); for (const name of signs) removeEventListener(name, sign, { capture: true }); }, 5000);
   }
   // Once more, in case the page has moved in answer to all this.
   await new Promise(done => setTimeout(done, 150));
-  if (!isTheirs) { goBack(); for (const player of before.keys()) if (!player.paused) player.pause(); }
+  if (!isTheirs && !globalThis.downpourIsTheirs) { goBack(); for (const player of before.keys()) if (!player.paused) player.pause(); }
 }
