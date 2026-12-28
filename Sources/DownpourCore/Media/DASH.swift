@@ -17,11 +17,15 @@ public struct DASHManifest {
         var parts: [StreamPlan.Part]
         /// The whole track is a single file, so it can be fetched in byte ranges.
         var singleFile: URL?
+        /// When it begins, in seconds of its own clock.
+        var begin = 0.0
     }
 
     public var representations: [Representation] = []
     public var duration: Double = 0
     public var isLive = false
+    /// A good deal of it isn't in here, because it can't be joined with the rest.
+    public var isPartial = false
 
     public init(_ data: Data, base: URL) throws {
         if data.first(where: { $0 > 32 }) == UInt8(ascii: "{") { try readVimeo(data, base); return }
@@ -39,18 +43,53 @@ public struct DASHManifest {
         let lengths = periods.indices.map { i -> Double in
             if let d = Self.seconds(periods[i].value("duration")) { return d }
             let start = starts[i] ?? 0
-            if i + 1 < periods.count, let next = starts[i + 1] { return next - start }
+            if i + 1 < periods.count, let next = starts[i + 1] { return max(0, next - start) }
             return max(0, (total ?? 0) - start)
         }
+        var room = 1_000_000
+        func read(_ i: Int) -> [Representation] { Self.read(periods[i], lasting: lengths[i], root, &room) }
+
         // Extra periods are nearly always adverts, so take the main feature.
         let main = lengths.indices.max { lengths[$0] < lengths[$1] }!
-        let period = periods[main]
-        duration = lengths[main].within(0...Self.longest)
-        let periodBase = Self.base(period, root)
+        representations = read(main)
+        duration = lengths[main]
+        guard !representations.isEmpty else { throw DownloadError.unsupported("This manifest has no video in it.") }
 
+        // Then again, it can have been cut up to put adverts in between. What has the same opening, and goes on by the same clock,
+        // belongs to it. If the clock has jumped, sound and picture wouldn't fit together any more.
+        let clear = representations.indices.filter { !representations[$0].isProtected }, feature = clear.map { representations[$0] }
+        guard periods.count > 1, !feature.isEmpty else { return }
+        func more(_ i: Int) -> [Representation]? {
+            let other = read(i), same = feature.compactMap { r in other.first { $0.id == r.id && $0.kind == r.kind && $0.parts.first?.isHead == true && $0.parts.first == r.parts.first } }
+            return same.count == feature.count ? same : nil
+        }
+        var line = [feature], start = feature[0].begin, end = start + duration
+        for i in periods.indices.dropFirst(main + 1) {
+            guard let next = more(i), abs(next[0].begin - end) < 1 else { continue }
+            line.append(next); end = next[0].begin + lengths[i]; duration += lengths[i]
+        }
+        for i in (0..<main).reversed() {
+            guard let before = more(i), abs(before[0].begin + lengths[i] - start) < 1 else { continue }
+            line.insert(before, at: 0); start = before[0].begin; duration += lengths[i]
+        }
+        for (n, i) in clear.enumerated() where line.count > 1 {
+            var parts = Array(feature[n].parts.prefix(1))
+            // A piece at the border can be in both.
+            for period in line { let last = parts.last; parts += period[n].parts.dropFirst().drop { $0 == last } }
+            representations[i].parts = parts
+        }
+        isPartial = lengths.reduce(0, +) * 0.9 > duration
+        duration = duration.within(0...Self.longest)
+    }
+
+    /// What there is in one period.
+    /// - Parameter room: for how many pieces. A manifest that is made to cause trouble must not fill up the memory.
+    private static func read(_ period: XMLElement, lasting duration: Double, _ root: URL, _ room: inout Int) -> [Representation] {
+        var representations: [Representation] = []
+        let periodBase = Self.base(period, root)
         for set in period.all("AdaptationSet") {
             let setBase = Self.base(set, periodBase)
-            for r in set.all("Representation") {
+            for r in set.all("Representation") where room > 0 {
                 func inherited(_ name: String) -> String? { r.value(name) ?? set.value(name) }
                 let mime = inherited("mimeType") ?? ""
                 let type = set.value("contentType") ?? mime
@@ -72,10 +111,13 @@ public struct DASHManifest {
                 } else {
                     item.singleFile = baseURL
                 }
+                func attribute(_ name: String) -> Double? { levels.reversed().lazy.compactMap { ($0.all("SegmentTemplate").first ?? $0.all("SegmentList").first)?.value(name) }.first.flatMap(Double.init) }
+                item.begin = (attribute("presentationTimeOffset") ?? 0).within(0...1e18) / (attribute("timescale") ?? 1).within(1...1e12)
+                room -= item.parts.count
                 representations.append(item)
             }
         }
-        guard !representations.isEmpty else { throw DownloadError.unsupported("This manifest has no video in it.") }
+        return representations
     }
 
     /// Vimeo says the same things in a format of its own. The beginning of each track is written right into it.
