@@ -407,8 +407,9 @@ final class ContentSearch: @unchecked Sendable {
             if Task.isCancelled { return }
             if paper == .page { lock.withLock { if title == nil { title = (page.heading ?? page.title).map { ContentFinder.clean($0, on: self.page) } } } }
             // The lesser sizes of a picture. The text scan would bring them back.
-            let lesser = page.references.filter { $0.instead != nil || $0.isAlternative }.map { ContentFinder.key($0.url) }
-            lock.withLock { let better = Set(page.references.lazy.filter { $0.instead == nil && !$0.isAlternative }.map { ContentFinder.key($0.url) }); seen.formUnion(lesser.filter { !better.contains($0) }) }
+            var better = Set<String>(), lesser = Set<String>()
+            for r in page.references where r.kind == .picture { if r.instead != nil || r.isAlternative { lesser.insert(ContentFinder.key(r.url)) } else { better.insert(ContentFinder.key(r.url)) } }
+            lock.withLock { seen.formUnion(lesser.subtracting(better)) }
             for r in page.references + page.extras where !r.isMinor && r.instead == nil && !r.isAlternative && r.kind != .style {
                 let way: ContentFinder.Lead.Way = switch r.kind { case .link: .link; case .frame: .frame; case .picture: .picture; case .media: .media; default: .mention }
                 tips.append(Tip(url: r.url, way: way, text: r.text, page: place, base: page.base, picture: r.picture, name: r.name, type: r.type, width: r.width, height: r.height, full: r.full, depth: from.depth))
