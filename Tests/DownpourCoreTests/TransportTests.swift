@@ -23,7 +23,7 @@ final class TransportTests: XCTestCase {
     private let silence = MP4Joiner.silence(for: 2)!
 
     /// Everything has to come out unchanged, and picture and sound have to stay as far apart as they were.
-    private func check(_ film: MP4Film, _ clips: [Clip], _ name: String = "", line: UInt = #line) throws {
+    private func check(_ film: MP4Film, _ clips: [Clip], _ name: String = "", within: Double = 0.0001, line: UInt = #line) throws {
         let (picture, sound) = (film.tracks[0], film.tracks[1]), pictures = clips.flatMap(\.pictures), moments = clips.flatMap(\.sounds), heard = sound.data.indices.filter { sound.data[$0] != silence }
         XCTAssertEqual(picture.data, pictures.map(\.inMP4), name, line: line)
         XCTAssertEqual(picture.isKey, pictures.map(\.isKey), name, line: line)
@@ -34,7 +34,7 @@ final class TransportTests: XCTestCase {
         for clip in clips {
             // Where this one begins in the film, judging by its first picture.
             let zero = picture.shown[p] - Double(clip.pictures[0].shown) / 90_000
-            for m in clip.pictures { XCTAssertEqual(picture.shown[p], zero + Double(m.shown) / 90_000, accuracy: 0.0001, name, line: line); p += 1 }
+            for m in clip.pictures { XCTAssertEqual(picture.shown[p], zero + Double(m.shown) / 90_000, accuracy: within, name, line: line); p += 1 }
             for m in clip.sounds { XCTAssertEqual(sound.shown[heard[s]], zero + Double(m.time) / 90_000, accuracy: 0.0113, name, line: line); s += 1 }
             let first = zero + Double(min(clip.pictures.map(\.shown).min()!, clip.sounds.first?.time ?? .max)) / 90_000
             if zero != picture.shown[0] - Double(clips[0].pictures[0].shown) / 90_000 { XCTAssertEqual(first, end, accuracy: 0.0003, "\(name): it goes on where the last one ended", line: line) }
@@ -222,6 +222,82 @@ final class TransportTests: XCTestCase {
         shape.clock += 90_000 * 3
         clip.cut(3..<6).pack(shape, into: &stream)
         try check(joined(stream.data), [clip])
+    }
+
+    // MARK: - Pictures that need a closer look
+
+    /// As television sends them: the group before is still needed for some pictures that come after a key picture.
+    func testOpenGroups() throws {
+        var clip = Clip(seconds: 8)
+        for i in clip.pictures.indices {
+            clip.pictures[i].shown = Int64(i + (i % 30 == 0 ? 4 : i % 30 < 4 ? 0 : 1)) * 3000
+            // Only the very first one stands alone in every respect. The others just say that they need nobody.
+            if i % 30 == 0, i > 0 { clip.pictures[i].units[0].replaceSubrange(0..<2, with: [0x41, 0x88]) }
+        }
+        func leads(_ i: Int) -> Bool { (1...3).contains(i % 30) }
+        let whole = try joined(clip.packed()), roles = clip.pictures.indices.map { $0 % 30 == 0 ? 0x60 : leads($0) ? 0x18 : 0x10 } as [UInt8]
+        // Nothing is there before the first one, so nobody can decode those three.
+        XCTAssertEqual(whole.tracks[0].data, clip.pictures.indices.filter { !(1...3).contains($0) }.map { clip.pictures[$0].inMP4 })
+        XCTAssertEqual(whole.tracks[0].roles, [0x20] + roles.dropFirst(4))
+        XCTAssertEqual(whole.tracks[0].isKey, clip.pictures.indices.filter { !(1...3).contains($0) }.map { $0 % 30 == 0 })
+        // The same after an advert, and after a missing piece.
+        var stream = Packer(), shape = Clip.Shape()
+        Clip(seconds: 2, seed: 5, settings: Clip.large).pack(shape, into: &stream)
+        shape.numbers = (0x1100, 0x200, 0x201); shape.missing = [4]
+        clip.pack(shape, into: &stream)
+        let film = try joined(stream.data).tracks[0], left = clip.pictures.indices.filter { $0 / 30 != 4 && !(1...3).contains($0) && !(151...153).contains($0) }
+        XCTAssertEqual(film.data.dropFirst(60), left.map { clip.pictures[$0].inMP4 }[...])
+        XCTAssertEqual(film.roles?.dropFirst(60), left.map { $0 == 0 || $0 == 150 ? 0x20 : roles[$0] }[...])
+    }
+
+    /// Some encoders send their settings with every picture. That doesn't make all of them key pictures.
+    func testSettingsInFrontOfEveryPicture() throws {
+        var clip = Clip()
+        clip.settingsEverywhere = true
+        let film = try joined(clip.packed())
+        try check(film, [clip])
+        XCTAssertEqual(film.tracks[0].isKey.filter { $0 }.count, 6)
+    }
+
+    /// Interlaced pictures can come as two fields, one with the odd lines and one with the even ones. An MP4 has both in one sample.
+    func testPicturesOfTwoFields() throws {
+        for (name, isApart, hasTime) in [("one packet", false, false), ("two packets", true, true), ("two packets, one time", true, false)] {
+            var stream = Packer(), expected: [Data] = [], clip = Clip(seconds: 4)
+            clip.sounds.removeAll { $0.time > 90_000 * 4 }
+            stream.tables(map: 0x1000, [(0x1B, 0x100, Data()), (0x0F, 0x101, Data())])
+            for i in 0..<100 {
+                let isKey = i % 25 == 0, time = Int64(i) * 3600, noise = { (seed: Int) in Data((0..<60).map { UInt8(truncatingIfNeeded: $0 * seed + i) | 1 }) }
+                let a = Clip.field(isBottom: false, isKey: isKey, number: i % 25) + noise(3), b = Clip.field(isBottom: true, isKey: false, number: i % 25) + noise(5), mark = Data([0, 0, 0, 1])
+                let one = mark + [9, 0xF0] + (isKey ? mark + Clip.interlaced[0] + mark + Clip.interlaced[1] : Data()) + mark + a, two = mark + [9, 0xF0] + mark + b
+                if isApart { stream.packet(of: 0x100, 0xE0, one, shown: time); stream.packet(of: 0x100, 0xE0, two, shown: hasTime ? time + 1800 : nil) } else { stream.packet(of: 0x100, 0xE0, one + two, shown: time) }
+                expected.append([a, b].reduce(Data()) { d, u in d + withUnsafeBytes(of: UInt32(u.count).bigEndian) { Data($0) } + u })
+            }
+            for m in clip.sounds { stream.packet(of: 0x101, 0xC0, Clip.adts(m.data), shown: m.time) }
+            let film = try joined(stream.data)
+            XCTAssertEqual(film.tracks[0].data, expected, name)
+            XCTAssertEqual(film.tracks[0].lengths.dropLast(), [Int64](repeating: 3600, count: 99)[...], name)
+            XCTAssertEqual(film.tracks[0].isKey, (0..<100).map { $0 % 25 == 0 }, name)
+        }
+    }
+
+    /// Nobody can tell in which order pictures without a time are shown, if that isn't the order in which they come.
+    func testPicturesWithoutATime() async throws {
+        for isShuffled in [false, true] {
+            var clip = Clip(), stream = Packer()
+            if !isShuffled {
+                for i in clip.pictures.indices { clip.pictures[i].shown = clip.pictures[i].time }
+                for i in clip.sounds.indices { clip.sounds[i].time -= 4000 }
+            }
+            stream.tables(map: 0x1000, [(0x1B, 0x100, Data()), (0x0F, 0x101, Data())])
+            for (i, m) in clip.pictures.enumerated() { stream.packet(of: 0x100, 0xE0, clip.annexB(m, true), shown: i % 5 == 0 ? m.shown : nil, decoded: i % 5 == 0 ? m.time : nil) }
+            for m in clip.sounds { stream.packet(of: 0x101, 0xC0, Clip.adts(m.data), shown: m.time) }
+            let url = folder.appendingPathComponent("a.ts")
+            try stream.data.write(to: url)
+            let result = try await Muxer.mux([.init(url: url, container: "ts", isVideo: true)], in: folder)
+            XCTAssertEqual(result.lastPathComponent, isShuffled ? "output.ts" : "output.mp4")
+            // The first few are guessed before anybody knows how far they are apart.
+            if !isShuffled { try check(MP4Film(Data(contentsOf: result)), [clip], within: 0.0002) } else { XCTAssertEqual(try Data(contentsOf: result), stream.data) }
+        }
     }
 
     // MARK: - What stays a stream
@@ -432,10 +508,18 @@ struct Clip {
         var numbers = (map: 0x1000, picture: 0x100, sound: 0x101), clock: Int64 = 90_000, soundClock: Int64?, perPacket = 5, missing: Set<Int> = [], filler = 0, lead: Int64 = 0
         var splitsSound = false, hasPadding = false, hasDelimiters = true, disguise = Data()
     }
-    var pictures: [Picture] = [], sounds: [Sound] = [], settings: [Data], extra: Data?, rate = 48000
+    var pictures: [Picture] = [], sounds: [Sound] = [], settings: [Data], extra: Data?, rate = 48000, settingsEverywhere = false
 
     /// Made by a real encoder: 640 by 360, and 1280 by 720.
     static let usual = [hex("6764001eacd940a02ff970110000030001000003003c0f162d96"), hex("68e938f2c8b0")], large = [hex("6764001facd9405005bb0110000003001000000303c0f1831960"), hex("68ebe3cb22c0")]
+    /// 320 by 384, whose pictures can come as two fields.
+    static let interlaced = [hex("674d001ee560a0c284000003000400000300ca10"), hex("68ce3880")]
+    /// The beginning of a slice that is a field. Those settings give its number four bits.
+    static func field(isBottom: Bool, isKey: Bool, number: Int) -> Data {
+        // The first block, what kind of slice it is, which settings it has, its number, that it is a field, and which one.
+        let bits = "1" + (isKey ? "0001000" : "00110") + "1" + String(String(16 + number % 16, radix: 2).dropFirst()) + "1" + (isBottom ? "1" : "0") + "1111111"
+        return Data([isKey ? 0x65 : 0x41]) + stride(from: 0, to: bits.count / 8 * 8, by: 8).map { UInt8(bits.dropFirst($0).prefix(8), radix: 2)! }
+    }
     private static func hex(_ s: String) -> Data { Data(stride(from: 0, to: s.count, by: 2).map { UInt8(s.dropFirst($0).prefix(2), radix: 16)! }) }
 
     /// Thirty pictures in a second, some of which are shown later than they are decoded, and sound that begins a moment earlier.
@@ -446,7 +530,7 @@ struct Clip {
         func noise(_ range: Range<Int>) -> Data { Data((0..<Int.random(in: range, using: &g)).map { _ in UInt8.random(in: 1...255, using: &g) }) }
         for i in 0..<seconds * 30 {
             let isKey = i % 30 == 0
-            pictures.append(Picture(time: Int64(i) * 3000, shown: Int64(i + [2, 5, 1, 0][i % 4]) * 3000, isKey: isKey, units: [Data([isKey ? 0x65 : 0x41]) + noise(100..<900)] + (i % 7 == 0 ? [Data([0x41]) + noise(5..<50)] : []), piece: i / 30))
+            pictures.append(Picture(time: Int64(i) * 3000, shown: Int64(i + [2, 5, 1, 0][i % 4]) * 3000, isKey: isKey, units: [Data(isKey ? [0x65, 0x88] : [0x41, 0x9A]) + noise(100..<900)] + (i % 7 == 0 ? [Data([0x41]) + noise(5..<50)] : []), piece: i / 30))
         }
         for time in stride(from: 4000, to: Int64(seconds) * 90_000, by: 1920) { sounds.append(Sound(time: time, data: noise(60..<300))) }
     }
@@ -461,7 +545,7 @@ struct Clip {
     }
 
     func annexB(_ p: Picture, _ hasDelimiter: Bool) -> Data {
-        let units = (hasDelimiter ? [Data([0x09, 0xF0])] : []) + (p.isKey ? settings + [extra].compactMap { p.time > 0 ? $0 : nil } : []) + p.units
+        let units = (hasDelimiter ? [Data([0x09, 0xF0])] : []) + (p.isKey || settingsEverywhere ? settings + [extra].compactMap { p.time > 0 ? $0 : nil } : []) + p.units
         return units.enumerated().reduce(Data()) { $0 + ($1.offset < 2 ? [0, 0, 0, 1] : [0, 0, 1]) + $1.element }
     }
 

@@ -24,8 +24,9 @@ final class StreamReader {
     /// One way in which samples are encoded.
     struct Kind {
         var format: Format
-        /// The settings of a picture's decoder.
+        /// The settings of a picture's decoder, and what they tell about the beginning of its slices.
         var sets: [[UInt8]] = []
+        fileprivate var layout = Layout()
         /// What the heads of all moments of sound have in common, and the first few of them.
         var mark: [UInt8] = [], start: [UInt8] = [], rate = 0, channels = 0
     }
@@ -37,12 +38,18 @@ final class StreamReader {
         fileprivate var kind: Int?
         /// The part it is in, and its last time there. If its clock has nothing to do with that of the others, by how much it is moved.
         fileprivate var part = -1, last: Int64 = 0, bias: Int64 = 0
-        /// Where the last picture or moment of sound was.
-        fileprivate var place = Stamp(time: 0, part: -1), step: Int64 = 3003
+        /// When the last picture was decoded, the last one that said so, how many have come since, and how far apart they are.
+        fileprivate var place = Stamp(time: 0, part: -1), timed = Stamp(time: 0, part: -1), since: Int64 = 0, step: Int64 = 3003
         /// Sound is counted from here on.
         fileprivate var anchor = Stamp(time: 0, part: -1), done: Int64 = 0, end = Int64.min
         /// Settings that belong to the next picture.
         fileprivate var sets: [[UInt8]] = []
+        /// When the key picture is shown that everything begins with. Those that are shown before it need others that aren't there.
+        fileprivate var first: Int64?
+        /// A picture of which only one half has come.
+        fileprivate var half: (moment: Moment, slice: Slice)?
+        /// Whether pictures are shown in another order than they come, and whether some didn't say when they are shown.
+        fileprivate var isShuffled = false, isGuessed = false
         fileprivate init(_ index: Int) { self.index = index }
     }
 
@@ -98,6 +105,7 @@ final class StreamReader {
             if isBare ? at < size : size - at >= 188 { try isBare ? readSound() : readPacket() } else {
                 isOver = true
                 try streams.sorted { $0.key < $1.key }.forEach { try finish($0.value) }
+                if let half = lanes[0].half { ready.append(half.moment) }
             }
         }
         next += 1
@@ -270,18 +278,44 @@ final class StreamReader {
         defer { s.data.removeAll(keepingCapacity: true) }
         guard var stamp = s.stamp ?? (l.place.part >= 0 ? Stamp(time: l.place.time + l.step, part: l.place.part) : nil) else { return }
         l.scale = 90_000
-        var body: [UInt8] = [], isKey = false
+        var body: [UInt8] = [], head: [UInt8] = [], isKey = false, isTimed = s.stamp != nil
         func end() throws {
             guard !body.isEmpty else { return }
-            defer { body = []; isKey = false; stamp.time += l.step; stamp.shift = 0 }
-            // The decoder's settings come with every picture that can stand alone.
-            if !l.sets.isEmpty { isKey = l.sets.contains { isHEVC ? $0[0] >> 1 & 63 == 33 : $0[0] & 31 == 7 } || isKey; try settle(l, isHEVC ? .hevc : .h264, isKey) }
+            defer { (body, head, isKey, isTimed) = ([], [], false, false); stamp.time += l.step; stamp.shift = 0 }
+            // A key picture says so, or it needs no other and brings the decoder's settings along. Some encoders send those with every picture.
+            if !l.sets.isEmpty {
+                if !isHEVC, !isKey, l.sets.contains(where: { $0[0] & 31 == 7 }) { isKey = Slice(head, Layout()).isAlone }
+                try settle(l, isHEVC ? .hevc : .h264, isKey)
+            }
             // Without one of those in front, nobody can make sense of the others.
             guard let kind = l.kind, l.place.part >= 0 || isKey else { return }
+            let slice = isHEVC || !l.kinds[kind].layout.canBeFields ? Slice() : Slice(head, l.kinds[kind].layout)
+            if var half = l.half {
+                l.half = nil
+                let isRest = slice.field == 1 - (half.slice.field ?? 0) && slice.number == half.slice.number && half.moment.kind == kind
+                if isRest { half.moment.data += body }
+                ready.append(half.moment)
+                if isRest { return }
+            }
+            // Without a time, it can only be guessed: right after the one before. But not if they are shown in another order.
+            if isTimed { l.isShuffled = l.isShuffled || stamp.shift != 0 } else { l.isGuessed = true }
+            if l.isShuffled, l.isGuessed { throw DownloadError.unsupported("This video doesn’t say when all of its pictures are shown.") }
+            // The film can begin with it, or it comes after an advert or a missing piece.
+            if isKey { l.first = stamp.part != l.place.part || stamp.time > l.place.time + l.step + 45_000 ? stamp.time + stamp.shift : nil }
+            else if let first = l.first {
+                if stamp.part == l.place.part, stamp.time + stamp.shift < first { return }
+                l.first = nil
+            }
             // Pictures that all come at once have no times that anybody could use.
-            if stamp.part == l.place.part { if stamp.time > l.place.time { l.step = min(stamp.time - l.place.time, 90_000) } else { lost += body.count } }
+            if stamp.part == l.place.part, stamp.time <= l.place.time { lost += body.count }
+            l.since += 1
+            if isTimed {
+                if stamp.part == l.timed.part, stamp.time > l.timed.time { l.step = min((stamp.time - l.timed.time) / l.since, 90_000) }
+                (l.timed, l.since) = (stamp, 0)
+            }
             l.place = stamp
-            ready.append(Moment(track: 0, data: body, time: stamp.time, length: l.step, shift: stamp.shift, kind: kind, part: stamp.part, isKey: isKey))
+            let moment = Moment(track: 0, data: body, time: stamp.time, length: l.step, shift: stamp.shift, kind: kind, part: stamp.part, isKey: isKey)
+            if slice.field != nil { l.half = (moment, slice) } else { ready.append(moment) }
         }
         try s.data.withUnsafeBytes { b in
             var start: Int?, i = 2
@@ -297,6 +331,7 @@ final class StreamReader {
                 case (true, 38), (false, 12): break // padding
                 default:
                     if isHEVC ? (16...21).contains(type) : type == 5 { isKey = true }
+                    if head.isEmpty, !isHEVC, type == 1 || type == 5 { head = Array(b[from..<min(to, from + 32)]) }
                     withUnsafeBytes(of: UInt32(to - from).bigEndian) { body.append(contentsOf: $0) }
                     body.append(contentsOf: b[from..<to])
                 }
@@ -330,8 +365,88 @@ final class StreamReader {
         guard Set(sets.map(type)).isSuperset(of: format == .hevc ? [32, 33, 34] : [7, 8]) || l.sets.count > 500 else { return } // the rest is still to come
         guard isKey, l.kinds.count < 200, l.sets.count < 500 else { throw DownloadError.unsupported("The pictures of this video change in a way that can’t be joined.") }
         l.kind = l.kinds.firstIndex { k in k.format == format && l.sets.allSatisfy(k.sets.contains) } ?? l.kinds.count
-        if l.kind == l.kinds.count { l.kinds.append(Kind(format: format, sets: current == nil || Set(l.sets.map(type)).count > 1 ? l.sets : sets)) }
+        if l.kind == l.kinds.count {
+            var new = Kind(format: format, sets: current == nil || Set(l.sets.map(type)).count > 1 ? l.sets : sets)
+            if format == .h264, let main = new.sets.first(where: { type($0) == main }) { new.layout = Layout(main) }
+            l.kinds.append(new)
+        }
         l.sets = []
+    }
+
+    /// Reads numbers that are only as long as they need to be, the way H.264 packs them.
+    private struct Bits {
+        private var bytes: [UInt8] = [], at = 0
+
+        /// Where the data would look like the mark between two units, there is a 3 that doesn't belong to it.
+        init(_ unit: [UInt8]) {
+            var zeros = 0
+            for b in unit.dropFirst() {
+                if zeros > 1, b == 3 { zeros = 0; continue }
+                bytes.append(b)
+                zeros = b == 0 ? zeros + 1 : 0
+            }
+        }
+
+        /// After the end, there are only zeros.
+        mutating func bits(_ n: Int) -> Int {
+            (0..<n).reduce(0) { v, _ in defer { at += 1 }; return v << 1 | (at / 8 < bytes.count ? Int(bytes[at / 8] >> (7 - at % 8) & 1) : 0) }
+        }
+        mutating func number() -> Int {
+            var zeros = 0
+            while zeros < 32, bits(1) == 0 { zeros += 1 }
+            return zeros < 32 ? 1 << zeros - 1 + bits(zeros) : 0
+        }
+        mutating func signed() -> Int { let v = number(); return v % 2 == 1 ? (v + 1) / 2 : -(v / 2) }
+    }
+
+    /// What the settings tell about the beginning of a slice.
+    fileprivate struct Layout {
+        var numberBits = 0, hasPlanes = false
+        /// Interlaced pictures can come as two fields, first one half of the lines and then the other.
+        var canBeFields = false
+
+        init() {}
+        init(_ settings: [UInt8]) {
+            var b = Bits(settings)
+            let profile = b.bits(8)
+            _ = (b.bits(16), b.number())
+            // The better ones have more to say about colours.
+            if [100, 110, 122, 244, 44, 83, 86, 118, 128, 134, 135, 138, 139].contains(profile) {
+                let colours = b.number()
+                if colours == 3 { hasPlanes = b.bits(1) == 1 }
+                _ = (b.number(), b.number(), b.bits(1))
+                if b.bits(1) == 1 {
+                    for i in 0..<(colours == 3 ? 12 : 8) where b.bits(1) == 1 {
+                        var last = 8, next = 8
+                        for _ in 0..<(i < 6 ? 16 : 64) where next != 0 { next = (last + b.signed()) & 255; if next != 0 { last = next } }
+                    }
+                }
+            }
+            numberBits = min(b.number() + 4, 16)
+            let order = b.number()
+            if order == 0 { _ = b.number() }
+            if order == 1 { _ = (b.bits(1), b.signed(), b.signed()); for _ in 0..<min(b.number(), 255) { _ = b.signed() } }
+            _ = (b.number(), b.bits(1), b.number(), b.number())
+            canBeFields = b.bits(1) == 0
+        }
+    }
+
+    /// The beginning of a slice, of which a picture has one or more.
+    fileprivate struct Slice {
+        /// It needs no other picture.
+        var isAlone = false
+        /// Which half of the lines it is, if it isn't all of them. Both halves have the same number.
+        var field: Int?, number = 0
+
+        init() {}
+        init(_ unit: [UInt8], _ layout: Layout) {
+            var b = Bits(unit)
+            _ = b.number()
+            isAlone = [2, 4].contains(b.number() % 5)
+            _ = (b.number(), layout.hasPlanes ? b.bits(2) : 0)
+            number = b.bits(layout.numberBits)
+            if layout.canBeFields, b.bits(1) == 1 { field = b.bits(1) }
+        }
     }
 
     // MARK: - Sound

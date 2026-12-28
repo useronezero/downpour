@@ -350,6 +350,21 @@ enum MP4Joiner {
             return breaks
         }
 
+        /// What each picture depends on. Only needed when groups of them are open: then some pictures come after a key picture,
+        /// but are shown before it, and need others from the group before. macOS stands still after a jump if nobody tells it.
+        fileprivate final var roles: Data? {
+            var roles = Data(capacity: samples.count), key = Int64.min, isOpen = false
+            func shown(_ i: Int) -> Int64 { samples[i].time + Int64(samples[i].shift) }
+            for i in samples.indices {
+                guard samples[i].isKey else { roles.append(shown(i) < key ? 0x18 : 0x10); continue }
+                key = shown(i)
+                let isFollowed = i + 1 < samples.count && !samples[i + 1].isKey && shown(i + 1) < key
+                isOpen = isOpen || isFollowed
+                roles.append(isFollowed ? 0x60 : 0x20)
+            }
+            return isOpen ? roles : nil
+        }
+
         /// How long the sample is there. The last one stays until the end.
         final func length(_ i: Int) -> Int64 { (i + 1 < samples.count ? samples[i + 1].time : max(clock, samples[i].time)) - samples[i].time }
         final var length: Int64 { samples.last!.time + length(samples.count - 1) - samples[0].time }
@@ -573,6 +588,7 @@ enum MP4Joiner {
                 let keys = samples.indices.filter { samples[$0].isKey }
                 stbl += box("stss", be(UInt32(0)), be(UInt32(keys.count)), keys.reduce(into: Data()) { $0 += be(UInt32($1 + 1)) })
             }
+            if track.isPicture, let roles = track.roles { stbl += box("sdtp", be(UInt32(0)), roles) }
             var runs = Data(), last: (count: Int, kind: UInt8)?, n: UInt32 = 0
             for (i, c) in places[t].map(\.chunk).enumerated() {
                 let now = (c.samples.count, samples[c.samples.lowerBound].kind)

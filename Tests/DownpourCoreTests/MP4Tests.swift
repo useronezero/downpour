@@ -366,6 +366,17 @@ final class MP4Tests: XCTestCase {
         XCTAssertLessThan(peak - before, 300 << 20)
     }
 
+    /// Some pictures come after a key picture, but are shown before it. After a jump, macOS has to know that it can't decode them.
+    func testOpenGroups() throws {
+        var picture = Reel.picture()
+        // Every group begins with the key picture and three others that belong between the groups.
+        for i in picture.moments.indices { picture.moments[i].shift = (i % 30 == 0 ? 4 : i % 30 < 4 ? 0 : 1) * 512 }
+        let film = try joined(picture.inPieces, Reel.sound().inPieces)
+        XCTAssertEqual(film.tracks[0].roles, picture.moments.indices.map { $0 % 30 == 0 ? 0x60 : $0 % 30 < 4 ? 0x18 : 0x10 })
+        XCTAssertNil(film.tracks[1].roles)
+        XCTAssertNil(try joined(Reel.picture().inPieces).tracks[0].roles, "closed groups need no explanation")
+    }
+
     /// Sums and products of numbers that are only just possible. None of them may stop the app.
     func testNumbersAtTheEndOfTheRange() throws {
         let sound = Reel.sound(count: 40).inPieces
@@ -606,6 +617,8 @@ struct MP4Film {
     struct Track {
         var isPicture = false, scale = 0, look = Data(), language = 0, kinds: [Data] = []
         var data: [Data] = [], places: [Int] = [], kindOf: [Int] = [], lengths: [Int64] = [], isKey: [Bool] = []
+        /// What each picture depends on, if the file says so.
+        var roles: [UInt8]?
         /// When each of them plays, in seconds. What is in front of the first edit has negative times.
         var shown: [Double] = []
         var edits: [(length: Int, from: Int)] = []
@@ -661,6 +674,8 @@ struct MP4Film {
             guard i == count, count > 0 else { throw Nonsense(why: "\(i) of \(count) samples are in chunks") }
             t.isKey = [Bool](repeating: !stbl.contains { $0.type == "stss" }, count: count)
             if let stss = stbl.first(where: { $0.type == "stss" })?.body { for k in 0..<(try stss.number(4)) { t.isKey[try stss.number(8 + 4 * k) - 1] = true } }
+
+            if let sdtp = stbl.first(where: { $0.type == "sdtp" })?.body { t.roles = [UInt8](sdtp.dropFirst(4)); guard t.roles?.count == count else { throw Nonsense(why: "sdtp") } }
 
             let elst = try find("elst", DownpourCoreTests.boxes(find("edts", parts))), e = elst.first == 1 ? 8 : 4
             t.edits = try (0..<elst.number(4)).map { (try elst.number(8 + $0 * (2 * e + 4), e), try elst.signed(8 + e + $0 * (2 * e + 4), e)) }
