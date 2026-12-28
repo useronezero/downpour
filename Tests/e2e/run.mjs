@@ -77,7 +77,7 @@ const site = http.createServer(async (req, res) => {
       <button id=frame onclick="document.body.append(Object.assign(document.createElement('iframe'), { src: '/files/frame.zip' }))">frame</button><a id=twice href=/files/twice.zip>twice</a><a id=named download="My rain.png" href=/photo.png?named>picture</a>
       <a id=read href=/leaflet.pdf>Leaflet</a><a id=keep href=/leaflet.pdf?keep>Download the leaflet</a><a id=page href=/pages/setup.exe>about</a><a id=tab target=_blank href=/pages/tab.exe>about, in a tab</a><a id=once href=/ticket?id=1>ticket</a>
       <a id=handled href=/files/handled.zip onclick="event.preventDefault(); window.handled = true">handled</a><iframe id=inner src="http://localhost:${port}/inner" width=300 height=120></iframe>`, 'Buttons'));
-    case '/countdown': return html(page(`<p>Your download will start soon.</p><script>setTimeout(() => { location.href = '/files/countdown.zip'; }, 300)</script>`));
+    case '/countdown': return html(page(`<p>Your download will start soon.</p><script>onload = () => setTimeout(() => { location.href = '/files/countdown.zip'; }, 500)</script>`));
     case '/greedy': return html(page(`<script>let n = 0; const timer = setInterval(() => { if (++n > 3) return clearInterval(timer); location.href = '/files/greedy' + n + '.zip'; }, 700)</script>`));
     case '/pages/setup.exe': case '/pages/tab.exe': return html(page('<p>All about it</p>'));
     case '/leaflet.pdf': return sendFile(req, res, file('leaflet.pdf', 1 * MB), '', { 'content-type': 'application/pdf' });
