@@ -17,6 +17,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
     private(set) var open: [String: NSWindow] = [:]
     private var onClose: [String: () -> Void] = [:]
     private var cards: [UUID: CardState] = [:]
+    private var finders: [String: FinderModel] = [:]
 
     let engine: VideoEngine
     let updater: Updater
@@ -49,7 +50,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
         }
         (open["settings"]?.contentViewController as? NSTabViewController)?.selectedTabViewItemIndex = SettingsPane.Tab.allCases.firstIndex(of: tab) ?? 0
         if Trace.isOn { return Trace.note("window Settings") }
-        NSApp.activate()
+        if !Snapshots.isRunning { NSApp.activate() }
         open["settings"]?.makeKeyAndOrderFront(nil)
     }
 
@@ -173,10 +174,27 @@ final class WindowManager: NSObject, NSWindowDelegate {
 
     // MARK: Websites and lists
 
-    /// Shows everything on a page that can be downloaded, as it is found.
-    func showFinder(_ finder: ContentFinder) {
-        let key = "find-\(UUID())"
-        window(key, title: "Downloadable content", size: NSSize(width: 760, height: 560)) { FinderView(finder: finder, center: self.center, windows: self) { self.close(key) } }
+    /// Shows everything on a page that can be downloaded, as it is found. Looking at the same page again happens in
+    /// the same window.
+    /// - Parameters:
+    ///   - leads: what the browser has come across on the page.
+    ///   - visitor: who to be: the browser's cookies, for pages that need a login.
+    ///   - isAll: false if the browser is still going through the page, and more will come.
+    @discardableResult
+    func showFinder(on page: URL, title: String? = nil, leads: [ContentFinder.Lead] = [], visitor: RequestSpec? = nil, isAll: Bool = true) -> FinderModel {
+        let old = finders.first { $0.value.page == page }, model = old?.value ?? FinderModel(center: center)
+        model.look(at: page, title: title, leads: leads, visitor: visitor, isAll: isAll)
+        show(model, old?.key ?? "find-\(UUID())")
+        return model
+    }
+
+    /// The same for a page that the user still has to name.
+    func showFinder() { show(FinderModel(center: center), "find-\(UUID())") }
+
+    private func show(_ model: FinderModel, _ key: String) {
+        finders[key] = model
+        window(key, title: "Downloadable content", size: NSSize(width: 760, height: 560)) { FinderView(model: model, center: self.center, windows: self) }
+        onClose[key] = { [unowned self] in finders.removeValue(forKey: key)?.stop() }
     }
 
     func showGrab(start: String = "", spec: RequestSpec? = nil) {
@@ -268,7 +286,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
             adopt(w, key, title)
         }
         if Trace.isOn { return Trace.note("window \(title)") }
-        NSApp.activate()
+        if !Snapshots.isRunning { NSApp.activate() }
         open[key]?.makeKeyAndOrderFront(nil)
     }
 
@@ -303,6 +321,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
         w.identifier = NSUserInterfaceItemIdentifier(key)
         w.isReleasedWhenClosed = false
         w.delegate = self
+        if Snapshots.isRunning { Snapshots.hide(w) }
         open[key] = w
     }
 

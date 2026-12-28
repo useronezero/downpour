@@ -3,7 +3,8 @@ import DownpourCore
 import SwiftUI
 
 /// For development: fills the app with sample downloads and saves pictures of every window, without
-/// needing to look at the screen. Only runs when DOWNPOUR_SNAPSHOTS names a folder.
+/// needing to look at the screen. Only runs when DOWNPOUR_SNAPSHOTS names a folder. The windows are open, but
+/// completely transparent, so whoever is using the Mac doesn't notice.
 @MainActor
 enum Snapshots {
     /// Pictures are of windows that have been used, so those open themselves up.
@@ -24,6 +25,8 @@ enum Snapshots {
             @MainActor func dark(_ on: Bool) async { NSApp.appearance = NSAppearance(named: on ? .darkAqua : .aqua); try? await Task.sleep(for: .seconds(0.5)) }
             let only = ProcessInfo.processInfo.environment["DOWNPOUR_APPEARANCE"]
             await dark(only == "dark")
+            if ProcessInfo.processInfo.environment["DOWNPOUR_ONLY"] == "keys" { await keys(app, base); exit(0) }
+            if ProcessInfo.processInfo.environment["DOWNPOUR_ONLY"] == "finder" { await finder(app, base, only == nil ? [false, true] : [only == "dark"], shoot, dark); exit(0) }
             shoot("main", "main-empty")
 
             let finished = ["annual-report-2026.pdf": "/quick?size=4200000", "Field recordings.zip": "/quick?size=88000000", "Keynote handout.pages": "/quick?size=1900000"].map { c.add(offer($0.value, $0.key)) }
@@ -47,6 +50,7 @@ enum Snapshots {
             w.showAdd()
             w.showBrowserSetup()
             let panel = NSWindow(contentViewController: NSHostingController(rootView: MenuBarPanel(center: c, windows: w) {}))
+            hide(panel)
             panel.orderFront(nil)
             for on in only == nil ? [false, true] : [only == "dark"] {
                 await dark(on)
@@ -93,12 +97,176 @@ enum Snapshots {
                 shoot("settings", "settings-\(tab)")
             }
             let drop = NSWindow(contentViewController: NSHostingController(rootView: DropTarget(center: c, windows: w)))
+            hide(drop)
             drop.orderFront(nil)
             try? await Task.sleep(for: .seconds(0.4))
             save(drop, folder.appendingPathComponent("drop.png"))
+            await finder(app, base, [false, true], shoot, dark)
             exit(0)
         }
         #endif
+    }
+
+    #if DEBUG
+    // MARK: What is on a page
+
+    /// Takes the place of a search, and has found everything at once.
+    private final class Pretender: PageSearch {
+        private let progress: ContentFinder.Progress
+        private var finds: [ContentFinder.Found]
+        init(_ finds: [ContentFinder.Found], doing: String? = nil, problem: String? = nil) {
+            var p = ContentFinder.Progress()
+            (p.doing, p.isDone, p.problem) = (doing ?? "", doing == nil, problem)
+            (progress, self.finds) = (p, finds)
+        }
+        func start() {}
+        func stop() {}
+        func add(_ leads: [ContentFinder.Lead]) {}
+        func add(_ more: [ContentFinder.Found]) { finds += more }
+        func news() -> (ContentFinder.Progress, [ContentFinder.Found]) { defer { finds = [] }; return (progress, finds) }
+    }
+
+    /// A page about birds, with some of everything.
+    private static func finds(_ base: String, on page: URL) -> [ContentFinder.Found] {
+        var list: [ContentFinder.Found] = []
+        func add(_ kind: ContentFinder.Kind, _ name: String, _ title: String? = nil, _ size: Int64? = nil, _ detail: String? = nil, picture: Int? = nil, choices: [(String, Int64)] = [], at path: String? = nil) {
+            let url = URL(string: base + (path ?? "/slow?size=\(size ?? 90_000_000)&n=\(list.count)"))!
+            let choices = choices.map { MediaChoice(id: $0.0, label: $0.0, size: $0.1, ext: $0.0 == "Audio only" ? "m4a" : "mp4", url: url) }
+            list.append(.init(pretending: list.count, kind, name, title, url, on: page, size: size, detail: detail, picture: picture.flatMap { URL(string: base + "/landscape/\($0).png") }, choices: choices, request: RequestSpec(url: url)))
+        }
+        add(.video, "Dawn chorus at the marsh.mp4", nil, nil, "12:04", picture: 1, choices: [("4K", 2_410_000_000), ("1440p", 1_120_000_000), ("1080p", 488_000_000), ("720p", 251_000_000), ("480p", 118_000_000), ("Audio only", 11_700_000)])
+        add(.document, "north-loop.pdf", "North loop", 2_840_000)
+        add(.video, "Heron fishing in slow motion.mp4", nil, nil, "3:41", picture: 2, choices: [("1080p60", 214_000_000), ("720p60", 96_000_000), ("Audio only", 3_500_000)])
+        add(.audio, "reed-warbler.mp3", "Recorded in May, just after four in the morning", 5_290_000, "2:12")
+        add(.audio, "lapwing.mp3", "Lapwing", 3_120_000, "1:18")
+        add(.document, "checklist-2026.pdf", "Everything you may see here, month by month", 1_460_000)
+        for i in 0..<56 { add(.picture, "DSC_\(1040 + i * 3).jpg", i % 4 == 0 ? "The marsh, seen from the \(["north hide", "footbridge", "old pump house"][i % 3])" : nil, 2_100_000 + Int64(i * 7919 % 97) * 21_000, ["2400 × 1600", "1600 × 2400", "3000 × 2000"][i * 5 % 3], at: "/landscape/\(i + 3).png") }
+        add(.video, "clip-0417.mp4", "A kingfisher dives", 48_300_000, "0:38", picture: 4)
+        add(.audio, "bittern.flac", "The boom of a bittern, two kilometres away", 28_400_000, "4:50")
+        add(.document, "tide-table.xlsx")
+        add(.archive, "field-recordings.zip", "All recordings on this page", 1_240_000_000)
+        add(.program, "BirdSongID.dmg", "Tells you what you are hearing", 84_600_000)
+        add(.other, "north-loop.gpx", "The same walk for your GPS")
+        return list
+    }
+
+    private static func finder(_ app: AppDelegate, _ base: String, _ appearances: [Bool], _ shoot: (String, String) -> Void, _ dark: (Bool) async -> Void) async {
+        let w = app.windows, page = URL(string: "https://fieldguide.example/marsh")!, all = finds(base, on: page)
+        @MainActor func open(_ search: Pretender, _ name: String) -> (FinderModel, String) {
+            FinderModel.pretender = { _, _, _ in search }
+            let old = Set(w.open.keys), model = w.showFinder(on: page.appendingPathComponent(name), title: "The marsh at dawn")
+            return (model, w.open.keys.first { !old.contains($0) } ?? "")
+        }
+        var early = Array(all.prefix(7))
+        for i in [1, 3, 6] { early[i].size = nil }
+        let (_, looking) = open(Pretender(early, doing: "Reading 3 of 8 scripts"), "a"), (_, start) = open(Pretender([], doing: "Reading the page"), "b"), (_, nothing) = open(Pretender([]), "c")
+        let (_, problem) = open(Pretender([], problem: DownloadError.http(503).message), "d")
+        let (many, full) = open(Pretender(all), "e"), (pictures, grid) = open(Pretender(all), "f"), (narrow, small) = open(Pretender(all), "g"), (filtered, few) = open(Pretender(all), "h")
+        w.showFinder()
+        let asking = w.open.keys.first { $0.hasPrefix("find-") && ![looking, start, nothing, problem, full, grid, small, few].contains($0) } ?? ""
+        w.open[small]?.setContentSize(NSSize(width: 620, height: 420))
+        try? await Task.sleep(for: .seconds(0.8))
+        many.download([2], .atOnce)
+        for i in [0, 3, 62] { many.setTicked(i, true) }
+        pictures.kind = .picture
+        for i in [6, 9, 10, 14] { pictures.setTicked(i, true) }
+        narrow.tickAll()
+        filtered.words = "marsh"
+        try? await Task.sleep(for: .seconds(2.5))
+        for on in appearances {
+            await dark(on)
+            let end = on ? "dark" : "light"
+            for (key, name) in [(looking, "looking"), (start, "start"), (nothing, "nothing"), (problem, "problem"), (full, "many"), (grid, "pictures"), (small, "small"), (few, "filter"), (asking, "asking")] { shoot(key, "finder-\(name)-\(end)") }
+        }
+    }
+
+    /// Uses the window the way a person would, with real key presses and clicks, and says what came of it.
+    private static func keys(_ app: AppDelegate, _ base: String) async {
+        let w = app.windows, page = URL(string: "https://fieldguide.example/marsh")!, all = finds(base, on: page), search = Pretender(all, doing: "Reading the page")
+        FinderModel.pretender = { _, _, _ in search }
+        let model = w.showFinder(on: page, title: "The marsh at dawn")
+        guard let window = w.open.first(where: { $0.key.hasPrefix("find-") })?.value else { return print("FAIL no window") }
+        func check(_ what: String, _ ok: Bool, _ why: @autoclosure () -> Any = "") { print(ok ? "ok   \(what)" : "FAIL \(what): \(why())") }
+        func wait(_ s: Double = 0.12) async { try? await Task.sleep(for: .seconds(s)) }
+        func press(_ key: Character, _ code: UInt16 = 0, _ flags: NSEvent.ModifierFlags = []) async {
+            for type in [NSEvent.EventType.keyDown, .keyUp] {
+                NSApp.postEvent(NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, characters: String(key), charactersIgnoringModifiers: String(key), isARepeat: false, keyCode: code)!, atStart: false)
+            }
+            await wait()
+        }
+        func click(_ p: NSPoint, count: Int = 1, _ flags: NSEvent.ModifierFlags = []) async {
+            for n in 1...count { for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                NSApp.postEvent(NSEvent.mouseEvent(with: type, location: p, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: n, pressure: 1)!, atStart: false)
+            } }
+            await wait()
+        }
+        let up = Character(UnicodeScalar(NSUpArrowFunctionKey)!), down = Character(UnicodeScalar(NSDownArrowFunctionKey)!), left = Character(UnicodeScalar(NSLeftArrowFunctionKey)!), right = Character(UnicodeScalar(NSRightArrowFunctionKey)!)
+        let arrows: NSEvent.ModifierFlags = [.numericPad, .function]
+        window.ignoresMouseEvents = false
+        // The first click on a window that isn't in use only brings it to the front.
+        if let m = class_getInstanceMethod(NSHostingView<FindLine>.self, #selector(NSView.acceptsFirstMouse(for:))) { method_setImplementation(m, imp_implementationWithBlock({ _, _ in true } as @convention(block) (AnyObject, AnyObject?) -> Bool)) }
+        await wait(1)
+        guard let table = find(FindsTable.Table.self, in: window.contentView!) else { return print("FAIL no table") }
+        func place(_ id: Int) -> NSRect { table.convert(table.rect(ofRow: model.lines.firstIndex(of: .find(id))!), to: nil) }
+
+        check("the list has the keyboard", window.firstResponder === table, window.firstResponder as Any)
+        await press(down, 125, arrows); await press(down, 125, arrows)
+        check("arrow keys", model.showsCurrent && model.current == model.shown[1], model.current as Any)
+        await press(" ", 49)
+        check("Space ticks", model.list.ticked == [model.shown[1]], model.list.ticked)
+        await press(up, 126, arrows); await press(" ", 49)
+        check("and again", model.list.ticked == Set(model.shown.prefix(2)), model.list.ticked)
+        window.firstResponder?.tryToPerform(#selector(NSResponder.selectAll(_:)), with: nil) // as the Edit menu does
+        check("Command-A ticks everything", model.list.ticked.count == all.count, model.list.ticked.count)
+        model.tickNone()
+        let first = model.shown[0], third = model.shown[2], name = { (id: Int) in NSPoint(x: place(id).minX + 200, y: place(id).midY) }
+        await click(name(first))
+        check("a click ticks", model.list.ticked == [first], model.list.ticked)
+        await wait(0.6); await click(name(third), .shift)
+        check("Shift-click ticks everything between", model.list.ticked == Set(model.shown.prefix(3)), model.list.ticked)
+        await wait(0.6); await click(NSPoint(x: place(first).minX + 24, y: place(first).midY))
+        check("the box itself", model.list.ticked == Set(model.shown[1...2]), model.list.ticked)
+        await wait(0.6); await click(name(first), count: 2)
+        check("a double click downloads that one", model.downloads.count == 1 && model.download(of: first)?.isRunning == true && model.list.ticked == Set(model.shown[1...2]), (model.downloads.count, model.list.ticked))
+        await wait(0.6); await click(NSPoint(x: place(third).maxX - 24, y: place(third).midY))
+        check("so does the arrow", model.download(of: third)?.isRunning == true && !model.list.ticked.contains(third), model.downloads.count)
+        await press("\r", 36)
+        check("Return downloads what is ticked", model.list.ticked.isEmpty && model.downloads.count == 3, model.downloads.count)
+
+        await press("h", 4); await press("e", 14); await press("r", 15)
+        check("typing filters", model.words == "her" && (1..<all.count).contains(model.shown.count), (model.words, model.shown.count))
+        await press("\u{1b}", 53)
+        check("Escape shows everything again", model.words.isEmpty && model.shown.count == all.count && window.firstResponder === table, (model.words, window.firstResponder as Any))
+
+        model.kind = .picture
+        await wait(0.3)
+        await press(right, 124, arrows); await press(right, 124, arrows); await press(down, 125, arrows); await press(left, 123, arrows)
+        check("arrow keys in the grid", model.current == model.shown[model.columns], model.current.flatMap(model.shown.firstIndex(of:)) as Any)
+        model.kind = nil
+        await wait(0.3)
+
+        // More comes in above what the user is looking at.
+        let scroll = table.enclosingScrollView!, watched = model.shown[30]
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 1300)); await wait()
+        let before = place(watched).minY
+        var more = all[0], gone = all[3]
+        more.id = 900; gone.isGone = true
+        search.add([more, gone])
+        for _ in 0..<8 { await wait(0.05) }
+        check("rows stay where they are", model.list[900] != nil && model.list[3] == nil && abs(place(watched).minY - before) < 0.5, (before, place(watched).minY))
+    }
+
+    private static func find<T: NSView>(_ type: T.Type, in view: NSView) -> T? {
+        if let v = view as? T { return v }
+        for v in view.subviews { if let found = find(type, in: v) { return found } }
+        return nil
+    }
+    #endif
+
+    /// Out of sight, but still being drawn.
+    static func hide(_ w: NSWindow) {
+        w.alphaValue = 0
+        w.ignoresMouseEvents = true
     }
 
     /// The pictures are taken without a browser, but most people will have one.

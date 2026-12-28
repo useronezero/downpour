@@ -168,3 +168,12 @@ public struct FinderList: Sendable {
         return .init(request: request, name: name, size: size(of: id), source: choice?.source, page: f.page, folder: folder)
     }
 }
+
+#if DEBUG
+extension ContentFinder.Found {
+    /// For pictures and tests of the window, which show finds that nobody has looked for.
+    public init(pretending id: Int, _ kind: ContentFinder.Kind, _ name: String, _ title: String?, _ url: URL, on page: URL, size: Int64?, detail: String?, picture: URL?, choices: [MediaChoice], request: RequestSpec) {
+        self.init(id: id, kind: kind, name: name, title: title, url: url, page: page, size: size, detail: detail, picture: picture, choices: choices, request: request)
+    }
+}
+#endif

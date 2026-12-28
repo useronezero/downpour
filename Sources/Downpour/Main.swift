@@ -10,7 +10,7 @@ struct Main {
         if CommandLine.arguments.contains(trial) { exit(0) }
         let app = NSApplication.shared
         app.delegate = delegate
-        app.setActivationPolicy(.regular)
+        app.setActivationPolicy(Snapshots.isRunning ? .accessory : .regular)
         app.run()
     }
 }
