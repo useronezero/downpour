@@ -328,7 +328,7 @@ final class FinderTests: XCTestCase {
     }
     private static func film(_ id: String, _ title: String, heights: [Int], at page: String, urls: [String] = [], seconds: Double = 95) -> [String: Any] {
         ["id": id, "extractor_key": "Tube", "title": title, "duration": seconds, "webpage_url": page, "thumbnails": [["url": "https://img.example/s.jpg", "width": 120], ["url": "https://img.example/m.jpg", "width": 480], ["url": "https://img.example/l.jpg", "width": 1920]],
-         "formats": heights.enumerated().map { i, h in ["vcodec": "avc1", "acodec": "mp4a", "ext": "mp4", "height": h, "filesize": h * 1000, "url": i < urls.count ? urls[i] : "https://cdn.example/\(id)-\(h)", "protocol": "https"] }]
+         "formats": heights.enumerated().map { i, h in ["format_id": "v\(h)", "vcodec": "avc1", "acodec": "mp4a", "ext": "mp4", "height": h, "filesize": h * 1000, "url": i < urls.count ? urls[i] : "https://cdn.example/\(id)-\(h)", "protocol": "https"] }]
     }
 
     func testOneVideoFromTheEngine() async throws {
@@ -457,19 +457,22 @@ final class FinderTests: XCTestCase {
         try FileManager.default.createDirectory(at: tools, withIntermediateDirectories: true)
         let before = ProcessInfo.processInfo.environment["DOWNPOUR_HOME"]
         setenv("DOWNPOUR_HOME", home.path, 1)
-        defer { if let before { setenv("DOWNPOUR_HOME", before, 1) } else { unsetenv("DOWNPOUR_HOME") }; try? FileManager.default.removeItem(at: home) }
-        let script = "#!/bin/bash\necho \"$@\" >> '\(home.path)/calls'\ncase \"$*\" in *slow*) echo $$ > '\(home.path)/pid'; exec sleep 50;; esac\necho '{\"id\":\"1\",\"extractor_key\":\"Tube\",\"title\":\"Rain\",\"duration\":24,\"webpage_url\":\"https://tube.example/1\",\"formats\":[{\"vcodec\":\"avc1\",\"acodec\":\"mp4a\",\"height\":720,\"ext\":\"mp4\"}]}'\n"
+        // The engine's sandbox doesn't let it start other programs, and this one is a script.
+        setenv("DOWNPOUR_FENCE_ALSO", "/bin", 1)
+        defer { if let before { setenv("DOWNPOUR_HOME", before, 1) } else { unsetenv("DOWNPOUR_HOME") }; unsetenv("DOWNPOUR_FENCE_ALSO"); try? FileManager.default.removeItem(at: home) }
+        let notes = tools.deletingLastPathComponent().appendingPathComponent("cache") // the only place it may write to
+        let script = "#!/bin/bash\nread page\necho \"$@ $page\" >> '\(notes.path)/calls'\ncase \"$page\" in *slow*) echo $$ > '\(notes.path)/pid'; exec sleep 50;; esac\necho '{\"id\":\"1\",\"extractor_key\":\"Tube\",\"title\":\"Rain\",\"duration\":24,\"webpage_url\":\"https://tube.example/1\",\"formats\":[{\"vcodec\":\"avc1\",\"acodec\":\"mp4a\",\"height\":720,\"ext\":\"mp4\"}]}'\n"
         FileManager.default.createFile(atPath: tools.appendingPathComponent("yt-dlp_macos").path, contents: Data(script.utf8), attributes: [.posixPermissions: 0o755])
         let site = try PageServer(["/": html("x"), "/slow": html("x")])
         let (_, left, _) = try await finish(ContentFinder(page: site.base.appendingPathComponent("/")))
         XCTAssertEqual(left.map(\.name), ["Rain.mp4"])
-        let calls = try String(contentsOf: home.appendingPathComponent("calls"), encoding: .utf8)
-        XCTAssertTrue(calls.contains("--flat-playlist") && calls.hasSuffix("-- \(site.base.absoluteString)/\n"), calls)
+        let calls = try String(contentsOf: notes.appendingPathComponent("calls"), encoding: .utf8)
+        XCTAssertTrue(calls.contains("--flat-playlist") && calls.hasSuffix("--batch-file - \(site.base.absoluteString)/\n"), calls)
 
         var f: ContentFinder? = ContentFinder(page: site.base.appendingPathComponent("slow"))
         f?.start()
         var pid: Int32 = 0
-        for _ in 0..<300 where pid == 0 { try await Task.sleep(for: .milliseconds(20)); pid = (try? String(contentsOf: home.appendingPathComponent("pid"), encoding: .utf8)).flatMap { Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0 }
+        for _ in 0..<300 where pid == 0 { try await Task.sleep(for: .milliseconds(20)); pid = (try? String(contentsOf: notes.appendingPathComponent("pid"), encoding: .utf8)).flatMap { Int32($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0 }
         XCTAssertGreaterThan(pid, 0)
         XCTAssertEqual(kill(pid, 0), 0, "it is running")
         XCTAssertEqual(f?.news().0.isDone, false)
