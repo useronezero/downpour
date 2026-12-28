@@ -214,9 +214,11 @@ export function newestFirst(finds) {
  * @param {object} playing what the player with the button says about itself: { source, duration }
  */
 export function merge({ streams = [], files = [], page, pageFirst, playing = {} }) {
-  // A player loads the overview playlist and then the one for its quality. Only show the overview.
-  const inside = streams.flatMap(s => s.choices.length > 1 ? s.choices.flatMap(partsOf) : []);
-  let shown = streams.filter(s => s.choices.length && !(s.choices.length === 1 && addressesOf(s).some(a => inside.some(b => isSame(a, b))))).concat(files);
+  // A player loads the overview playlist and then the one for its quality. Only show the overview. Some servers give
+  // the second a new address each time, but it lasts just as long.
+  const isPart = (s, of) => s !== of && s.choices.length === 1 && s.choices[0].label === 'Video' && of.choices.some(c => c.label !== 'Video'
+    && (partsOf(c).some(a => addressesOf(s).some(b => isSame(a, b))) || seconds(c.detail) > 0 && Math.abs(seconds(c.detail) - seconds(s.choices[0].detail)) <= 1));
+  let shown = streams.filter(s => s.choices.length && !streams.some(of => isPart(s, of))).concat(files);
   if (page?.choices.length) {
     const twins = shown.filter(o => isTwin(page, o));
     if (pageFirst || !twins.some(t => pictures(t).length >= pictures(page).length)) {

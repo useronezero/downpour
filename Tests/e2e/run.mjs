@@ -41,14 +41,17 @@ const extension = path.join(dir, 'Extension'), source = path.resolve(import.meta
 // One of the sites with posts below each other, which are asked about one by one.
 const rules = fs.readFileSync(path.join(source, 'rules.js'), 'utf8').replace("'youtube.com', 'youtu.be', 'vimeo.com'", "'feed.localhost', $&");
 fs.cpSync(source, extension, { recursive: true }); for (const [n, text] of [['dig.js', digger], ['rules.js', rules]]) fs.writeFileSync(path.join(extension, n), text);
-// Everything the browser tells the app is noted on its way.
-const notes = path.join(dir, 'told'), helper = path.join(dir, 'helper.sh');
-fs.writeFileSync(notes, ''); fs.writeFileSync(helper, `#!/bin/bash\ntee -a "${notes}" | "${path.join(home, 'downpour-host')}"\n`, { mode: 0o755 });
-function told(type) {
-  const all = fs.readFileSync(notes), list = [];
-  for (let i = 0, n; i + 4 <= all.length && i + 4 + (n = all.readUInt32LE(i)) <= all.length; i += 4 + n) list.push(JSON.parse(all.subarray(i + 4, i + 4 + n)));
-  return list.filter(m => m.type === type);
+/** A helper for a browser that notes everything the browser tells the app: [its path, a function to look that up by type]. */
+function noting(name) {
+  const notes = path.join(dir, name), helper = notes + '.sh';
+  fs.writeFileSync(notes, ''); fs.writeFileSync(helper, `#!/bin/bash\ntee -a "${notes}" | "${path.join(home, 'downpour-host')}"\n`, { mode: 0o755 });
+  return [helper, type => {
+    const all = fs.readFileSync(notes), list = [];
+    for (let i = 0, n; i + 4 <= all.length && i + 4 + (n = all.readUInt32LE(i)) <= all.length; i += 4 + n) list.push(JSON.parse(all.subarray(i + 4, i + 4 + n)));
+    return list.filter(m => m.type === type);
+  }];
 }
+const [helper, told] = noting('told');
 
 // ------------------------------------------------------------ A website
 const MB = 1e6, sha = b => crypto.createHash('sha256').update(b).digest('hex');
@@ -116,6 +119,7 @@ const site = http.createServer(async (req, res) => {
     case '/worker/sw.js': res.writeHead(200, { 'content-type': 'text/javascript' }); return res.end(`addEventListener('install', () => skipWaiting()); addEventListener('activate', e => e.waitUntil(clients.claim())); addEventListener('fetch', e => e.respondWith(fetch(e.request.url)))`);
     case '/deep': return html(page(`<h2>Deep</h2><a href=/files/deep.zip>a link</a><iframe src="http://localhost:${port}/inner" width=300 height=100></iframe><script>window.setup = [location.origin + '/video/hidden.mp4']; const headers = { 'X-Key': '7' }; fetch('/video/ts/master.m3u8', { headers }); fetch('/films.json', { headers })</script>`, 'Deep'), { 'set-cookie': 'theme=dark; Path=/' });
     case '/inner': return html(page(`<a href=/files/inner.zip>inside</a><script>fetch('/films.json?inner')</script>`));
+    case '/embeds': return html(page(`<a href=/files/fine.zip>fine</a><a href="http://youtube.localhost:${port}/watch?v=1">theirs</a><iframe src="http://youtube.localhost:${port}/closed" width=700 height=420></iframe><script>fetch('/video/ts/master.m3u8')</script>`, 'Embeds'));
     case '/films.json': res.writeHead(200, { 'content-type': 'application/json' }); return res.end('{}');
   }
   if (u.pathname.startsWith('/files/')) { const n = path.basename(u.pathname); return sendFile(req, res, file(n, n === 'plain.zip' ? 30 * MB : 3 * MB), n); }
@@ -327,6 +331,21 @@ const tests = {
     check(a.cookies.some(c => c.name === 'theme') && !/cookie|user-agent|"referer/i.test(JSON.stringify([a.leads, b.leads])), 'cookies');
     check(b.leads.map(l => l.url).sort().join() === [base + '/files/woken.zip', local + '/files/woken.zip'].sort().join(), 'not only news: ' + JSON.stringify(b.leads)); await see(p, 'the menu to close', s => !s.menu); await p.close();
     return `${a.leads.length} leads, then ${b.leads.length}`;
+  },
+  async 'the copy from the Chrome Web Store leaves YouTube alone'() {
+    if (isFirefox) return 'only in Chrome';
+    const copy = path.join(dir, 'store'), change = (n, f) => fs.writeFileSync(path.join(copy, n), f(fs.readFileSync(path.join(copy, n), 'utf8'))), [note, toldByStore] = noting('told-by-store');
+    fs.cpSync(extension, copy, { recursive: true }); change('manifest.json', s => s.replace('{', '{ "update_url": "https://clients2.google.com/service/update2/crx",')); change('rules.js', s => s.replace("['youtube.com', 'youtu.be', 'youtube-nocookie.com'", "['youtube.localhost', 'youtube.com', 'youtu.be', 'youtube-nocookie.com'"));
+    const b = await chromium.launch({ binary, profile: path.join(dir, 'store-profile'), env: { DOWNPOUR_HOME: home }, host: note, downloads: theirs });
+    try {
+      await b.load(copy); const w = await b.worker(), theirs = `http://youtube.localhost:${port}`, open = async url => { const p = await b.page(url); await p.run('Emulation.setFocusEmulationEnabled', { enabled: true }); return p; };
+      const [plain, tube, embeds] = [await open(base + '/closed'), await open(theirs + '/closed'), await open(base + '/embeds')]; await see(plain, 'the button elsewhere', s => s.kind === 'button'); await see(embeds, 'the bar, because the player is theirs', s => s.kind === 'bar');
+      check(!await look(tube), 'a button on their video'); const find = p => w.evaluate(`chrome.tabs.query({}).then(l => chrome.contextMenus.onClicked.dispatch({ menuItemId: 'find' }, l.find(t => t.url === '${p}')))`);
+      await find(theirs + '/closed'); await find(base + '/embeds'); await until('the search', () => toldByStore('find').length === 2); await sleep(500); const all = toldByStore('find'), addresses = all.flatMap(m => m.leads.flatMap(l => [l.url, l.page]));
+      check(all.length === 2 && all.every(m => m.url === base + '/embeds') && addresses.includes(base + '/files/fine.zip') && !addresses.some(a => a?.includes('youtube')), 'told the app about their pages: ' + addresses.join());
+      const popup = await b.page(`chrome-extension://${id}/popup.html?tab=${await w.evaluate(`chrome.tabs.query({}).then(l => l.find(t => t.url === '${theirs}/closed').id)`)}`);
+      await until('the popup to say why', () => popup.evaluate(`/doesn’t allow/.test(document.body.innerText) && document.getElementById('find').disabled && !document.querySelector('.row')`)); check(!toldByStore('inspect').some(m => m.url.includes('youtube')), 'asked the app about their pages');
+    } finally { await b.close(); }
   },
   async 'popup lists what a page has'() {
     const p = await browser.page(base + '/clip'); await sleep(900);

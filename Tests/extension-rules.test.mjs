@@ -117,9 +117,11 @@ test('knows when a tab still shows the same page', () => {
 test('puts the menu together without saying anything twice', () => {
   const hls = (playlist, audio) => ({ hls: { playlist, audio } }), choice = (label, detail, source) => ({ label, detail, source });
   const film = { url: 'https://x/all.m3u8', choices: [choice('720p', '0:24', hls('https://x/720.m3u8?a')), choice('360p', '0:24', hls('https://x/360.m3u8'))] };
-  const part = { url: 'https://x/720.m3u8?b', choices: [choice('Video', '0:24', hls('https://x/720.m3u8?b'))] }, file = { url: 'https://x/clip.mp4?k=1', choices: [choice('MP4 file')] };
+  const part = { url: 'https://x/720.m3u8?b', choices: [choice('Video', undefined, hls('https://x/720.m3u8?b'))] }, elsewhere = { url: 'https://z/k3j.m3u8', choices: [choice('Video', '0:25', hls('https://z/k3j.m3u8'))] }, file = { url: 'https://x/clip.mp4?k=1', choices: [choice('MP4 file')] };
   const other = { url: 'https://y/b.m3u8', choices: [choice('Video', '1:00:05', hls('https://y/b.m3u8'))] }, dead = { url: 'https://y/c.m3u8', choices: [], problem: 'DRM' };
-  assert.deepEqual(merge({ streams: [film, part, dead], files: [file] }), [film, file], 'only the overview');
+  assert.deepEqual(merge({ streams: [film, part, elsewhere, dead], files: [file] }), [film, file], 'only the overview');
+  assert.deepEqual(merge({ streams: [elsewhere, { ...film, choices: film.choices.slice(0, 1) }] }).length, 1, 'also if that has only one quality');
+  assert.deepEqual(merge({ streams: [part, elsewhere] }), [part, elsewhere], 'without an overview, they are all there is');
   assert.deepEqual(merge({ streams: [film, other], files: [file], playing: { duration: 3605.4 } }), [other, film, file], 'what is playing comes first');
   assert.deepEqual(merge({ streams: [film], files: [file], playing: { source: 'https://x/clip.mp4?k=1', duration: NaN } }), [file, film]);
 
