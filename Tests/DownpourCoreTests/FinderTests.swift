@@ -397,7 +397,7 @@ final class FinderTests: XCTestCase {
             "/v/720.m3u8": text(Self.inner, list), "/cdn1/9f8e7d6c5b4a/720.m3u8": text(Self.inner, list), "/cdn2/9f8e7d6c5b4a/720.m3u8": text(Self.inner, list), "/ad/720.m3u8": text(Self.inner.replacingOccurrences(of: ":35", with: ":5"), list),
             "/clip-360.mp4": file("video/mp4"), "/clip-720.mp4": file("video/mp4", 60_000), "/watch": html("<title>Watch</title>"),
         ])
-        func at(_ path: String) -> URL { URL(string: site.base.absoluteString + path)! }
+        @Sendable func at(_ path: String) -> URL { URL(string: site.base.absoluteString + path)! }
 
         // The engine knows what this is called, and has other files of it. The advert is something else.
         let streams = try await finish(finder(at("/watch"), title: "Watch", [Lead(url: at("/v/master.m3u8"), way: .stream), Lead(url: at("/ad/master.m3u8"), way: .stream)]) { _, _, _ in Self.film("7", "Rain", heights: [360, 720], at: "https://tube.example/7", seconds: 95.4) })
@@ -762,7 +762,7 @@ final class FinderTests: XCTestCase {
         let files = ["ogv", "mp4", "avi"].map { site.base.absoluteString + "/f/bunny." + $0 }
         for wait in [0, 300] {
             let engine = Engine { _, _ in Self.film("7", "Big Buck Bunny", heights: [300, 360, 720], at: "https://tube.example/7", urls: files, seconds: 596) }
-            func reader(_ page: URL, _ options: [String]) async throws -> [String: Any] { try await Task.sleep(for: .milliseconds(wait)); return try await engine.read(page, options) }
+            @Sendable func reader(_ page: URL, _ options: [String]) async throws -> [String: Any] { try await Task.sleep(for: .milliseconds(wait)); return try await engine.read(page, options) }
             let all = try await finish(finder(site.base.appendingPathComponent("/")) { p, _, o in try await reader(p, o) })
             XCTAssertEqual(all.left.map(\.url.lastPathComponent).sorted(), ["bunny.avi", "bunny.mp4", "bunny.ogv"], "after \(wait) ms")
             XCTAssertTrue(all.left.allSatisfy { $0.detail == "9:56" && $0.picture?.lastPathComponent == "m.jpg" }, "what the engine knows about it goes for its files")

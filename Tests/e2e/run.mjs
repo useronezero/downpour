@@ -464,7 +464,9 @@ const tests = {
     await popup.evaluate(`document.querySelector('.further').click()`); await until('the engine', async () => pages().length === 1 && !/Look(ing)? for/.test(await says()));
     if (process.env.SHOTS) for (const mode of ['light', 'dark']) { await popup.run('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: mode }] }); await popup.screenshot(path.join(process.env.SHOTS, `popup-${mode}.png`), { x: 0, y: 0, width: 330, height: await popup.evaluate('document.body.scrollHeight') }); }
     const finds = () => told('find').filter(m => m.url === base + '/clip'); await popup.evaluate(`document.getElementById('find').click()`); await until('the search', () => finds().length === 2);
-    await worker.evaluate(`chrome.tabs.get(${tab}).then(t => chrome.contextMenus.onClicked.dispatch({ menuItemId: 'find' }, t))`); await until('the same from the right-click menu', () => finds().length === 4 && new Set(finds().map(m => m.key)).size === 2);
+    // While the first is still at it, asking again changes nothing.
+    const keys = () => new Set(finds().map(m => m.key)).size;
+    await until('the same from the right-click menu', async () => { if (keys() === 1) await worker.evaluate(`chrome.tabs.get(${tab}).then(t => chrome.contextMenus.onClicked.dispatch({ menuItemId: 'find' }, t))`); return finds().length === 4 && keys() === 2; });
     await p.close();
   },
   async 'links on a page open the chooser'() {
