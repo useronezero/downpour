@@ -125,7 +125,12 @@ func reachApp(openIfNeeded: Bool) -> Int32? {
 while let header = readExactly(4) {
     let length = header.withUnsafeBytes { Int(UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self))) }
     guard length > 0, length < 64 << 20, let body = readExactly(length) else { break }
-    guard var message = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { continue }
+    guard var message = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
+        // The browser would wait for an answer in vain. The number that it waits for is the last thing in the message.
+        let end = String(decoding: body.suffix(60), as: UTF8.self)
+        if let id = end.firstMatch(of: #/"id":"([\d-]{1,40})"\}$/#)?.1 { toBrowser(["type": "answer", "id": String(id), "taken": false]) }
+        continue
+    }
     if message["type"] as? String == "hello", let browserName { message["browser"] = browserName }
     // Re-encoding guarantees there are no line breaks in it.
     guard var line = try? JSONSerialization.data(withJSONObject: message) else { continue }

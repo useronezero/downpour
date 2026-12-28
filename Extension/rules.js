@@ -2,9 +2,14 @@
 
 export const defaults = {
   captureOn: true, captureVideo: true, captureMinimum: 0, skipHosts: [],
-  quietHosts: [], // no button on videos there. Unlike the others, this one is only known to this browser
+  // Unlike the others, these are only known to this browser.
+  quietHosts: [], // no button on videos there
+  unsent: [], // what the user has switched while the app was closed
   skipExtensions: ['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'svg', 'ico', 'htm', 'html', 'mhtml'],
 };
+
+/** The settings after a change, which is written the way the app hears of it: { captureOn }, { captureVideo }, { skipHost } or { unskipHost }. */
+export const withChange = (settings, { skipHost, unskipHost, ...values }) => ({ ...settings, ...values, skipHosts: [...settings.skipHosts.filter(h => h !== skipHost && h !== unskipHost), ...skipHost ? [skipHost] : []] });
 
 export const hostOf = url => { try { return new URL(url).hostname; } catch { return ''; } };
 export const isWeb = url => /^https?:\/\//i.test(url ?? '');
@@ -142,8 +147,8 @@ export function classify({ url, type, statusCode, header, dest }) {
       // Without a telling name, any short text that a script or a player asks for could be one.
       if (isAsked && (isPlain && isShort || isText && /manifest|playlist/i.test(pathname + search) || mime === 'text/html' && /player|stream|hls|video/i.test(pathname))) return { kind: 'stream', unsure: true };
     }
-    // Or one that goes as a picture or a style sheet.
-    if (type === 'xmlhttprequest' && isShort && COSTUMES.has(ext) && (isPlain || /^(image|font)\/|css|html/.test(mime))) return { kind: 'stream', unsure: true };
+    // Or one that goes as a picture or a style sheet. But scripts do fetch icons: YouTube has eighty of them.
+    if (type === 'xmlhttprequest' && isShort && COSTUMES.has(ext) && (isPlain || /^(image|font)\/(?!svg)|css|html/.test(mime))) return { kind: 'stream', unsure: true };
     // What a player asks for is something to play, even if the server doesn't know what it is.
     if (type !== 'media' || !isPlain || NEITHER.has(ext)) return null;
   }
@@ -172,13 +177,17 @@ export function mayMention({ url, type, method, statusCode, header }) {
 
 // ---------------------------------------------------------------- What a tab has loaded
 
+/** A word of its own, as in "02 Falling rain.mp3" or "FallingRain.mp3", but not in "aB3xRain.mp4". Other scripts than the Latin one are always words. */
+const WORD = /(^|[^A-Za-z\d])(([A-Z]?[a-z]{2,}(?![a-z]))+|[A-Z]{3,})(?![A-Za-z\d])|[^\0-\x7f]{2}/;
 /**
- * What an address has in common with others: its server, its folder, everything but its numbers, and those numbers.
- * Worked out once for each find, because a page can have a hundred of them, each as long as it likes.
+ * What an address has in common with others: its server, its folder, everything but its numbers, and those numbers. And
+ * whether it is named, rather than numbered. Worked out once for each find, because a page can have a hundred of them,
+ * each as long as it likes.
  */
 export function kinOf(url) {
-  const { origin, pathname } = new URL(url);
-  return { origin, folder: origin + pathname.slice(0, pathname.lastIndexOf('/') + 1), shape: origin + pathname.replace(/[\da-f]+/gi, run => /\d/.test(run) ? '#' : run),
+  const { origin, pathname } = new URL(url), start = pathname.lastIndexOf('/') + 1;
+  let path = pathname; try { path = decodeURIComponent(path); } catch {}
+  return { origin, folder: origin + pathname.slice(0, start), shape: origin + path.replace(/[\da-f]+/gi, run => /\d/.test(run) ? '#' : run), isNamed: WORD.test(path.slice(path.lastIndexOf('/') + 1).replace(/\.\w+$/, '')),
     numbers: pathname.split(/[^\da-z]+/i).filter(w => w.length > 5 && /\d/.test(w)).slice(0, 12) };
 }
 
@@ -209,7 +218,9 @@ export function remember(tab, item) {
   tab.finds.push(item);
   if (isPlaylist(item)) tab.finds = tab.finds.filter(i => !isFetched(i, item));
   if (mine.length) {
-    const all = tab.finds.map(i => [i, kin(i)]), pieces = mine.filter(k => all.filter(([, theirs]) => theirs.includes(k)).length >= 4);
+    // Many in one folder are pieces as well, but not if each has a name, like songs.
+    const counts = (i, k) => k === i.kin.shape || i.kind !== 'file' || !i.kin.isNamed;
+    const all = tab.finds.map(i => [i, kin(i)]), pieces = mine.filter(k => all.filter(([i, theirs]) => theirs.includes(k) && counts(i, k)).length >= 4);
     const same = all.filter(([, theirs]) => theirs.some(k => pieces.includes(k))).map(([i]) => i);
     // If nobody knows what they are, the first of them could be the playlist that the others are from.
     tab.finds = tab.finds.filter(i => !same.includes(i) || i === same[0] && i.unsure);
@@ -268,9 +279,13 @@ const isSame = (a, b) => a === b || !!extensionOf(a) && a.split(/[?#]/)[0] === b
 const pictures = offer => offer.choices.filter(c => c.label !== 'Audio only');
 const seconds = clock => (clock ?? '').split(':').reduce((sum, n) => sum * 60 + +n, 0);
 
+const isAt = (page, other, same) => !!page.addresses?.some(a => addressesOf(other).some(b => same(a, b)));
+/** Whether something has been asked for because of something else: by the same page, soon after that had arrived. */
+const isNext = (item, of) => item && of && item.frame === of.frame && item.time >= of.heard && item.time - of.heard < 5000;
+const siteOf = url => hostOf(url).split('.').slice(-2).join('.');
+
 /** Whether the video engine has found the same video that the network has shown. */
-function isTwin(page, other) {
-  if (page.addresses?.some(a => addressesOf(other).some(b => isSame(a, b)))) return true;
+function looksAlike(page, other) {
   // Playlists can have a new address on every visit. The same qualities and running time are no coincidence.
   const [few, many] = [page, other].map(o => pictures(o).map(c => `${c.label} ${seconds(c.detail)}`)).sort((a, b) => a.length - b.length);
   return few.length > 0 && few.every(q => seconds(q.split(' ')[1]) !== 0 && many.includes(q));
@@ -283,26 +298,48 @@ export function newestFirst(finds) {
   return bursts.flat();
 }
 
+/** How long an offer lasts. The app may know exactly, and the list says so in whole seconds. */
+const lengthOf = o => o.lasts ?? Math.max(0, ...o.choices.map(c => seconds(c.detail)));
+
+/**
+ * Those of the offers that a player shows: what it names itself, and what lasts as long. Pages load the next video ahead,
+ * so of several that nearly fit, only the best will do. Null if there is no telling.
+ * @param {object} playing what the player says about itself: { source, duration }. `isEmpty` if it has nothing to play yet,
+ *   while others on the page do. `isPost` if it is in a post, which can have several videos
+ * @param {object} first what the video engine has found, where that is about this very player
+ */
+export function playedBy({ source, duration, isEmpty, isPost }, offers, first) {
+  const off = o => Math.max(0, Math.abs(lengthOf(o) - duration) - (o.lasts ? 0 : .5)), fits = o => off(o) <= 1 + duration / 200;
+  const near = duration ? offers.filter(o => lengthOf(o) && fits(o)) : [], best = Math.min(...near.map(off)), isAnother = first && isPost && duration && lengthOf(first) && !fits(first);
+  const isIts = o => o.isIts || !!source && o.url === source || o === first && !isAnother;
+  const own = offers.filter(o => isIts(o) || near.includes(o) && off(o) <= best + .3 + duration / 1000);
+  if (own.length || first) return own.length ? [...own.filter(isIts), ...own.filter(o => !isIts(o))] : [first];
+  // Some of the others could be it, if nobody knows how long they last.
+  return isEmpty ? [] : duration ? offers.filter(o => !lengthOf(o)) : null;
+}
+
 /**
  * Puts what the network has shown and what the video engine has found on a page in order, without saying anything
- * twice. Every offer has `choices`; streams and files also have the `url` they were seen at.
- * @param {object} playing what the player with the button says about itself: { source, duration }
+ * twice. Every offer has `choices`; streams and files also have the `url` they were seen at, and the `item` that is known
+ * of them.
+ * @param {object} playing what the player with the button says about itself, see `playedBy`
  */
 export function merge({ streams = [], files = [], page, pageFirst, playing = {} }) {
   // A player loads the overview playlist and then the one for its quality. Only show the overview. Some servers give
-  // the second a new address each time, but it lasts just as long.
-  const isPart = (s, of) => s !== of && s.choices.length === 1 && s.choices[0].label === 'Video' && of.choices.some(c => c.label !== 'Video'
-    && (partsOf(c).some(a => addressesOf(s).some(b => isSame(a, b))) || seconds(c.detail) > 0 && Math.abs(seconds(c.detail) - seconds(s.choices[0].detail)) <= 1));
+  // the second a new address each time, but it is from the same site, lasts just as long and is asked for right after.
+  const isPart = (s, of) => s !== of && s.choices.length === 1 && s.choices[0].label === 'Video' && of.choices.some(c => c.label !== 'Video' && partsOf(c).some(a => addressesOf(s).some(b => isSame(a, b))
+    || isNext(s.item, of.item) && siteOf(a) === siteOf(s.url) && seconds(c.detail) > 0 && Math.abs(seconds(c.detail) - seconds(s.choices[0].detail)) <= 1));
   let shown = streams.filter(s => s.choices.length && !streams.some(of => isPart(s, of))).concat(files);
   if (page?.choices.length) {
-    const twins = shown.filter(o => isTwin(page, o));
+    // Files behind the same script only differ by a number at the end. If one of them is it, the others aren't.
+    const exact = shown.filter(o => isAt(page, o, (a, b) => a === b)), twins = shown.filter(o => (exact.length ? exact.includes(o) : isAt(page, o, isSame)) || looksAlike(page, o));
     if (pageFirst || !twins.some(t => pictures(t).length >= pictures(page).length)) {
       shown = shown.filter(o => !twins.includes(o));
       if (pageFirst) shown.unshift(page); else shown.push(page);
     }
   }
-  const isPlaying = o => !!playing.source && !!o.url && isSame(playing.source, o.url) || o.choices.some(c => c.detail && Math.abs(seconds(c.detail) - playing.duration) <= 1);
-  return pageFirst && page?.choices.length ? shown : [...shown.filter(isPlaying), ...shown.filter(o => !isPlaying(o))];
+  const own = playedBy(playing, shown, pageFirst && page?.choices.length ? page : undefined) ?? [];
+  return [...own, ...shown.filter(o => !own.includes(o))];
 }
 
 /** A file's own name, unless that says nothing. */
@@ -314,10 +351,11 @@ export function nameOfFile({ url }) {
 
 export function cleanTitle(title, url) {
   let t = (title ?? '').replace(/^\(\d+\)\s*/, '').replace(/\s+/g, ' ').trim();
-  const site = hostOf(url).replace(/^www\./, '').split('.')[0];
-  // "Some film - SiteName" → "Some film"
-  const tail = /^(.*\S)\s+[-|–—•·]\s+([^-|–—•·]+)$/.exec(t);
-  if (tail && site && tail[2].toLowerCase().replace(/[^a-z0-9]/g, '').includes(site.toLowerCase().replace(/[^a-z0-9]/g, ''))) t = tail[1];
+  // "bbc" of "news.bbc.co.uk", "vimeo" of "player.vimeo.com"
+  const plain = text => text.toLowerCase().replace(/[^a-z0-9]/g, ''), names = hostOf(url).split('.').slice(0, -1).map(plain), site = names.length > 1 && /^(com?|net|org|gov|edu|ac|or|ne)$/.test(names.at(-1)) ? names.at(-2) : names.at(-1);
+  // "Some film - SiteName" → "Some film", but "Part 3 - The end" stays on "en.site.com"
+  const tail = /^(.*\S)\s+[-|–—•·]\s+([^-|–—•·]+)$/.exec(t), end = tail && plain(tail[2]);
+  if (end && (end === site || end.length > 2 && names.includes(end) || site?.length > 2 && end.includes(site))) t = tail[1];
   return t || hostOf(url) || 'Video';
 }
 

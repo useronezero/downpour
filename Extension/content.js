@@ -17,7 +17,8 @@
   const handlers = { __proto__: null };
   const POINTER = 'pointerover pointerout pointerenter pointerleave pointermove pointerrawupdate pointerdown pointerup pointercancel gotpointercapture lostpointercapture mouseover mouseout mouseenter mouseleave mousemove mousedown mouseup click dblclick auxclick contextmenu wheel mousewheel touchstart touchmove touchend touchcancel dragstart selectstart';
   for (const type of `${POINTER} keydown keypress keyup focus blur focusin focusout`.split(' ')) addEventListener(type, e => {
-    if (!host || e.target !== host) return;
+    // Inside another element that keeps its parts to itself, that one is the target.
+    if (!host || e.target !== host && (!host.isConnected || host.getRootNode() === document || e.composedPath()[0] !== host)) return;
     e.stopImmediatePropagation();
     if (e.isTrusted) handlers[type]?.(e);
   }, { capture: true, passive: !/^(mousedown|keydown)$/.test(type) });
@@ -171,6 +172,12 @@
     return out;
   }
 
+  /** How much of an element can be seen, together with everything that it is in. */
+  function opacityOf(e) {
+    let all = 1;
+    for (let n = e, i = 0; n && i < 12; n = n.parentElement ?? n.getRootNode().host, i++) all *= +getComputedStyle(n).opacity;
+    return all;
+  }
   const isSolid = color => !/^rgba\(.*, 0(\.[0-8]\d*)?\)$|\/ 0(\.[0-8]\d*)?\)$/.test(color);
   /** The background of a page is behind everything, even behind what says that it is further back. */
   const isBackdrop = o => o === document.documentElement || o === document.body && !isSolid(getComputedStyle(document.documentElement).backgroundColor);
@@ -184,8 +191,8 @@
     if (!all) return true;
     const hasPicture = ([o, s]) => o.localName === 'img' || s.backgroundImage.includes('url(');
     if (m.paused && all.some(hasPicture)) return false;
-    return all.some(([o, s]) => +s.opacity > .8 && (isSolid(s.backgroundColor) || o.localName === 'video' && o.readyState > 1
-      || o.localName === 'img' && /jpe?g/i.test(o.currentSrc) || /jpe?g/i.test(s.backgroundImage) && /cover|contain|100%/.test(s.backgroundSize)));
+    return all.some(([o, s]) => (isSolid(s.backgroundColor) || o.localName === 'video' && o.readyState > 1
+      || o.localName === 'img' && /jpe?g/i.test(o.currentSrc) || /jpe?g/i.test(s.backgroundImage) && /cover|contain|100%/.test(s.backgroundSize)) && opacityOf(o) > .8);
   }
 
   const cut = new WeakMap(); // player → how much of its sides the boxes around it cut off
@@ -201,9 +208,7 @@
     // There has to be room for the button.
     if (width < 130 || height < 56 || players.get(m) < Math.min(.2 * b.width * b.height, 40000)) return false;
     if (m.checkVisibility && !m.checkVisibility({ opacityProperty: true, visibilityProperty: true, checkOpacity: true, checkVisibilityCSS: true })) return false;
-    let opacity = 1;
-    for (let n = m, i = 0; n && i < 12; n = n.parentElement ?? n.getRootNode().host, i++) opacity *= +getComputedStyle(n).opacity;
-    if (opacity < .2) return false;
+    if (opacityOf(m) < .2) return false;
     if (getComputedStyle(m).pointerEvents === 'none') return true; // then there is no telling what is on top of it
     const isClear = ([x, y]) => !isHidden(m, left + x * width, top + y * height);
     return isClear([.5, .5]) || [[.25, .25], [.75, .25], [.25, .75], [.75, .75]].filter(isClear).length > 1;
@@ -222,9 +227,11 @@
   /** Pages that go on for ever take their players out again further up, and nothing says so. */
   function forgetGone() { for (const m of players.keys()) if (!m.isConnected) { players.delete(m); watcher.unobserve(m); } }
 
+  const begun = new WeakMap(); // player → when it was given what it plays
   function listen(place) {
-    for (const type of ['loadedmetadata', 'playing', 'pause', 'emptied']) place.addEventListener(type, e => {
+    for (const type of ['loadstart', 'loadedmetadata', 'playing', 'pause', 'emptied']) place.addEventListener(type, e => {
       if (!e.isTrusted) return;
+      if (type === 'loadstart') return void begun.set(e.target, performance.now());
       if (type === 'emptied') greeted.delete(e.target); // the next video in the same player deserves a button in full again
       else meet(e.target);
       pause = 500;
@@ -306,7 +313,8 @@
     if (!allowed || !here.includes(pointed)) pointed = null;
     const all = allowed ? here.filter(m => m === pointed || fits(m)).sort((a, b) => (b === pointed) - (a === pointed) || worth(b) - worth(a)).slice(0, 5) : [], best = all.find(isSeen) ?? null;
     // Players fade in, and what is on top of them goes away. A page can also take them all out. Nothing says so.
-    if (players.size) again = setTimeout(choose, best || !all.length ? 30000 : pause = Math.min(pause * 1.5, 30000));
+    // As long as one plays, `passing` looks after it.
+    if (players.size) again = setTimeout(choose, best && !best.paused || !all.length ? 30000 : pause = Math.min(pause * 1.5, 30000));
     if (allowed && (best || bar)) return show(best);
     carry(null);
     hide();
@@ -369,6 +377,12 @@
   }
   function freeSpot(m) { const at = placesOn(m).findIndex(p => p.isRoom && !isTaken(m, p)); return at < 0 ? 0 : at; }
 
+  /** What a player is in that is in front of everything else, such as a dialog, however many shadow roots are in between. */
+  function frontOf(m) {
+    for (let n = m; n; n = n.assignedSlot ?? n.parentElement ?? n.getRootNode().host) if (n.matches(':is(:modal, :popover-open)')) return n; // ":is" also takes what a browser doesn't know
+    return document.documentElement;
+  }
+
   function show(m) {
     build();
     carry(m);
@@ -378,7 +392,7 @@
     main.title = m ? `Download this ${m.localName} with Downpour` : 'Download with Downpour';
     main.setAttribute('aria-label', m ? main.title : bar.text);
     // What is in front of everything else has to contain the button as well.
-    const front = m?.closest(':is(:modal, :popover-open)') ?? document.documentElement;
+    const front = frontOf(m);
     if (host.parentNode !== front) front.append(host);
     if (m && (!spots.has(m) || !isShown)) spots.set(m, freeSpot(m));
     if (m ? !greeted.has(m) : !isKnown) { if (m) greeted.add(m); isKnown = true; grow(); }
@@ -394,8 +408,10 @@
     if (!player && !bar) return; // on its way out
     const { x, y, isBeside = false } = player ? placesOn(player)[spots.get(player)] : { x: (document.documentElement.clientWidth || innerWidth) - 16, y: innerHeight - 48 - bar.lift };
     wrap.classList.toggle('beside', isBeside);
-    const o = host.getBoundingClientRect(), to = `translate(${Math.round(x - o.left)}px, ${Math.round(y - o.top)}px)`;
+    const o = host.getBoundingClientRect(), to = `translate(${Math.round(x - o.left)}px, ${Math.round(y - o.top)}px)`, zoom = 1 / (host.currentCSSZoom || 1);
     if (wrap.style.transform !== to) wrap.style.transform = to;
+    // The size of the button has nothing to do with that of the page.
+    if (+wrap.style.zoom !== zoom) wrap.style.zoom = zoom;
   }
 
   let shrinking;
@@ -423,16 +439,20 @@
   // ------------------------------------------------------------ Choosing a quality
 
   /** What the menu is for. Streams don't say where they come from, but their running time gives them away. */
-  const playing = () => ({
-    source: /^https?:/.test(player?.currentSrc ?? '') ? player.currentSrc : undefined, duration: Number.isFinite(player?.duration) ? player.duration : undefined,
-    versions: [...player?.querySelectorAll('source[src]') ?? []].slice(0, 20).map(s => ({ url: s.src, type: s.type, height: +/\d{3,4}/.exec(s.getAttribute('size') ?? s.getAttribute('res') ?? s.getAttribute('label') ?? s.title) || undefined })),
-    post: player && allowed?.hasPosts ? postOf(player) : undefined,
-  });
+  const playing = () => player ? {
+    on: player.localName, source: /^https?:/.test(player.currentSrc) ? player.currentSrc : undefined, duration: Number.isFinite(player.duration) ? player.duration : undefined,
+    age: begun.has(player) ? performance.now() - begun.get(player) : undefined, isEmpty: !player.currentSrc && !player.srcObject && players.size > 1,
+    versions: [...player.querySelectorAll('source[src]')].slice(0, 20).map(s => ({ url: s.src, type: s.type, height: +/\d{3,4}/.exec(s.getAttribute('size') ?? s.getAttribute('res') ?? s.getAttribute('label') ?? s.title) || undefined })),
+    post: allowed?.hasPosts ? postOf(player) : undefined,
+  } : {};
 
-  const POST = /\/(watch\/?\?(.*&)?v=|shorts\/\w|status\/\d|(p|reels?|tv|pin|posts?)\/[\w-]+|(videos?|clips?)[/-][\w.-]*\d|comments\/\w|permalink)/;
+  const POST = /\/(watch\/?\?(.*&)?v=|shorts\/\w|status\/\d|(p|reels?|tv|pin|posts?)\/(?!audio\/)[\w-]+|(videos?|clips?)[/-][\w.-]*\d|comments\/\w|permalink)/;
   /** The address of the post that a player belongs to. Where there are many below each other, that of the page doesn't help. */
   function postOf(m) {
     const isOne = POST.test(location.href); // then the links next to it lead to others
+    // TikTok's feed has no links to its posts, but the box around each player has the number of its own.
+    const number = /^xgwrapper-\d+-(\d{10,20})$/.exec(m.closest('[id^="xgwrapper-"]')?.id)?.[1];
+    if (number && /(^|\.)tiktok\.com$/.test(location.hostname)) return `https://www.tiktok.com/@/video/${number}`;
     for (let n = isOne ? m.closest('article, [role=article]') : m, i = 0; n && n !== document.body && i < 25; n = n.parentElement ?? n.getRootNode().host, i++) {
       const isPost = n.matches('article, [role=article]');
       if (!isPost && n.querySelectorAll('video').length > 1) return;
@@ -488,7 +508,7 @@
         isAnswered = true;
         fill(list, found, pick);
         fit();
-        if (!hasFocus && found.groups.length) { hasFocus = true; list.querySelector('.row').focus(); }
+        if (!hasFocus && found.groups.length && !found.isMissing) { hasFocus = true; list.querySelector('.row').focus(); }
       });
       line.onDisconnect.addListener(() => { if (menu === mine && !isAnswered) say(make('p', { className: 'note' }, lost)); });
       line.postMessage(playing());
@@ -517,7 +537,7 @@
     if (m.type === 'has-player') {
       // Something has been loaded. Whatever plays it could be where its events can't be heard.
       if (!player) explore();
-      setTimeout(() => { if (player) reply(true); }, player ? 0 : 250);
+      setTimeout(() => { if (player) reply({ ...playing(), frame: window === top ? undefined : location.href }); }, player ? 0 : 250);
       return true;
     }
     if (m.type === 'bar') {

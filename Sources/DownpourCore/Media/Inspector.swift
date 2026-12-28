@@ -25,9 +25,11 @@ public struct MediaOffer: Codable, Equatable, Sendable {
     public var note: String?
     /// The files and playlists behind a page. By these, the browser knows what it has shown already.
     public var addresses: [String]?
+    /// Exactly how long it lasts. By this, the browser knows which player shows it.
+    public var seconds: Double?
 
-    public init(title: String? = nil, choices: [MediaChoice], problem: String? = nil, note: String? = nil, addresses: [String]? = nil) {
-        self.title = title; self.choices = choices; self.problem = problem; self.note = note; self.addresses = addresses
+    public init(title: String? = nil, choices: [MediaChoice], problem: String? = nil, note: String? = nil, addresses: [String]? = nil, seconds: Double? = nil) {
+        self.title = title; self.choices = choices; self.problem = problem; self.note = note; self.addresses = addresses; self.seconds = seconds
     }
 }
 
@@ -92,7 +94,7 @@ public enum MediaInspector {
         func pieces(_ l: HLSPlaylist) -> [URL] { some(l.segments.map(\.url)) }
         guard list.isMaster else {
             if list.isLive { throw DownloadError.unsupported("This is a live stream. Only finished videos can be downloaded.") }
-            let offer = MediaOffer(choices: [MediaChoice(id: "hls", label: "Video", detail: clock(list.duration), ext: "mp4", source: .hls(playlist: base, audio: nil), url: base)])
+            let offer = MediaOffer(choices: [MediaChoice(id: "hls", label: "Video", detail: clock(list.duration), ext: "mp4", source: .hls(playlist: base, audio: nil), url: base)], seconds: list.duration)
             return Stream(offer: offer, pieces: pieces(list), isSoundOnly: ["aac", "mp3", "m4a", "ac3", "ec3"].contains(list.segments.first?.url.pathExtension.lowercased() ?? ""))
         }
 
@@ -116,7 +118,7 @@ public enum MediaInspector {
         // Words and small pictures have playlists of their own.
         let others = text.split(whereSeparator: \.isNewline).filter { $0.hasPrefix("#EXT-X-MEDIA:") || $0.hasPrefix("#EXT-X-I-FRAME-STREAM-INF:") }.prefix(1000)
             .compactMap { HLSPlaylist.attributes(String($0.drop { $0 != ":" }.dropFirst()))["URI"].flatMap { URL(string: $0, relativeTo: base)?.absoluteURL } }
-        return Stream(offer: MediaOffer(choices: choices), inner: list.variants.map(\.url) + others, pieces: pieces(sample))
+        return Stream(offer: MediaOffer(choices: choices, seconds: sample.duration), inner: list.variants.map(\.url) + others, pieces: pieces(sample))
     }
 
     /// The first, the middle and the last.
@@ -158,7 +160,7 @@ public enum MediaInspector {
                                        ext: "m4a", source: .dash(manifest: base, video: nil, audio: audio.id), url: base))
         }
         let largest = usable.filter { $0.kind == .video }.max { $0.bandwidth < $1.bandwidth } ?? usable[0]
-        return Stream(offer: MediaOffer(choices: choices), pieces: largest.singleFile.map { [$0] } ?? some(largest.parts.filter { !$0.isHead }.map(\.url)))
+        return Stream(offer: MediaOffer(choices: choices, seconds: mpd.duration), pieces: largest.singleFile.map { [$0] } ?? some(largest.parts.filter { !$0.isHead }.map(\.url)))
     }
 
     // MARK: Sites that hide their videos
