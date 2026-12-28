@@ -210,10 +210,11 @@ final class WindowManager: NSObject, NSWindowDelegate {
         case "download": model.download(model.picked, .inTurn)
         case "stop": model.stop()
         case "look again": model.lookAgain()
+        case "tick last": if let id = model.shown.last { model.setTicked(id, true) }
         case "close": close(key)
         default: break
         }
-        return ["windows": finders.count, "title": model.title ?? "", "isLooking": model.isLooking, "names": model.shown.compactMap { model.list[$0]?.name }, "ticked": model.list.ticked.count, "taken": model.list.taken.count]
+        return ["windows": finders.count, "title": model.title ?? "", "isLooking": model.isLooking, "doing": model.doing, "names": model.shown.compactMap { model.list[$0]?.name }, "ticked": model.list.ticked.count, "taken": model.shown.filter { model.download(of: $0) != nil }.count]
     }
     #endif
 

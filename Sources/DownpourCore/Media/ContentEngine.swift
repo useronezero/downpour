@@ -14,23 +14,29 @@ extension ContentSearch {
             }
         }
         // The address of a player often says which video it has. That can be in the list without an answer, just like a link to it.
-        let id = q.isMain || q.find != nil ? nil : ContentFinder.video(at: q.address), player = Tip(url: q.address, way: .media, page: q.page, isForeign: q.isForeign)
+        let isPlayer = !q.isMain && q.find == nil, id = isPlayer ? ContentFinder.video(at: q.address) : nil, key = ContentFinder.key(q.address), player = Tip(url: q.address, way: .media, page: q.page, isForeign: q.isForeign)
         var isKnown = false
         let mayAsk = lock.withLock { () -> Bool in
             // It is in the list already, or being asked about. That mustn't use up one of the questions.
-            if let id, videos.contains(id) { isKnown = true; return false }
-            guard q.isMain || spend("questions", Most.questions) else { return false }
+            if isPlayer, id.map(videos.contains) ?? false || finds.place(of: key) != nil || players[key] != nil { isKnown = true; return false }
+            guard q.isMain || (q.find == nil ? spend("questions", Most.questions) : !isEngineBusy && spend("names", Most.names)) else { return false }
             if let id { videos.insert(id) }
+            if isPlayer { players[key] = {} }
             return true
         }
         guard mayAsk else { return id == nil || isKnown ? () : offer(player) }
-        /// It hasn't got anywhere, so links to the video count again. The player does too, if that wasn't because of the video.
+        defer { if isPlayer { lock.withLock { players[key] = nil } } }
+        /// It hasn't got anywhere, so whoever else has named the video counts again. The player does too, if that wasn't because
+        /// of the video.
         func giveBack(_ isThere: Bool = false) {
-            guard let id else { return }
-            lock.withLock {
-                videos.remove(id)
-                if let tip = spares.removeValue(forKey: id) ?? (isThere ? player : nil) { put(.offer([tip]), .sorting) }
+            let other = lock.withLock { () -> (() -> Void)? in
+                if let id {
+                    videos.remove(id)
+                    if let tip = spares.removeValue(forKey: id) ?? (isThere ? player : nil) { put(.offer([tip]), .sorting) }
+                }
+                return isPlayer ? players.removeValue(forKey: key) : nil
             }
+            if !Task.isCancelled { other?() }
         }
         guard await border.mayPass(q.address), !Task.isCancelled else { return giveBack() }
         // The endless list that YouTube makes up around a video isn't on the page.
@@ -46,12 +52,30 @@ extension ContentSearch {
                 let isFinal = !problem.isUnknownPage && !problem.isTemporary
                 lock.withLock {
                     // The engine knows the site, and says that nobody can have this one.
-                    if let find = q.find, isFinal { finds.lose(find) }
+                    if isFinal { if let find = q.find { finds.lose(find) } else if isPlayer { videos.insert(key) } }
+                    if problem.isTemporary { isEngineBusy = true }
                     if !problem.isUnknownPage { if q.isMain, isAtVideoSite { progress.note = progress.note ?? problem.text } else { remark(problem.text) } }
                 }
                 return isFinal ? () : giveBack(problem.isTemporary)
             } catch { return giveBack(!Task.isCancelled) }
         }
+    }
+
+    /// Whether a video isn't in the list yet. If somebody else is being asked about it, that has to be all there is to say
+    /// about it. With the lock.
+    private func isNews(_ e: Entry, _ q: Question) -> Bool {
+        guard let video = e.id else { return true }
+        let isNew = videos.insert(video).inserted
+        guard let find = finds.place(of: video) else { return isNew || e.hasFormats || !q.isMain && video == ContentFinder.video(at: q.address) }
+        // Two players with the same video.
+        if !q.isMain { finds.alias(ContentFinder.key(q.address), of: find) }
+        return false
+    }
+
+    /// The find for a video of which nobody has said yet what qualities it has. With the lock.
+    private func rough(_ e: Entry) -> Int? {
+        guard let find = e.id.flatMap(finds.place), case .tool(_, "", _, _)? = finds.list[find].choices.first?.source else { return nil }
+        return find
     }
 
     /// Lists what the engine has found on a page.
@@ -71,11 +95,12 @@ extension ContentSearch {
             if let find = q.find { return improve(find, e, q) }
             let isOwn = e.address != nil && e.address != q.address && e.address.map(ContentFinder.key) != (info["webpage_url"] as? String).flatMap(URL.init(string:)).map(ContentFinder.key)
             if e.hasFormats, e.isGuess || isList && !isOwn { suggest(e, q); continue }
-            guard let address = isList ? e.address : q.address, border.isOpen(address), e.address.map({ border.isOpen($0) }) ?? true, lock.withLock({ e.id.map { videos.insert($0).inserted } ?? true || !isList && !q.isMain }) else { continue }
+            guard let address = isList ? e.address : q.address, border.isOpen(address), e.address.map({ border.isOpen($0) }) ?? true else { continue }
             if e.hasFormats {
+                if let find = lock.withLock({ rough(e) }) { improve(find, e, q); continue }
                 let offer = MediaInspector.offer(e.info, page: address)
                 if offer.choices.isEmpty { lock.withLock { remark(offer.problem) } } else { list(e, offer.choices, address, q, isOnly: !isList) }
-            } else if e.isList { lock.withLock { put(.ask(Question(address: address, page: q.page, isForeign: q.isForeign)), .asking, 1) } }
+            } else if e.isList { lock.withLock { if isNews(e, q) { put(.ask(Question(address: address, page: q.page, isForeign: q.isForeign)), .asking, 1) } } }
             else if e.isGuess { consider(Tip(url: Self.plain(address), way: .media, text: e.title, page: q.page, picture: e.picture, isForeign: q.isForeign)) }
             else {
                 let id = list(e, MediaInspector.standardChoices(for: address, seconds: e.seconds, soundOnly: e.isMusic), address, q)
@@ -92,9 +117,11 @@ extension ContentSearch {
             spares[id] = spares[id] ?? tip
             return false
         }) else { return }
-        let e = Entry(info: ["title": name(for: tip) as Any, "thumbnail": tip.picture?.absoluteString as Any]), q = Question(address: tip.url, page: tip.page, isForeign: tip.isForeign)
-        // Without a title it needs one, and before anybody asks about players that may have nothing to play.
-        if let find = list(e, MediaInspector.standardChoices(for: tip.url, seconds: e.seconds, soundOnly: e.isMusic), tip.url, q, named: id.replacingOccurrences(of: ":", with: " ")), e.title == nil { lock.withLock { put(.ask(Question(address: tip.url, page: tip.page, isOnlyVideo: true, find: find, isForeign: tip.isForeign)), .asking, 1) } }
+        let video = id.split(separator: ":", maxSplits: 1).map(String.init)
+        let e = Entry(info: ["ie_key": video.first as Any, "id": video.last as Any, "title": name(for: tip) as Any, "thumbnail": tip.picture?.absoluteString as Any]), q = Question(address: tip.url, page: tip.page, isForeign: tip.isForeign)
+        // A link says what it leads to. A player doesn't, so it needs a title, and before anybody asks about those that may have
+        // nothing to play.
+        if let find = list(e, MediaInspector.standardChoices(for: tip.url, seconds: e.seconds, soundOnly: e.isMusic), tip.url, q, named: video.joined(separator: " ")), tip.way != .link || e.title == nil { lock.withLock { put(.ask(Question(address: tip.url, page: tip.page, isOnlyVideo: true, find: find, isForeign: tip.isForeign)), .asking, 1) } }
     }
 
     /// A video as yt-dlp describes it, briefly in a list or with everything about it.
@@ -103,15 +130,15 @@ extension ContentSearch {
         private func text(_ key: String) -> String? { (info[key] as? String).flatMap { $0.isEmpty ? nil : $0 } }
         private var site: String { text("ie_key") ?? text("extractor_key") ?? "" }
         var hasFormats: Bool { (info["formats"] as? [Any])?.isEmpty == false }
-        /// "youtube:dQw4w9WgXcQ"
-        var id: String? { isGuess || site.isEmpty ? nil : text("id").map { site.lowercased() + ":" + $0 } }
+        /// "youtube:dQw4w9WgXcQ". Of the players on a page, the engine often only says where they are.
+        var id: String? { isGuess || site.isEmpty ? nil : text("id").map { site.lowercased() + ":" + $0 } ?? address.flatMap(ContentFinder.video) }
         /// Not from a site that it knows, but from looking around on the page, as this search does too.
         var isGuess: Bool { ["", "Generic", "HTML5MediaEmbed"].contains(site) }
         /// Leads to more than one video.
         var isList: Bool { ["Tab", "Playlist", "Album", "Channel", "User", "Show", "Series", "Set", "Season", "Artist", "Collection"].contains { site.hasSuffix($0) } }
         var isMusic: Bool { ["Soundcloud", "Bandcamp", "Mixcloud", "Audio", "Podcast", "Music", "Radio", "Audiomack", "Spreaker", "Simplecast", "Libsyn"].contains { site.contains($0) } }
         var address: URL? { (hasFormats ? text("webpage_url") : text("url") ?? text("webpage_url")).flatMap { URL(string: $0) } }
-        var title: String? { text("title") }
+        var title: String? { text("title").map(FileNaming.visible) }
         var seconds: Double? { (info["duration"] as? NSNumber)?.doubleValue }
         /// Large enough to look good in a list, and no larger.
         var picture: URL? {
@@ -140,11 +167,19 @@ extension ContentSearch {
         let own = e.hasFormats ? e.address.map(Self.plain) ?? address : Self.plain(address)
         // The page's title belongs to the page's own video, not to one that it has a link to.
         let title = e.title ?? (named == nil ? lock.withLock { self.title } : nil), ext = choices.first?.ext ?? "mp4"
-        let find = Found(id: 0, kind: choices.allSatisfy { $0.id == "audio" || $0.ext == "m4a" || $0.ext == "mp3" } ? .audio : .video, name: ContentFinder.file(title ?? named ?? own.host ?? "Video", ext), title: title, url: own, page: q.page,
+        let find = Found(id: 0, kind: choices.allSatisfy { $0.id == "audio" || $0.ext == "m4a" || $0.ext == "mp3" } ? .audio : .video, name: ContentFinder.file(title ?? named ?? own.host ?? "Video", ext), title: title, needsTitle: named != nil || e.title == nil, url: own, page: q.page,
                          size: choices.first?.size, detail: e.seconds.flatMap(MediaInspector.clock), picture: e.picture.flatMap { border.isOpen($0) ? $0 : nil }, choices: choices, request: visitor(isForeign: q.isForeign).aimed(at: own, from: q.page))
         var note = Finds.Note(tip: Tip(url: own, way: .media, page: q.page, isForeign: q.isForeign), origin: .engine, files: e.files, isOnly: isOnly)
         note.isAsked = true
-        return lock.withLock { spend("videos", Most.videos) ? finds.add(find, note) : nil }
+        return lock.withLock {
+            // If there is an answer about this very player, it says more.
+            let key = ContentFinder.key(own), asked = ContentFinder.key(q.address)
+            if key != asked, players[key] != nil { players[key] = { [self] in list(e, choices, address, q, isOnly: isOnly, named: named) }; return nil }
+            guard !videos.contains(key), isNews(e, q), spend("videos", Most.videos), let id = finds.add(find, note) else { return nil }
+            if let video = e.id { finds.alias(video, of: id) }
+            if !q.isMain { finds.alias(asked, of: id) }
+            return id
+        }
     }
 
     /// Exact qualities for something that is in the list with the usual ones.
@@ -152,14 +187,21 @@ extension ContentSearch {
         let offer = MediaInspector.offer(e.info, page: q.address)
         lock.withLock {
             guard !offer.choices.isEmpty else { finds.lose(id); return remark(offer.problem) }
+            // Only now is it clear which video this is. It can be in the list under another address.
+            if let video = e.id {
+                if let other = finds.place(of: video), other != id, !finds.notes[other].isMissing { return finds.join(id, to: other) }
+                videos.insert(video)
+                finds.alias(video, of: id)
+            }
             finds.change(id) {
                 $0.choices = offer.choices
                 $0.size = offer.choices[0].size
                 $0.detail = e.seconds.flatMap(MediaInspector.clock) ?? $0.detail
                 $0.picture = $0.picture ?? e.picture.flatMap { border.isOpen($0) ? $0 : nil }
-                if let title = e.title { $0.title = title }
+                if let title = e.title { $0.title = title; $0.needsTitle = false }
             }
             if let title = e.title { finds.rename(id, ContentFinder.file(title, offer.choices[0].ext)) }
+            finds.regain(id)
         }
     }
 

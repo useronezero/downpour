@@ -130,6 +130,16 @@ public struct SegmentMap: Equatable {
         return segments[i].isDone
     }
 
+    /// For a stream that has reached the end of its range and goes on past it: gives it the next range as well, as long
+    /// as nobody has got anything of that. Some links only work once, and then nobody else ever will.
+    public mutating func extend(_ owner: Int) -> Claim? {
+        guard let i = segments.firstIndex(where: { $0.owner == owner }), segments[i].isDone, i + 1 < segments.count,
+              segments[i + 1].reserved == segments[i + 1].start, !segments[i + 1].isDone else { return nil }
+        let next = segments.remove(at: i + 1)
+        segments[i].end = next.end
+        return Claim(segment: segments[i], evicted: next.owner)
+    }
+
     /// Gives up whatever this connection was working on. Its progress is kept.
     public mutating func release(_ owner: Int) {
         for i in segments.indices where segments[i].owner == owner {

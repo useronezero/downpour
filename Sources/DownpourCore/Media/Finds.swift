@@ -5,7 +5,12 @@ struct Tip: Sendable {
     var url: URL
     var way: ContentFinder.Lead.Way
     var text: String?
+    /// What the browser said when it asked for this itself, and to which server. No other gets to hear that, also when it
+    /// turns out that this stands for an address somewhere else.
     var headers: [String: String] = [:]
+    var listener: Site?
+    /// The name and password in its address, for the server that it is on.
+    var login: Login?
     /// The page it is on, which can be one inside the main page.
     var page: URL
     /// What addresses on that page are relative to, if that isn't the page itself.
@@ -67,8 +72,8 @@ struct Finds {
         /// The server doesn't have it. `isRefused` if it wouldn't say, which can change.
         fileprivate(set) var isMissing = false
         fileprivate(set) var isRefused = false
-        /// Of a picture: the smaller ones that it has taken the place of. They have to do if it isn't there.
-        fileprivate(set) var smaller: [URL] = []
+        /// Of a picture: the smaller ones that it stands for, the largest last. They have to do if it isn't there.
+        fileprivate(set) var smaller: [(rank: Int, url: URL)] = []
         /// The find that leads to the very same file, and the one that offers the same and more.
         fileprivate(set) var twin: Int?
         fileprivate(set) var keeper: Int?
@@ -166,7 +171,7 @@ struct Finds {
             $0.picture = old.picture ?? old.url
             $0.title = old.title ?? find.title
         }
-        notes[id].smaller += [notes[id].tip.spare, old.url].compactMap { $0 }
+        for url in [notes[id].tip.spare, old.url] { if let url { keep(url, rank: notes[id].version?.rank ?? 0, behind: id) } }
         notes[id].tip = note.tip
         notes[id].version = note.version
         notes[id].isAsked = false
@@ -174,10 +179,19 @@ struct Finds {
         settle(picture: id)
     }
 
-    /// Where else to look for a picture that isn't where it should be.
-    mutating func takeSpare(_ id: Int) -> URL? {
-        defer { notes[id].tip.spare = nil }
-        return notes[id].tip.spare ?? notes[id].smaller.popLast()
+    /// A smaller version of a picture that is in here. With twenty of them, one will be there.
+    mutating func keep(_ url: URL, rank: Int, behind id: Int) {
+        guard notes[id].smaller.count < 20 else { return }
+        notes[id].smaller.insert((rank, url), at: notes[id].smaller.firstIndex { $0.rank > rank } ?? notes[id].smaller.count)
+    }
+
+    /// Goes back to another address for a picture that isn't where it should be. From then on, it is no larger than that.
+    mutating func fallBack(_ id: Int) -> URL? {
+        guard let url = notes[id].tip.spare ?? notes[id].smaller.popLast()?.url else { return nil }
+        notes[id].tip.spare = nil
+        notes[id].tip.url = url
+        notes[id].version = ContentFinder.version(of: url)
+        return url
     }
 
     /// The page has a link to it as well, so it counts for itself.
@@ -314,7 +328,8 @@ struct Finds {
             if let key = files.joined().first(where: { owners[$0] != nil }) { keepers[v] = owners[key]; continue }
             // What else in here has its files.
             let holders = files.map { file in file.compactMap { holder($0) }.first ?? file.compactMap { overviews[$0] }.first }
-            let others = Set(holders.compactMap { $0.map(top) }).union(streams.filter { keepers[$0] == nil && isAsLong($0, v) })
+            // One that is just as long is probably the same. Of several, nobody knows which.
+            let alike = streams.filter { keepers[$0] == nil && isAsLong($0, v) }, others = Set(holders.compactMap { $0.map(top) }).union(alike.count == 1 ? alike : [])
             // The engine's find goes only if everything it has is here already. Plain files are quicker to have, and don't run out.
             if !holders.contains(where: { $0 == nil }), let best = holders.last.flatMap({ $0 }) { keepers[v] = top(best) }
             else {
@@ -409,6 +424,21 @@ struct Finds {
         settle()
         tidy()
         defer { changed = [] }
-        return changed.sorted().filter(shown.contains).map { list[$0] }
+        return changed.sorted().filter(shown.contains).map { id in
+            var find = list[id]
+            find.heir = heir(of: id)
+            return find
+        }
+    }
+
+    /// Who stands for one that has gone. That can have been replaced in its turn.
+    private func heir(of id: Int) -> Int? {
+        var heir = id, steps = 0
+        while list[heir].isGone {
+            guard let next = notes[heir].keeper ?? notes[heir].twin, steps < 100 else { return nil }
+            heir = next
+            steps += 1
+        }
+        return heir == id ? nil : heir
     }
 }

@@ -226,7 +226,7 @@ struct DownloadCard: View {
             }
         } else if let problem = Words.problem(d) {
             Panel { Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(d.tint).fixedSize(horizontal: false, vertical: true) }
-        }
+        } else if let note = d.record.note { Text(note).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
     }
 
     /// The address of a page, where the user probably wants something that is on it.

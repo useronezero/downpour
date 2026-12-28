@@ -10,6 +10,8 @@ var downpourList = (() => {
   /**
    * Shows what has been found so far. This is called again whenever there is more, so what is there already stays the
    * same: the user could be pointing at it.
+   * @param {object} found { groups: [{ rows, heading, note, isElsewhere: from here on, it isn't what the player shows }],
+   *   isMissing: there is nothing but those, missing: why, isLooking, pageFirst, problem, more }
    * @param {function} pick gets the number of the chosen one, and its row
    * @param {function} lookFurther for a list that waits to be asked for the rest
    */
@@ -22,16 +24,18 @@ var downpourList = (() => {
       b.addEventListener('click', () => pick(r.ref, b));
       return b;
     };
-    const looking = (text = found.groups.length ? 'Looking for more' : 'Looking for video') => want(text, () => rain(text));
+    const looking = (text = found.groups.length && !found.isMissing ? 'Looking for more' : 'Looking for video') => want(text, () => rain(text)), isFirst = found.pageFirst || found.isMissing;
 
-    if (found.isLooking && found.pageFirst) looking();
-    found.groups.forEach(({ rows, heading, note }, i) => {
+    if (found.isLooking && isFirst) looking();
+    if (found.missing) want('missing', () => make('p', { className: 'note' }, found.missing));
+    found.groups.forEach(({ rows, heading, note, isElsewhere }, i) => {
       if (i || wanted.length) want(`line ${rows[0].ref}`, () => make('hr'));
+      if (isElsewhere) want('elsewhere', () => make('p', { className: 'heading' }, 'Elsewhere on this page'));
       if (heading) want(`heading ${rows[0].ref}`, () => make('p', { className: 'heading', title: heading }, heading));
       for (const r of rows) want(r.ref, () => row(r));
       if (note) want(`note ${rows[0].ref}`, () => make('p', { className: 'note quiet' }, note));
     });
-    if (found.isLooking && !found.pageFirst) looking();
+    if (found.isLooking && !isFirst) looking();
     if (found.problem) want('problem', () => make('p', { className: 'note' }, found.problem));
     if (found.more) want('more', () => { const b = make('button', { type: 'button', className: 'row further' }, make('b', {}, found.more)); b.addEventListener('click', lookFurther); return b; });
 

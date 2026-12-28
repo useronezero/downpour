@@ -62,7 +62,7 @@ if let depth = option("--grab").flatMap(Int.init) {
 // "--find" lists everything on a page that can be downloaded, and says on standard error what it is doing.
 // "--seconds 60" stops it after that time. "--timeline" also lists what was taken off again.
 if flag("--find") {
-    let limit = option("--seconds").flatMap(Double.init) ?? .infinity, finder = ContentFinder(page: url, visitor: spec), begun = Date()
+    let limit = option("--seconds").flatMap(Double.init) ?? .infinity, finder = ContentFinder(page: url, visitor: cookies.isEmpty && headers.isEmpty ? nil : spec), begun = Date()
     var finds: [Int: ContentFinder.Found] = [:], doing = ""
     func note(_ text: String) { FileHandle.standardError.write(Data(String(format: "%6.1fs  %@\n", Date().timeIntervalSince(begun), text).utf8)) }
     finder.start()
@@ -105,7 +105,7 @@ var peak = 0
 func report(_ result: String) -> Never {
     let s = job.snapshot()
     let fields: [String: Any] = ["result": result, "name": name, "seconds": Date().timeIntervalSince(started),
-                                 "received": s.received, "total": s.total ?? -1, "resumable": s.resumable as Any? ?? "unknown", "peak": peak, "repairs": (job as? SegmentedDownload)?.repairs ?? 0]
+                                 "received": s.received, "total": s.total ?? -1, "resumable": s.resumable as Any? ?? "unknown", "peak": peak, "repairs": (job as? SegmentedDownload)?.repairs ?? 0, "note": s.note ?? ""]
     print(String(decoding: try! JSONSerialization.data(withJSONObject: fields, options: .sortedKeys), as: UTF8.self))
     exit(result == "finished" || result == "stopped" ? 0 : 1)
 }

@@ -52,7 +52,8 @@ enum PageScan {
 
     // MARK: Pages
 
-    /// - Parameter most: of addresses. A copy of a page needs all of them.
+    /// - Parameter most: of addresses. A copy of a page needs all of them, whatever happens. With a limit this is part of a
+    ///   search, and ends early when nobody is waiting for it any more.
     static func html(_ text: String, at address: URL, most: Int = .max) -> Page { html(text, at: address, most, depth: 0) }
 
     private static func html(_ text: String, at address: URL, _ most: Int, depth: Int) -> Page {
@@ -66,6 +67,7 @@ enum PageScan {
         var group: Int?
         /// The still of the player whose sources are being read.
         var still: URL?
+        var tags = 0
 
         while i < b.count {
             guard b[i] == UInt8(ascii: "<") else {
@@ -85,6 +87,8 @@ enum PageScan {
                 continue
             }
             guard i + 1 < b.count, isLetter(b[i + 1]) else { i += 1; continue }
+            tags += 1
+            if tags & 255 == 0, most < .max, Task.isCancelled { break }
 
             var end = i + 1
             while end < b.count, isLetter(b[end]) || isDigit(b[end]) || b[end] == UInt8(ascii: "-") { end += 1 }
@@ -94,29 +98,33 @@ enum PageScan {
             page.obstacles += obstacles
 
             func value(_ name: String) -> String? { attributes[name].map { decode(b[$0]) } }
-            func pixels(_ name: String) -> Int? { value(name).flatMap { $0.contains("%") ? nil : Int($0.prefix { $0.isNumber }) } }
+            /// For words and numbers, which can go on for megabytes. Nobody reads more than the beginning.
+            func label(_ name: String) -> String? { attributes[name].map { decode(beginning(b, $0)) } }
+            func pixels(_ name: String) -> Int? { label(name).flatMap { $0.contains("%") ? nil : Int($0.prefix { $0.isNumber }) } }
             @discardableResult func add(_ name: String, _ kind: Kind, isMinor: Bool = false) -> URL? {
                 guard page.references.count < most, let place = attributes[name] else { return nil }
                 let written = decode(b[place])
                 guard let url = resolve(written, base) else { return nil }
-                page.references.append(Reference(url: url, kind: kind, text: value("title") ?? value("alt") ?? value("aria-label"), place: place, isMinor: isMinor,
-                                                 fragment: written.firstIndex(of: "#").map { String(written[written.index(after: $0)...]) }, name: kind == .link ? value("download") : nil,
-                                                 type: value("type"), width: pixels("width"), height: pixels("height"), picture: kind == .media ? still : nil))
+                page.references.append(Reference(url: url, kind: kind, text: label("title") ?? label("alt") ?? label("aria-label"), place: place, isMinor: isMinor,
+                                                 fragment: written.firstIndex(of: "#").map { String(written[written.index(after: $0)...]) }, name: kind == .link ? label("download") : nil,
+                                                 type: label("type"), width: pixels("width"), height: pixels("height"), picture: kind == .media ? still : nil))
                 return url
             }
             func extra(_ written: String?, _ kind: Kind, _ schemes: Set<String> = Border.web) {
                 guard page.extras.count < most, let written, let url = resolve(written, base, schemes) else { return }
-                page.extras.append(Reference(url: url, kind: kind, text: value("title"), place: 0..<0, type: value("type"), width: pixels("width"), height: pixels("height")))
+                page.extras.append(Reference(url: url, kind: kind, text: label("title"), place: 0..<0, type: label("type"), width: pixels("width"), height: pixels("height")))
             }
+            func addStyle(_ area: Range<Int>) { page.references += css(b, in: area, base, most == .max ? most : most - page.references.count) }
             /// Returns the largest.
             func addSet(_ name: String) -> URL? {
                 guard let place = attributes[name] else { return nil }
                 var best: (url: URL, size: Double)?
+                // Such a list has the widths. The height follows from the shape in which the page shows it.
+                let text = label("alt"), shape = pixels("width").flatMap { w in pixels("height").flatMap { h in w > 0 && w < 100_000 && h < 100_000 ? Double(h) / Double(w) : nil } }
                 for o in srcset(b, place) {
                     guard page.references.count < most, let url = resolve(decode(b[o.place]), base) else { continue }
-                    // Such a list has the widths. The height follows from the shape in which the page shows it.
-                    let shape = o.isWidth && o.size < 100_000 ? pixels("width").flatMap { w in pixels("height").flatMap { h in w > 0 && w < 100_000 && h < 100_000 ? Double(h) / Double(w) : nil } } : nil
-                    page.references.append(Reference(url: url, kind: .picture, text: value("alt"), place: o.place, full: shape.map { Size(width: Int(o.size), height: Int((o.size * $0).rounded())) }))
+                    let full = shape.flatMap { o.isWidth && o.size < 100_000 ? Size(width: Int(o.size), height: Int((o.size * $0).rounded())) : nil }
+                    page.references.append(Reference(url: url, kind: .picture, text: text, place: o.place, full: full))
                     if o.size > best?.size ?? -1 { best = (url, o.size) }
                 }
                 return best?.url
@@ -172,27 +180,40 @@ enum PageScan {
                 else if ["og:video:secure_url", "og:audio:url", "og:audio:secure_url", "twitter:player:stream", "contenturl"].contains(name) { extra(value("content"), .media) }
                 else if ["twitter:player", "embedurl"].contains(name) { extra(value("content"), .frame) }
                 else if name == "og:title", page.heading == nil { page.heading = value("content").flatMap { tidy(Array($0.utf8)) } }
+                // "5; url=/next.html": the page goes there by itself after a while.
+                else if label("http-equiv")?.lowercased() == "refresh", let content = value("content"), let r = content.range(of: "url=", options: .caseInsensitive) { extra(content[r.upperBound...].trimmingCharacters(in: CharacterSet(charactersIn: " '\"")), .frame) }
             default: break
             }
             // Players that a script puts in place only know the number of their video.
             if let id = value("data-youtube-id") ?? value("data-yt-id") ?? value("data-ytid") ?? (tag.contains("youtube") ? value("videoid") ?? value("video-id") : nil), id.utf8.count == 11 { extra("https://www.youtube.com/embed/" + id, .frame) }
             if let id = value("data-vimeo-id") ?? (tag.contains("vimeo") ? value("videoid") ?? value("video-id") : nil), !id.isEmpty, id.allSatisfy(\.isNumber) { extra("https://player.vimeo.com/video/" + id, .frame) }
             page.base = base
-            if let style = attributes["style"] { page.references += css(b, in: style, base) }
+            if let style = attributes["style"] { addStyle(style) }
 
             // The contents of these aren't markup.
             if ["script", "style", "title", "textarea"].contains(tag) {
                 let stop = findTag(b, "</" + tag, from: i) ?? b.count
                 if tag == "title", page.title == nil { page.title = tidy(Array(b[i..<stop])) }
-                if tag == "style" { page.references += css(b, in: i..<stop, base) }
+                if tag == "style" { addStyle(i..<stop) }
                 if tag == "script" {
                     add("src", .script)
-                    page.references += mentions(b, in: i..<stop)
+                    if page.references.count < most { page.references += mentions(b, in: i..<stop) }
+                    // What the page says about its videos for search engines.
+                    if label("type")?.lowercased().contains("ld+json") == true, let notes = try? JSONSerialization.jsonObject(with: Data(b[i..<stop])) {
+                        for (name, kind) in [("contentUrl", Kind.media), ("embedUrl", .frame)] { for address in values(of: name, in: notes) { extra(address, kind) } }
+                    }
                 }
                 i = stop
             }
         }
         return page
+    }
+
+    /// Everything with this name, however deep it is.
+    private static func values(of name: String, in notes: Any) -> [String] {
+        if let list = notes as? [Any] { return list.flatMap { values(of: name, in: $0) } }
+        guard let object = notes as? [String: Any] else { return [] }
+        return (object[name] as? String).map { [$0] } ?? object.values.flatMap { values(of: name, in: $0) }
     }
 
     /// Of the pictures in a group, only the largest counts. If that says nothing, it is the last, which every browser can show.
@@ -374,7 +395,7 @@ enum PageScan {
 
         func look(_ raw: [UInt8], _ depth: Int) {
             let b = unescaped(raw)
-            var start = 0, opening: UInt8 = 0, hasDot = false, hasColon = false, isPlain = true
+            var start = 0, opening: UInt8 = 0, hasDot = false, hasColon = false, isPlain = true, stretches = 0
             for i in 0...b.count {
                 let c = i < b.count ? b[i] : 0
                 if !isBreak(c) {
@@ -390,7 +411,8 @@ enum PageScan {
                     look(unpacked, depth + 1)
                 }
                 // This can take a second, and nobody may be waiting for it any more.
-                if i & 1023 == 0, Task.isCancelled { return }
+                stretches += 1
+                if stretches & 63 == 0, Task.isCancelled { return }
                 if result.count >= most { return }
                 start = i + 1; opening = c; hasDot = false; hasColon = false; isPlain = true
             }
@@ -541,6 +563,24 @@ enum PageScan {
         return result
     }
 
+    /// The songs in a plain list, as old players and radio stations use it: an address in each line, and before that, how long
+    /// it is and what it is called: "#EXTINF:123,Somebody - Something".
+    static func songs(_ text: String, at address: URL, most: Int = 500) -> [Episode] {
+        var result: [Episode] = [], title: String?, seconds: Double?
+        for line in text.split(whereSeparator: \.isNewline) {
+            if result.count >= most { break }
+            let line = line.prefix(2000).trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("#EXTINF:") {
+                let parts = line.dropFirst(8).split(separator: ",", maxSplits: 1)
+                (seconds, title) = (parts.first.flatMap { Self.seconds(String($0)) }, parts.count > 1 ? tidy(Array(parts[1].utf8)) : nil)
+            } else if !line.hasPrefix("#"), let url = resolve(line, address) {
+                result.append(Episode(url: url, title: title, seconds: seconds))
+                (title, seconds) = (nil, nil)
+            }
+        }
+        return result
+    }
+
     /// "1:02:03", "62:03" or "3723".
     static func seconds(_ text: String) -> Double? {
         let parts = text.split(separator: ":").map { Double($0.trimmingCharacters(in: .whitespaces)) }
@@ -552,15 +592,17 @@ enum PageScan {
 
     static func css(_ text: String, at address: URL) -> [Reference] { let b = Array(text.utf8); return css(b, in: 0..<b.count, address) }
 
-    private static func css(_ b: [UInt8], in area: Range<Int>, _ base: URL) -> [Reference] {
-        var result: [Reference] = [], i = area.lowerBound
+    private static func css(_ b: [UInt8], in area: Range<Int>, _ base: URL, _ most: Int = .max) -> [Reference] {
+        var result: [Reference] = [], i = area.lowerBound, steps = 0
         func add(_ place: Range<Int>, _ kind: Kind) {
             let place = trim(b, place)
             let text = decode(b[place])
             if !text.hasPrefix("data:"), let url = resolve(text, base) { result.append(Reference(url: url, kind: kind, place: place)) }
         }
-        while i < area.upperBound {
-            if starts(b, i, "/*") { i = find(b, "*/", from: i + 2).map { $0 + 2 } ?? area.upperBound; continue }
+        while i < area.upperBound, result.count < most {
+            steps += 1
+            if steps & 4095 == 0, most < .max, Task.isCancelled { break }
+            if starts(b, i, "/*") { i = find(b, "*/", from: i + 2, to: area.upperBound).map { $0 + 2 } ?? area.upperBound; continue }
             if starts(b, i, "@import") {
                 var j = i + 7
                 while j < area.upperBound, isSpace(b[j]) { j += 1 }
@@ -676,9 +718,10 @@ enum PageScan {
         return true
     }
 
-    private static func find(_ b: [UInt8], _ word: StaticString, from start: Int) -> Int? {
+    private static func find(_ b: [UInt8], _ word: StaticString, from start: Int, to end: Int? = nil) -> Int? {
         var i = max(0, start)
-        while i + word.utf8CodeUnitCount <= b.count { if starts(b, i, word) { return i }; i += 1 }
+        let end = end ?? b.count
+        while i + word.utf8CodeUnitCount <= end { if starts(b, i, word) { return i }; i += 1 }
         return nil
     }
 
@@ -690,6 +733,14 @@ enum PageScan {
             i += 1
         }
         return nil
+    }
+
+    /// The first thousand bytes, without cutting a letter in two.
+    private static func beginning(_ b: [UInt8], _ r: Range<Int>) -> ArraySlice<UInt8> {
+        guard r.count > 1000 else { return b[r] }
+        var end = r.lowerBound + 1000
+        while end > r.lowerBound, b[end] & 0xC0 == 0x80 { end -= 1 }
+        return b[r.lowerBound..<end]
     }
 
     private static func trim(_ b: [UInt8], _ r: Range<Int>) -> Range<Int> {

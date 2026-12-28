@@ -69,6 +69,17 @@ const tests = {
     const s = await serve({ size: 5 * MB + 123, chunked: true, noRange: true });
     same(await run('chunked', [s.url + '/f.bin']), s.sha());
   },
+  async 'a link that only works once'() {
+    const all = await Promise.all([['page', 10 * MB], [403, 10 * MB], ['hang', 10 * MB], ['page']].map(async ([once, perConn], i) => {
+      const s = await serve({ size: 20 * MB, once, perConn }), r = await run(`once${i}`, [s.url + '/f.bin']);
+      same(r, s.sha()); return `${once} ${r.seconds.toFixed(1)}s`;
+    }));
+    return all.join(', ');
+  },
+  async 'a link that only works once, and breaks off'() {
+    const s = await serve({ size: 20 * MB, once: 'page', perConn: 10 * MB, cutAt: 5 * MB }), r = await run('oncecut', [s.url + '/f.bin']);
+    check(/linkExpired/.test(r.result) && r.received > 4 * MB, `${r.result}, ${r.received}`);
+  },
   async 'server allows 4, answers 503 to the rest'() {
     const s = await serve({ size: 24 * MB, perConn: 1.5 * MB, maxConn: 4, refuse: 503 });
     const r = await run('max503', [s.url + '/f.bin']);

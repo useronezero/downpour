@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { addressOf, classify, cleanTitle, cookiesToSend, defaults, isSamePage, leadsFrom, marksIn, mayMention, merge, nameOf, nameOfFile, namesSet, needsTool, newestFirst, referrerFor, remember, shouldTake, storeForbids, summary, tally, willBeSaved } from '../Extension/rules.js';
+import '../Extension/files.js';
+import { addressOf, classify, cleanTitle, cookiesToSend, defaults, isSamePage, leadsFrom, marksIn, mayMention, merge, nameOf, nameOfFile, namesSet, needsTool, newestFirst, playedBy, referrerFor, remember, shouldTake, storeForbids, summary, tally, willBeSaved } from '../Extension/rules.js';
 
 const item = o => ({ url: 'https://dl.example.com/a.zip', filename: 'a.zip', totalBytes: 5e6, ...o });
 const get = { method: 'GET' };
@@ -12,11 +13,22 @@ test('takes ordinary downloads', () => {
   assert(shouldTake(item(), undefined, '', defaults));
   assert(shouldTake(item({ filename: 'noextension', url: 'https://x.com/get?id=1' }), get, '', defaults));
 });
+test('tells files from pages before anybody has asked for them', () => {
+  const { isFile, isSaved } = globalThis.downpourFiles, at = (path, ...more) => isFile('https://dl.example.com' + path, defaults, ...more);
+  for (const path of ['/setup.exe', '/a/Rain%20song.MP3', '/film.mp4?token=1#t=3', '/v1.2/tool-1.2.tar.gz', '/book.epub']) assert(at(path), path);
+  for (const path of ['/', '/setup.php', '/download?file=setup.exe', '/leaflet.pdf', '/photo.jpg', '/wiki/File:Rain.ogg', '/you/tool/blob/main/tool.zip', '/a.zip/', '/index.html']) assert(!at(path), path);
+  assert(at('/leaflet.pdf', null, 'Download (PDF, 2 MB)')); assert(at('/leaflet.pdf', null, ' btn descargar')); assert(!at('/leaflet.pdf', null, 'Our leaflet')); assert(!at('/downloads.php', null, 'Download'), 'could be a page');
+  assert(at('/photo.jpg', '')); assert(at('/export', 'export.csv')); assert(!at('/page.html', ''), 'on the list of the user');
+  assert(!isFile('blob:https://x.com/1', defaults, 'a.zip')); assert(!isFile('https://x.com/a.zip', undefined), 'nothing is known yet'); assert(!isFile('https://x.com/a.zip', { ...defaults, captureOn: false }));
+  assert(!isFile('https://dl.bank.com/a.zip', { ...defaults, skipHosts: ['bank.com'] })); assert(!isFile('https://x.com/a.iso', { ...defaults, skipExtensions: ['iso'] }));
+  assert(isSaved('https://x.com/a.zip', defaults)); assert(!isSaved('https://x.com/a.mp4', defaults), 'could be there to be watched');
+});
 test('leaves the rest to the browser', () => {
   assert(!shouldTake(item({ url: 'blob:https://x.com/1' }), get, '', defaults));
   assert(!shouldTake(item({ url: 'data:text/plain,hi' }), get, '', defaults));
   assert(!shouldTake(item(), { method: 'POST' }, '', defaults), 'forms must not be sent twice');
-  assert(!shouldTake(item({ filename: 'cat.JPG' }), get, '', defaults));
+  assert(!shouldTake(item({ filename: 'cat.JPG' }), get, '', defaults), 'somebody saves a picture that is on the page');
+  assert(shouldTake(item({ filename: 'cat.JPG' }), { method: 'GET', type: 'main_frame' }, '', defaults), 'the site sends it as a download');
   assert(!shouldTake(item(), get, '', { ...defaults, captureOn: false }));
   assert(!shouldTake(item(), get, 'https://www.bank.com/x', { ...defaults, skipHosts: ['bank.com'] }));
   assert(shouldTake(item(), get, 'https://notbank.com/x', { ...defaults, skipHosts: ['bank.com'] }));
@@ -99,6 +111,7 @@ test('finds playlists that hide', () => {
   assert.equal(stream('https://x/playlist/12', 'application/octet-stream', 'xmlhttprequest', 4e6), null, 'far too long for a playlist');
   assert.equal(stream('https://x/a/photo.jpg', 'image/jpeg', 'xmlhttprequest', 9e5), null, 'too long for one in disguise');
   assert.equal(stream('https://x/a/style.css', 'text/css', 'other'), null, 'not for a script');
+  assert.equal(stream('https://x/icons/play/24px.svg', 'image/svg+xml'), null, 'icons are what they say');
   assert.deepEqual(stream('https://x/live/9', undefined, 'media', 900), { kind: 'stream', unsure: true }, 'too short to be anything else, and a player asks for it');
   assert.equal(stream('https://x/manifest', 'text/plain', 'other'), null, 'every web app has a manifest');
   assert.equal(stream('https://x/playlist.txt', 'text/plain', 'main_frame'), null, 'somebody is reading it');
@@ -141,6 +154,12 @@ test('keeps pieces of streams out', () => {
   assert.equal(loaded(['https://x/a.mp4'], ...Array.from({ length: 130 }, (_, n) => [`https://x/${'abcdefghijkl'[n % 12]}${'mnopqrstuvwxyz'[n % 13]}/m3u8`, { unsure: true }])).finds[0].url, 'https://x/a.mp4', 'what may be nothing makes room first');
   const t = performance.now(); loaded([`https://x/${'a'.repeat(8000)}.mp4`, scripted], [`https://x/${'a'.repeat(8000)}/b.mp4`, scripted]); assert(performance.now() - t < 50);
 });
+test('songs that a script fetches one after the other stay', () => {
+  const fetched = (...names) => names_(names.map(n => [`https://x/s/${n}`, { scripted: true }])), names_ = items => names(loaded(...items)).length;
+  assert.equal(fetched('Mist.mp3', '02 Rain.mp3', '3-falling-hail.mp3', 'FallingSnow.mp3', '%D0%94%D0%BE%D0%B6%D0%B4%D1%8C.mp3', 'BBC.mp3'), 6);
+  assert.equal(fetched('aB3x.mp4', 'Qp9KkL.mp4', 'x7Lm.mp4', 'zz0P.mp4', 'QqWw.mp4'), 0, 'names that nobody has thought of are those of pieces');
+  assert.equal(fetched('seg-1.mp4', 'seg-2.mp4', 'seg-3.mp4', 'seg-4.mp4', 'seg-5.mp4'), 0, 'and so are those that only differ by a number');
+});
 test('counts videos, not playlists', () => {
   const count = (...items) => summary(tally(loaded(...items).finds));
   assert.equal(count(['https://x/a/all.m3u8'], ['https://cdn/720.m3u8'], ['https://x/a/360/i.m3u8', { time: 60000 }]), '1 video found', 'the overview, one for the quality, and another later');
@@ -164,8 +183,8 @@ test('knows when a tab still shows the same page', () => {
 
 test('puts the menu together without saying anything twice', () => {
   const hls = (playlist, audio) => ({ hls: { playlist, audio } }), choice = (label, detail, source) => ({ label, detail, source });
-  const film = { url: 'https://x/all.m3u8', choices: [choice('720p', '0:24', hls('https://x/720.m3u8?a')), choice('360p', '0:24', hls('https://x/360.m3u8'))] };
-  const part = { url: 'https://x/720.m3u8?b', choices: [choice('Video', undefined, hls('https://x/720.m3u8?b'))] }, elsewhere = { url: 'https://z/k3j.m3u8', choices: [choice('Video', '0:25', hls('https://z/k3j.m3u8'))] }, file = { url: 'https://x/clip.mp4?k=1', choices: [choice('MP4 file')] };
+  const film = { url: 'https://x/all.m3u8', item: { frame: 0, time: 0, heard: 100 }, choices: [choice('720p', '0:24', hls('https://x/720.m3u8?a')), choice('360p', '0:24', hls('https://x/360.m3u8'))] };
+  const part = { url: 'https://x/720.m3u8?b', choices: [choice('Video', undefined, hls('https://x/720.m3u8?b'))] }, elsewhere = { url: 'https://x/k3j.m3u8', choices: [choice('Video', '0:25', hls('https://x/k3j.m3u8'))], item: { frame: 0, time: 150 } }, file = { url: 'https://x/clip.mp4?k=1', choices: [choice('MP4 file')] };
   const other = { url: 'https://y/b.m3u8', choices: [choice('Video', '1:00:05', hls('https://y/b.m3u8'))] }, dead = { url: 'https://y/c.m3u8', choices: [], problem: 'DRM' };
   assert.deepEqual(merge({ streams: [film, part, elsewhere, dead], files: [file] }), [film, file], 'only the overview');
   assert.deepEqual(merge({ streams: [elsewhere, { ...film, choices: film.choices.slice(0, 1) }] }).length, 1, 'also if that has only one quality');
@@ -184,6 +203,37 @@ test('puts the menu together without saying anything twice', () => {
   const vague = page({}, ['720p'], ['360p']); assert.deepEqual(merge({ streams: [film], page: vague }), [film, vague], 'rather twice than not at all');
   const same = page({}, ['720p', '0:24']); assert.deepEqual(merge({ streams: [film], page: same, pageFirst: true }), [same]);
   assert.deepEqual(merge({ page: { choices: [], problem: 'No' } }), []);
+});
+test('two videos that last equally long are two', () => {
+  const list = (url, item, ...labels) => ({ url, item, choices: labels.map(label => ({ label, detail: '0:30', source: { hls: { playlist: url.replace('all', label) } } })) });
+  const advert = list('https://a.ads.test/all.m3u8', { frame: 0, time: 0, heard: 50 }, '720p', '360p'), film = (host, item) => list(`https://${host}/k3j.m3u8`, item, 'Video'), shown = s => merge({ streams: [advert, s] }).length;
+  assert.equal(shown(film('b.ads.test', { frame: 0, time: 80 })), 1, 'what a player asks for after the overview is a part of that');
+  assert.equal(shown(film('b.ads.test', { frame: 0, time: 20 })), 2, 'not if it was asked for before that had come');
+  assert.equal(shown(film('b.ads.test', { frame: 0, time: 9000 })), 2, 'or much later');
+  assert.equal(shown(film('b.ads.test', { frame: 3, time: 80 })), 2, 'or by another page');
+  assert.equal(shown(film('film.test', { frame: 0, time: 80 })), 2, 'or somewhere else');
+});
+test('offers what the player shows, and never the next one in its place', () => {
+  const at = (name, lasts) => ({ url: `https://x/${name}`, lasts, choices: [{ label: 'MP4 file' }] }), own = (playing, offers, first) => playedBy(playing, offers, first)?.map(o => o.url.slice(10)).join(' ');
+  assert.equal(own({ duration: 15.02 }, [at('next', 15.4), at('this', 15)]), 'this', 'a feed has loaded more already');
+  assert.equal(own({ duration: 15.02 }, [at('next', 9), at('this')]), 'this', 'nobody knows how long that is');
+  assert.equal(own({ duration: 15.02 }, [at('next', 9)]), '');
+  assert.equal(own({ isEmpty: true }, [at('other', 9)]), '', 'it hasn’t been started yet');
+  assert.equal(own({}, [at('one', 9)]), undefined, 'no telling');
+  assert.equal(own({ duration: 5400 }, [at('film.m3u8', 5403.2), at('film.mpd', 5401.5), at('other', 5500)]), 'film.m3u8 film.mpd', 'playlists of long films are not that exact');
+  assert.equal(own({ source: 'https://x/v.php?id=2', duration: 15 }, [at('v.php?id=3'), at('film.m3u8', 15), at('v.php?id=2'), at('v.php?id=1')]), 'v.php?id=2 film.m3u8', 'the very address comes first');
+  assert.equal(own({ duration: 15 }, [{ ...at('theirs'), isOthers: true }, at('this')]), 'this', 'another player has asked for that by its address');
+  // What the engine finds on a page, or in a post with several videos.
+  const page = at('page', 600), second = at('second', 15);
+  assert.equal(own({ duration: 15 }, [page, second], page), 'page second', 'an advertisement plays before the film');
+  assert.equal(own({ duration: 15, isPost: true }, [page, second], page), 'second');
+  assert.equal(own({ duration: 15, isPost: true }, [page, at('other', 40)], page), 'page');
+  const vague = at('vague'); assert.equal(own({ duration: 15, isPost: true, source: 'https://x/this' }, [vague, at('this')], vague), 'vague this', 'the post is right as long as nothing speaks against it'); assert.equal(own({ duration: 15, isPost: true }, [second]), 'second', 'before the engine has answered');
+  // Files behind one script are told apart by a number at the end.
+  const found = { addresses: ['https://x/v.php?id=1', 'https://x/v.php?id=1&hd=1'], choices: [{ label: '1080p' }, { label: '720p' }] }, [a, b, c] = [1, 2, 3].map(n => at(`v.php?id=${n}`));
+  assert.deepEqual(merge({ files: [a, b, c], page: found }), [b, c, found]);
+  // The same file at a new address, and one that is only a little longer.
+  const post = { choices: [{ label: '1080p', size: 540123 }] }, [same, longer] = [540123, 540124].map(size => ({ ...at(`${size}`), item: { size } })); assert.deepEqual(merge({ files: [same, longer], page: post, pageFirst: true }), [post, longer]);
 });
 test('shows the newest first', () => {
   const at = (...times) => newestFirst(times.map(time => ({ time }))).map(f => f.time);
@@ -231,6 +281,8 @@ test('names', () => {
   assert.equal(cleanTitle('(3) Some film - YouTube', 'https://www.youtube.com/watch'), 'Some film');
   assert.equal(cleanTitle('Part 1 - The beginning', 'https://example.com'), 'Part 1 - The beginning');
   assert.equal(cleanTitle('', 'https://example.com/x'), 'example.com');
+  for (const [title, url] of [['Episode 12 - The Enemy', 'https://en.site.tv/'], ['Lesson 4 - Atmosphere', 'https://m.school.test/'], ['Fritz Lang - M', 'https://m.films.test/']]) assert.equal(cleanTitle(title, url), title);
+  for (const [title, url] of [['Rain - BBC News', 'https://www.bbc.co.uk/'], ['Rain | Vimeo', 'https://player.vimeo.com/video/1'], ['Rain - Watch on SiteName', 'https://sitename.to/']]) assert.equal(cleanTitle(title, url), 'Rain');
   assert(needsTool('https://m.youtube.com/watch?v=1') && !needsTool('https://notyoutube.com/'));
   assert(storeForbids('https://m.youtube.com/watch?v=1') && storeForbids('https://youtu.be/x') && storeForbids('https://www.youtube-nocookie.com/embed/x') && !storeForbids('https://vimeo.com/1'));
 });

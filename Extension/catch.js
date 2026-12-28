@@ -1,0 +1,100 @@
+// Sends a click on a file straight to the app, before the browser has asked for anything. What the app can't get goes on
+// in the browser as if nobody had been in the way. Downloads that can't be told by their address are taken over a little
+// later, see "Taking over downloads" in background.js.
+(() => {
+  if (window.__downpourCatches) return;
+  window.__downpourCatches = true;
+  const chrome = typeof globalThis.browser?.runtime?.connect === 'function' ? globalThis.browser : globalThis.chrome;
+  const { isFile, isWithin } = downpourFiles;
+  const send = message => { try { return chrome.runtime.sendMessage(message).catch(() => null); } catch { return Promise.resolve(null); } };
+
+  let settings; // nothing is caught before they are known
+  chrome.storage.local.get('settings').then(s => { settings = s.settings ?? {}; }, () => {});
+  chrome.storage.onChanged.addListener((changes, area) => { if (area === 'local' && changes.settings) settings = changes.settings.newValue ?? {}; });
+
+  // ------------------------------------------------------------ Clicks, and what scripts do after one
+
+  let clicked = { time: -1e6 };
+  // One for every click, and one without. A page that starts any more has to go through the browser, which asks the user.
+  let left = window === top ? 1 : 0;
+  let asked, passing; // addresses: { url, until }
+  const isStill = (a, url) => a?.url === url && performance.now() < a.until;
+
+  addEventListener('click', e => {
+    if (!e.isTrusted) return;
+    const link = e.composedPath().find(n => /^(a|area)$/.test(n.localName) && typeof n.href === 'string' && n.href);
+    clicked = { link, time: performance.now(), x: e.clientX, y: e.clientY, isPlain: !e.button && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey };
+    left = 1;
+    removeEventListener('click', atLast);
+    // Where a link goes in this window is known below. This one opens another, or can't be seen there. It is looked at
+    // after everybody on the page has had their say.
+    if (link && clicked.isPlain && (!globalThis.navigation || isElsewhere(link))) addEventListener('click', atLast);
+  }, true);
+
+  function atLast(e) {
+    removeEventListener('click', atLast);
+    const { link } = clicked;
+    if (e.isTrusted && !e.defaultPrevented && link.href && isTaken(link.href, link.getAttribute('download'))) e.preventDefault();
+  }
+  const isElsewhere = link => !/^(_self)?$/i.test(link.target || document.querySelector('base[target]')?.target || '');
+
+  // Every way to leave this page, also by a script or after a countdown, at the point where nothing has been sent yet.
+  globalThis.navigation?.addEventListener('navigate', e => {
+    if (e.defaultPrevented || !e.cancelable || e.formData || e.hashChange || e.destination.sameDocument || !/^(push|replace)$/.test(e.navigationType)) return;
+    if (isTaken(e.destination.url, e.downloadRequest)) e.preventDefault();
+  });
+
+  /** Whether the app is to have this. The browser then has to be stopped at once, although nobody knows yet how it ends. */
+  function isTaken(url, name) {
+    if (isStill(passing, url)) { passing = undefined; return false; }
+    if (isStill(asked, url)) return true; // a double click
+    const isNow = performance.now() - clicked.time < 4000, link = isNow && clicked.link?.href === url ? clicked.link : undefined;
+    if (!left || isNow && !clicked.isPlain || isWithin(location.hostname, settings?.skipHosts) || !isFile(url, settings, name, link ? [link.textContent.slice(0, 300), link.title, link.ariaLabel, link.getAttribute('class'), link.id].join(' ') : '')) return false;
+    left = 0;
+    hand(url, name, link, isNow);
+    return true;
+  }
+
+  async function hand(url, name, link, isNow) {
+    asked = { url, until: Infinity };
+    const wait = setTimeout(show, 400, url, isNow ? clicked : { x: innerWidth, y: innerHeight - 80 });
+    const isQuiet = !!link && (link.referrerPolicy === 'no-referrer' || link.relList.contains('noreferrer')), isFar = !!link && isElsewhere(link);
+    const taken = await send({ type: 'catch', url, name, isQuiet, isFar });
+    clearTimeout(wait);
+    note?.remove();
+    asked = { url, until: performance.now() + 1000 };
+    if (taken) return;
+    asked = undefined;
+    // A window that opens long after the click looks like an advert to the browser. The background may do it all the same.
+    if (isFar && navigator.userActivation?.isActive === false) return void send({ type: 'open', url });
+    const a = document.createElement('a');
+    a.href = url;
+    if (name != null) a.download = name;
+    if (link) { a.target = link.target; a.rel = link.rel; a.referrerPolicy = link.referrerPolicy; }
+    passing = { url, until: performance.now() + 2000 };
+    a.click();
+  }
+
+  // ------------------------------------------------------------ A word while the server thinks
+
+  let note;
+  const css = `
+    :host { all: initial !important; position: fixed !important; z-index: 2147483647 !important; top: 0 !important; left: 0 !important; pointer-events: none !important; }
+    p { position: absolute; margin: 0; height: 32px; padding: 0 14px; border-radius: 16px; color: #fff; background: rgba(18, 34, 44, .94); font: 600 13px/32px system-ui, -apple-system, sans-serif; white-space: nowrap;
+        box-shadow: 0 0 0 1px rgba(255, 255, 255, .16), 0 4px 14px rgba(0, 0, 0, .35); animation: come .18s; }
+    @keyframes come { from { opacity: 0; } }
+    @media (prefers-reduced-motion: reduce) { p { animation: none; } }
+    @media print { :host { display: none !important; } }`;
+
+  function show(url, { x, y }) {
+    const { make } = downpourList, host = new URL(url).hostname.replace(/^www\./, '');
+    const text = make('p', { role: 'status' }, `Downpour is waiting for ${host.length > 40 ? '…' + host.slice(-40) : host}`);
+    note = document.createElement('downpour-note');
+    const root = note.attachShadow({ mode: 'closed' });
+    try { const sheet = new CSSStyleSheet(); sheet.replaceSync(css); root.adoptedStyleSheets = [sheet]; } catch { root.append(make('style', {}, css)); }
+    root.append(text);
+    document.documentElement.append(note);
+    const { width } = text.getBoundingClientRect();
+    text.style.transform = `translate(${Math.round(Math.max(8, Math.min(x + 12, innerWidth - width - 8)))}px, ${Math.round(Math.max(8, Math.min(y + 18, innerHeight - 40)))}px)`;
+  }
+})();

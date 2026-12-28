@@ -368,6 +368,7 @@ struct DownloadRow: View {
             } else if d.status == .finished {
                 Text(Words.size(d.total))
                 Text(d.host).lineLimit(1)
+                if let note = d.record.note { Text(note).lineLimit(1).help(note) }
             } else {
                 Text(d.total.map { "\(Words.size(d.received)) of \(Words.size($0))" } ?? (d.received > 0 ? Words.size(d.received) : d.host))
                 if d.speed > 0 { Text(Words.speed(d.speed)) } else if d.isRunning || d.record.waitsForData || d.record.tries > 0 { Text(Words.status(d)).foregroundStyle(d.tint) }

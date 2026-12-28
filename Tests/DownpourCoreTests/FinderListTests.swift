@@ -92,6 +92,36 @@ final class FinderListTests: XCTestCase {
         XCTAssertEqual(list.ticked, [0, 3], "and there is no number 99")
     }
 
+    /// The engine knows the video that the page has a file of, and stands for both from now on.
+    func testWhatTheUserWantsMovesOn() {
+        func gone(_ id: Int, _ heir: Int?) -> ContentFinder.Found { var f = find(id, "old.mp4", .video); (f.isGone, f.heir) = (true, heir); return f }
+        let film = find(5, "Film.mp4", .video, choices: [choice("1080p", 900), choice("720p60", 500), choice("360p", 90), choice("Audio only", 9, ext: "m4a")])
+        var list = FinderList()
+        list.add([find(0, "movie.mp4", .video, choices: [choice("720p", 400), choice("240p", 30)]), find(1, "a.zip", .archive), find(2, "b.zip", .archive), find(3, "c.jpg", .picture)])
+        list.tick([0, 1], true)
+        list.choose(choice("720p"), for: 0)
+        list.add([gone(0, 5), film])
+        XCTAssertEqual(list.ticked, [1, 5], "the new one comes after the one that goes")
+        XCTAssertEqual(list.choice(for: 5)?.label, "720p60")
+        // One that the user has already.
+        list.setTaken([1, 3])
+        list.tick([2], true)
+        list.add([gone(1, 2), gone(3, nil)])
+        XCTAssertEqual([list.taken, list.ticked], [[2], [5]])
+        // Their own word about the other one counts, and so does "no".
+        list.add([find(6, "x.mp4", .video, choices: [choice("1080p"), choice("360p")]), find(7, "y.mp4", .video)])
+        list.choose(choice("360p"), for: 6)
+        list.add([gone(6, 5), gone(7, 99)])
+        XCTAssertEqual(list.choice(for: 5)?.label, "720p60")
+        XCTAssertEqual(list.ticked, [5])
+        // Before the user has touched anything, the only video is ticked, unless they have it.
+        var new = FinderList()
+        new.add([find(0, "movie.mp4", .video)])
+        new.setTaken([0])
+        new.add([gone(0, 5), film])
+        XCTAssertEqual([new.taken, new.ticked], [[5], []])
+    }
+
     func testWhatHasBeenTaken() {
         var list = FinderList()
         list.add([find(0, "film.mp4", .video), find(1, "a.pdf", .document), find(2, "b.pdf", .document)])

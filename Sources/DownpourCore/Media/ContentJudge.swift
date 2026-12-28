@@ -84,8 +84,12 @@ extension ContentFinder {
         return Verdict(kind: kind, name: name)
     }
 
-    /// A title as the name of a file. Slashes in it are punctuation, not folders.
-    static func file(_ title: String, _ ext: String) -> String { FileNaming.sanitize(title.replacingOccurrences(of: "/", with: "-") + (ext.isEmpty ? "" : "." + ext)) }
+    /// A title as the name of a file. Slashes in it are punctuation, not folders, and the full stop at its end isn't wanted twice.
+    static func file(_ title: String, _ ext: String) -> String {
+        var name = FileNaming.visible(title).replacingOccurrences(of: "/", with: "-")
+        while let last = name.last, last == "." || last.isWhitespace { name.removeLast() }
+        return FileNaming.sanitize((name.isEmpty ? "download" : name) + (ext.isEmpty ? "" : "." + ext))
+    }
 
     static func bare(_ type: String?) -> String { type?.split(separator: ";").first.map { $0.trimmingCharacters(in: .whitespaces).lowercased() } ?? "" }
 
@@ -152,7 +156,7 @@ extension ContentFinder {
 
     /// "(3) Some film - SiteName" → "Some film"
     static func clean(_ title: String, on page: URL) -> String {
-        var text = title.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        var text = FileNaming.visible(title).split(whereSeparator: \.isWhitespace).joined(separator: " ")
         if text.hasPrefix("("), let end = text.firstIndex(of: ")"), text[..<end].dropFirst().allSatisfy(\.isNumber) { text = text[text.index(after: end)...].trimmingCharacters(in: .whitespaces) }
         func plain(_ s: some StringProtocol) -> String { String(s.lowercased().filter { $0.isLetter || $0.isNumber }) }
         let site = plain(GrabPlan.domain(page.host?.lowercased() ?? "").split(separator: ".").first ?? "")
@@ -246,10 +250,11 @@ extension ContentFinder {
     private static let marks = words("fbclid gclid dclid msclkid yclid igshid mc_cid mc_eid _ga _gl ref_src ref_url")
 
     /// The end of an address, from the number that only this video has. That stays the same on another server, or behind
-    /// another signature: "/s=81f0/8f3a9c21/1.ts" → "8f3a9c21/1.ts". Without one, it takes all of it, and the website.
+    /// another signature: "/s=81f0/8f3a9c21/1.ts" → "8f3a9c21/1.ts". Without one, it takes all of it, and the website. Every
+    /// video there can have a "stream_0" or a "1080p_5000k", so those say nothing.
     static func trail(_ url: URL) -> String {
         let steps = url.path.split(separator: "/").map(String.init)
-        guard let i = steps.dropLast().lastIndex(where: { $0.utf8.count >= 8 && $0.contains(where: \.isNumber) }) else { return GrabPlan.domain(url.host?.lowercased() ?? "") + url.path }
+        guard let i = steps.dropLast().lastIndex(where: { UUID(uuidString: $0) != nil || isRandom($0, 8) || $0.utf8.count > 8 && $0.allSatisfy { $0.isASCII && $0.isNumber } }) else { return GrabPlan.domain(url.host?.lowercased() ?? "") + url.path }
         return steps[i...].joined(separator: "/")
     }
 
@@ -289,7 +294,7 @@ extension ContentFinder {
         let steps = url.path.split(separator: "/").map(String.init), first = steps.first ?? "", second = steps.count > 1 ? steps[1] : ""
         func parameter(_ name: String) -> String? { URLComponents(url: url, resolvingAgainstBaseURL: true)?.queryItems?.first { $0.name == name }?.value.flatMap { $0.isEmpty ? nil : $0 } }
         func number(_ s: String?) -> String? { s.flatMap { !$0.isEmpty && $0.allSatisfy(\.isNumber) ? $0 : nil } }
-        func named(_ site: String, _ id: String?) -> String? { id.map { site + ":" + $0 } }
+        func named(_ site: String, _ id: String?) -> String? { id.flatMap { $0.isEmpty ? nil : site + ":" + $0 } }
         switch host {
         case "youtube.com", "youtube-nocookie.com":
             let id = first == "watch" ? parameter("v") : ["embed", "shorts", "live", "v"].contains(first) ? second : nil
@@ -297,7 +302,10 @@ extension ContentFinder {
         case "youtu.be": return first.utf8.count == 11 ? named("youtube", first) : nil
         case "vimeo.com": return named("vimeo", steps.last(where: { number($0) != nil && $0.count > 5 }))
         case "player.vimeo.com": return first == "video" ? named("vimeo", number(second)) : nil
-        case "dailymotion.com", "geo.dailymotion.com": return named("dailymotion", first == "video" ? second : first == "embed" && steps.count > 2 ? steps[2] : parameter("video"))
+        case "dailymotion.com", "geo.dailymotion.com":
+            // The engine passes on what follows the address in the page as well: "x8abcd\"><".
+            let id = (first == "video" ? second : first == "embed" && steps.count > 2 ? steps[2] : parameter("video") ?? "").prefix { $0.isLetter || $0.isNumber }
+            return named("dailymotion", String(id))
         case "dai.ly": return named("dailymotion", first)
         case "tiktok.com": return second == "video" && steps.count > 2 ? named("tiktok", number(steps[2])) : nil
         case "twitch.tv": return first == "videos" ? named("twitchvod", number(second).map { "v" + $0 }) : nil
@@ -362,10 +370,19 @@ extension ContentFinder {
         return !GrabPlan.isPage(url) && ext.utf8.count < 10 && !["js", "css", "map", "com", "org", "net"].contains(ext)
     }
 
+    /// Whether a link's text says what is behind it: "PDF", "Download MP3", "Annual report (PDF, 2 MB)". In the middle of a long
+    /// sentence, it is about something else.
+    private static func namesType(_ text: String) -> Bool {
+        let words = SiteGrabber.words(in: text).filter { types.contains($0) || !$0.contains(where: \.isNumber) && !["kb", "mb", "gb"].contains($0) }
+        return (words.count > 6 ? [words[0], words[words.count - 1]] : words).contains(where: types.contains)
+    }
+    /// Those that hardly mean anything else.
+    private static let types = words("pdf docx xlsx pptx epub mobi zip rar 7z mp3 m4a flac wav mp4 mkv avi webm dmg exe msi apk csv")
+
     /// Whether there could be a file behind a link that doesn't name one.
     static func mayBeFile(_ url: URL, _ text: String?) -> Bool {
         let words = spoken(url.path + " " + (url.query ?? ""))
-        if saysDownload(url, text) || !words.isDisjoint(with: ["downloader", "attachment", "attachments", "getfile", "export", "blob", "raw", "pdf", "mp3", "mp4", "zip", "epub"]) { return true }
+        if saysDownload(url, text) || text.map(namesType) == true || !words.isDisjoint(with: ["downloader", "attachment", "attachments", "getfile", "export", "blob", "raw", "pdf", "mp3", "mp4", "zip", "epub"]) { return true }
         // "/files/12", but not "/files/settings".
         return !words.isDisjoint(with: ["file", "files"]) && (steps(url).last.map(isNumber) ?? false || url.query?.contains(where: \.isNumber) == true)
     }

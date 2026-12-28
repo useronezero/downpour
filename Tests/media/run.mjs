@@ -1,5 +1,6 @@
-// Downloads each fixture stream and checks the result with ffprobe. Usage: node run.mjs <fixtures folder>
+// Downloads each fixture stream and checks the result with ffprobe. Usage: node run.mjs <fixtures folder> [part of a name]
 import { execFile } from 'node:child_process';
+import { createCipheriv, createDecipheriv } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -25,14 +26,18 @@ function serve(o = {}) {
     stats.active++; stats.peak = Math.max(stats.peak, stats.active);
     if (o.latency) await new Promise(r => setTimeout(r, o.latency));
     stats.active--;
+    // As some networks do it: the first 64 KB come twice, header included, and the end is missing.
+    if (o.twice === name && stats.hits[name] === 1) { const once = Buffer.concat([Buffer.from(`HTTP/1.1 200 OK\r\nContent-Length: ${data.length}\r\nConnection: close\r\n\r\n`), data]); return req.socket.end(Buffer.concat([once.subarray(0, 65536), once]).subarray(0, once.length)); }
+    data = o.instead?.(path.basename(name), data) || data;
+    if (o.broken?.some(m => name.endsWith(m))) { res.writeHead(200, { 'content-length': data.length }); res.write(data.subarray(0, data.length >> 1)); return setTimeout(() => req.socket.destroy(), 50); }
     const m = /bytes=(\d+)-(\d+)/.exec(req.headers.range ?? '');
     if (m) { const a = stumble === 1 ? +m[1] + 5000 : +m[1], b = Math.min(+m[2], data.length - 1); res.writeHead(206, { 'content-range': `bytes ${a}-${b}/${data.length}`, 'content-length': b - a + 1 }); return res.end(data.subarray(a, b + 1)); }
     res.writeHead(200, { 'content-length': data.length }); res.end(data);
   });
   return new Promise(r => s.listen(0, '127.0.0.1', () => r({ url: `http://127.0.0.1:${s.address().port}`, stats })));
 }
-async function cliRun(args, env = {}) {
-  try { return (await sh(cli, args, { timeout: 40000, env: { ...process.env, ...env } })).stdout.trim(); } catch (e) { return (e.stdout ?? '').trim() || String(e); }
+async function cliRun(args, env = {}, timeout = 40000) {
+  try { return (await sh(cli, args, { timeout, env: { ...process.env, ...env } })).stdout.trim(); } catch (e) { return (e.stdout ?? '').trim() || String(e); }
 }
 async function probe(file) {
   const { stdout } = await sh('ffprobe', ['-v', 'error', '-count_packets', '-show_entries', 'stream=codec_type,codec_name,height,nb_read_packets,start_time:format=duration,format_name', '-of', 'json', file]);
@@ -75,6 +80,12 @@ const tests = {
   async 'HLS, separate sound'() { const s = await serve(); const r = await cliRun([s.url + '/fmp4/master.m3u8', '--pick', '720p', '-o', out('sep.mp4')]); check(r.includes('"finished"'), r); return good(out('sep.mp4')); },
   async 'HLS, sound only'() { const s = await serve(); await cliRun([s.url + '/fmp4/master.m3u8', '--pick', 'Audio only', '-o', out('a.m4a')]); return good(out('a.m4a'), { video: false }); },
   async 'DASH'() { const s = await serve(); const r = await cliRun([s.url + '/dash/manifest.mpd', '--pick', '720p', '-o', out('dash.mp4')]); check(r.includes('"finished"'), r); return good(out('dash.mp4')); },
+  async 'DASH in two periods'() {
+    // As it looks when a site has room for an advert at 14 seconds, but nothing to show there.
+    const set = (kind, id, scale, from, first, count) => `<AdaptationSet mimeType="${kind}/mp4"><SegmentTemplate timescale="${scale}" presentationTimeOffset="${from * scale}" startNumber="${first}" duration="${2 * scale}" initialization="init-stream${id}.m4s" media="chunk-stream${id}-$Number%05d$.m4s"/><Representation id="${id}" bandwidth="4000000"${kind === 'video' ? ' height="720"' : ''}/></AdaptationSet>`, period = (seconds, ...at) => `<Period duration="PT${seconds}S">${set('video', 0, 15360, ...at)}${set('audio', 2, 48000, ...at)}</Period>`;
+    fs.mkdirSync(path.join(dir, 'two')); fs.writeFileSync(path.join(dir, 'two/m.mpd'), `<MPD type="static"><BaseURL>../dash/</BaseURL>${period(14, 0, 1)}${period(10, 14, 8)}</MPD>`);
+    const s = await serve(), l = await cliRun([s.url + '/two/m.mpd', '--inspect']); check(/^720p \| 0:24 [^\n]*\nAudio only \| 0:24 [^\n]*$/.test(l), l); const r = await cliRun([s.url + '/two/m.mpd', '--pick', '720p', '-o', out('two.mp4')], noTools); check(r.includes('"finished"'), r); return good(out('two.mp4'));
+  },
   async 'DASH, single files'() { const s = await serve(); const r = await cliRun([s.url + '/single/manifest.mpd', '--pick', '720p', '-o', out('single.mp4')]); check(r.includes('"finished"'), r); return good(out('single.mp4')); },
   async 'HLS without ffmpeg'() { const s = await serve(); const r = await cliRun([s.url + '/ts/master.m3u8', '--pick', '720p', '-o', out('nf.mp4')], noTools); check(r.includes('"finished"'), r); return good(out('nf.mp4')); },
   async 'separate sound without ffmpeg'() { const s = await serve(); const r = await cliRun([s.url + '/fmp4/master.m3u8', '--pick', '720p', '-o', out('nf2.mp4')], noTools); check(r.includes('"finished"'), r); return good(out('nf2.mp4')); },
@@ -92,13 +103,37 @@ const tests = {
     const no = await cliRun([s.url + '/ts/master.m3u8', '--inspect']); check(no.includes('refused'), no);
     await cliRun([s.url + '/ts/master.m3u8', '--pick', '720p', '--header', 'Referer=https://site.example/watch', '-o', out('ref.mp4')]); return good(out('ref.mp4'));
   },
-  async 'one piece missing'() { const s = await serve({ missing: ['720-005.ts'] }); const r = await cliRun([s.url + '/ts/master.m3u8', '--pick', '720p', '-o', out('gap.mp4')]); check(r.includes('"finished"'), r); return 'finished with a gap'; },
+  async 'one piece missing'() { const s = await serve({ missing: ['720-005.ts'] }); const r = await cliRun([s.url + '/ts/master.m3u8', '--pick', '720p', '-o', out('gap.mp4')]); check(r.includes('"finished"') && /One of 12 pieces isn’t/.test(r), r); return 'finished with a gap, and says so'; },
+  async 'a speed limit'() { const s = await serve(), t = Date.now(), r = await cliRun([s.url + '/fmp4/master.m3u8', '--pick', 'Audio only', '-l', '40000', '-o', out('slow.m4a')]), took = (Date.now() - t) / 1000; check(r.includes('"finished"') && took > 7.5, `${took}s for 390 KB at 40 KB/s: ${r}`); return `${took.toFixed(1)}s for 390 KB`; },
   // Without these, the rest is worth nothing. A video of 0 bytes, or without its picture, isn't finished.
   async 'the piece that describes the others is lost, for a moment'() { const s = await serve({ stumble: { 'v-init.mp4': [404, 404] } }); const r = await cliRun([s.url + '/fmp4/master.m3u8', '--pick', '720p', '-o', out('init.mp4')], noTools); check(r.includes('"finished"'), r); return good(out('init.mp4')); },
   async 'the first, the only one, or too many pieces are lost'() {
     fs.mkdirSync(path.join(dir, 'one')); fs.writeFileSync(path.join(dir, 'one/i.m3u8'), '#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nclip.ts\n#EXT-X-ENDLIST\n');
     await Promise.all([['first', '/ts/master.m3u8', '720p', ['720-000.ts']], ['only', '/one/i.m3u8', 'Video', ['clip.ts']], ['many', '/ts/master.m3u8', '720p', ['720-003.ts', '720-004.ts', '720-009.ts']], ['head', '/fmp4/master.m3u8', '720p', ['v-init.mp4']]].map(async ([n, list, q, missing]) => { const s = await serve({ missing }), r = await cliRun([s.url + list, '--pick', q, '-o', out(n + '.mp4')], noTools); check(r.includes('linkExpired(404)') && !fs.existsSync(out(n + '.mp4')), n + ': ' + r); }));
   },
+  async 'pieces that are damaged on the way'() {
+    await Promise.all([['/ts/master.m3u8', '720p', '/ts/720-005.ts'], ['/fmp4/master.m3u8', '720p', '/fmp4/v005.m4s'], ['/enc/index.m3u8', 'Video', '/enc/s005.ts']].map(async ([list, q, twice], i) => {
+      const s = await serve({ twice }), r = await cliRun([s.url + list, '--pick', q, '-o', out(`twice${i}.mp4`)]); check(r.includes('"finished"') && s.stats.hits[twice] === 2, `${twice}: ${r}, asked ${s.stats.hits[twice]} times`); await good(out(`twice${i}.mp4`)); }));
+  },
+  // Their maker had ideas of his own. That is found out once, and not by fetching everything twice.
+  async 'pieces that only look damaged'() {
+    const key = fs.readFileSync(path.join(root, 'enc/key.bin')), iv = Buffer.from(/IV=0x(\w+)/.exec(fs.readFileSync(path.join(root, 'enc/index.m3u8'), 'utf8'))[1], 'hex'), nothing = Buffer.concat([Buffer.from([0x47, 0x1F, 0xFF, 0x10]), Buffer.alloc(184, 0xFF)]);
+    const unpadded = data => { const d = createDecipheriv('aes-128-cbc', key, iv); let plain = Buffer.concat([d.update(data), d.final()]); while (plain.length % 16) plain = Buffer.concat([plain, nothing]); return createCipheriv('aes-128-cbc', key, iv).setAutoPadding(false).update(plain); };
+    return (await Promise.all([['/ts/master.m3u8', '720p', (n, d) => n.endsWith('.ts') && Buffer.concat([d, Buffer.from('extra')])], ['/enc/index.m3u8', 'Video', (n, d) => n.endsWith('.ts') && unpadded(d)]].map(async ([list, q, instead], i) => {
+      const s = await serve({ instead, latency: 200 }), r = await cliRun([s.url + list, '--pick', q, '-n', '1', '-o', out(`odd${i}.mp4`)]), n = Object.entries(s.stats.hits).reduce((n, [k, v]) => n + (k.endsWith('.ts') ? v : 0), 0); check(r.includes('"finished"') && n > 12 && n < 20, `${list}: ${r}, ${n} pieces`); await good(out(`odd${i}.mp4`)); return n; }))).join(' and ') + ' requests for 12 pieces';
+  },
+  // A success, says the server. Too much of that, and there is no film.
+  async 'pieces that are empty, or a message'() {
+    const gone = Buffer.alloc(0), sorry = Buffer.from('{"error":"Your session has expired","code":4031}'), only = (...n) => k => n.some(n => k === `720-0${String(n).padStart(2, '0')}.ts`), run = async (n, which, body) => cliRun([(await serve({ instead: k => which(k) && body })).url + '/ts/master.m3u8', '--pick', '720p', '-o', out(n + '.mp4')]);
+    const [one, all, some, words] = await Promise.all([run('empty1', only(5), gone), run('empty2', k => k.endsWith('.ts'), gone), run('empty3', only(3, 4, 8), gone), run('empty4', only(3, 4, 5, 6, 7, 8, 9), sorry)]);
+    check(one.includes('"finished"') && [2, 3, 4].every(n => !fs.existsSync(out(`empty${n}.mp4`))) && all.includes('linkExpired(404)') && some.includes('linkExpired(404)') && words.includes('linkExpired(403)'), [one, all, some, words].join('\n'));
+  },
+  // Nobody can have these, so there has to be an end to it. This takes about a minute.
+  async 'a piece that always breaks off'() {
+    const run = async (n, piece) => { const s = await serve({ broken: [piece] }), r = await cliRun([s.url + '/fmp4/master.m3u8', '--pick', '720p', '-o', out(n)], noTools, 100000); return [r, s.stats.hits['/fmp4' + piece]]; }, [[a, n], [b]] = await Promise.all([run('broken.mp4', '/v005.m4s'), run('broken0.mp4', '/v000.m4s')]);
+    check(a.includes('"finished"') && b.includes('failed: network') && !fs.existsSync(out('broken0.mp4')), a + b); const t = await times(out('broken.mp4')); check(t.length === 660 && Math.abs(Math.max(...t) - 23.97) < 0.1, `${t.length} pictures until ${Math.max(...t)}`); return `given up after ${n} times`;
+  },
+  async 'a key that never comes'() { const s = await serve({ stumble: { 'key.bin': Array(99).fill(503) } }); const r = await cliRun([s.url + '/enc/index.m3u8', '--pick', 'Video', '-o', out('nokey.mp4')], noTools), n = Object.keys(s.stats.hits).filter(k => k.endsWith('.ts')).length; check(r.includes('failed: http(503)') && n === 0, `${r}, ${n} pieces fetched for nothing`); },
   async 'the key doesn’t come at once'() { const s = await serve({ stumble: { 'key.bin': [503, 503, 503, 503, 503] } }); const r = await cliRun([s.url + '/enc/index.m3u8', '--pick', 'Video', '-o', out('key.mp4')]); check(r.includes('"finished"'), r); return good(out('key.mp4')); },
   async 'no more than three connections'() { const s = await serve({ most: 3, latency: 150 }), t = Date.now(); const r = await cliRun([s.url + '/ts/master.m3u8', '--pick', '720p', '-o', out('three.mp4')]); check(r.includes('"finished"'), r); check(Date.now() - t < 12000, `took ${Date.now() - t} ms`); await good(out('three.mp4')); return `${s.stats.refused} refused`; },
   async 'pieces of one file, and a server that sends another one'() {
@@ -120,7 +155,7 @@ const tests = {
   },
 };
 
-let failed = 0;
+let failed = 0; const only = process.argv[3]; if (only) for (const n of Object.keys(tests)) if (!n.includes(only)) delete tests[n];
 await Promise.all(Object.entries(tests).map(async ([name, f]) => {
   try { const note = await f(); console.log(`  ok   ${name}${note ? ' — ' + note : ''}`); } catch (e) { failed++; console.log(`  FAIL ${name}: ${e.message.slice(0, 400)}`); }
 }));

@@ -45,6 +45,8 @@ public final class ContentFinder: @unchecked Sendable {
         public var name: String
         /// What the page calls it.
         public var title: String?
+        /// Nobody has said yet what this video is called. So far, it goes by the page, or by a link to it.
+        public var needsTitle = false
         /// The file, or the page that a video is on.
         public var url: URL
         /// Where it was found.
@@ -60,6 +62,8 @@ public final class ContentFinder: @unchecked Sendable {
         public var request: RequestSpec
         /// It turned out not to be there, or to be the same as something else. Take it off the list.
         public var isGone = false
+        /// The one that is in the list instead, if this is the same. What the user wants with this goes for that.
+        public var heir: Int?
     }
 
     public struct Progress: Equatable, Sendable {
