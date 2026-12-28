@@ -76,10 +76,13 @@ enum Snapshots {
             let linked = c.downloads.last!
             w.showVideo(on: URL(string: "https://www.youtube.com/watch?v=aqz-KE-bpKQ")!, startNow: false)
             let page = c.add(offer("/site/", "Field Guide.html"), provisional: true); c.begin(page); w.ask(about: page)
+            var stream = offer("/stream", "Late show.mp4")
+            stream.source = .hls(playlist: url("/gone.m3u8"), audio: nil)
+            let show = c.add(stream); c.begin(show); w.showProgress(show)
             w.showGrab(start: base + "/site/")
             w.check(finished[1])
             try? await Task.sleep(for: .seconds(2.5))
-            shoot("card-\(zip.id)", "card-zip"); shoot("card-\(twin.id)", "card-twin"); shoot("card-\(linked.id)", "card-linked"); shoot("card-\(page.id)", "card-page"); if let key = w.open.keys.first(where: { $0.hasPrefix("video-") }) { shoot(key, "video-page") }; shoot("check-\(finished[1].id)", "check")
+            shoot("card-\(zip.id)", "card-zip"); shoot("card-\(twin.id)", "card-twin"); shoot("card-\(linked.id)", "card-linked"); shoot("card-\(page.id)", "card-page"); shoot("card-\(show.id)", "card-stream"); if let key = w.open.keys.first(where: { $0.hasPrefix("video-") }) { shoot(key, "video-page") }; shoot("check-\(finished[1].id)", "check")
             if let key = w.open.keys.first(where: { $0.hasPrefix("grab-") }) { shoot(key, "grab") }
             // Two queues, and a data limit that has been reached.
             c.settings.queues.append(Queue(id: "night", name: "Overnight"))

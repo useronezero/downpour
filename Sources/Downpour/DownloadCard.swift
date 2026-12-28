@@ -213,7 +213,7 @@ struct DownloadCard: View {
         } else if stage == .running, d.record.source?.needsBrowser == true, state.isUpdatingLink || d.record.error?.needsFreshLink == true {
             // The addresses of its pieces came from a player, and only a player can get new ones.
             Panel {
-                Label(d.record.error == .differentFile ? "That was another video, or another quality" : "The addresses of a video only work for a while", systemImage: "link").fontWeight(.medium).foregroundStyle(d.tint).fixedSize(horizontal: false, vertical: true)
+                Label(d.record.error == .differentFile ? "That was another video, or another quality" : "This video’s address has expired", systemImage: "link").fontWeight(.medium).foregroundStyle(d.tint).fixedSize(horizontal: false, vertical: true)
                 Text("Play the video in your browser and click Download there, in the same quality as before. It carries on from here.").foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 if let page = d.record.page { Button("Open web page") { NSWorkspace.shared.open(page) } }
             }

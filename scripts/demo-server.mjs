@@ -52,6 +52,7 @@ http.createServer((q, r) => {
   const u = new URL(q.url, 'http://x');
   if (u.pathname.startsWith('/landscape/')) { const b = landscape(parseInt(u.pathname.slice(11)) || 0); r.writeHead(200, { 'content-type': 'image/png', 'content-length': b.length }); return r.end(b); }
   if (pages[u.pathname]) { r.writeHead(200, { 'content-type': 'text/html' }); return r.end(pages[u.pathname]); }
+  if (u.pathname === '/gone.m3u8') { r.writeHead(403); return r.end(); }
   if (u.pathname === '/dies' && (globalThis.t0 ??= Date.now()) + 3500 < Date.now()) { r.writeHead(403); return r.end(); }
   const whole = u.pathname === '/bundle.zip' ? photos : null, made = u.pathname.startsWith('/site/') ? 400_000 + u.pathname.length * 97_311 : 5e6;
   const size = whole?.length ?? +(u.searchParams.get('size') ?? made); let a = 0, b = size - 1; const m = /bytes=(\d+)-(\d*)/.exec(q.headers.range ?? ''); if (m) { a = +m[1]; if (m[2]) b = Math.min(b, +m[2]); }
