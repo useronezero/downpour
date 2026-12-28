@@ -205,7 +205,7 @@ public enum MediaInspector {
         do {
             let (text, address) = try await Fetcher(visitor.aimed(at: page), proxy: proxy, border: border).text(page)
             return await border.isHarmless(text, at: address)
-        } catch DownloadError.http(300..<400) { return false } catch { return !border.leavesOutYouTube }
+        } catch DownloadError.unsupported { return false } catch { return !border.leavesOutYouTube }
     }
 
     // MARK: Wording

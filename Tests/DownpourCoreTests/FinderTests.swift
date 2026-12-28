@@ -1,3 +1,4 @@
+import os
 import XCTest
 @testable import DownpourCore
 
@@ -647,8 +648,10 @@ final class FinderTests: XCTestCase {
         XCTAssertLessThanOrEqual(asked.count, 13, "it isn't sent again for their names")
         // After a few answers, the site wants to see a person. That is no word against the videos.
         for (known, most) in [(0, 6), (7, 13)] {
+            // Whichever are asked about first.
+            let answers = OSAllocatedUnfairLock(initialState: 0)
             let (all, asked) = try await watch(Self.lessons.map { "<iframe src='https://www.youtube.com/embed/\($0)'></iframe>" }.joined()) { page in
-                guard Self.lessons.prefix(known).contains(page.lastPathComponent) else { throw EngineRoom.explain("ERROR: [youtube] \(page.lastPathComponent): Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication.") }
+                guard Self.lessons.contains(page.lastPathComponent), answers.withLock({ $0 += 1; return $0 <= known }) else { throw EngineRoom.explain("ERROR: [youtube] \(page.lastPathComponent): Sign in to confirm you’re not a bot. Use --cookies-from-browser or --cookies for the authentication.") }
                 return try Self.onYouTube(page)
             }
             XCTAssertEqual(all.compactMap { ContentFinder.video(at: $0.url) }.sorted(), Self.lessons.map { "youtube:" + $0 }, "\(known)")
