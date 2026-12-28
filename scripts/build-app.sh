@@ -24,6 +24,7 @@ if [ "${ENGINE:-yes}" != no ]; then
   scripts/get-engine.sh .build/engine
   mkdir "$RES/Engine"
   cp .build/engine/{yt-dlp.zip,qjs-arm64,qjs-x86_64,versions.json} Assets/Engine/Acknowledgements.txt "$RES/Engine/"
+  [ "$IDENTITY" = - ] || scripts/sign-engine.sh "$RES/Engine" "$IDENTITY"
 fi
 
 # Firefox takes its extension as one file. Mozilla has to sign it for regular Firefox (see docs/firefox.md);
