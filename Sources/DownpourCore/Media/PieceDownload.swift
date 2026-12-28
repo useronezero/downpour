@@ -16,7 +16,8 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     /// So little that nobody minds fetching it again.
     static let little: Int64 = 1 << 20
     private static let most = 32
-    private static let largest: Int64 = 2 << 30
+    /// A film that comes in one piece can be as large as that. One of many can't.
+    private static let largest: Int64 = 64 << 30
 
     private let tracks: [StreamPlan.Track]
     private let parts: [[StreamPlan.Part]]
@@ -228,7 +229,7 @@ final class PieceDownload: PartJob, @unchecked Sendable {
         for (i, piece) in zip(next.indices, next) {
             try Task.checkCancellation()
             guard case .here = piece else { new.append(.missing); continue }
-            let data = try Data(contentsOf: file(Place(track: t, index: i)))
+            let data = try Data(contentsOf: file(Place(track: t, index: i)), options: .mappedIfSafe)
             try output.write(data, count: data.count, at: end)
             end += Int64(data.count)
             new.append(.added(Int64(data.count)))
@@ -370,7 +371,7 @@ final class PieceDownload: PartJob, @unchecked Sendable {
         var key: Data?
         if let k = part.key { key = try await keys.key(k.url) }
         let request = tracks[0].request.urlRequest(to: part.url, range: part.range.map { "bytes=\($0.lowerBound)-\($0.upperBound - 1)" })
-        try await worker.fetch(request, to: scratch, range: part.range, most: Self.largest, onBytes: onBytes)
+        try await worker.fetch(request, to: scratch, range: part.range, most: Self.largest / Int64(min(32, parts[place.track].count)), onBytes: onBytes)
         let raw = try Data(contentsOf: scratch, options: .mappedIfSafe)
         // A range of a file is what it says. Any other answer can be anything, and still be called a success.
         if part.range == nil {
