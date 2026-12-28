@@ -43,7 +43,7 @@ final class ContentSearch: @unchecked Sendable {
         }
     }
     /// A page can name as much as it likes. This is as far as it gets.
-    enum Most { static let finds = 5000, addresses = 30_000, reads = 200, scripts = 40, frames = 20, landings = 10, playlists = 60, questions = 12, videos = 500, looks = 2000, trials = 400 }
+    enum Most { static let finds = 5000, addresses = 30_000, reads = 200, scripts = 40, frames = 20, landings = 10, playlists = 60, questions = 12, videos = 500, looks = 2000, trials = 400, behindALink = 100 }
 
     let page: URL
     let border: Border
@@ -510,6 +510,7 @@ final class ContentSearch: @unchecked Sendable {
             if paper == .script { tips.removeAll { ContentFinder.isRemark($0.url) } }
             // The page has a link to this, so it is a file of its own as well. Lists of a site's pages are for search engines.
             else if from.way == .link, !start.contains("<urlset"), !start.contains("<sitemapindex") { settle(from, answer.info, answer.type) }
+            if paper == .data, from.way == .link, Self.isArchive(tips) { tips = [] }
         }
         for tip in tips { if Task.isCancelled { return }; consider(tip) }
     }
@@ -518,12 +519,21 @@ final class ContentSearch: @unchecked Sendable {
     private func scanLanding(_ answer: Answer, _ from: Tip) {
         let text = PageScan.text(of: answer.data, contentType: answer.info.mime), address = answer.info.finalURL, page = PageScan.html(text, at: address, most: Most.addresses)
         let folder = address.absoluteString.hasSuffix("/") ? address.path : address.path + "/"
-        for r in page.references + page.extras where r.kind == .link || r.kind == .frame {
-            guard !Task.isCancelled else { return }
-            guard let kind = ContentFinder.kind(of: r.url), kind != .picture || r.url.path.hasPrefix(folder) else { continue }
-            consider(Tip(url: r.url, way: .link, text: r.text, page: address, name: r.name, type: r.type, distance: 2, isForeign: from.isForeign))
+        var tips = (page.references + page.extras).compactMap { r -> Tip? in
+            guard r.kind == .link || r.kind == .frame, let kind = ContentFinder.kind(of: r.url), kind != .picture || r.url.path.hasPrefix(folder) else { return nil }
+            return Tip(url: r.url, way: .link, text: r.text, page: address, name: r.name, type: r.type, distance: 2, isForeign: from.isForeign)
         }
-        for tip in mentions(in: text, at: page.base ?? address, from, isDoubtful: true, isForeign: from.isForeign || !isInside(address)) where ContentFinder.kind(of: tip.url).map({ $0 != .picture }) ?? false { consider(tip) }
+        tips += mentions(in: text, at: page.base ?? address, from, isDoubtful: true, isForeign: from.isForeign || !isInside(address)).filter { ContentFinder.kind(of: $0.url).map { $0 != .picture } ?? false }
+        guard !Self.isArchive(tips) else { return }
+        for tip in tips { if Task.isCancelled { return }; consider(tip) }
+    }
+
+    /// With this many files behind a single link, such as "Downloads" in a menu, it isn't about this page any more. It is all
+    /// that somebody has ever published.
+    private static func isArchive(_ tips: [Tip]) -> Bool {
+        var files = Set<String>()
+        for tip in tips where ContentFinder.kind(of: tip.url) != nil { files.insert(ContentFinder.key(tip.url)); if files.count > Most.behindALink { return true } }
+        return false
     }
 
     /// - Parameter other: "video/1.mp4" in a file of data can mean next to the page, or next to that file.

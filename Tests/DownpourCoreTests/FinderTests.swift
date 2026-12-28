@@ -1130,6 +1130,18 @@ final class FinderTests: XCTestCase {
         XCTAssertEqual(progress.note?.contains("may be more"), true)
     }
 
+    /// "Downloads" in the menu of a website leads to everything that it has, on every one of its pages.
+    func testSomebodysArchive() async throws {
+        func links(_ name: String, _ count: Int) -> String { (1...count).map { "<a href=/f/\(name)\($0).zip>\($0)</a><a href='/f/\(name)\($0).zip#x'>again</a>" }.joined() }
+        func data(_ name: String, _ count: Int) -> PageServer.Reply { text("[" + (1...count).map { "\"/f/\(name)\($0).zip\"" }.joined(separator: ",") + "]", "application/json") }
+        var replies = ["/": html("<title>About us</title><a href=/downloads/>Downloads</a><a href=/get/tool>Download the tool</a><a href=/all.json>All of them</a><a href=/few.json>The latest</a><script>load('/gallery.json')</script>"),
+                       "/downloads/": html(links("old", 150)), "/get/tool": html(links("tool", 90)), "/all.json": data("all", 150), "/few.json": data("few", 5), "/gallery.json": data("mine", 150)]
+        for (name, count) in [("old", 150), ("tool", 90), ("all", 150), ("few", 5), ("mine", 150)] { for n in 1...count { replies["/f/\(name)\(n).zip"] = file("application/zip") } }
+        let site = try PageServer(replies), (_, left, _) = try await finish(finder(site.base.appendingPathComponent("/")), 60)
+        let names = left.map { $0.name.prefix { $0.isLetter } }
+        XCTAssertEqual(["old", "tool", "all", "few", "mine"].map { name in names.filter { $0 == name }.count }, [0, 90, 1, 6, 150], "what the page itself loads is part of it, and the lists are files as well")
+    }
+
     func testNumbersCloseUp() async throws {
         // Three videos of the same name. The first two aren't there.
         let site = try PageServer(["/": html("<title>Rain</title><video src=/a/720.mp4></video><video src=/b/720.mp4></video><video src=/c/720.mp4></video><video src=/d/720.mp4></video>"), "/c/720.mp4": file("video/mp4"), "/d/720.mp4": file("video/mp4")])
