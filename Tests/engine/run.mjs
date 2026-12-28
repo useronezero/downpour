@@ -239,6 +239,8 @@ const tests = {
     same(r, s.sha()); check(r.seconds > 3.5 && r.seconds < 8, `took ${r.seconds}`);
     return `${(12 / r.seconds).toFixed(2)} MB/s`;
   },
+  // Under a limit, only a part is asked for at first. It must not pass for the whole file.
+  async 'speed limit, and a server that keeps the size to itself'() { const s = await serve({ size: 6 * MB, secretSize: true }); same(await run('limit3', [s.url + '/f.bin', '-l', String(4 * MB)]), s.sha()); same(await run('nolimit3', [s.url + '/f.bin']), s.sha()); },
   async 'no range support and drops: starts over'() {
     let n = 0;
     const s = await serve({ size: 6 * MB, noRange: true, drop: { chance: 0.7, within: 5 * MB } });

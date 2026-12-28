@@ -98,7 +98,8 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
                 if isTurnedAway, fruitless < 3 { plan = try await look(isFresh: true) }
                 // What a site doesn't give to Downpour, it perhaps gives to yt-dlp.
                 else if isPage, hasLittle { plan.isOurs = false }
-                else { throw isTurnedAway && !isPage ? DownloadError.linkExpired(code) : e }
+                // For a page, there is no link that the user could update.
+                else { throw !isTurnedAway ? e : isPage ? .http(code) : DownloadError.linkExpired(code) }
             }
         }
     }

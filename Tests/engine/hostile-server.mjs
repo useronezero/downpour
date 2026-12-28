@@ -100,7 +100,7 @@ export function serve(o) {
       if (start >= file.size) { res.writeHead(416, { 'content-range': `bytes */${file.size}` }); return res.end(); }
       status = 206;
       const shown = o.wrongPart && Math.random() < o.wrongPart ? start + 4096 : start;
-      headers['content-range'] = `bytes ${shown}-${end - 1}/${file.size}`;
+      headers['content-range'] = `bytes ${shown}-${end - 1}/${o.secretSize ? '*' : file.size}`;
     }
     if (!o.noRange) headers['accept-ranges'] = 'bytes';
     if (!o.chunked) headers['content-length'] = end - start;

@@ -361,6 +361,12 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         candidate.total = r.total
 
         guard let expected = lock.withLock({ map?.total }) else {
+            // Nobody knows how much is missing after the part that was asked for. So ask for the whole file.
+            if r.total == nil, c.to != nil {
+                sendRangeHeader = false
+                c.reason = .reconfigured
+                return false
+            }
             c.failure = establish(candidate, size: r.total)
             guard c.failure == nil else { return false }
             ranges = r.total == nil ? .no : .yes

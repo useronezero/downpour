@@ -177,6 +177,11 @@ const tests = {
     fs.mkdirSync(at, { recursive: true }); fs.writeFileSync(path.join(at, 'playlist.json'), JSON.stringify({ clip_id: 'c', base_url: '../../fmp4/', video: [track('v', { mime_type: 'video/mp4', codecs: 'avc1.64', width: 1280, height: 720 })], audio: [track('a', { mime_type: 'audio/mp4', codecs: 'mp4a.40.2' })] }));
     const r = (await sh(cli, [w.url + '/v/playlist/playlist.json', '--pick', '720p', '-o', out('vimeo.mp4')], { env: { ...process.env, DOWNPOUR_NO_TOOLS: '1' } })).stdout; check(r.includes('"finished"'), r); w.close(); return good(out('vimeo.mp4'));
   },
+  async 'a server that takes back its address for good'() {
+    // More than a little is there by then, so nobody starts from the beginning. The next time, it goes on.
+    let w, isOver = true; const a = ['--pick', '720p', '-n', '1', '-o', out('over.mp4')]; w = await world('over', () => one(w.url), { speed: 1 << 17, refuse: (u, q) => isOver && !/=0-/.test(q.headers.range) ? 403 : 0, serve: (u, q, r) => { if (!isOver) return; send(fs.readFileSync(path.join(root, 'src720.mp4')), q, r, { speed: 1 << 17, cut: 3e6 }); return true; } });
+    gaveUp(await w.run(a), 'http(403)'); check(asks(w) === 'ask,ask,ask,ask' && kept('over.mp4') === 'picture-22.part,picture-22.state', asks(w) + kept('over.mp4')); isOver = false; const n = w.asked.length; done(await w.run(a)); check(w.asked.slice(n).every(q => !/=0-/.test(q.headers.range)), 'from the beginning'); w.close(); original('over.mp4', 'src720.mp4');
+  },
   async 'a server without ranges'() {
     let w; w = await world('whole', () => info(picture(w.url, { url: w.url + '/src720.mp4', acodec: 'mp4a' })), { noRange: true });
     const r = await w.run(['--pick', '720p', '-o', out('whole.mp4')]); check(r.includes('"finished"') && r.includes(`"total":${fs.statSync(path.join(root, 'src720.mp4')).size}`), r); w.close(); return good(out('whole.mp4'));
