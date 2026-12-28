@@ -139,8 +139,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
             LinksView(links: links, center: self.center) { chosen, startNow in
                 self.close(key)
                 let added = self.center.add(chosen.map(\.offer))
-                self.center.enqueue(added)
-                if startNow { self.center.startQueue() }
+                if startNow { self.center.download(added) } else { self.center.enqueue(added) }
                 self.showMain()
             } cancel: { self.close(key) }
         }
@@ -181,9 +180,9 @@ final class WindowManager: NSObject, NSWindowDelegate {
     ///   - visitor: who to be: the browser's cookies, for pages that need a login.
     ///   - isAll: false if the browser is still going through the page, and more will come.
     @discardableResult
-    func showFinder(on page: URL, title: String? = nil, leads: [ContentFinder.Lead] = [], visitor: RequestSpec? = nil, isAll: Bool = true) -> FinderModel {
+    func showFinder(on page: URL, title: String? = nil, leads: [ContentFinder.Lead] = [], visitor: RequestSpec? = nil, isAll: Bool = true, leavesOutYouTube: Bool = false) -> FinderModel {
         let old = finders.first { $0.value.page == page }, model = old?.value ?? newFinder()
-        model.look(at: page, title: title, leads: leads, visitor: visitor, isAll: isAll)
+        model.look(at: page, title: title, leads: leads, visitor: visitor, isAll: isAll, leavesOutYouTube: leavesOutYouTube)
         show(model, old?.key ?? "find-\(UUID())")
         return model
     }

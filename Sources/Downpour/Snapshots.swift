@@ -246,8 +246,27 @@ enum Snapshots {
 
         await press("h", 4); await press("e", 14); await press("r", 15)
         await check("typing filters", model.words == "her" && (1..<all.count).contains(model.shown.count), (model.words, model.shown.count))
+        model.setTicked(third, true) // the filter hides it
+        await press("\r", 36)
+        await check("Return in the filter goes to the list, and downloads nothing", model.downloads.count == 3 && window.firstResponder === table && model.list.ticked == [third], (model.downloads.count, window.firstResponder as Any))
+        model.setTicked(third, false)
+        await press("e", 14)
         await press("\u{1b}", 53)
         await check("Escape shows everything again", model.words.isEmpty && model.shown.count == all.count && window.firstResponder === table, (model.words, window.firstResponder as Any))
+
+        await wait(0.6); await click(name(first), count: 2)
+        await check("a double click on a finished one shows it, and doesn't download it again", model.downloads.count == 3 && Main.delegate.windows.open.keys.contains { $0.hasPrefix("card-") }, model.downloads.count)
+        Main.delegate.windows.open.filter { $0.key.hasPrefix("card-") }.values.forEach { $0.close() }
+        window.makeKeyAndOrderFront(nil); window.makeFirstResponder(table)
+        await press(Character(UnicodeScalar(NSEndFunctionKey)!), 119, .function)
+        await check("End goes to the last one", model.current == model.shown.last, model.current as Any)
+        await press(up, 126, arrows)
+        await check("and the arrows go on from there", model.current == model.shown[model.shown.count - 2], model.current as Any)
+        await press(Character(UnicodeScalar(NSHomeFunctionKey)!), 115, .function)
+        if let d = model.download(of: first) { Main.delegate.center.remove([d], deleteFiles: false) }
+        model.tickAll()
+        await check("what was removed from the downloads can be ticked again", model.list.ticked.contains(first) && !model.list.ticked.contains(third), model.list.ticked.count)
+        model.tickNone()
 
         model.kind = .picture
         await wait(0.3)

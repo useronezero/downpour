@@ -7,6 +7,8 @@ final class MiniServer: @unchecked Sendable {
     let body: Data
     var speed = 0
     var status = 200
+    /// From here on, it says nothing more.
+    var silentFrom = Int.max
     private let listener: NWListener
     private let queue = DispatchQueue(label: "server")
     var url: URL { URL(string: "http://127.0.0.1:\(listener.port!.rawValue)/file.zip")! }
@@ -44,6 +46,7 @@ final class MiniServer: @unchecked Sendable {
     }
 
     private func send(_ c: NWConnection, _ from: Int, _ to: Int) {
+        guard from < silentFrom else { return }
         guard from < to else { return read(c, Data()) }
         let n = min(to - from, speed > 0 ? max(1024, speed / 50) : 1 << 20)
         c.send(content: body.subdata(in: from..<from + n), completion: .contentProcessed { [weak self] e in
@@ -51,6 +54,28 @@ final class MiniServer: @unchecked Sendable {
             if self.speed > 0 { self.queue.asyncAfter(deadline: .now() + 0.02) { self.send(c, from + n, to) } } else { self.send(c, from + n, to) }
         })
     }
+}
+
+/// A small second disk to fill up: DOWNPOUR_TEST_VOLUME=/Volumes/Something. Tests run side by side, so it goes to one at a time.
+final class SmallDisk {
+    let url: URL
+    private let turn: Int32
+    private var ballast: URL { url.appendingPathComponent("ballast") }
+
+    init() throws {
+        guard let path = ProcessInfo.processInfo.environment["DOWNPOUR_TEST_VOLUME"] else { throw XCTSkip("no second disk") }
+        url = URL(fileURLWithPath: path)
+        turn = open(path + "/.turn", O_RDWR | O_CREAT, 0o600)
+        flock(turn, LOCK_EX)
+    }
+    /// Fills the disk until there is only this much room.
+    func leave(_ room: Int) throws {
+        try? FileManager.default.removeItem(at: ballast)
+        let free = try XCTUnwrap(URL(fileURLWithPath: url.path).resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity)
+        try Data(count: max(0, free - room)).write(to: ballast)
+    }
+    func makeRoom() { try? FileManager.default.removeItem(at: ballast) }
+    func giveBack() { makeRoom(); close(turn) }
 }
 
 @MainActor
@@ -104,6 +129,27 @@ final class CenterTests: XCTestCase {
         c.begin(again)
         try await wait { finished == 2 }
         XCTAssertEqual(again.record.name, "file (1).zip")
+    }
+
+    /// Quitting right after a pause must not cost what came last. Not even if a note is only just being written.
+    func testAPauseIsOverWhenItIsNotedDown() async throws {
+        let server = try MiniServer(size: 4_000_000)
+        server.silentFrom = 2_000_000
+        var options = EngineOptions(), late: [String] = []
+        options.connections = 1
+        func note(_ n: Int) -> URL { home.appendingPathComponent("\(n).state") }
+        let jobs = (0..<40).map { SegmentedDownload(spec: RequestSpec(url: server.url), part: home.appendingPathComponent("\($0).part"), state: note($0), options: options) }
+        jobs.forEach { $0.start() }
+        // They all start to write at about the same time.
+        try await wait { (0..<40).contains { FileManager.default.fileExists(atPath: note($0).path) } }
+        await withTaskGroup(of: String?.self) { group in
+            for (n, job) in jobs.enumerated() {
+                let note = note(n)
+                group.addTask { await withCheckedContinuation { done in job.stop { let (noted, had) = (SegmentedDownload.received(note), job.snapshot().received); done.resume(returning: noted == had ? nil : "\(noted) of \(had)") } } }
+            }
+            for await l in group { if let l { late.append(l) } }
+        }
+        XCTAssertEqual(late, [])
     }
 
     func testPauseQuitAndResume() async throws {
@@ -706,10 +752,10 @@ final class CenterTests: XCTestCase {
         XCTAssertEqual(c.settings.queues[0].schedule.stop, 7 * 60)
     }
 
-    /// Needs a second disk: DOWNPOUR_TEST_VOLUME=/Volumes/Something
     func testAnotherDiskAndAFullOne() async throws {
-        guard let path = ProcessInfo.processInfo.environment["DOWNPOUR_TEST_VOLUME"] else { throw XCTSkip("no second disk") }
-        let volume = URL(fileURLWithPath: path), server = try MiniServer(size: 4_000_000), huge = try MiniServer(size: 80_000_000)
+        let disk = try SmallDisk()
+        defer { disk.giveBack() }
+        let volume = disk.url, path = volume.path, server = try MiniServer(size: 4_000_000), huge = try MiniServer(size: 80_000_000)
         server.speed = 400_000
         let c = center()
         let d = c.add(.init(request: RequestSpec(url: server.url)), provisional: true)

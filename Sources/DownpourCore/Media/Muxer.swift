@@ -11,19 +11,19 @@ enum Muxer {
         // Sites aren't always right about what they send.
         var inputs = given.map { Input(url: $0.url, container: container(of: $0.url) ?? $0.container, isVideo: $0.isVideo) }
         if soundOnly { return try MP4Joiner.join(inputs.map(\.url), in: work, soundOnly: true) }
+        // A file that is complete can have more in it than a picture and a sound, such as other languages. And an MP3 is one.
+        if inputs.count == 1, isComplete(inputs[0]) { return try keep(inputs[0], in: work) }
+        // Everything else makes a second copy.
+        try PartFile.makeSure(of: PartFile.size(of: inputs.map(\.url)), in: work)
         // A video that is a file can have its sound in a stream, which often has another container.
         if inputs.contains(where: { $0.container == "mp4" }) {
             for i in inputs.indices where ["ts", "aac"].contains(inputs[i].container) {
                 let mp4 = work.appendingPathComponent("converted-\(i).mp4")
-                try? FileManager.default.removeItem(at: mp4)
                 try await TSRemuxer.remux([inputs[i].url], to: mp4)
                 inputs[i] = Input(url: mp4, container: "mp4", isVideo: inputs[i].isVideo)
             }
         }
         let files = inputs.map(\.url), kinds = Set(inputs.map(\.container))
-        // A file that is complete can have more in it than a picture and a sound, such as other languages. And an MP3 is one.
-        if inputs.count == 1, kinds == ["mp4"] ? MP4Joiner.isComplete(files[0]) : kinds == ["webm"] ? WebMJoiner.isComplete(files[0]) : kinds.isDisjoint(with: ["ts", "aac"]) { return try keep(inputs[0], in: work) }
-
         var problem: DownloadError?
         do {
             if kinds == ["mp4"] { return try MP4Joiner.join(files, in: work) }
@@ -47,10 +47,23 @@ enum Muxer {
             do {
                 try await TSRemuxer.remux(files, to: mp4)
                 return mp4
-            } catch { try? FileManager.default.removeItem(at: mp4) }
+            } catch {
+                try Task.checkCancellation()
+                if case .diskFull = DownloadError(error) { throw error }
+                // It is something unusual, and stays as it is.
+            }
         }
         guard inputs.count == 1 else { throw problem ?? .unsupported("The sound and picture of this video don’t fit together. Try another quality.") }
         return try keep(inputs[0], in: work)
+    }
+
+    private static func isComplete(_ input: Input) -> Bool {
+        switch input.container {
+        case "mp4": MP4Joiner.isComplete(input.url)
+        case "webm": WebMJoiner.isComplete(input.url)
+        case "ts", "aac": false
+        default: true
+        }
     }
 
     /// Nothing to join, so it stays as it is.

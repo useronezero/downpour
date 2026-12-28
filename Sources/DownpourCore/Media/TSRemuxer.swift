@@ -5,7 +5,25 @@ import Foundation
 /// Converts MPEG transport streams with H.264 or HEVC video and AAC sound to MP4, without ffmpeg and
 /// without re-encoding.
 enum TSRemuxer {
+    /// Leaves nothing behind if it doesn't work out.
     static func remux(_ inputs: [URL], to output: URL) async throws {
+        let folder = output.deletingLastPathComponent()
+        // The system writes to a file beside it at first, whose name begins the same.
+        func clear() {
+            for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] where name.hasPrefix(output.lastPathComponent) {
+                try? FileManager.default.removeItem(at: folder.appendingPathComponent(name))
+            }
+        }
+        clear()
+        do { try await write(inputs, to: output) } catch {
+            clear()
+            // When a disk is full, the system doesn't always say so.
+            if !Task.isCancelled { try PartFile.makeSure(of: PartFile.size(of: inputs), in: folder) }
+            throw error
+        }
+    }
+
+    private static func write(_ inputs: [URL], to output: URL) async throws {
         var streams: [Demuxed] = []
         for url in inputs { streams.append(try demux(try Data(contentsOf: url, options: .mappedIfSafe))) }
         let video = streams.lazy.compactMap(\.video).first
@@ -28,26 +46,22 @@ enum TSRemuxer {
         writer.startSession(atSourceTime: .zero)
 
         await withTaskGroup(of: Void.self) { group in
-            for (n, feed) in feeds.enumerated() {
+            for feed in feeds {
                 // Each is only ever touched by its own task.
-                nonisolated(unsafe) let (input, samples) = feed
+                nonisolated(unsafe) let (input, samples) = feed, writer = writer
                 group.addTask {
-                    await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
-                        var i = 0
-                        input.requestMediaDataWhenReady(on: DispatchQueue(label: "downpour.mux.\(n)")) {
-                            while input.isReadyForMoreMediaData {
-                                if i == samples.count || !input.append(samples[i]) {
-                                    input.markAsFinished()
-                                    done.resume()
-                                    return
-                                }
-                                i += 1
-                            }
-                        }
+                    // `requestMediaDataWhenReady` is made for this. But once in a few thousand times, on a busy Mac, its call
+                    // never comes, and the video would never be finished.
+                    for sample in samples {
+                        while !input.isReadyForMoreMediaData, writer.status == .writing, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(2)) }
+                        // Not when it isn't ready: that would be an exception, which nobody can catch.
+                        guard input.isReadyForMoreMediaData, !Task.isCancelled, input.append(sample) else { break }
                     }
+                    input.markAsFinished()
                 }
             }
         }
+        if Task.isCancelled { writer.cancelWriting(); throw CancellationError() }
         await writer.finishWriting()
         guard writer.status == .completed else { throw writer.error ?? DownloadError.unsupported("Couldn't write the video.") }
     }

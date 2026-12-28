@@ -34,9 +34,9 @@ async function world(name, answer, o = {}) {
   return w;
 }
 /** `speed` is in bytes per 10 ms, for each connection. */
-function send(data, q, r, { noRange, speed, cut } = {}) {
+function send(data, q, r, { noRange, speed, cut, etag } = {}) {
   const m = noRange ? null : /bytes=(\d+)-(\d*)/.exec(q.headers.range ?? ''), a = m ? +m[1] : 0, b = m && m[2] ? Math.min(+m[2], data.length - 1) : data.length - 1;
-  r.writeHead(m ? 206 : 200, { ...(m ? { 'content-range': `bytes ${a}-${b}/${data.length}` } : {}), 'content-length': b - a + 1 });
+  r.writeHead(m ? 206 : 200, { ...(m ? { 'content-range': `bytes ${a}-${b}/${data.length}` } : {}), ...(etag ? { etag } : {}), 'content-length': b - a + 1 });
   if (!speed && !cut) return r.end(data.subarray(a, b + 1));
   let at = a; const step = () => { if (r.destroyed) return; const n = Math.min(b + 1, at + (speed ?? 1 << 18)); r.write(data.subarray(at, n)); at = n; if (at > b) r.end(); else if (cut && at - a >= cut) setTimeout(() => q.socket.destroy(), 20); else setTimeout(step, 10); }; step();
 }
@@ -105,6 +105,10 @@ const tests = {
   async 'a file that is replaced half-way'() {
     let w, n = 0; const data = fs.readFileSync(path.join(root, 'src720.mp4')), other = Buffer.concat([data, Buffer.alloc(1000)]); w = await world('swap', () => one(w.url), { serve: (u, q, r) => { send(++n > 6 ? other : data, q, r, { speed: 1 << 14, cut: 6e5 }); return true; } });
     gaveUp(await w.run(['--pick', '720p', '-n', '4', '-o', out('swap.mp4')]), 'fileChanged'); w.close();
+  },
+  async 'another file of the same size, the next day'() {
+    let w, day = 1; const a = ['--pick', '720p', '-n', '1', '-o', out('next.mp4')], data = fs.readFileSync(path.join(root, 'src720.mp4')); w = await world('next', () => one(w.url), { serve: (u, q, r) => { send(data, q, r, { speed: 1 << 17, etag: `"${day}"` }); return true; } });
+    const r = await w.run([...a, '--stop-after', '4500000']); check(r.includes('stopped'), r); day = 2; gaveUp(await w.run(a), 'fileChanged'); day = 1; done(await w.run(a)); w.close(); original('next.mp4', 'src720.mp4');
   },
   async 'a size that makes no sense'() {
     let w; w = await world('huge', () => one(w.url), { serve: (u, q, r) => { r.writeHead(206, { 'content-range': 'bytes 0-0/9223372036854775807', 'content-length': 1 }); r.end('x'); return true; } }); const t = Date.now(), r = await w.run(['--pick', '720p', '-o', out('huge.mp4')]); w.close(); check(r.includes('"failed') && Date.now() - t < 9000, r);

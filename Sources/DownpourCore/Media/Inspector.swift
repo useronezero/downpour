@@ -33,28 +33,53 @@ public struct MediaOffer: Codable, Equatable, Sendable {
 
 /// Works out which qualities a video is available in.
 public enum MediaInspector {
-    public static func inspect(_ spec: RequestSpec, proxy: ProxySettings? = nil) async -> MediaOffer {
-        do {
-            let fetcher = Fetcher(spec, proxy: proxy)
-            let (data, http) = try await fetcher.get(spec.url)
-            let base = http.url ?? spec.url
-            let text = String(decoding: data.prefix(4096), as: UTF8.self)
-            if text.contains("#EXTM3U") { return try await hls(String(decoding: data, as: UTF8.self), base: base, fetcher) }
-            if text.contains("<MPD") || text.contains("\"clip_id\"") { return try dash(data, base: base) }
-            return MediaOffer(choices: [], problem: "This isn't a video Downpour understands.")
-        } catch {
-            return MediaOffer(choices: [], problem: DownloadError(error).message)
+    /// - Parameters:
+    ///   - page: what has named it. A page on the internet can't have this look at anything in the user's own network.
+    ///   - leavesOutYouTube: for the extension from Google's store, which must have nothing to do with it.
+    public static func inspect(_ spec: RequestSpec, on page: URL?, proxy: ProxySettings? = nil, leavesOutYouTube: Bool = false) async -> MediaOffer {
+        await inspect(spec, proxy: proxy, border: Border(around: page, proxy: proxy, avoiding: leavesOutYouTube ? Border.youTube : []))
+    }
+    public static func inspect(_ spec: RequestSpec, proxy: ProxySettings? = nil) async -> MediaOffer { await inspect(spec, proxy: proxy, border: nil) }
+
+    private static func inspect(_ spec: RequestSpec, proxy: ProxySettings?, border: Border?) async -> MediaOffer {
+        do { return try await stream(spec, proxy: proxy, border: border).offer } catch { return MediaOffer(choices: [], problem: DownloadError(error).message) }
+    }
+
+    /// What a playlist has to offer, and what it takes to recognise it.
+    struct Stream {
+        var offer: MediaOffer
+        /// The playlists that it names, if it is an overview.
+        var inner: [URL] = []
+        /// Some of the pieces it is made of, at the best quality. Only the same video has the same.
+        var pieces: [URL] = []
+        var isSoundOnly = false
+    }
+
+    /// - Parameter known: what it says, and where that came from, if somebody has read it already.
+    static func stream(_ spec: RequestSpec, proxy: ProxySettings?, border: Border?, known: (data: Data, address: URL)? = nil) async throws -> Stream {
+        let fetcher = Fetcher(spec, proxy: proxy, border: border)
+        var data = known?.data ?? Data(), base = known?.address ?? spec.url
+        if known == nil {
+            let answer = try await fetcher.get(spec.url)
+            data = answer.0
+            base = answer.1.url ?? base
         }
+        let text = String(decoding: data.prefix(4096), as: UTF8.self)
+        if text.contains("#EXTM3U") { return try await hls(String(decoding: data, as: UTF8.self), base: base, fetcher) }
+        if text.contains("<MPD") || text.contains("\"clip_id\"") { return try dash(data, base: base) }
+        throw DownloadError.unsupported("This isn't a video Downpour understands.")
     }
 
     // MARK: HLS
 
-    private static func hls(_ text: String, base: URL, _ fetcher: Fetcher) async throws -> MediaOffer {
+    private static func hls(_ text: String, base: URL, _ fetcher: Fetcher) async throws -> Stream {
         let list = try HLSPlaylist(text, base: base)
         if list.isProtected { throw DownloadError.protected }
+        func pieces(_ l: HLSPlaylist) -> [URL] { some(l.segments.map(\.url)) }
         guard list.isMaster else {
             if list.isLive { throw DownloadError.unsupported("This is a live stream. Only finished videos can be downloaded.") }
-            return MediaOffer(choices: [MediaChoice(id: "hls", label: "Video", detail: clock(list.duration), ext: "mp4", source: .hls(playlist: base, audio: nil), url: base)])
+            let offer = MediaOffer(choices: [MediaChoice(id: "hls", label: "Video", detail: clock(list.duration), ext: "mp4", source: .hls(playlist: base, audio: nil), url: base)])
+            return Stream(offer: offer, pieces: pieces(list), isSoundOnly: ["aac", "mp3", "m4a", "ac3", "ec3"].contains(list.segments.first?.url.pathExtension.lowercased() ?? ""))
         }
 
         // One quality's playlist tells us the running time, and whether this can be downloaded at all.
@@ -74,8 +99,14 @@ public enum MediaInspector {
         if let sound {
             choices.append(MediaChoice(id: "audio", label: "Audio only", detail: clock(sample.duration), ext: "m4a", source: .hls(playlist: sound, audio: nil), url: base))
         }
-        return MediaOffer(choices: choices)
+        // Words and small pictures have playlists of their own.
+        let others = text.split(whereSeparator: \.isNewline).filter { $0.hasPrefix("#EXT-X-MEDIA:") || $0.hasPrefix("#EXT-X-I-FRAME-STREAM-INF:") }.prefix(1000)
+            .compactMap { HLSPlaylist.attributes(String($0.drop { $0 != ":" }.dropFirst()))["URI"].flatMap { URL(string: $0, relativeTo: base)?.absoluteURL } }
+        return Stream(offer: MediaOffer(choices: choices), inner: list.variants.map(\.url) + others, pieces: pieces(sample))
     }
+
+    /// The first, the middle and the last.
+    private static func some(_ list: [URL]) -> [URL] { list.isEmpty ? [] : [list[0], list[list.count / 2], list[list.count - 1]] }
 
     private static func bestPerHeight(_ variants: [HLSPlaylist.Variant]) -> [HLSPlaylist.Variant] {
         var best: [String: HLSPlaylist.Variant] = [:]
@@ -89,7 +120,7 @@ public enum MediaInspector {
 
     // MARK: DASH
 
-    private static func dash(_ data: Data, base: URL) throws -> MediaOffer {
+    private static func dash(_ data: Data, base: URL) throws -> Stream {
         let mpd = try DASHManifest(data, base: base)
         if mpd.isLive { throw DownloadError.unsupported("This is a live stream. Only finished videos can be downloaded.") }
         let usable = mpd.representations.filter { !$0.isProtected }
@@ -112,7 +143,8 @@ public enum MediaInspector {
             choices.append(MediaChoice(id: "audio-" + audio.id, label: "Audio only", detail: clock(mpd.duration), size: Int64(checked: Double(audio.bandwidth) / 8 * mpd.duration),
                                        ext: "m4a", source: .dash(manifest: base, video: nil, audio: audio.id), url: base))
         }
-        return MediaOffer(choices: choices)
+        let largest = usable.filter { $0.kind == .video }.max { $0.bandwidth < $1.bandwidth } ?? usable[0]
+        return Stream(offer: MediaOffer(choices: choices), pieces: largest.singleFile.map { [$0] } ?? some(largest.parts.filter { !$0.isHead }.map(\.url)))
     }
 
     // MARK: Sites that hide their videos
@@ -130,11 +162,17 @@ public enum MediaInspector {
     /// Reads the page itself, for sites that hide their videos.
     /// - Parameters:
     ///   - visitor: the browser's cookies, for videos that not everybody gets to see.
+    ///   - leavesOutYouTube: for the extension from Google's store, which must have nothing to do with it.
     ///   - renew: gets a newer engine, and says whether there was one.
-    public static func inspectPage(_ page: URL, as visitor: RequestSpec? = nil, renew: (@Sendable () async -> Bool)? = nil) async -> MediaOffer {
+    public static func inspectPage(_ page: URL, as visitor: RequestSpec? = nil, leavesOutYouTube: Bool = false, proxy: ProxySettings? = nil, renew: (@Sendable () async -> Bool)? = nil) async -> MediaOffer {
+        if leavesOutYouTube {
+            // The engine follows whatever is built into a page, so it doesn't get to see one that has something from there.
+            let border = Border(around: page, proxy: proxy, avoiding: Border.youTube), text = try? await Fetcher((visitor ?? RequestSpec(url: page)).aimed(at: page), proxy: proxy, border: border).text(page)
+            guard let text, !border.isIn(text.0, at: text.1) else { return MediaOffer(choices: [], problem: "No downloadable video was found on this page.") }
+        }
         for attempt in 0... {
             do {
-                var info = try await EngineRoom.shared.read(page, as: visitor, ["--no-playlist", "--playlist-items", "1"])
+                var info = try await EngineRoom.shared.read(page, as: visitor, ["--no-playlist", "--playlist-items", "1"] + (leavesOutYouTube ? ["--use-extractors", "default,-youtube.*"] : []))
                 if let first = (info["entries"] as? [[String: Any]])?.first { info = first }
                 return offer(info, page: page)
             } catch let problem as EngineRoom.Problem {

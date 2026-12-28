@@ -143,8 +143,6 @@ public enum FileNaming {
         name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         while name.hasPrefix(".") { name.removeFirst() }
         if name.isEmpty { return "download" }
-        // File systems allow 255 bytes. Leave room for " (12)" and the partial-file suffix.
-        let limit = 220
         if name.utf8.count > limit {
             let ext = (name as NSString).pathExtension
             var stem = (name as NSString).deletingPathExtension
@@ -153,6 +151,18 @@ public enum FileNaming {
             name = ext.isEmpty || ext.utf8.count > 20 ? stem : stem + "." + ext
         }
         return name
+    }
+
+    /// File systems allow 255 bytes. This leaves room for " (12)" and the partial-file suffix.
+    private static let limit = 220
+
+    /// "movie.mp4" → "movie (2).mp4". If the name is as long as names can be, its end makes room for the number.
+    static func numbered(_ name: String, _ n: Int) -> String {
+        let ext = (name as NSString).pathExtension, hasType = !ext.isEmpty && ext.utf8.count <= 20
+        var stem = hasType ? (name as NSString).deletingPathExtension : name
+        let end = " (\(n))" + (hasType ? "." + ext : "")
+        while !stem.isEmpty, stem.utf8.count + end.utf8.count > limit { stem.removeLast() }
+        return stem + end
     }
 
     /// "movie.mp4" → "movie (1).mp4" if the first is taken. `isTaken` lets callers count unfinished downloads too.

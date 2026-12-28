@@ -157,7 +157,7 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
                 lock.withLock { current = (n, job) }
                 made = try await job.run { [self] in
                     let s = job.snapshot()
-                    if s.totalIsExact, let total = s.total { try makeSure(of: total - s.received + tracks.flatMap(\.entries).reduce(0) { $0.plus($1.size) }) }
+                    if s.totalIsExact, let total = s.total { try PartFile.makeSure(of: total - s.received + tracks.flatMap(\.entries).reduce(0) { $0.plus($1.size) }, in: work) }
                     if n == 0 { announce() }
                 }
             }
@@ -170,8 +170,11 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
     /// An ordinary file is a job for the regular engine.
     private func fetchFile(_ track: StreamPlan.Track, _ n: Int, isSecondTry: Bool = false) async throws -> URL {
         let part = work.appendingPathComponent(track.name + ".part"), state = work.appendingPathComponent(track.name + ".state")
-        // The address is new, and can lead to another server with a date of its own. The size and the contents have to be the same.
-        SegmentedDownload.edit(state) { $0.finalURL = track.request.url; $0.etag = nil; $0.lastModified = nil }
+        // The address is new. On another server, the same file can have another date, and there its size and contents have to do.
+        SegmentedDownload.edit(state) { saved in
+            if saved.finalURL.host != track.request.url.host { saved.etag = nil; saved.lastModified = nil }
+            saved.finalURL = track.request.url
+        }
         var options = options
         options.connections = lock.withLock { connections }
         options.largestRequest = track.largestRequest
@@ -180,7 +183,7 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
         do {
             let file = try await job.run { [self] info in
                 // Joining takes a second copy. It is better to know now that there is no room for that than at the end.
-                try makeSure(of: lock.withLock { parts[n].total = info.total; return parts.count < 2 ? 0 : parts.reduce(0) { $0.plus($1.total ?? 0) } })
+                try PartFile.makeSure(of: lock.withLock { parts[n].total = info.total; return parts.count < 2 ? 0 : parts.reduce(0) { $0.plus($1.total ?? 0) } }, in: work)
                 if n == 0 { announce() }
             }
             if !Muxer.isWebPage(file) { return file }
@@ -190,14 +193,6 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
             for file in [part, state] { try? FileManager.default.removeItem(at: file) }
             return try await fetchFile(track, n, isSecondTry: true)
         }
-    }
-
-    private func makeSure(of needed: Int64) throws {
-        // A URL remembers the answer, so this takes a new one.
-        let space = try? URL(fileURLWithPath: work.path).resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeAvailableCapacityForImportantUsageKey])
-        // The second counts what macOS would clear away, but not every disk knows it.
-        let free = max(Int64(space?.volumeAvailableCapacity ?? .max), space?.volumeAvailableCapacityForImportantUsage ?? 0)
-        if free < needed { throw DownloadError.diskFull(needed: needed) }
     }
 
     /// Everything is under way, and what was there from an earlier run belongs to it.
