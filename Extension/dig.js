@@ -277,6 +277,7 @@ export function dig() {
       if (open >= 0 && !chunk.includes(')', open)) chunk = chunk.slice(open + 1); else if (close >= 0 && !chunk.slice(0, close).includes('(')) chunk = chunk.slice(0, close);
       // "[720p]https://…,[1080p]https://…"
       for (const part of chunk.split(/[,;](?=(?:https?:)?\/|\[)/i)) {
+        if (!(++n & 127) && past(1000)) return;
         const label = /^\[([^\]]{1,20})\]/.exec(part);
         take(part.slice(label?.[0].length ?? 0).replace(/[.,;:!?*\]&]{1,8}$/, ''), { ...where, name: titleNear(text, start, end, label?.[1]) || at.name });
       }
@@ -503,7 +504,8 @@ export function dig() {
   each('video, audio, source, track, embed, object, param, iframe, frame, meta, link', 300);
   each('a[href], area[href]', 600);
   try { log(); } catch {}
-  each('script[type*=json i], script:not([src])', 1000);
+  // Players are set up in short scripts. The long ones are programs, or everything a shop has.
+  for (const { el } of all('script:not([src])').map(el => ({ el, size: textOf(el).length })).sort((a, b) => a.size - b.size)) { if (past(1000)) break; try { visit(el); } catch {} }
   rooms.unshift(document);
   for (let n = 0; n < rooms.length && !past(1150); n++) walk(rooms[n]);
   try { backgrounds(); } catch {}

@@ -349,9 +349,11 @@ async function open(where) {
       const contexts = []; const collect = list => { for (const c of list) { contexts.push(c.context); if (frames) collect(c.children ?? []); } };
       collect((await browser.call('browsingContext.getTree', { root: page.context })).contexts);
       return Promise.all(contexts.map(async context => {
-        const r = await browser.call('script.evaluate', { target: { context, ...(own ? {} : { sandbox: 'downpour' }) }, awaitPromise: true, expression: `(async () => JSON.stringify(await (${func})()))()` });
+        // The page may have broken JSON, so what comes from its own world is taken apart here.
+        const plain = v => v.type === 'array' ? v.value.map(plain) : v.type === 'object' ? Object.fromEntries(v.value.map(([k, x]) => [k, plain(x)])) : v.value;
+        const r = await browser.call('script.evaluate', { target: { context, ...(own ? {} : { sandbox: 'downpour' }) }, awaitPromise: true, expression: own ? `(${func})()` : `(async () => JSON.stringify(await (${func})()))()` });
         if (r.type === 'exception') throw new Error(r.exceptionDetails.text);
-        return r.result.value === undefined ? undefined : JSON.parse(r.result.value);
+        return own ? plain(r.result) : r.result.value === undefined ? undefined : JSON.parse(r.result.value);
       }));
     }
     return worker.evaluate(`(async () => {
@@ -431,14 +433,15 @@ Object.assign(tests, {
     return `${ms} ms`;
   },
   async 'pages that sabotage everything'() {
+    if (isFirefox) return 'only in Chrome: Firefox’s connection for tests breaks on such pages itself';
     const notes = [];
     for (const what of ['', ...Object.keys(breakage)]) {
       const page = await open(`/hostile?what=${encodeURIComponent(what)}`);
-      const [players] = await page.run(digPlayers, { own: true }), [{ items }] = await page.run(dig, { frames: false });
+      const [players] = await page.run(digPlayers, { own: true }), [{ items, title }] = await page.run(dig, { frames: false });
       assert.ok(Array.isArray(players) && players.every(i => /^https?:\/\//.test(i.url) && typeof i.text === 'string' && /^(?:media|mention)$/.test(i.way)), `${what}: ${JSON.stringify(players)?.slice(0, 200)}`);
       if (!['text', 'objects', 'answers', 'JSON and sets'].includes(what)) assert.ok(players.some(i => isIt(i, '/hostile/honest.mp4')), `${what}: missed the honest one`);
       assert.ok(items.some(i => isIt(i, '/files/still-here.zip')), `${what}: dig missed the link`);
-      assert.equal(await page.evaluate('document.title'), 'Hostile', `${what}: touched a trap`);
+      assert.equal(title, 'Hostile', `${what}: touched a trap`);
       // Measured from outside, because some of these pages stop the clock.
       const t = Date.now(); await page.evaluate(`void (${digPlayers})()`); const ms = Date.now() - t;
       notes.push(`${what || 'plain'} ${ms}`);
