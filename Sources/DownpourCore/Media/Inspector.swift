@@ -38,7 +38,7 @@ public enum MediaInspector {
             let base = http.url ?? spec.url
             let text = String(decoding: data.prefix(4096), as: UTF8.self)
             if text.contains("#EXTM3U") { return try await hls(String(decoding: data, as: UTF8.self), base: base, fetcher) }
-            if text.contains("<MPD") { return try dash(data, base: base) }
+            if text.contains("<MPD") || text.contains("\"clip_id\"") { return try dash(data, base: base) }
             return MediaOffer(choices: [], problem: "This isn't a video Downpour understands.")
         } catch {
             return MediaOffer(choices: [], problem: DownloadError(error).message)
@@ -141,44 +141,6 @@ public enum MediaInspector {
             } catch { return MediaOffer(choices: [], problem: DownloadError(error).message) }
         }
         fatalError("not reached")
-    }
-
-    /// - Parameter canConvert: whether ffmpeg is there. Without it, only what macOS can join itself is offered.
-    static func offer(_ info: [String: Any], page: URL, canConvert: Bool = true) -> MediaOffer {
-        let title = info["title"] as? String
-        if info["is_live"] as? Bool == true {
-            return MediaOffer(title: title, choices: [], problem: "This is a live stream. Only finished videos can be downloaded.")
-        }
-        let formats = (info["formats"] as? [[String: Any]] ?? []).filter { canConvert || ["mp4", "m4a", "mov", "mp3"].contains($0["ext"] as? String ?? "") }
-        func number(_ f: [String: Any], _ keys: String...) -> Double? { keys.lazy.compactMap { (f[$0] as? NSNumber)?.doubleValue }.first }
-        func has(_ f: [String: Any], _ key: String) -> Bool { (f[key] as? String).map { $0 != "none" } ?? false }
-        // yt-dlp says "none" when there is no picture, and nothing (or null) when it doesn't know.
-        func mayHavePicture(_ f: [String: Any]) -> Bool { f["vcodec"] as? String != "none" }
-        let duration = (info["duration"] as? NSNumber)?.doubleValue
-
-        let sound = formats.filter { has($0, "acodec") && !has($0, "vcodec") }.compactMap { number($0, "filesize", "filesize_approx") }.max() ?? 0
-        var sizes: [Int: (size: Double?, fps: Double?)] = [:]
-        for f in formats where mayHavePicture(f) {
-            guard let h = number(f, "height").map({ Int($0.within(0...20_000)) }), h >= 100 else { continue }
-            let size = number(f, "filesize", "filesize_approx").map { $0 + (has(f, "acodec") ? 0 : sound) }
-            // This matches the preference passed to yt-dlp below, so the size shown is about right.
-            let isH264 = (f["vcodec"] as? String)?.hasPrefix("avc1") == true
-            if sizes[h] == nil || isH264 { sizes[h] = (size ?? sizes[h]?.size, number(f, "fps")) }
-        }
-        var choices = sizes.keys.sorted(by: >).prefix(8).map { h -> MediaChoice in
-            MediaChoice(id: "p\(h)", label: label(height: h, width: nil, fps: sizes[h]?.fps) ?? "\(h)p", detail: duration.flatMap(clock), size: sizes[h]?.size.flatMap { Int64(checked: $0) }, ext: "mp4",
-                        source: .tool(page: page, format: canConvert ? "bv*[height<=\(h)]+ba/b[height<=\(h)]/b" : "bv[ext=mp4][height<=\(h)]+ba[ext=m4a]/b[ext=mp4][height<=\(h)]/b[ext=mp4]",
-                                      sort: "res:\(h),vcodec:h264,acodec:aac", ext: "mp4"), url: page)
-        }
-        if choices.isEmpty, !formats.isEmpty, formats.contains(where: mayHavePicture) {
-            choices.append(MediaChoice(id: "best", label: "Best quality", detail: duration.flatMap(clock), ext: "mp4",
-                                       source: .tool(page: page, format: canConvert ? "bv*+ba/b" : "bv[ext=mp4]+ba[ext=m4a]/b[ext=mp4]", sort: nil, ext: "mp4"), url: page))
-        }
-        if formats.contains(where: { has($0, "acodec") }) {
-            choices.append(MediaChoice(id: "m4a", label: "Audio only", detail: duration.flatMap(clock), size: sound > 0 ? Int64(checked: sound) : nil, ext: "m4a",
-                                       source: .tool(page: page, format: "ba[ext=m4a]/ba/b", sort: nil, ext: "m4a"), url: page))
-        }
-        return MediaOffer(title: title, choices: choices, problem: choices.isEmpty ? "No downloadable video was found on this page." : nil)
     }
 
     // MARK: Wording

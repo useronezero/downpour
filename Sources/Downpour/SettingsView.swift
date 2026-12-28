@@ -163,7 +163,7 @@ struct SettingsPane: View {
                     Button("Check now") { Task { await windows.engine.update() } }.disabled(windows.engine.isUpdating)
                 } label: {
                     Text("Video engine")
-                    Text(windows.engine.isUpdating ? "Looking for a newer version" : "yt-dlp \(windows.engine.version ?? ""), kept up to date")
+                    Text(windows.engine.isUpdating ? "Looking for a newer version" : "yt-dlp\(windows.engine.version.map { " " + $0 } ?? ""), kept up to date")
                 }
             } header: { Text("Videos from YouTube and similar sites") }
             Section {

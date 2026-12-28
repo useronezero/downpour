@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 
-/// What knows how YouTube and about 1,800 other sites hide their videos: yt-dlp, with a small JavaScript engine for
+/// What knows how YouTube and more than 1,000 other sites hide their videos: yt-dlp, with a small JavaScript engine for
 /// the puzzles on YouTube's pages. Both come inside the app. They are renewed from their projects' pages on GitHub,
 /// because sites change often, and an old version stops working within weeks.
 @MainActor @Observable
@@ -154,7 +154,8 @@ actor EngineRoom {
     ///   - visitor: the browser's cookies, for videos that not everybody gets to see.
     ///   - isFresh: don't settle for what it said a moment ago.
     func read(_ page: URL, as visitor: RequestSpec?, _ options: [String], isFresh: Bool = false) async throws -> [String: Any] {
-        let key = page.absoluteString + options.joined(separator: " ")
+        // Somebody who is signed in may get to see something else.
+        let key = page.absoluteString + options.joined(separator: " ") + (visitor?.cookies.map { "\($0.domain)\($0.name)=\($0.value)" }.sorted().joined() ?? "")
         var data: Data
         if !isFresh, let known = recent[key], Date().timeIntervalSince(known.time) < 900 { data = known.answer }
         else if !isFresh, let task = asking[key] { data = try await task.value }
@@ -223,8 +224,11 @@ actor EngineRoom {
         var text = String(line)
         if let r = text.range(of: "ERROR: ") { text = String(text[r.upperBound...]) }
         if text.hasPrefix("["), let i = text.firstIndex(of: "]") { text = text[text.index(after: i)...].trimmingCharacters(in: .whitespaces) }
-        if let r = text.range(of: #"^[\w-]{6,}: "#, options: .regularExpression) { text.removeSubrange(r) }
+        // The site's own number for the video.
+        if let r = text.range(of: #"^([\w-]{6,}|\w*\d[\w-]*): "#, options: .regularExpression) { text.removeSubrange(r) }
         if text.contains("Unsupported URL") { return Problem(text: "No downloadable video was found on this page.", isUnknownPage: true) }
+        // Vimeo, for one, checks whether it is talking to a browser. The extension sees what the browser gets.
+        if text.contains("impersonat") || text.contains("TLS fingerprint") || text.localizedCaseInsensitiveContains("cloudflare") { return Problem(text: "This site only lets browsers in. Play the video in your browser, and click Download there.") }
         if text.localizedCaseInsensitiveContains("drm") { return Problem(text: DownloadError.protected.message) }
         // Its advice is for people who use it in Terminal.
         for tail in ["; please report", ". Use --", " Use --", ". See  http", ". See http", ". Install "] { if let r = text.range(of: tail) { text = String(text[..<r.lowerBound]) } }

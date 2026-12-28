@@ -24,6 +24,7 @@ public struct DASHManifest {
     public var isLive = false
 
     public init(_ data: Data, base: URL) throws {
+        if data.first(where: { $0 > 32 }) == UInt8(ascii: "{") { try readVimeo(data, base); return }
         guard let document = try? XMLDocument(data: data, options: [.nodeLoadExternalEntitiesNever]),
               let mpd = document.rootElement(), mpd.localName == "MPD" else {
             throw DownloadError.unsupported("That isn't a DASH manifest.")
@@ -75,6 +76,38 @@ public struct DASHManifest {
             }
         }
         guard !representations.isEmpty else { throw DownloadError.unsupported("This manifest has no video in it.") }
+    }
+
+    /// Vimeo says the same things in a format of its own. The beginning of each track is written right into it.
+    private mutating func readVimeo(_ data: Data, _ base: URL) throws {
+        guard let top = try? JSONSerialization.jsonObject(with: data) as? [String: Any], top["video"] is [Any] || top["audio"] is [Any] else { throw DownloadError.unsupported("This playlist couldn’t be understood.") }
+        func place(_ path: Any?, _ parent: URL) -> URL { (path as? String).flatMap { $0.isEmpty ? nil : URL(string: $0, relativeTo: parent)?.absoluteURL } ?? parent }
+        let root = place(top["base_url"], base)
+        for (key, kind) in [("video", Representation.Kind.video), ("audio", .audio)] {
+            for t in (top[key] as? [[String: Any]] ?? []).prefix(200) {
+                func number(_ name: String) -> Double? { (t[name] as? NSNumber)?.doubleValue }
+                guard let id = t["id"] as? String, let segments = t["segments"] as? [[String: Any]] else { continue }
+                let folder = place(t["base_url"], root)
+                var parts: [StreamPlan.Part] = [], size = 0.0
+                if let start = (t["init_segment"] as? String).flatMap({ Data(base64Encoded: $0) }), !start.isEmpty { parts.append(.init(url: folder, bytes: start)) }
+                else if let start = t["init_segment_url"] as? String, !start.isEmpty { parts.append(.init(url: place(start, folder))) }
+                for s in segments.prefix(200_000) {
+                    guard let path = s["url"] as? String, !path.isEmpty else { continue }
+                    let from = (s["start"] as? NSNumber)?.doubleValue ?? 0, to = (s["end"] as? NSNumber)?.doubleValue ?? 0
+                    parts.append(.init(url: place(path, folder), duration: (to - from).within(0...Self.longest)))
+                    size += ((s["size"] as? NSNumber)?.doubleValue ?? 0).within(0...1e15)
+                }
+                guard parts.count > 1 else { continue }
+                let length = (number("duration") ?? 0).within(0...Self.longest)
+                duration = max(duration, length)
+                // The sizes of the pieces say more than the bitrate does.
+                let rate = size > 0 && length > 0 ? size * 8 / length : number("avg_bitrate") ?? number("bitrate") ?? 0
+                representations.append(Representation(id: id, kind: kind, mime: t["mime_type"] as? String ?? "video/mp4", codecs: t["codecs"] as? String, bandwidth: Int(rate.within(0...1e10)),
+                                                      width: number("width").map { Int($0.within(0...100_000)) }, height: number("height").map { Int($0.within(0...100_000)) }, frameRate: number("framerate")?.within(0...1000),
+                                                      language: nil, isProtected: false, parts: parts))
+            }
+        }
+        guard !representations.isEmpty else { throw DownloadError.unsupported("This playlist is empty.") }
     }
 
     var video: [Representation] { representations.filter { $0.kind == .video } }

@@ -81,15 +81,15 @@ const tests = {
       check(fs.realpathSync(fs.readFileSync(path.join(home, 'app-path'), 'utf8')) === fs.realpathSync(path.join(goal, 'Downpour.app')), 'the browser would look for it in the old place');
     } finally { try { sh('pkill', '-KILL', '-f', moved); } catch {} p.kill('SIGKILL'); }
   },
-  async 'gets the video helper, and replaces it when there is a newer one'() {
+  async 'gets a newer video engine when there is one'() {
     const tool = v => { const d = path.join(dir, 'tool' + v); fs.mkdirSync(path.join(d, '_internal'), { recursive: true }); fs.writeFileSync(path.join(d, 'yt-dlp_macos'), `#!/bin/sh\necho ${v}\n`, { mode: 0o755 }); const z = path.join(dir, v + '.zip'); execFileSync('zip', ['-q', '-r', z, '.'], { cwd: d }); return fs.readFileSync(z); };
     const engine = Buffer.from('#!/bin/sh\n'); releases['quickjs-ng/quickjs'] = { version: 'v0.19.0', files: { 'qjs-darwin-arm64': engine, 'qjs-darwin-x86_64': engine } };
     releases['yt-dlp/yt-dlp'] = { version: '2026.12.12', files: { 'yt-dlp_macos.zip': tool('2026.12.12') } };
-    const a = await fresh(); await a.tell({ type: 'test-tools' }); const l = await a.said('tools'); check(l === 'tools ready 2026.12.12 true', l);
+    const a = await fresh(); await a.tell({ type: 'test-engine' }); const l = await a.said('engine'); check(l === 'engine 2026.12.12 true', l);
     const at = path.join(a.home, 'Tools/yt-dlp/yt-dlp_macos'); check(sh(at).trim() === '2026.12.12', 'does not run');
     releases['yt-dlp/yt-dlp'] = { version: '2027.01.01', files: { 'yt-dlp_macos.zip': tool('2027.01.01') } };
-    await a.tell({ type: 'test-tools' }); await a.said('tools ready 2027.01.01 true'); check(sh(at).trim() === '2027.01.01', 'still the old one');
-    await a.tell({ type: 'test-tools' }); await a.said('tools ready 2027.01.01 false');
+    await a.tell({ type: 'test-engine' }); await a.said('engine 2027.01.01 true'); check(sh(at).trim() === '2027.01.01', 'still the old one');
+    await a.tell({ type: 'test-engine' }); await a.said('engine 2027.01.01 false');
     check(fs.readdirSync(path.join(a.home, 'Tools')).sort().join() === 'installed.json,qjs,yt-dlp', fs.readdirSync(path.join(a.home, 'Tools')).join()); a.kill();
   },
 };
