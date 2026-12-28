@@ -1,5 +1,6 @@
+import './files.js';
 import { dig, digPlayers, wake } from './dig.js';
-import { addressOf, classify, cleanTitle, cookiesToSend, defaults, hostOf, isSamePage, isWeb, kinOf, leadsFrom, marksIn, mayMention, merge, nameOf, nameOfFile, namesSet, needsTool, newestFirst, onHost, referrerFor, remember, shouldTake, storeForbids, summary, tally, willBeSaved } from './rules.js';
+import { addressOf, classify, cleanTitle, cookiesToSend, defaults, extensionOf, hostOf, isSamePage, isWeb, kinOf, leadsFrom, marksIn, mayMention, merge, nameOf, nameOfFile, namesSet, needsTool, newestFirst, onHost, referrerFor, remember, shouldTake, storeForbids, summary, tally, willBeSaved } from './rules.js';
 
 // Firefox calls it "browser", and has the same functions there.
 const chrome = globalThis.browser ?? globalThis.chrome;
@@ -183,6 +184,27 @@ function isBypassed(tabId) {
   return true;
 }
 
+/** What the app couldn't get after a click. The browser is on its way to it now, and nobody needs to ask again. */
+const declined = new Map(); // address → until when
+const isDeclined = (...urls) => urls.some(u => declined.get(u) > Date.now());
+
+/**
+ * A click on a file, which the browser hasn't asked for yet, see catch.js. Resolves with whether the app has it.
+ * @param isFar it would have opened in a window of its own, so it doesn't belong to the frame it was in
+ */
+async function catchFirst({ url, name, isQuiet, isFar }, tab, sender) {
+  const frame = frameOf(sender);
+  if (!shouldTake({ url, filename: name ?? '' }, { method: 'GET', type: 'main_frame' }, tab.url, settings)) return false;
+  const answer = await ask({
+    type: 'download', open: true, isFirst: true, url, name: extensionOf(name) ? name : undefined, page: frame ?? tab.url, title: tab.title,
+    ...await asBrowser([url], null, { ...visitor(tab, frame), isLink: isFar || !frame }), ...(isQuiet ? { referrer: '' } : {}),
+  }, 18);
+  if (answer?.taken === true) return true;
+  declined.set(url, Date.now() + 60000);
+  if (declined.size > 100) declined.delete(declined.keys().next().value);
+  return false;
+}
+
 // This event holds the browser's own download at the point where it is about to be named. It is only
 // cancelled once the app confirms that it can fetch the same file. If anything goes wrong, the browser
 // simply carries on, so a download is never lost.
@@ -199,7 +221,7 @@ if (!isFirefox) chrome.downloads.onDeterminingFilename.addListener((item, sugges
 
 async function takeOver(item) {
   await ready;
-  if (item.byExtensionId === chrome.runtime.id) return false;
+  if (item.byExtensionId === chrome.runtime.id || isDeclined(item.url, item.finalUrl)) return false;
   const url = item.finalUrl || item.url;
   const seen = recent.get(url) ?? recent.get(item.url);
   if (isBypassed(seen?.tabId ?? -1)) return false;
@@ -216,7 +238,7 @@ async function takeOver(item) {
 // back until the app has confirmed, and then dropped. Otherwise it arrives as if nothing had happened.
 if (isFirefox) chrome.webRequest.onHeadersReceived.addListener(async d => {
   const header = name => d.responseHeaders?.find(h => h.name.toLowerCase() === name)?.value;
-  if (!willBeSaved({ type: d.type, statusCode: d.statusCode, header })) return {};
+  if (!willBeSaved({ type: d.type, statusCode: d.statusCode, header }) || isDeclined(d.url)) return {};
   await ready;
   const seen = sent.get(d.requestId) ?? { method: d.method, headers: {}, tabId: d.tabId };
   if (isBypassed(d.tabId)) return {};
@@ -228,10 +250,22 @@ if (isFirefox) chrome.webRequest.onHeadersReceived.addListener(async d => {
     ...await asBrowser([d.url], seen, { page: source, pages: [source].filter(isWeb), incognito: d.incognito, store: d.cookieStoreId, tabId: d.tabId, isLink: true }),
   }, 14).catch(() => null);
   if (answer?.taken !== true) return {};
-  // A link that opened a tab of its own would leave it behind, empty.
-  if (d.type === 'main_frame') chrome.tabs.get(d.tabId).then(t => { if (t.url === 'about:blank' && t.openerTabId) chrome.tabs.remove(t.id); }).catch(() => {});
+  if (d.type === 'main_frame') closeEmpty(d.tabId);
   return { cancel: true };
 }, { urls: WEB, types: ['main_frame', 'sub_frame'] }, ['blocking', 'responseHeaders']);
+
+// It can hold a request back before it is sent as well. That is for what scripts do, which catch.js only hears of in newer
+// versions. Only for what the browser would save anyway: an address of a film could also have been opened to watch it.
+if (isFirefox) chrome.webRequest.onBeforeRequest.addListener(async d => {
+  if (d.method !== 'GET' || !globalThis.downpourFiles.isSaved(d.url, settings) || isDeclined(d.url) || bypass?.tabId === d.tabId && Date.now() < bypass.until) return {};
+  const tab = await chrome.tabs.get(d.tabId).catch(() => null), page = await pageOf(d.tabId);
+  if (!tab || !await catchFirst({ url: d.url, isFar: d.type === 'main_frame' }, { ...tab, url: page.url, title: page.title }, { frameId: d.type === 'main_frame' ? 0 : 1, url: d.originUrl }).catch(() => false)) return {};
+  closeEmpty(d.tabId);
+  return { cancel: true };
+}, { urls: WEB, types: ['main_frame', 'sub_frame'] }, ['blocking']);
+
+/** A link that opened a tab of its own would leave it behind, empty. */
+const closeEmpty = tabId => chrome.tabs.get(tabId).then(t => { if (t.url === 'about:blank' && t.openerTabId) chrome.tabs.remove(t.id); }).catch(() => {});
 
 /** Asked for by hand. Falls back to the browser if the app can't be reached. */
 async function add(url, tab, frame, isLink) {
@@ -671,6 +705,8 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
         // In Chrome, Option-click saves a link. In Firefox it does nothing, so do it here.
         if (isFirefox && isWeb(m.url)) await chrome.downloads.download({ url: m.url, incognito: tab.incognito, cookieStoreId: tab.cookieStoreId, headers: [{ name: 'Referer', value: referrerFor(isWeb(sender.url) ? sender.url : tab.url, m.url) }].filter(h => h.value) });
         return true;
+      case 'catch': return catchFirst(m, tab, sender);
+      case 'open': if (isWeb(m.url)) await chrome.tabs.create({ url: m.url, windowId: tab.windowId, openerTabId: tab.id, index: tab.index + 1 }); return true;
       case 'may-show': return mayShow(tab, frameOf(sender)) && { hasPosts: needsTool(frameOf(sender) ?? tab.url) };
       case 'moved':
         if (!m.on) tellPage(tab.id, 1000);

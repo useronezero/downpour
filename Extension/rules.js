@@ -3,7 +3,7 @@
 export const defaults = {
   captureOn: true, captureVideo: true, captureMinimum: 0, skipHosts: [],
   quietHosts: [], // no button on videos there. Unlike the others, this one is only known to this browser
-  skipExtensions: ['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'svg', 'ico', 'htm', 'html', 'mhtml'],
+  skipExtensions: ['htm', 'html', 'mhtml'],
 };
 
 export const hostOf = url => { try { return new URL(url).hostname; } catch { return ''; } };
@@ -20,6 +20,8 @@ export function shouldTake(item, seen, page, settings) {
   if ([url, item.url, page].some(u => onHost(hostOf(u), settings.skipHosts))) return false;
   const ext = extensionOf(item.filename) || extensionOf(new URL(url).pathname);
   if (settings.skipExtensions.includes(ext)) return false;
+  // "Save image as…" asks where to put it, and that is the end of it. A site that sends a picture as a download is something else.
+  if (/^(jpe?g|png|gif|webp|avif|svg|ico|bmp|tiff?|heic)$/.test(ext) && !/_frame$/.test(seen?.type)) return false;
   const size = Math.max(item.totalBytes ?? 0, item.fileSize ?? 0);
   return !(size > 0 && size < settings.captureMinimum);
 }

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import '../Extension/files.js';
 import { addressOf, classify, cleanTitle, cookiesToSend, defaults, isSamePage, leadsFrom, marksIn, mayMention, merge, nameOf, nameOfFile, namesSet, needsTool, newestFirst, referrerFor, remember, shouldTake, storeForbids, summary, tally, willBeSaved } from '../Extension/rules.js';
 
 const item = o => ({ url: 'https://dl.example.com/a.zip', filename: 'a.zip', totalBytes: 5e6, ...o });
@@ -12,11 +13,22 @@ test('takes ordinary downloads', () => {
   assert(shouldTake(item(), undefined, '', defaults));
   assert(shouldTake(item({ filename: 'noextension', url: 'https://x.com/get?id=1' }), get, '', defaults));
 });
+test('tells files from pages before anybody has asked for them', () => {
+  const { isFile, isSaved } = globalThis.downpourFiles, at = (path, ...more) => isFile('https://dl.example.com' + path, defaults, ...more);
+  for (const path of ['/setup.exe', '/a/Rain%20song.MP3', '/film.mp4?token=1#t=3', '/v1.2/tool-1.2.tar.gz', '/book.epub']) assert(at(path), path);
+  for (const path of ['/', '/setup.php', '/download?file=setup.exe', '/leaflet.pdf', '/photo.jpg', '/wiki/File:Rain.ogg', '/you/tool/blob/main/tool.zip', '/a.zip/', '/index.html']) assert(!at(path), path);
+  assert(at('/leaflet.pdf', null, 'Download (PDF, 2 MB)')); assert(at('/leaflet.pdf', null, ' btn descargar')); assert(!at('/leaflet.pdf', null, 'Our leaflet')); assert(!at('/downloads.php', null, 'Download'), 'could be a page');
+  assert(at('/photo.jpg', '')); assert(at('/export', 'export.csv')); assert(!at('/page.html', ''), 'on the list of the user');
+  assert(!isFile('blob:https://x.com/1', defaults, 'a.zip')); assert(!isFile('https://x.com/a.zip', undefined), 'nothing is known yet'); assert(!isFile('https://x.com/a.zip', { ...defaults, captureOn: false }));
+  assert(!isFile('https://dl.bank.com/a.zip', { ...defaults, skipHosts: ['bank.com'] })); assert(!isFile('https://x.com/a.iso', { ...defaults, skipExtensions: ['iso'] }));
+  assert(isSaved('https://x.com/a.zip', defaults)); assert(!isSaved('https://x.com/a.mp4', defaults), 'could be there to be watched');
+});
 test('leaves the rest to the browser', () => {
   assert(!shouldTake(item({ url: 'blob:https://x.com/1' }), get, '', defaults));
   assert(!shouldTake(item({ url: 'data:text/plain,hi' }), get, '', defaults));
   assert(!shouldTake(item(), { method: 'POST' }, '', defaults), 'forms must not be sent twice');
-  assert(!shouldTake(item({ filename: 'cat.JPG' }), get, '', defaults));
+  assert(!shouldTake(item({ filename: 'cat.JPG' }), get, '', defaults), 'somebody saves a picture that is on the page');
+  assert(shouldTake(item({ filename: 'cat.JPG' }), { method: 'GET', type: 'main_frame' }, '', defaults), 'the site sends it as a download');
   assert(!shouldTake(item(), get, '', { ...defaults, captureOn: false }));
   assert(!shouldTake(item(), get, 'https://www.bank.com/x', { ...defaults, skipHosts: ['bank.com'] }));
   assert(shouldTake(item(), get, 'https://notbank.com/x', { ...defaults, skipHosts: ['bank.com'] }));
