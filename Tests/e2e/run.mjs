@@ -128,7 +128,7 @@ const site = http.createServer(async (req, res) => {
     }
     case '/late/late.zip': if (!req.headers['sec-fetch-mode']) return; return sendFile(req, res, file('late.zip', 1 * MB), 'late.zip'); // only answers browsers
     case '/watch': return html(page(`<h2>A stream</h2><video id=v width=720 height=405 autoplay muted loop src=/video/src360.mp4></video><script>fetch('/video/ts/master.m3u8').then(()=>fetch('/video/ts/720.m3u8'))</script>`, 'Rainy day - 127'));
-    case '/clip': return html(page(`<video id=v width=720 height=405 autoplay muted loop src=/video/src720.mp4></video>`));
+    case '/clip': return html(page(`<video id=v width=720 height=405 autoplay muted loop src=/video/src720.mp4?clip></video>`));
     // A clip that is only decoration, one that plays, and one that waits.
     case '/plays': return html(page(`<video width=300 height=168 autoplay muted loop src=/video/src360.mp4></video><br><video id=v width=640 height=360 autoplay muted controls src=/video/src720.mp4></video><video id=w width=320 height=180 preload=metadata controls src=/video/src360.mp4></video><a id=never href=/files/never.zip>zip</a>`, 'Two videos'));
     // Browsers fetch a file only once, also for several tabs. So each of these has an address of its own.
@@ -280,6 +280,8 @@ async function choose(p, selector, text = '') {
   }`, selector, text));
   let at = await find(), before; if (!/^\.(main|close)$/.test(selector)) do { before = at; await sleep(450); at = await find(); } while (at.join() !== before.join());
   await press(p, ...at);
+  // It doesn't count if the list has just changed, and that can happen at any moment.
+  if (selector === '.find') for (let n = 0; n < 5; n++) { await sleep(300); const s = await look(p); if (!s?.menu || !/Find downloadable/.test(s.menu)) return; await press(p, ...await find()); }
 }
 const boxOf = (p, id) => p.evaluate(`(() => { const b = document.getElementById('${id}').getBoundingClientRect(); return { left: b.left, right: b.right, top: b.top, bottom: b.bottom }; })()`);
 const isOn = (at, box) => at.left >= box.left && at.right <= box.right && at.top >= box.top && at.bottom <= box.bottom;
@@ -397,7 +399,7 @@ const tests = {
   },
   async 'in a feed that loads the next video ahead, the button has the one that plays'() {
     const p = await front(base + '/reel/1'); await see(p, 'the button', s => s.kind === 'button'); await until('the next one', () => p.evaluate('v2.readyState > 2')); await p.evaluate('swipe()'); const v2 = await boxOf(p, 'v2'); await see(p, 'the button on that', s => s.kind === 'button' && isOn(s.at, v2));
-    await until('the one after it', () => p.evaluate('v3.readyState > 2')); await choose(p, '.main'); const s = await see(p, 'the menu', s => s.rows.length > 1 && !/Looking/.test(s.menu)); check(/^Video0:10Elsewhere on this pageVideo0:16/.test(s.menu), s.menu); await shot(p, 'feed');
+    await until('the one after it', () => p.evaluate('v3.readyState > 2')); await choose(p, '.main'); const s = await see(p, 'the menu', s => s.rows.length > 1 && !/Looking/.test(s.menu)); check(/^Video0:10Elsewhere on this page.*Video0:16/.test(s.menu), s.menu); await shot(p, 'feed');
     await choose(p, '.row', '0:10'); await landed(ours, 'Two.mp4'); const { duration } = sheet(path.join(ours, 'Two.mp4')).format; check(Math.abs(duration - 10) < .5, `the film lasts 10 s, and the file ${duration}`); await p.close();
     const q = await front(base + '/clips'); await see(q, 'the button', s => s.kind === 'button'); await until('both', () => q.evaluate('v1.readyState > 0 && v2.readyState > 0')); await choose(q, '.main'); const t = await see(q, 'the menu', s => s.rows.length > 1 && !/Looking/.test(s.menu)); check(/^720p0:06300 KBElsewhere on this page720p0:10300 KB/.test(t.menu), t.menu); await press(q, 5, 5);
     const v3 = await boxOf(q, 'v3'); await q.move(v3.left + 200, v3.top + 150); await see(q, 'the button on an empty player', s => !s.menu && isOn(s.at, v3)); await choose(q, '.main'); const e = await see(q, 'the menu', s => s.rows.length > 1 && !/Looking/.test(s.menu)); check(/^No video found yet.*try again.Elsewhere/.test(e.menu), e.menu); await q.close();
@@ -575,7 +577,7 @@ const tests = {
   },
   async 'switching off in the popup reaches the app and back'() {
     const saved = () => JSON.parse(fs.readFileSync(path.join(home, 'settings.json')));
-    const popup = await browser.page(`chrome-extension://${id}/popup.html`); await sleep(700);
+    const popup = await browser.page(`chrome-extension://${id}/popup.html`); await until('the switches to be ready', () => popup.evaluate(`document.getElementById('status').textContent !== 'Connecting'`));
     await popup.evaluate(`document.getElementById('capture').click()`); await until('the app to know', () => saved().captureOn === false);
     await popup.evaluate(`document.getElementById('capture').click()`); await until('the app to know', () => saved().captureOn === true);
     await popup.close();

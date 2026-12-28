@@ -248,8 +248,8 @@ if (!isFirefox) chrome.downloads.onDeterminingFilename.addListener((item, sugges
 
 async function takeOver(item) {
   await ready;
-  if (item.byExtensionId === chrome.runtime.id || isDeclined(item.url, item.finalUrl)) return false;
   const url = item.finalUrl || item.url;
+  if (!isWeb(url) || item.byExtensionId === chrome.runtime.id || isDeclined(item.url, item.finalUrl)) return false;
   const seen = recent.get(url) ?? recent.get(item.url);
   if (isBypassed(seen?.tabId ?? -1, seen?.time)) return false;
   const page = await pageOf(seen?.tabId ?? -1);
@@ -513,7 +513,7 @@ async function offers(tab, from, show) {
   const isFed = from.duration > 0 && !isWeb(from.source), isOfUse = i => !i.isOld || isFed;
   const files = list.filter(i => i.kind === 'file' && isOfUse(i) && (!i.isOld || i.scripted)).map((f, _, all) => {
     const name = all.length > 1 ? nameOfFile(f) : '';
-    // What a script feeds to a player, it has fetched itself. What it feeds with is only shown once the app has had a look.
+    // What a script feeds to a player, it has fetched itself. That is only shown once the app has had a look, see below.
     return { url: f.url, item: f, isIts: f.isIts, isOthers: isFed && !f.isIts && !f.scripted, title: name.replace(/\.\w{1,5}$/, ''), choices: [{ id: f.url, label: f.height ? `${f.height}p` : name || `${f.ext.toUpperCase()} file`, detail: f.height ? f.ext.toUpperCase() : undefined, size: f.size, ext: f.ext, url: f.url }] };
   });
   // What only may be a playlist waits for the user as well.

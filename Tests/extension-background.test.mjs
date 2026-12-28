@@ -275,6 +275,8 @@ test('Option counts however long the server thinks, and only for the next downlo
   try {
     // The page was busy, and says it a second after the click.
     await ask(1); later(2000); const at = Date.now(); await ask(2); later(3000); await b.ask({ type: 'bypass', at: at - 1000 }); later(9000); await ask(3);
+    // A file that the page makes itself has nothing to do with it.
+    await b.fire('naming', { id: 9, url: 'blob:https://site.test/1', filename: 'made.bin' }, () => {});
     assert.deepEqual([await answer(1), await answer(2), await answer(3)], [true, false, true]);
   } finally { performance.now = real; }
 });
