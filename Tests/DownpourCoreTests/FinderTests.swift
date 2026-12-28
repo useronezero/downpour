@@ -881,7 +881,7 @@ final class FinderTests: XCTestCase {
                     "aHR0c", "aHR0cHM6Ly9", "Ly9", "aHR0cHM6Ly9jZG4uZXhhbXBsZS9hLm1wNA==", "A", "x", "X", "é", "漢字", "😀", "٣٤", "९०", "12", "1920", "1920x1080", "٣٤x٥٦", "99999999999999999999", "w_", "h_", "w=", "?w=", "?url=", "#", ":", "@", "@2x", "-large", "thumb", "original", "cdn.example", "www.", "youtube.com/watch?v=", "youtu.be/", "vimeo.com/", "upload.wikimedia.org/wikipedia/commons/thumb/a/ab/", "px-", ".mp4", ".m3u8", ".jpg", ".zip", ".tar.gz", ".7z.001", "1:02:03", "duration", "{", "}", "[", "]", "null"]
         let deadline = Date().addingTimeInterval(6), base = URL(string: "https://site.example/folder/page.html?x=1")!
         var tried = 0
-        while Date() < deadline {
+        while tried < 300 || Date() < deadline { // on a busy Mac, six seconds are over before much has been tried
             let text = (0..<random(14) + 1).map { _ in bits[random(bits.count)] }.joined()
             _ = PageScan.html(text, at: base)
             _ = PageScan.feed(text, at: base)
@@ -899,7 +899,6 @@ final class FinderTests: XCTestCase {
             }
             tried += 1
         }
-        XCTAssertGreaterThan(tried, 300)
     }
     // MARK: What a review found
 
