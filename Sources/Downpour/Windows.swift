@@ -17,6 +17,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
     private(set) var open: [String: NSWindow] = [:]
     private var onClose: [String: () -> Void] = [:]
     private var cards: [UUID: CardState] = [:]
+    private var finders: [String: FinderModel] = [:]
 
     let engine: VideoEngine
     let updater: Updater
@@ -49,7 +50,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
         }
         (open["settings"]?.contentViewController as? NSTabViewController)?.selectedTabViewItemIndex = SettingsPane.Tab.allCases.firstIndex(of: tab) ?? 0
         if Trace.isOn { return Trace.note("window Settings") }
-        NSApp.activate()
+        if !Snapshots.isRunning { NSApp.activate() }
         open["settings"]?.makeKeyAndOrderFront(nil)
     }
 
@@ -96,10 +97,10 @@ final class WindowManager: NSObject, NSWindowDelegate {
         cards[d.id]?.isUpdatingLink = true
     }
 
-    private func showCard(_ d: Download, floating: Bool) {
+    private func showCard(_ d: Download, floating: Bool, takesKeyboard: Bool = true) {
         let key = "card-\(d.id)", state = cards[d.id] ?? CardState()
         cards[d.id] = state
-        panel(key, title: d.isProvisional ? "New download" : d.record.name, floating: floating) { DownloadCard(d: d, center: self.center, windows: self, state: state) }
+        panel(key, title: d.isProvisional ? "New download" : d.record.name, floating: floating, takesKeyboard: takesKeyboard) { DownloadCard(d: d, center: self.center, windows: self, state: state) }
         onClose[key] = { [unowned self] in
             cards[d.id] = nil
             // Closing the question means no. Closing anything later only hides it.
@@ -129,7 +130,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
             if Trace.isOn { return Trace.note("panel Download finished") }
             if w.isMiniaturized { w.deminiaturize(nil) }
             w.orderFrontRegardless()
-        } else { showCard(d, floating: false); open[key]?.title = "Download finished" }
+        } else { showCard(d, floating: false, takesKeyboard: false); open[key]?.title = "Download finished" }
     }
 
     func showLinks(_ links: [LinkItem], title: String?) {
@@ -147,7 +148,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
 
     func failed(_ d: Download) {
         // An open card already shows what went wrong. Otherwise open one, unless it is one of a batch.
-        if open["card-\(d.id)"] == nil, !d.record.inQueue, !d.isProvisional, center.settings.showProgressWindow { showProgress(d) }
+        if open["card-\(d.id)"] == nil, !d.record.inQueue, !d.isProvisional, !isInFinder(d), center.settings.showProgressWindow { showProgress(d) }
     }
 
     func allDone(_ action: WhenDone) {
@@ -173,11 +174,49 @@ final class WindowManager: NSObject, NSWindowDelegate {
 
     // MARK: Websites and lists
 
-    /// Shows everything on a page that can be downloaded, as it is found.
-    func showFinder(_ finder: ContentFinder) {
-        let key = "find-\(UUID())"
-        window(key, title: "Downloadable content", size: NSSize(width: 760, height: 560)) { FinderView(finder: finder, center: self.center, windows: self) { self.close(key) } }
+    /// Shows everything on a page that can be downloaded, as it is found. Looking at the same page again happens in
+    /// the same window.
+    /// - Parameters:
+    ///   - leads: what the browser has come across on the page.
+    ///   - visitor: who to be: the browser's cookies, for pages that need a login.
+    ///   - isAll: false if the browser is still going through the page, and more will come.
+    @discardableResult
+    func showFinder(on page: URL, title: String? = nil, leads: [ContentFinder.Lead] = [], visitor: RequestSpec? = nil, isAll: Bool = true) -> FinderModel {
+        let old = finders.first { $0.value.page == page }, model = old?.value ?? newFinder()
+        model.look(at: page, title: title, leads: leads, visitor: visitor, isAll: isAll)
+        show(model, old?.key ?? "find-\(UUID())")
+        return model
     }
+
+    /// The same for a page that the user still has to name. If they have just copied an address, it is probably that.
+    func showFinder() { show(newFinder(), "find-\(UUID())", address: Links.copied ?? "") }
+
+    private func newFinder() -> FinderModel { FinderModel(center: center, engine: engine) { [unowned self] in showProgress($0) } }
+    func isOpen(_ model: FinderModel) -> Bool { finders.values.contains { $0 === model } }
+    /// What came from one of these windows is followed there, so no other needs to open for it.
+    func isInFinder(_ d: Download) -> Bool { finders.values.contains { $0.isShowing(d) } }
+
+    private func show(_ model: FinderModel, _ key: String, address: String = "") {
+        finders[key] = model
+        window(key, title: "Downloadable content", size: NSSize(width: 760, height: 560)) { FinderView(model: model, center: self.center, windows: self, address: address) }
+        onClose[key] = { [unowned self] in finders.removeValue(forKey: key)?.stop() }
+    }
+
+    #if DEBUG
+    /// For the tests: does something in the window about a page, and says what it shows.
+    func tryFinder(on page: String?, _ action: String?) -> [String: Any] {
+        guard let (key, model) = finders.first(where: { $0.value.page?.absoluteString == page }) else { return ["windows": finders.count] }
+        switch action {
+        case "select all": model.tickAll()
+        case "download": model.download(model.picked, .inTurn)
+        case "stop": model.stop()
+        case "look again": model.lookAgain()
+        case "close": close(key)
+        default: break
+        }
+        return ["windows": finders.count, "title": model.title ?? "", "isLooking": model.isLooking, "names": model.shown.compactMap { model.list[$0]?.name }, "ticked": model.list.ticked.count, "taken": model.list.taken.count]
+    }
+    #endif
 
     func showGrab(start: String = "", spec: RequestSpec? = nil) {
         let key = "grab-\(UUID())"
@@ -268,11 +307,11 @@ final class WindowManager: NSObject, NSWindowDelegate {
             adopt(w, key, title)
         }
         if Trace.isOn { return Trace.note("window \(title)") }
-        NSApp.activate()
+        if !Snapshots.isRunning { NSApp.activate() }
         open[key]?.makeKeyAndOrderFront(nil)
     }
 
-    private func panel<V: View>(_ key: String, title: String, floating: Bool = true, @ViewBuilder _ content: () -> V) {
+    private func panel<V: View>(_ key: String, title: String, floating: Bool = true, takesKeyboard: Bool = true, @ViewBuilder _ content: () -> V) {
         if open[key] == nil {
             let host = NSHostingController(rootView: content())
             host.sizingOptions = [.preferredContentSize]
@@ -294,7 +333,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
             place(p)
         }
         if Trace.isOn { return Trace.note("panel \(title)") }
-        open[key]?.makeKeyAndOrderFront(nil)
+        if takesKeyboard { open[key]?.makeKeyAndOrderFront(nil) }
         open[key]?.orderFrontRegardless()
     }
 
@@ -303,6 +342,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
         w.identifier = NSUserInterfaceItemIdentifier(key)
         w.isReleasedWhenClosed = false
         w.delegate = self
+        if Snapshots.isRunning { Snapshots.hide(w) }
         open[key] = w
     }
 

@@ -156,7 +156,7 @@ final class Border: @unchecked Sendable {
 }
 
 /// Follows redirects the way a browser would, but not across the border.
-private final class Guide: SessionGuard, @unchecked Sendable {
+final class Guide: SessionGuard, @unchecked Sendable {
     private let border: Border
     init(_ spec: RequestSpec, _ border: Border) { self.border = border; super.init(spec) }
 
