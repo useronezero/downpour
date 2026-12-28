@@ -1066,7 +1066,8 @@ private final class Search: @unchecked Sendable {
     private func offer(_ tip: Tip) {
         guard let id = ContentFinder.video(at: tip.url), lock.withLock({ videos.insert(id).inserted }) else { return }
         let e = Entry(info: ["title": name(for: tip) as Any, "thumbnail": tip.picture?.absoluteString as Any]), q = Question(address: tip.url, page: tip.page)
-        if let find = list(e, Self.usual(e, tip.url), tip.url, q), e.title == nil { lock.withLock { put(.ask(Question(address: tip.url, page: tip.page, isOnlyVideo: true, find: find)), .asking, 2) } }
+        // Without a title it needs one, and before anybody asks about players that may have nothing to play.
+        if let find = list(e, Self.usual(e, tip.url), tip.url, q, named: id.replacingOccurrences(of: ":", with: " ")), e.title == nil { lock.withLock { put(.ask(Question(address: tip.url, page: tip.page, isOnlyVideo: true, find: find)), .asking, 1) } }
     }
 
     /// A video as yt-dlp describes it, briefly in a list or with everything about it.
@@ -1112,11 +1113,12 @@ private final class Search: @unchecked Sendable {
     }
 
     @discardableResult
-    private func list(_ e: Entry, _ choices: [MediaChoice], _ address: URL, _ q: Question, isOnly: Bool = false) -> Int? {
+    private func list(_ e: Entry, _ choices: [MediaChoice], _ address: URL, _ q: Question, isOnly: Bool = false, named: String? = nil) -> Int? {
         let own = e.hasFormats ? e.address.map(Self.plain) ?? address : Self.plain(address)
         let parts = e.formats.flatMap { [$0["manifest_url"], $0["url"]] }.compactMap { ($0 as? String).flatMap(URL.init(string:)).map(ContentFinder.key) }
-        let title = e.title ?? lock.withLock { self.title }, ext = choices.first?.ext ?? "mp4"
-        let find = Found(id: 0, kind: choices.allSatisfy { $0.ext == "m4a" || $0.ext == "mp3" } ? .audio : .video, name: ContentFinder.file(title ?? own.host ?? "Video", ext), title: title, url: own, page: q.page,
+        // The page's title belongs to the page's own video, not to one that it has a link to.
+        let title = e.title ?? (named == nil ? lock.withLock { self.title } : nil), ext = choices.first?.ext ?? "mp4"
+        let find = Found(id: 0, kind: choices.allSatisfy { $0.ext == "m4a" || $0.ext == "mp3" } ? .audio : .video, name: ContentFinder.file(title ?? named ?? own.host ?? "Video", ext), title: title, url: own, page: q.page,
                          size: choices.first?.size, detail: e.seconds.flatMap(MediaInspector.clock), picture: e.picture.flatMap { border.isOpen($0) ? $0 : nil }, choices: choices, request: visitor.aimed(at: own, from: q.page))
         return lock.withLock { spend("videos", Most.videos) ? list(find, Note(tip: Tip(url: own, way: .media, page: q.page), origin: .engine, parts: Set(parts), best: parts.last, isOnly: isOnly, isAsked: true)) : nil }
     }

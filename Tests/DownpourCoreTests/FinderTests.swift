@@ -423,7 +423,7 @@ final class FinderTests: XCTestCase {
         let site = try PageServer(["/": html("<iframe src='https://www.youtube.com/embed/dQw4w9WgXcQ?rel=0'></iframe><a href='https://youtu.be/dQw4w9WgXcQ'>Watch</a><a href='https://www.youtube.com/watch?v=aqz-KE-bpKQ&t=4'><img src=/still.jpg>Bunny</a><iframe src='https://www.googletagmanager.com/ns.html?video=1'></iframe><lite-youtube videoid=abcdefghijk></lite-youtube>" + frames), "/still.jpg": file("image/jpeg")])
         let page = site.base.appendingPathComponent("/")
         let engine = Engine { page, _ in
-            guard page.host == "www.youtube.com" else { throw Engine.nothing }
+            guard page.host == "www.youtube.com" || page.host == "youtu.be" else { throw Engine.nothing }
             return Self.film(page.lastPathComponent, "Video " + page.lastPathComponent, heights: [720], at: "https://www.youtube.com/watch?v=" + page.lastPathComponent).merging(["extractor_key": "Youtube"]) { $1 }
         }
         let (_, left, _) = try await finish(finder(page) { p, _, o in try await engine.read(p, o) }, 60)
@@ -432,9 +432,22 @@ final class FinderTests: XCTestCase {
         XCTAssertEqual(left.first { $0.name == "Bunny.mp4" }?.picture?.lastPathComponent, "still.jpg")
         XCTAssertEqual(engine.asked.first, page)
         XCTAssertEqual(engine.asked.count, 13, "the page and 12 players")
-        XCTAssertTrue(engine.asked.prefix(4).contains { $0.path == "/embed/dQw4w9WgXcQ" }, "the well-known ones first")
+        XCTAssertTrue(engine.asked.prefix(6).contains { $0.lastPathComponent == "dQw4w9WgXcQ" }, "the well-known ones first, whether the player or the link was seen first: \(engine.asked)")
         XCTAssertLessThanOrEqual(engine.atOnce, 3)
         XCTAssertFalse(engine.asked.contains { $0.host == "www.googletagmanager.com" })
+    }
+
+    /// The order in which a link and a player with the same video turn up is a matter of luck. It must not matter.
+    func testALinkBeforeItsPlayer() async throws {
+        let link = URL(string: "https://youtu.be/dQw4w9WgXcQ")!, site = try PageServer(["/late.html": html("<iframe src='https://www.youtube.com/embed/dQw4w9WgXcQ'></iframe>"), "/": html("<title>Page</title><iframe src=/late.html></iframe>" + (1...20).map { "<iframe src='https://player\($0).example.org/embed/\($0)'></iframe>" }.joined())])
+        for works in [true, false] {
+            let engine = Engine { page, _ in
+                guard works, page.lastPathComponent == "dQw4w9WgXcQ" else { throw Engine.nothing }
+                return Self.film("dQw4w9WgXcQ", "Its real name", heights: [720], at: "https://www.youtube.com/watch?v=dQw4w9WgXcQ").merging(["extractor_key": "Youtube"]) { $1 }
+            }
+            let (_, left, _) = try await finish(finder(site.base.appendingPathComponent("/"), [Lead(url: link, way: .link, text: "Watch")]) { p, _, o in try await engine.read(p, o) }, 60)
+            XCTAssertEqual(left.map(\.name), [works ? "Its real name.mp4" : "youtube dQw4w9WgXcQ.mp4"])
+        }
     }
 
     /// With a program in place of yt-dlp, to see that it is started the right way and doesn't outlive the search.
