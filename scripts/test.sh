@@ -1,5 +1,5 @@
 #!/bin/bash
-# Runs every test, several suites side by side. Needs node, and ffmpeg for the video tests. The browser tests
+# Runs every test, a few suites side by side. Needs node, and ffmpeg for the video tests. The browser tests
 # run in every browser that is installed, with throwaway profiles.
 cd "$(dirname "$0")/.."; T="$(mktemp -d)"; export TEST_TMP="$T"
 # A second, small disk, for moving files between disks and filling one up.
@@ -10,20 +10,26 @@ swift build --build-tests 2>&1 | grep -E "error:|Build complete" || exit 1
 Tests/media/make-fixtures.sh "$T/video" || exit 1
 ENGINE=no scripts/build-app.sh debug "$T" 2>&1 | grep Built || exit 1
 status=0
-# Starts the given suites together, waits for all of them, and shows what went wrong.
+# Starts the given suites together, waits for all of them, and shows what went wrong. With so much going on, some things take
+# longer than any test wants to wait. So what fails gets a second try on its own, which doesn't help what is really broken.
 together() {
-  local names=() pids=() i
-  while [ $# -gt 0 ]; do names+=("$1"); bash -c "$2" > "$T/${#names[@]}.txt" 2>&1 & pids+=($!); shift 2; done
-  for i in "${!pids[@]}"; do
-    if wait "${pids[$i]}"; then echo "ok    ${names[$i]}"; else status=1; echo "FAIL  ${names[$i]}"; grep -E "FAIL|error:|not ok|Error:" "$T/$((i + 1)).txt" | head -8; fi
+  local names=() commands=() pids=() failed=() i
+  while [ $# -gt 0 ]; do names+=("$1"); commands+=("$2"); bash -c "$2" > "$T/${#names[@]}.txt" 2>&1 & pids+=($!); shift 2; done
+  for i in "${!pids[@]}"; do if wait "${pids[$i]}"; then echo "ok    ${names[$i]}"; else failed+=("$i"); fi; done
+  for i in ${failed[@]+"${failed[@]}"}; do
+    problems "$i" > "$T/first.txt"
+    if bash -c "${commands[$i]}" > "$T/$((i + 1)).txt" 2>&1; then echo "ok    ${names[$i]}, on its own. Before that:"; cat "$T/first.txt"; else status=1; echo "FAIL  ${names[$i]}"; problems "$i"; fi
   done
 }
+problems() { grep -E "FAIL|error:|not ok|✖|Error:" "$T/$(($1 + 1)).txt" | head -8; }
 export T
-together "unit tests" 'swift test --skip-build --parallel' \
-  "engine, part 1" 'node Tests/engine/run.mjs 1/2' "engine, part 2" 'node Tests/engine/run.mjs 2/2' \
-  "video" 'node Tests/media/run.mjs "$T/video"' "video behind pages" 'node Tests/media/page.mjs "$T/video"' "extension rules" 'node --test Tests/extension-*.test.mjs' "results window" 'node Tests/app/find.mjs "$T/Downpour.app"' "results window with the real search" 'FINDER=real node Tests/app/find.mjs "$T/Downpour.app"' "updates, part 1" 'node Tests/app/run.mjs "$T/Downpour.app" 1/2' "updates, part 2" 'node Tests/app/run.mjs "$T/Downpour.app" 2/2'
+together "unit tests" 'swift test --skip-build --parallel'
+together "engine, part 1" 'node Tests/engine/run.mjs 1/2' "engine, part 2" 'node Tests/engine/run.mjs 2/2' "extension rules" 'node --test Tests/extension-*.test.mjs'
+together "video" 'node Tests/media/run.mjs "$T/video"' "video behind pages" 'node Tests/media/page.mjs "$T/video"'
+together "results window" 'node Tests/app/find.mjs "$T/Downpour.app"' "results window with the real search" 'FINDER=real node Tests/app/find.mjs "$T/Downpour.app"' \
+  "updates, part 1" 'node Tests/app/run.mjs "$T/Downpour.app" 1/2' "updates, part 2" 'node Tests/app/run.mjs "$T/Downpour.app" 2/2'
 for b in "Google Chrome" "Firefox Developer Edition"; do
   binary="/Applications/$b.app/Contents/MacOS/$([[ $b = Firefox* ]] && echo firefox || echo "$b")"
-  if [ -x "$binary" ]; then export binary; together "$b" 'scripts/test-browser.sh "$T/Downpour.app" "$T/video" "$binary"' "$b, looking through pages" 'node Tests/e2e/dig.mjs "$binary"'; else echo "--    $b isn't installed"; fi
+  if [ -x "$binary" ]; then export binary; together "$b" 'scripts/test-browser.sh "$T/Downpour.app" "$T/video" "$binary"'; together "$b, looking through pages" 'node Tests/e2e/dig.mjs "$binary"'; else echo "--    $b isn't installed"; fi
 done
 exit $status

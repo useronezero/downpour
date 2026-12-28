@@ -65,6 +65,7 @@ export async function launch({ binary, profile, env, host, downloads, replace = 
   fs.writeFileSync(path.join(profile, 'user.js'), Object.entries(prefs).map(([k, v]) => `user_pref(${JSON.stringify(k)}, ${JSON.stringify(v)});`).join('\n'));
   const p = spawn(binary, ['--profile', profile, '--marionette', '--remote-debugging-port', String(port), '--no-remote', ...(headless ? ['--headless'] : []), 'about:blank'],
     { env: { ...process.env, ...env, CFFIXED_USER_HOME: home, MOZ_CRASHREPORTER_DISABLE: '1' }, stdio: ['ignore', 'pipe', 'pipe'] });
+  process.on('exit', () => p.kill('SIGKILL')); // whatever goes wrong
   let log = ''; for (const s of [p.stdout, p.stderr]) s.on('data', d => log += d);
 
   await install(controlPort, xpi, () => log);

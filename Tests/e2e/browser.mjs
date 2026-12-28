@@ -25,6 +25,7 @@ export async function launch({ binary, profile, env, host, downloads, headless =
     '--use-mock-keychain', '--disable-background-networking', '--disable-sync', '--disable-component-update', '--disable-default-apps',
     '--autoplay-policy=no-user-gesture-required', '--window-size=1100,800', ...(headless ? ['--headless=new'] : []), 'about:blank',
   ], { env: { ...process.env, ...env }, stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] });
+  process.on('exit', () => p.kill('SIGKILL')); // whatever goes wrong
   let log = ''; p.stderr.on('data', d => log += d);
 
   let id = 0, buffer = '';
