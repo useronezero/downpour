@@ -40,7 +40,7 @@ extension ContentFinder {
         if isPage(mime) || isMessage(mime) && said.map({ $0 != .document && $0 != .other && ext != "svg" }) != false { return disposition == nil ? nil : Verdict(kind: said ?? .document, name: name) }
         guard var kind = told ?? said else { return disposition != nil || isBinary(mime) ? Verdict(kind: .other, name: name) : nil }
 
-        if let told, let right = FileNaming.preferredExtension(mime) {
+        if let told, let right = FileNaming.preferredExtension(mime).map({ $0 == "jpeg" ? "jpg" : $0 }) {
             func rename() { name = (said == nil ? name : (name as NSString).deletingPathExtension) + "." + right }
             switch (told, said) {
             case (.video, .audio?): kind = .audio // an M4A is an MP4 without a picture, and many servers don't know the difference
@@ -95,6 +95,8 @@ extension ContentFinder {
     /// Nil if a name says something. Otherwise what is worth keeping of it: the number in "video_720p" or "3", but nothing
     /// of "a81bc81b-dead-4e5d-abff-90865d1e13b1", which only the site can make sense of.
     static func remains(of name: String) -> String? {
+        let solid = name.filter { $0 != "-" && $0 != "_" }
+        if solid.utf8.count >= 16, solid.allSatisfy(\.isHexDigit) { return "" }
         var rest: [Substring] = []
         for word in name.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
             if word.allSatisfy(\.isNumber) || word.last == "p" && word.dropLast().allSatisfy(\.isNumber) { if word.count < 6 { rest.append(word) } }
@@ -119,11 +121,10 @@ extension ContentFinder {
         if text.hasPrefix("("), let end = text.firstIndex(of: ")"), text[..<end].dropFirst().allSatisfy(\.isNumber) { text = text[text.index(after: end)...].trimmingCharacters(in: .whitespaces) }
         func plain(_ s: some StringProtocol) -> String { String(s.lowercased().filter { $0.isLetter || $0.isNumber }) }
         let site = plain(GrabPlan.domain(page.host?.lowercased() ?? "").split(separator: ".").first ?? "")
-        for mark in [" - ", " | ", " – ", " — ", " • ", " · ", " :: ", " on "] {
-            guard site.count > 1, let r = text.range(of: mark, options: .backwards), r.lowerBound > text.startIndex else { continue }
-            let end = plain(text[r.upperBound...])
-            guard mark == " on " ? end == site : end.contains(site) else { continue }
-            text = String(text[..<r.lowerBound])
+        let last = [" - ", " | ", " – ", " — ", " • ", " · ", " :: ", " on "].compactMap { text.range(of: $0, options: .backwards) }.max { $0.lowerBound < $1.lowerBound }
+        if let last, site.count > 1, last.lowerBound > text.startIndex {
+            let end = plain(text[last.upperBound...])
+            if text[last] == " on " ? end == site : end.contains(site) { text = String(text[..<last.lowerBound]) }
         }
         return String(text.prefix(150))
     }
@@ -329,7 +330,11 @@ extension ContentFinder {
         var steps = parts.path.split(separator: "/").map(String.init)
         guard let last = steps.popLast() else { return Version(same: key(url)) }
         // "c_fill,w_300,h_200" and "width=300,quality=75" are orders to a program that makes the sizes.
-        steps = steps.filter { $0.range(of: #"^([a-z]{1,3}_[\w.:-]+)(,[a-z]{1,3}_[\w.:-]+)+$|^(w|h|width|height)[=_:]\d+(,.*)?$"#, options: .regularExpression) == nil }.map(strip)
+        steps = steps.filter { step in
+            guard step.range(of: #"^([a-z]{1,3}_[\w.:-]+)(,[a-z]{1,3}_[\w.:-]+)+$|^(w|h|width|height)[=_:]\d+(,.*)?$"#, options: .regularExpression) != nil else { return true }
+            width = step.split(separator: ",").first { $0.hasPrefix("w") }.flatMap { Int($0.drop { !$0.isNumber }) }
+            return false
+        }.map(strip)
         let stem = strip((last as NSString).deletingPathExtension)
         parts.queryItems = parts.queryItems?.filter { item in
             let name = item.name.lowercased()

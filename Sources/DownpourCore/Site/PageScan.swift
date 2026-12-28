@@ -285,7 +285,7 @@ enum PageScan {
         func add(_ written: String, isWhole: Bool) {
             // A sentence or a list goes on after the address.
             var text = written.replacingOccurrences(of: "&amp;", with: "&")[...]
-            while let last = text.last, ".,;:!?*]”’»…".contains(last) || last == ")" && !text.contains("(") { text.removeLast() }
+            while let last = text.last, ".,;:!?*]”’»…".contains(last) || last == ")" && text.filter({ $0 == ")" }).count > text.filter({ $0 == "(" }).count { text.removeLast() }
             guard result.count < most, text.utf8.count <= 2000, let url = resolve(String(text), base), known.insert(url.absoluteString).inserted else { return }
             result.append(Mention(url: url, text: String(text), isWhole: isWhole))
         }
@@ -326,7 +326,7 @@ enum PageScan {
             }
             guard found == 0, r.count < 1000 else { return }
 
-            func path(_ r: Range<Int>) -> Bool {
+            func path(_ r: Range<Int>, isQuoted: Bool) -> Bool {
                 guard r.count > 3 else { return false }
                 let isRooted = b[r.lowerBound] == UInt8(ascii: "/"), text = string(r)
                 let namesServer = text.hasPrefix("//") && text.dropFirst(2).prefix { $0 != "/" }.contains(".")
@@ -334,11 +334,12 @@ enum PageScan {
                 add(text, isWhole: namesServer)
                 return true
             }
-            if path(r) { return }
-            // "file=/a.mp4&image=/b.jpg", "data-src=/a.mp4"
+            // "file=a.mp4&image=/b.jpg" is a list, while "/show?name=a.mp4" is an address by itself.
+            let first = b[r].prefix { $0 != UInt8(ascii: "=") }, isList = isQuoted && first.count < r.count && !first.contains { $0 == UInt8(ascii: "/") || $0 == UInt8(ascii: "?") }
+            if !isList, path(r, isQuoted: isQuoted) { return }
             var start: Int?
             for i in r.lowerBound...r.upperBound where i == r.upperBound || b[i] == UInt8(ascii: "=") || b[i] == UInt8(ascii: "&") {
-                if let start { _ = path(start..<i) }
+                if let start { _ = path(start..<i, isQuoted: isList) }
                 start = i < r.upperBound && b[i] == UInt8(ascii: "=") ? i + 1 : nil
             }
         }

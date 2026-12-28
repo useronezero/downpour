@@ -231,7 +231,7 @@ private final class Search: @unchecked Sendable {
         /// In the list already, without its exact qualities.
         var find: Int?
     }
-    private enum Chore: Sendable { case sort([Tip]), read(Tip, Paper), inspect(Tip), look(Int), tryOut(Tip), ask(Question) }
+    private enum Chore: Sendable { case sort([Tip]), read(Tip, Paper), inspect(Tip), look(Int), tryOut(Tip), ask(Question), offer([Tip]) }
     private enum Lane: Int, CaseIterable {
         case sorting, reading, playlists, looking, asking
         /// How many at the same time.
@@ -411,6 +411,7 @@ private final class Search: @unchecked Sendable {
         case .look(let id): await look(id)
         case .tryOut(let tip): await tryOut(tip)
         case .ask(let question): await ask(question)
+        case .offer(let tips): tips.forEach(offer)
         }
     }
 
@@ -625,7 +626,7 @@ private final class Search: @unchecked Sendable {
         case .picture: if !ContentFinder.isDecoration(tip.url, width: tip.width, height: tip.height) { doubt(tip, 4) }
         case .request: if !ContentFinder.isNoise(tip.url) { want(tip, ["js", "mjs"].contains(ext) ? .script : .unknown, ContentFinder.soundsLike(tip.url, ContentFinder.lists) || isData ? 1 : 2) }
         case .link:
-            if ContentFinder.video(at: tip.url) != nil { return lock.withLock { if others == nil { put(.sort([tip]), .sorting) } else { others?.append(tip) } } }
+            if ContentFinder.video(at: tip.url) != nil { return lock.withLock { if others == nil { put(.offer([tip]), .sorting) } else { others?.append(tip) } } }
             if isData { want(tip, .data, 2) }
             let isUnusual = !GrabPlan.isPage(tip.url) && ext.count < 10 && !["js", "css", "map", "com", "org", "net"].contains(ext)
             if tip.name != nil || isUnusual || ContentFinder.soundsLike(tip.url, ContentFinder.downloads) || ContentFinder.saysDownload(tip.url, tip.text) { doubt(tip, 3) }
@@ -736,8 +737,9 @@ private final class Search: @unchecked Sendable {
 
     /// "Film.mp4" → "Film (2).mp4" if there is one already. With the lock.
     private func free(_ name: String) -> String {
+        guard found.contains(where: { $0.name == name && !$0.isGone }) else { return name }
         let taken = Set(found.lazy.filter { !$0.isGone }.map(\.name))
-        return taken.contains(name) ? (2...).lazy.map { ContentFinder.file((name as NSString).deletingPathExtension + " (\($0))", (name as NSString).pathExtension) }.first { !taken.contains($0) } ?? name : name
+        return (2...).lazy.map { ContentFinder.file((name as NSString).deletingPathExtension + " (\($0))", (name as NSString).pathExtension) }.first { !taken.contains($0) } ?? name
     }
 
     /// With the lock.
@@ -1000,7 +1002,7 @@ private final class Search: @unchecked Sendable {
         defer {
             if q.isMain, !Task.isCancelled {
                 lock.withLock {
-                    if let others, !others.isEmpty { put(.sort(others), .sorting) }
+                    if let others, !others.isEmpty { put(.offer(others), .sorting) }
                     others = nil
                 }
             }
@@ -1039,8 +1041,8 @@ private final class Search: @unchecked Sendable {
             // Its exact qualities are worth a second question.
             lock.withLock { _ = videos.remove(watched) }
         }
-        for e in entries.prefix(Most.videos) {
-            if Task.isCancelled { return }
+        for e in entries {
+            if Task.isCancelled || lock.withLock({ done["videos", default: 0] >= Most.videos }) { return }
             if let find = q.find { return improve(find, e, q) }
             let isOwn = e.address != nil && e.address != q.address && e.address.map(ContentFinder.key) != (info["webpage_url"] as? String).flatMap(URL.init(string:)).map(ContentFinder.key)
             if e.hasFormats, e.isGuess || isList && !isOwn { suggest(e, q); continue }
@@ -1056,6 +1058,13 @@ private final class Search: @unchecked Sendable {
                 if let id, entries.count <= 6 || e.id != nil && e.id == watched || e.title == nil { lock.withLock { put(.ask(Question(address: address, page: q.page, isOnlyVideo: true, find: id)), .asking, 1) } }
             }
         }
+    }
+
+    /// A link to a video on a site that the engine knows. It says what it is, so there is no need to ask about it.
+    private func offer(_ tip: Tip) {
+        guard let id = ContentFinder.video(at: tip.url), lock.withLock({ videos.insert(id).inserted }) else { return }
+        let e = Entry(info: ["title": name(for: tip) as Any, "thumbnail": tip.picture?.absoluteString as Any]), q = Question(address: tip.url, page: tip.page)
+        if let find = list(e, Self.usual(e, tip.url), tip.url, q), e.title == nil { lock.withLock { put(.ask(Question(address: tip.url, page: tip.page, isOnlyVideo: true, find: find)), .asking, 2) } }
     }
 
     /// A video as yt-dlp describes it, briefly in a list or with everything about it.
@@ -1107,7 +1116,7 @@ private final class Search: @unchecked Sendable {
         let title = e.title ?? lock.withLock { self.title }, ext = choices.first?.ext ?? "mp4"
         let find = Found(id: 0, kind: choices.allSatisfy { $0.ext == "m4a" || $0.ext == "mp3" } ? .audio : .video, name: ContentFinder.file(title ?? own.host ?? "Video", ext), title: title, url: own, page: q.page,
                          size: choices.first?.size, detail: e.seconds.flatMap(MediaInspector.clock), picture: e.picture.flatMap { border.isOpen($0) ? $0 : nil }, choices: choices, request: visitor.aimed(at: own, from: q.page))
-        return lock.withLock { list(find, Note(tip: Tip(url: own, way: .media, page: q.page), origin: .engine, parts: Set(parts), best: parts.last, isOnly: isOnly, isAsked: true)) }
+        return lock.withLock { spend("videos", Most.videos) ? list(find, Note(tip: Tip(url: own, way: .media, page: q.page), origin: .engine, parts: Set(parts), best: parts.last, isOnly: isOnly, isAsked: true)) : nil }
     }
 
     /// Exact qualities for something that is in the list with the usual ones.
