@@ -160,7 +160,7 @@ public enum MediaInspector {
                                        ext: "m4a", source: .dash(manifest: base, video: nil, audio: audio.id), url: base))
         }
         let largest = usable.filter { $0.kind == .video }.max { $0.bandwidth < $1.bandwidth } ?? usable[0]
-        return Stream(offer: MediaOffer(choices: choices), pieces: largest.singleFile.map { [$0] } ?? some(largest.parts.filter { !$0.isHead }.map(\.url)))
+        return Stream(offer: MediaOffer(choices: choices, note: mpd.isPartial ? "Some parts of this video can’t be saved with the rest. They are often adverts." : nil), pieces: largest.singleFile.map { [$0] } ?? some(largest.parts.filter { !$0.isHead }.map(\.url)))
     }
 
     // MARK: Sites that hide their videos

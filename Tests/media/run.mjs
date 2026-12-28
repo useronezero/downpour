@@ -80,6 +80,12 @@ const tests = {
   async 'HLS, separate sound'() { const s = await serve(); const r = await cliRun([s.url + '/fmp4/master.m3u8', '--pick', '720p', '-o', out('sep.mp4')]); check(r.includes('"finished"'), r); return good(out('sep.mp4')); },
   async 'HLS, sound only'() { const s = await serve(); await cliRun([s.url + '/fmp4/master.m3u8', '--pick', 'Audio only', '-o', out('a.m4a')]); return good(out('a.m4a'), { video: false }); },
   async 'DASH'() { const s = await serve(); const r = await cliRun([s.url + '/dash/manifest.mpd', '--pick', '720p', '-o', out('dash.mp4')]); check(r.includes('"finished"'), r); return good(out('dash.mp4')); },
+  async 'DASH in two periods'() {
+    // As it looks when a site has room for an advert at 14 seconds, but nothing to show there.
+    const set = (kind, id, scale, from, first, count) => `<AdaptationSet mimeType="${kind}/mp4"><SegmentTemplate timescale="${scale}" presentationTimeOffset="${from * scale}" startNumber="${first}" duration="${2 * scale}" initialization="init-stream${id}.m4s" media="chunk-stream${id}-$Number%05d$.m4s"/><Representation id="${id}" bandwidth="4000000"${kind === 'video' ? ' height="720"' : ''}/></AdaptationSet>`, period = (seconds, ...at) => `<Period duration="PT${seconds}S">${set('video', 0, 15360, ...at)}${set('audio', 2, 48000, ...at)}</Period>`;
+    fs.mkdirSync(path.join(dir, 'two')); fs.writeFileSync(path.join(dir, 'two/m.mpd'), `<MPD type="static"><BaseURL>../dash/</BaseURL>${period(14, 0, 1)}${period(10, 14, 8)}</MPD>`);
+    const s = await serve(), l = await cliRun([s.url + '/two/m.mpd', '--inspect']); check(/^720p \| 0:24 [^\n]*\nAudio only \| 0:24 [^\n]*$/.test(l), l); const r = await cliRun([s.url + '/two/m.mpd', '--pick', '720p', '-o', out('two.mp4')], noTools); check(r.includes('"finished"'), r); return good(out('two.mp4'));
+  },
   async 'DASH, single files'() { const s = await serve(); const r = await cliRun([s.url + '/single/manifest.mpd', '--pick', '720p', '-o', out('single.mp4')]); check(r.includes('"finished"'), r); return good(out('single.mp4')); },
   async 'HLS without ffmpeg'() { const s = await serve(); const r = await cliRun([s.url + '/ts/master.m3u8', '--pick', '720p', '-o', out('nf.mp4')], noTools); check(r.includes('"finished"'), r); return good(out('nf.mp4')); },
   async 'separate sound without ffmpeg'() { const s = await serve(); const r = await cliRun([s.url + '/fmp4/master.m3u8', '--pick', '720p', '-o', out('nf2.mp4')], noTools); check(r.includes('"finished"'), r); return good(out('nf2.mp4')); },

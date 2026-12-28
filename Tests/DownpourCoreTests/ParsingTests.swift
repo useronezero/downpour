@@ -119,6 +119,26 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(MediaInspector.label(height: 2160, width: 3840, fps: nil), "4K")
     }
 
+    func testVideosInSeveralPeriods() throws {
+        /// - Parameter begin: by the clock of the video itself, in seconds. Every piece lasts two.
+        func period(_ name: String, _ length: Int, from begin: Int, first: Int = 1) -> String {
+            "<Period duration='PT\(length)S'><AdaptationSet mimeType='video/mp4'><SegmentTemplate timescale='10' presentationTimeOffset='\(begin * 10)' startNumber='\(first)' duration='20' initialization='\(name)/i' media='\(name)/$Number$'/><Representation id='v' bandwidth='9'/></AdaptationSet></Period>"
+        }
+        func read(_ periods: String...) throws -> (pieces: String, seconds: Double, isPartial: Bool) {
+            let m = try DASHManifest(Data("<MPD>\(periods.joined())</MPD>".utf8), base: URL(string: "https://x.com/a.mpd")!)
+            return (m.video[0].parts.map { $0.url.pathComponents.suffix(2).joined() }.joined(separator: " "), m.duration, m.isPartial)
+        }
+        // Adverts in front of it and in between. Whoever cut it up has listed the fourth piece on both sides of a cut.
+        XCTAssertTrue(try read(period("ad", 1, from: 0), period("film", 7, from: 0), period("ad", 1, from: 0), period("film", 9, from: 7, first: 4), period("film", 4, from: 16, first: 9)) == ("filmi film1 film2 film3 film4 film5 film6 film7 film8 film9 film10", 20, false))
+        // Something is cut out, so the clock jumps. Another opening. And one that has to do with nothing.
+        for other in [period("film", 6, from: 40, first: 21), period("credits", 6, from: 8), period("ad", 6, from: 0)] { XCTAssertTrue(try read(period("film", 8, from: 0), other) == ("filmi film1 film2 film3 film4", 8, true)) }
+        XCTAssertTrue(try read(period("film", 4, from: 0)) == ("filmi film1 film2", 4, false))
+        // Far too much of everything.
+        let long = "<AdaptationSet mimeType='video/mp4'><SegmentTemplate duration='1' media='$Number$'/>\((0..<9).map { "<Representation id='\($0)'/>" }.joined())</AdaptationSet>"
+        let many = try DASHManifest(Data("<MPD>\(String(repeating: "<Period duration='PT99999S'>\(long)</Period>", count: 50))</MPD>".utf8), base: URL(string: "https://x.com/")!)
+        XCTAssertLessThan(many.representations.reduce(0) { $0 + $1.parts.count }, 1_200_000)
+    }
+
     /// Without ffmpeg, a WebM picture and MP4 sound can't be joined. That must be clear before everything has been fetched.
     func testSoundThatDoesntFit() async throws {
         setenv("DOWNPOUR_NO_TOOLS", "1", 1)
