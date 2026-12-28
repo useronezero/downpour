@@ -203,6 +203,7 @@ extension DownloadError {
     public init(_ error: Error) {
         if let known = error as? DownloadError { self = known; return }
         let e = error as NSError
+        if [NSCocoaErrorDomain: NSFileWriteOutOfSpaceError, NSPOSIXErrorDomain: Int(ENOSPC)][e.domain] == e.code { self = .diskFull(needed: 0); return }
         guard e.domain == NSURLErrorDomain else { self = .network(e.localizedDescription); return }
         switch e.code {
         case NSURLErrorServerCertificateHasBadDate, NSURLErrorServerCertificateUntrusted,

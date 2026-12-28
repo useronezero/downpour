@@ -81,8 +81,9 @@ final class PieceDownload: PartJob, @unchecked Sendable {
                 while try await group.next() != nil {}
             }
         } catch DownloadError.diskFull(let needed) {
-            let s = snapshot()
-            throw DownloadError.diskFull(needed: max(needed, (s.total ?? 0) - s.received))
+            // That was just one piece. The others are still to come, and joining takes a second copy.
+            let s = snapshot(), total = s.total ?? s.received
+            throw DownloadError.diskFull(needed: max(needed, total.plus(total - s.received)))
         }
         return tracks.indices.map(file)
     }
