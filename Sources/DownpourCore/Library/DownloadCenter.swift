@@ -724,6 +724,12 @@ public final class DownloadCenter {
         advance(id)
     }
 
+    /// Files that the user wants now. A few simply start. More than run at a time take their turn in the main queue, and
+    /// then what was waiting there already starts as well.
+    public func download(_ list: [Download]) {
+        if list.count <= settings.queue(Queue.main).maxActive { list.forEach(begin) } else { enqueue(list); startQueue() }
+    }
+
     public func startQueue(_ id: String = Queue.main) {
         pausedQueues.remove(id)
         if runningQueues.insert(id).inserted { busyQueues.remove(id) }

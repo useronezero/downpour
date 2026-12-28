@@ -117,6 +117,10 @@ struct FindsTable: NSViewRepresentable {
             case .downArrow: move(by: columns)
             case .leftArrow where columns > 1: move(by: -1)
             case .rightArrow where columns > 1: move(by: 1)
+            case .home: move(by: -lines.count * columns, isLeap: true)
+            case .end: move(by: lines.count * columns, isLeap: true)
+            case .pageUp: move(by: -columns * max(1, rows(in: visibleRect).length - 1), isLeap: true)
+            case .pageDown: move(by: columns * max(1, rows(in: visibleRect).length - 1), isLeap: true)
             default:
                 guard event.modifierFlags.isDisjoint(with: [.command, .control]), let typed = event.characters, let c = typed.unicodeScalars.first else { return super.keyDown(with: event) }
                 if typed == " " { model.tickCurrent() }
@@ -125,8 +129,8 @@ struct FindsTable: NSViewRepresentable {
             }
         }
 
-        private func move(by step: Int) {
-            model.move(by: step)
+        private func move(by step: Int, isLeap: Bool = false) {
+            model.move(by: step, isLeap: isLeap)
             if let current = model.current, let n = lines.firstIndex(where: { $0.holds(current) }) { scrollRowToVisible(n) }
         }
 
