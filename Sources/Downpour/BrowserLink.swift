@@ -261,7 +261,9 @@ final class BrowserLink {
     // MARK: Taking over a download
 
     private func takeOver(_ m: [String: Any], _ client: SocketServer.Client) {
-        guard let id = m["id"], let request = request(m) else { return client.send(["type": "answer", "id": m["id"] ?? NSNull(), "taken": false]) }
+        // Nobody has clicked on this many files without answering any of the questions. That's a page having its way, and
+        // the browser knows how to deal with those.
+        guard let id = m["id"], let request = request(m), center.downloads.filter(\.isProvisional).count < 15 else { return client.send(["type": "answer", "id": m["id"] ?? NSNull(), "taken": false]) }
         let offer = DownloadCenter.Offer(request: request, name: m["name"] as? String, size: number(m["size"]), page: page(m))
         let fresh = center.claimFreshLink(offer), d = fresh ?? center.add(offer, provisional: true)
         let isFirst = m["isFirst"] as? Bool == true

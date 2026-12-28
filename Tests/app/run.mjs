@@ -28,7 +28,7 @@ const github = http.createServer((q, r) => {
     const rel = releases[m[1]]; if (!rel) { r.writeHead(404); return r.end(); }
     return r.end(JSON.stringify({ tag_name: rel.version, body: '## New\n- Faster', html_url: base, assets: Object.entries(rel.files).map(([name, b]) => ({ name, size: b.length, browser_download_url: `${base}/${m[1]}/${name}`, digest: 'sha256:' + crypto.createHash('sha256').update(rel.promised?.[name] ?? b).digest('hex') })) }));
   }
-  const [, owner, repo, name] = q.url.split('/'), b = releases[`${owner}/${repo}`]?.files[name]; if (!b) { r.writeHead(404); return r.end(); }
+  const [, owner, repo, name] = q.url.split('?')[0].split('/'), b = releases[`${owner}/${repo}`]?.files[name]; if (!b) { r.writeHead(404); return r.end(); }
   const g = /bytes=(\d+)-(\d*)/.exec(q.headers.range ?? ''), from = g ? +g[1] : 0, to = g?.[2] ? Math.min(+g[2], b.length - 1) : b.length - 1;
   r.writeHead(g ? 206 : 200, { 'content-length': to - from + 1, 'accept-ranges': 'bytes', ...(g ? { 'content-range': `bytes ${from}-${to}/${b.length}` } : {}) }); r.end(b.subarray(from, to + 1));
 });
@@ -99,6 +99,13 @@ const tests = {
     const left = path.join(tools, 'yt-dlp-2026.12.12/left'); fs.copyFileSync('/bin/sleep', left); fs.chmodSync(left, 0o755); sh('codesign', '--force', '--sign', '-', left); execFileSync('/bin/sh', ['-c', `"${left}" 60 >/dev/null 2>&1 &`]);
     const b = await again(a); await until('the old things to go', () => !fs.existsSync(path.join(tools, 'yt-dlp-2026.12.12')) && !fs.existsSync(path.join(tools, 'Desks')));
     let runs = true; try { sh('pgrep', '-f', left); } catch { runs = false; } check(!runs, 'an engine without an app is still running'); check(sh(at).trim() === '2027.01.01', 'the current one is gone'); b.kill();
+  },
+  async 'a page can’t bury anybody in questions'() {
+    releases['some/page'] = { files: { 'a.zip': Buffer.alloc(300000, 1) } };
+    const a = await fresh(), line = net.connect(a.socket), answers = []; let rest = '';
+    line.on('data', d => { rest += d; for (let i; (i = rest.indexOf('\n')) >= 0; rest = rest.slice(i + 1)) { const m = JSON.parse(rest.slice(0, i)); if (m.type === 'answer') answers.push(m.taken); } });
+    for (let i = 0; i < 20; i++) line.write(JSON.stringify({ type: 'download', id: `${i}`, url: `http://127.0.0.1:${github.address().port}/some/page/a.zip?${i}` }) + '\n');
+    await until('all answers', () => answers.length === 20, 20); a.kill(); check(answers.filter(Boolean).length === 15, `${answers.filter(Boolean).length} windows`);
   },
   async 'goes on after a restart with a video that needs a login'() {
     const box = (type, body) => { const n = Buffer.alloc(4); n.writeUInt32BE(8 + body.length); return Buffer.concat([n, Buffer.from(type), body]); }, film = Buffer.concat([box('ftyp', Buffer.from('isom0000')), box('moov', Buffer.alloc(0)), box('mdat', crypto.randomBytes(300_000))]);
