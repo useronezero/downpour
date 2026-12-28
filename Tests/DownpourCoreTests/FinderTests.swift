@@ -442,11 +442,12 @@ final class FinderTests: XCTestCase {
         let link = URL(string: "https://youtu.be/dQw4w9WgXcQ")!, site = try PageServer(["/late.html": html("<iframe src='https://www.youtube.com/embed/dQw4w9WgXcQ'></iframe>"), "/": html("<title>Page</title><iframe src=/late.html></iframe>" + (1...20).map { "<iframe src='https://player\($0).example.org/embed/\($0)'></iframe>" }.joined())])
         for works in [true, false] {
             let engine = Engine { page, _ in
-                guard works, page.lastPathComponent == "dQw4w9WgXcQ" else { throw Engine.nothing }
+                guard page.lastPathComponent == "dQw4w9WgXcQ" else { throw Engine.nothing }
+                guard works else { throw EngineRoom.Problem(text: "Private video") }
                 return Self.film("dQw4w9WgXcQ", "Its real name", heights: [720], at: "https://www.youtube.com/watch?v=dQw4w9WgXcQ").merging(["extractor_key": "Youtube"]) { $1 }
             }
             let (_, left, _) = try await finish(finder(site.base.appendingPathComponent("/"), [Lead(url: link, way: .link, text: "Watch")]) { p, _, o in try await engine.read(p, o) }, 60)
-            XCTAssertEqual(left.map(\.name), [works ? "Its real name.mp4" : "youtube dQw4w9WgXcQ.mp4"])
+            XCTAssertEqual(left.map(\.name), works ? ["Its real name.mp4"] : [], "nobody can have a private one")
         }
     }
 
