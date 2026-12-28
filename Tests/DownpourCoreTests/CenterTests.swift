@@ -7,6 +7,8 @@ final class MiniServer: @unchecked Sendable {
     let body: Data
     var speed = 0
     var status = 200
+    /// From here on, it says nothing more.
+    var silentFrom = Int.max
     private let listener: NWListener
     private let queue = DispatchQueue(label: "server")
     var url: URL { URL(string: "http://127.0.0.1:\(listener.port!.rawValue)/file.zip")! }
@@ -44,6 +46,7 @@ final class MiniServer: @unchecked Sendable {
     }
 
     private func send(_ c: NWConnection, _ from: Int, _ to: Int) {
+        guard from < silentFrom else { return }
         guard from < to else { return read(c, Data()) }
         let n = min(to - from, speed > 0 ? max(1024, speed / 50) : 1 << 20)
         c.send(content: body.subdata(in: from..<from + n), completion: .contentProcessed { [weak self] e in
@@ -104,6 +107,27 @@ final class CenterTests: XCTestCase {
         c.begin(again)
         try await wait { finished == 2 }
         XCTAssertEqual(again.record.name, "file (1).zip")
+    }
+
+    /// Quitting right after a pause must not cost what came last. Not even if a note is only just being written.
+    func testAPauseIsOverWhenItIsNotedDown() async throws {
+        let server = try MiniServer(size: 4_000_000)
+        server.silentFrom = 2_000_000
+        var options = EngineOptions(), late: [String] = []
+        options.connections = 1
+        func note(_ n: Int) -> URL { home.appendingPathComponent("\(n).state") }
+        let jobs = (0..<40).map { SegmentedDownload(spec: RequestSpec(url: server.url), part: home.appendingPathComponent("\($0).part"), state: note($0), options: options) }
+        jobs.forEach { $0.start() }
+        // They all start to write at about the same time.
+        try await wait { (0..<40).contains { FileManager.default.fileExists(atPath: note($0).path) } }
+        await withTaskGroup(of: String?.self) { group in
+            for (n, job) in jobs.enumerated() {
+                let note = note(n)
+                group.addTask { await withCheckedContinuation { done in job.stop { let (noted, had) = (SegmentedDownload.received(note), job.snapshot().received); done.resume(returning: noted == had ? nil : "\(noted) of \(had)") } } }
+            }
+            for await l in group { if let l { late.append(l) } }
+        }
+        XCTAssertEqual(late, [])
     }
 
     func testPauseQuitAndResume() async throws {
