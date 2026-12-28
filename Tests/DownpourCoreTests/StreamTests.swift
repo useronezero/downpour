@@ -98,10 +98,11 @@ final class StreamTests: XCTestCase {
         XCTAssertEqual(late.record.error, .linkExpired(410))
     }
 
-    /// The space for the joined video is needed as well. Needs a small second disk: DOWNPOUR_TEST_VOLUME=/Volumes/Something
+    /// The space for the joined video is needed as well.
     func testNoRoomForASecondCopy() async throws {
-        guard let path = ProcessInfo.processInfo.environment["DOWNPOUR_TEST_VOLUME"] else { throw XCTSkip("no second disk") }
-        let picture = try MiniServer(size: 36_000_000), sound = try MiniServer(size: 100_000), work = URL(fileURLWithPath: path).appendingPathComponent(UUID().uuidString)
+        let disk = try SmallDisk()
+        defer { disk.giveBack() }
+        let picture = try MiniServer(size: 36_000_000), sound = try MiniServer(size: 100_000), work = disk.url.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: work) }
         picture.speed = 200_000
         func track(_ kind: String, _ s: MiniServer) -> String { "<AdaptationSet mimeType='\(kind)/mp4'><Representation id='1' bandwidth='1000'><BaseURL>\(s.url)</BaseURL></Representation></AdaptationSet>" }
@@ -129,37 +130,32 @@ final class StreamTests: XCTestCase {
     }
 
     func testNoRoomToConvert() async throws {
-        guard let path = ProcessInfo.processInfo.environment["DOWNPOUR_TEST_VOLUME"] else { throw XCTSkip("no second disk") }
-        let input = try stream(frames: 15_000), work = URL(fileURLWithPath: path).appendingPathComponent(UUID().uuidString), ballast = work.appendingPathComponent("ballast")
+        let disk = try SmallDisk(), input = try stream(frames: 15_000), work = disk.url.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: work); disk.giveBack() }
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: work) }
-        let free = try XCTUnwrap(URL(fileURLWithPath: path).resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity)
-        try Data(count: max(0, free - 15_000_000)).write(to: ballast)
+        try disk.leave(15_000_000)
         do { let file = try await Muxer.mux([input], in: work); XCTFail("made \(file.lastPathComponent)") } catch { XCTAssertEqual(DownloadError(error), .diskFull(needed: 30_000_000)) }
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: work.path), ["ballast"])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: work.path), [])
 
         // The same if somebody else takes the room in the meantime.
         do { try await TSRemuxer.remux([input.url], to: work.appendingPathComponent("output.mp4")); XCTFail("there is no room") } catch { XCTAssertEqual(DownloadError(error), .diskFull(needed: 30_000_000)) }
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: work.path), ["ballast"])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: work.path), [])
         XCTAssertEqual(DownloadError(CocoaError(.fileWriteOutOfSpace)), .diskFull(needed: 0))
         XCTAssertEqual(DownloadError.diskFull(needed: 0).message, "There isn't enough disk space.")
     }
 
     /// The number is there so that people know how much to clear away. One piece isn't enough.
     func testAFullDiskSaysHowMuchIsNeeded() async throws {
-        guard let path = ProcessInfo.processInfo.environment["DOWNPOUR_TEST_VOLUME"] else { throw XCTSkip("no second disk") }
-        let film = Clip(seed: 3), server = try PageServer(film.replies(at: "film")), list = server.base.appendingPathComponent("film/list.m3u8"), size = Int64(film.whole.count)
-        let folder = URL(fileURLWithPath: path).appendingPathComponent(UUID().uuidString), ballast = folder.appendingPathComponent("ballast")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: folder) }
-        let free = try XCTUnwrap(URL(fileURLWithPath: path).resourceValues(forKeys: [.volumeAvailableCapacityKey]).volumeAvailableCapacity)
-        try Data(count: max(0, free - 1_500_000)).write(to: ballast)
-        func fetch() async throws -> URL { try await StreamDownload(spec: RequestSpec(url: list), source: .hls(playlist: list, audio: nil), work: folder.appendingPathComponent("work")).run() }
+        let disk = try SmallDisk(), film = Clip(seed: 3), server = try PageServer(film.replies(at: "film")), list = server.base.appendingPathComponent("film/list.m3u8"), size = Int64(film.whole.count)
+        let work = disk.url.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: work); disk.giveBack() }
+        try disk.leave(1_500_000)
+        func fetch() async throws -> URL { try await StreamDownload(spec: RequestSpec(url: list), source: .hls(playlist: list, audio: nil), work: work).run() }
         do { _ = try await fetch(); XCTFail("there is no room") } catch {
             guard case .diskFull(let needed) = DownloadError(error) else { return XCTFail("\(error)") }
             XCTAssertTrue((size - 1_500_000...2 * size + 1000).contains(needed), "\(needed) of \(size)")
         }
-        try FileManager.default.removeItem(at: ballast)
+        disk.makeRoom()
         let file = try await fetch()
         XCTAssertGreaterThan(try Data(contentsOf: file).count, film.whole.count / 2)
         XCTAssertLessThan(server.requests.filter { $0.hasSuffix(".m4s") }.count, 24, "from the beginning")
