@@ -240,6 +240,20 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(EngineRoom.explain("ERROR: [vimeo] 1: Got HTTP Error 403 when using impersonate target \"chrome-152:windows-10\". If you").text, "This site only lets browsers in. Play the video in your browser, and click Download there.")
     }
 
+    func testPiecesThatLookWrong() {
+        func box(_ type: String, _ size: Int, _ said: UInt32? = nil) -> Data { withUnsafeBytes(of: (said ?? UInt32(size)).bigEndian) { Data($0) } + Data(type.utf8) + Data(repeating: 9, count: size - 8) }
+        let stream = Data((0..<20 * 188).map { $0 % 188 == 0 ? 0x47 : 1 }), piece = box("styp", 24) + box("moof", 900) + box("mdat", 70_000)
+        var late = stream
+        late.insert(1, at: 1000)
+        for good in [stream, piece, box("moof", 90, 0), box("moof", 40) + box("mdat", 30, 0), box("mdat", 50, 7), Data("OggS".utf8) + Data(count: 500), Data()] { XCTAssertFalse(PieceCheck.isUneven(good), "\(good.prefix(12))") }
+        for bad in [stream.dropLast(3), stream + [0x47], late.dropLast(), piece.dropLast(), piece + [0], piece + box("mdat", 20, .max), piece + box("mdat", 20, 7), box("moof", 12, 1), box("sidx", 40, 1)] { XCTAssertTrue(PieceCheck.isUneven(bad), "\(bad.prefix(12))") }
+        // The first 64 KB once more, header included.
+        XCTAssertFalse(PieceCheck.isRepeated(piece))
+        XCTAssertTrue(PieceCheck.isRepeated(piece.prefix(65_400) + Data("HTTP/1.1 206 Partial Content\r\nContent-Length: 70924\r\n\r\n".utf8) + piece.prefix(5000)))
+        for text in ["{\"error\":\"expired\"}", "Forbidden", "<?xml version=\"1.0\"?><Error/>", "<!DOCTYPE html>" + String(repeating: "x", count: 2 << 20), "Доступ запрещён", "ok"] { XCTAssertTrue(PieceCheck.isMessage(Data(text.utf8)), text.prefix(20).description) }
+        for media in [stream, piece, Data([0x1F, 0x43, 0xB6, 0x75, 0x01]), Data("ID3".utf8) + Data([4, 0, 0]), Data([0xFF, 0xF1, 0x4C, 0x80]), Data([0xC3, 0x28, 0xA0, 0xA1, 0xE2, 0x28])] { XCTAssertFalse(PieceCheck.isMessage(media), "\(media.prefix(6))") }
+    }
+
     func testCookiesForAndFromTheEngine() {
         let list = StreamPlan.cookies(#"a=1; Domain=.example.com; Path=/v; Secure; Expires=99; b="x y"; Domain=cdn.example.com; Path=/; c="{\"n\":\"1\054\303\251\"}"; Domain=x.com; Path=/"#)
         XCTAssertEqual(list, [BrowserCookie(name: "a", value: "1", domain: ".example.com", path: "/v", secure: true, hostOnly: false), BrowserCookie(name: "b", value: "x y", domain: "cdn.example.com", path: "/"), BrowserCookie(name: "c", value: #"{"n":"1,é"}"#, domain: "x.com", path: "/")])

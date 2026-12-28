@@ -11,7 +11,7 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     private enum Piece: Equatable { case waiting, active, here(Int64), added(Int64), missing }
     private struct Place: Hashable { var track: Int, index: Int }
     /// How often a piece has been tried in vain, how often of that it did come but was no good, and when to try again.
-    private struct Trouble { var tries = 0, spoiled = 0, again = 0.0 }
+    private struct Trouble { var tries = 0, spoiled = 0, again = 0.0, print: SHA256.Digest? }
 
     /// So little that nobody minds fetching it again.
     static let little: Int64 = 1 << 20
@@ -38,7 +38,9 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     private var received: Int64 = 0
     private var meter = SpeedMeter()
     private var trouble: [Place: Trouble] = [:]
-    /// When something last came, from anywhere.
+    /// What looks like damage, but is how this site makes its pieces.
+    private var habits = Set<PieceCheck.Flaw>()
+    /// When something useful last came, from anywhere.
     private var alive: Double?
     /// How many connections the server puts up with, as far as we know. The first one has to work before others join.
     private var allowed = 1, proven = 1, growAt = 0.0
@@ -200,7 +202,8 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     private func again(_ place: Place, using worker: Worker) async throws -> Data {
         let copy = work.appendingPathComponent(tracks[place.track].name + ".again-\(worker.index)")
         defer { try? FileManager.default.removeItem(at: copy) }
-        _ = try await load(place, to: copy, using: worker) { [self] _ in lock.withLock(hear) }
+        _ = try await load(place, to: copy, using: worker) { _ in }
+        lock.withLock { trouble[place] = nil; hear() }
         return try Data(contentsOf: copy)
     }
 
@@ -249,11 +252,14 @@ final class PieceDownload: PartJob, @unchecked Sendable {
                 let size = try await load(place, to: file(place), using: worker) { [self] n in
                     lock.withLock {
                         received += Int64(n); counted += Int64(n)
-                        // Many servers give the opening to everybody, but not what follows.
-                        if !parts[place.track][place.index].isHead { hear() }
+                        // So little could be a message, or the opening of the video, which many servers give to everybody.
+                        if counted > 1 << 16 { hear() }
                     }
                 }
-                lock.withLock { pieces[place.track][place.index] = .here(size); trouble[place] = nil; left -= 1 }
+                lock.withLock {
+                    pieces[place.track][place.index] = .here(size); trouble[place] = nil; left -= 1
+                    if !parts[place.track][place.index].isHead { hear() }
+                }
             } catch {
                 guard try lock.withLock({ received -= counted; return try failed(place, error, came: counted > 0) }) else { continue }
                 guard let sample = lock.withLock({ sample(of: place.track) }) else { throw error }
@@ -267,7 +273,7 @@ final class PieceDownload: PartJob, @unchecked Sendable {
         }
     }
 
-    /// Something has come, so the others can join. With the lock.
+    /// The server gives out pieces, so the others can join. With the lock.
     private func hear() {
         if alive == nil { allowed = Self.most }
         alive = monotonicNow()
@@ -360,32 +366,56 @@ final class PieceDownload: PartJob, @unchecked Sendable {
         if let k = part.key { key = try await keys.key(k.url) }
         let request = tracks[0].request.urlRequest(to: part.url, range: part.range.map { "bytes=\($0.lowerBound)-\($0.upperBound - 1)" })
         try await worker.fetch(request, to: scratch, range: part.range, most: Self.largest, onBytes: onBytes)
-        // Some sites send a page when they have had enough.
-        if Muxer.isWebPage(scratch) { throw DownloadError.http(403) }
-        if let key, let iv = part.key?.iv { try decrypt(scratch, key: key, iv: iv) }
-        try? fm.removeItem(at: target)
-        try fm.moveItem(at: scratch, to: target)
+        let raw = try Data(contentsOf: scratch, options: .mappedIfSafe)
+        // A range of a file is what it says. Any other answer can be anything, and still be called a success.
+        if part.range == nil {
+            if raw.isEmpty { throw DownloadError.http(404) }
+            if PieceCheck.isMessage(raw), tracks[place.track].container != "vtt" { throw DownloadError.http(403) }
+        }
+        var flaws = Set<PieceCheck.Flaw>(), plain: Data?
+        if PieceCheck.isRepeated(raw) { flaws.insert(.repeated) }
+        if let key, let iv = part.key?.iv {
+            let (data, isWhole) = try decrypt(raw, key: key, iv: iv)
+            plain = data
+            if !isWhole { flaws.insert(.unpadded) }
+        }
+        // In an archive, there can be anything.
+        if tracks[place.track].entries.isEmpty, PieceCheck.isUneven(plain ?? raw) { flaws.insert(.uneven) }
+        if !flaws.isEmpty { try makeSure(of: place, flaws, raw) }
+        if let plain { try plain.write(to: target, options: .atomic) } else {
+            try? fm.removeItem(at: target)
+            try fm.moveItem(at: scratch, to: target)
+        }
         return Self.size(target) ?? 0
     }
 
-    /// The standard's own encryption, whose key is served next to the video.
-    private func decrypt(_ file: URL, key: Data, iv: Data) throws {
-        let input = try Data(contentsOf: file)
-        guard key.count == kCCKeySizeAES128, iv.count == kCCBlockSizeAES128 else { throw DownloadError.protected }
-        for padding in [CCOptions(kCCOptionPKCS7Padding), 0] {
-            var output = Data(count: input.count + kCCBlockSizeAES128)
-            var size = 0
-            let capacity = output.count
-            let status = output.withUnsafeMutableBytes { o in input.withUnsafeBytes { i in key.withUnsafeBytes { k in iv.withUnsafeBytes { v in
-                CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES), padding, k.baseAddress, key.count, v.baseAddress,
-                        i.baseAddress, input.count / 16 * 16, o.baseAddress, capacity, &size)
-            } } } }
-            if status == kCCSuccess {
-                try output.prefix(size).write(to: file, options: .atomic)
-                return
+    /// Something may have happened to it on its way. So it is fetched again, and only believed if it comes just like that once more.
+    private func makeSure(of place: Place, _ flaws: Set<PieceCheck.Flaw>, _ data: Data) throws {
+        if lock.withLock({ flaws.isSubset(of: habits) }) { return }
+        let print = SHA256.hash(data: data)
+        try lock.withLock {
+            guard trouble[place]?.print == print else {
+                trouble[place, default: Trouble()].print = print
+                throw DownloadError.network(DownloadError.damaged.message)
             }
+            habits.formUnion(flaws.subtracting([.repeated]))
         }
-        throw DownloadError.unsupported("Couldn't decrypt part of the video.")
+    }
+
+    /// The standard's own encryption, whose key is served next to the video.
+    /// - Returns: also whether it ends as it should. It is filled up with bytes that all say how many they are.
+    private func decrypt(_ input: Data, key: Data, iv: Data) throws -> (Data, isWhole: Bool) {
+        guard key.count == kCCKeySizeAES128, iv.count == kCCBlockSizeAES128 else { throw DownloadError.protected }
+        var output = Data(count: input.count + kCCBlockSizeAES128), size = 0
+        let capacity = output.count
+        let status = output.withUnsafeMutableBytes { o in input.withUnsafeBytes { i in key.withUnsafeBytes { k in iv.withUnsafeBytes { v in
+            CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES), 0, k.baseAddress, key.count, v.baseAddress,
+                    i.baseAddress, input.count / 16 * 16, o.baseAddress, capacity, &size)
+        } } } }
+        guard status == kCCSuccess else { throw DownloadError.unsupported("Couldn't decrypt part of the video.") }
+        output = output.prefix(size)
+        let n = output.last ?? 0, isWhole = input.count % 16 == 0 && (1...16).contains(n) && output.suffix(Int(n)).allSatisfy { $0 == n }
+        return (isWhole ? output.dropLast(Int(n)) : output, isWhole)
     }
 
     // MARK: - Progress

@@ -1,5 +1,6 @@
 // Downloads each fixture stream and checks the result with ffprobe. Usage: node run.mjs <fixtures folder> [part of a name]
 import { execFile } from 'node:child_process';
+import { createCipheriv, createDecipheriv } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -25,6 +26,9 @@ function serve(o = {}) {
     stats.active++; stats.peak = Math.max(stats.peak, stats.active);
     if (o.latency) await new Promise(r => setTimeout(r, o.latency));
     stats.active--;
+    // As some networks do it: the first 64 KB come twice, header included, and the end is missing.
+    if (o.twice === name && stats.hits[name] === 1) { const once = Buffer.concat([Buffer.from(`HTTP/1.1 200 OK\r\nContent-Length: ${data.length}\r\nConnection: close\r\n\r\n`), data]); return req.socket.end(Buffer.concat([once.subarray(0, 65536), once]).subarray(0, once.length)); }
+    data = o.instead?.(path.basename(name), data) || data;
     if (o.broken?.some(m => name.endsWith(m))) { res.writeHead(200, { 'content-length': data.length }); res.write(data.subarray(0, data.length >> 1)); return setTimeout(() => req.socket.destroy(), 50); }
     const m = /bytes=(\d+)-(\d+)/.exec(req.headers.range ?? '');
     if (m) { const a = stumble === 1 ? +m[1] + 5000 : +m[1], b = Math.min(+m[2], data.length - 1); res.writeHead(206, { 'content-range': `bytes ${a}-${b}/${data.length}`, 'content-length': b - a + 1 }); return res.end(data.subarray(a, b + 1)); }
@@ -99,6 +103,23 @@ const tests = {
   async 'the first, the only one, or too many pieces are lost'() {
     fs.mkdirSync(path.join(dir, 'one')); fs.writeFileSync(path.join(dir, 'one/i.m3u8'), '#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nclip.ts\n#EXT-X-ENDLIST\n');
     await Promise.all([['first', '/ts/master.m3u8', '720p', ['720-000.ts']], ['only', '/one/i.m3u8', 'Video', ['clip.ts']], ['many', '/ts/master.m3u8', '720p', ['720-003.ts', '720-004.ts', '720-009.ts']], ['head', '/fmp4/master.m3u8', '720p', ['v-init.mp4']]].map(async ([n, list, q, missing]) => { const s = await serve({ missing }), r = await cliRun([s.url + list, '--pick', q, '-o', out(n + '.mp4')], noTools); check(r.includes('linkExpired(404)') && !fs.existsSync(out(n + '.mp4')), n + ': ' + r); }));
+  },
+  async 'pieces that are damaged on the way'() {
+    await Promise.all([['/ts/master.m3u8', '720p', '/ts/720-005.ts'], ['/fmp4/master.m3u8', '720p', '/fmp4/v005.m4s'], ['/enc/index.m3u8', 'Video', '/enc/s005.ts']].map(async ([list, q, twice], i) => {
+      const s = await serve({ twice }), r = await cliRun([s.url + list, '--pick', q, '-o', out(`twice${i}.mp4`)]); check(r.includes('"finished"') && s.stats.hits[twice] === 2, `${twice}: ${r}, asked ${s.stats.hits[twice]} times`); await good(out(`twice${i}.mp4`)); }));
+  },
+  // Their maker had ideas of his own. That is found out once, and not by fetching everything twice.
+  async 'pieces that only look damaged'() {
+    const key = fs.readFileSync(path.join(root, 'enc/key.bin')), iv = Buffer.from(/IV=0x(\w+)/.exec(fs.readFileSync(path.join(root, 'enc/index.m3u8'), 'utf8'))[1], 'hex'), nothing = Buffer.concat([Buffer.from([0x47, 0x1F, 0xFF, 0x10]), Buffer.alloc(184, 0xFF)]);
+    const unpadded = data => { const d = createDecipheriv('aes-128-cbc', key, iv); let plain = Buffer.concat([d.update(data), d.final()]); while (plain.length % 16) plain = Buffer.concat([plain, nothing]); return createCipheriv('aes-128-cbc', key, iv).setAutoPadding(false).update(plain); };
+    return (await Promise.all([['/ts/master.m3u8', '720p', (n, d) => n.endsWith('.ts') && Buffer.concat([d, Buffer.from('extra')])], ['/enc/index.m3u8', 'Video', (n, d) => n.endsWith('.ts') && unpadded(d)]].map(async ([list, q, instead], i) => {
+      const s = await serve({ instead, latency: 200 }), r = await cliRun([s.url + list, '--pick', q, '-n', '1', '-o', out(`odd${i}.mp4`)]), n = Object.entries(s.stats.hits).reduce((n, [k, v]) => n + (k.endsWith('.ts') ? v : 0), 0); check(r.includes('"finished"') && n > 12 && n < 20, `${list}: ${r}, ${n} pieces`); await good(out(`odd${i}.mp4`)); return n; }))).join(' and ') + ' requests for 12 pieces';
+  },
+  // A success, says the server. Too much of that, and there is no film.
+  async 'pieces that are empty, or a message'() {
+    const gone = Buffer.alloc(0), sorry = Buffer.from('{"error":"Your session has expired","code":4031}'), only = (...n) => k => n.some(n => k === `720-0${String(n).padStart(2, '0')}.ts`), run = async (n, which, body) => cliRun([(await serve({ instead: k => which(k) && body })).url + '/ts/master.m3u8', '--pick', '720p', '-o', out(n + '.mp4')]);
+    const [one, all, some, words] = await Promise.all([run('empty1', only(5), gone), run('empty2', k => k.endsWith('.ts'), gone), run('empty3', only(3, 4, 8), gone), run('empty4', only(3, 4, 5, 6, 7, 8, 9), sorry)]);
+    check(one.includes('"finished"') && [2, 3, 4].every(n => !fs.existsSync(out(`empty${n}.mp4`))) && all.includes('linkExpired(404)') && some.includes('linkExpired(404)') && words.includes('linkExpired(403)'), [one, all, some, words].join('\n'));
   },
   // Nobody can have these, so there has to be an end to it. This takes about a minute.
   async 'a piece that always breaks off'() {
