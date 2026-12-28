@@ -295,7 +295,7 @@ const tests = {
   },
   async 'in a feed, the menu is about the post'() {
     const p = await front(`http://feed.localhost:${port}/feed`), s = await see(p, 'the button', s => s.kind === 'button'); check(isOn(s.at, await boxOf(p, 'v4')), 'not on the one that plays'); await choose(p, '.main');
-    const m = await see(p, 'the menu', s => s.rows.length && !/Looking/.test(s.menu)); check(m.rows[0] === '1080p' && /The fourth post/.test(m.menu) && m.rows[1]?.startsWith('MP4 file'), m.menu);
+    const m = await see(p, 'the menu', s => s.rows.length && !/Looking/.test(s.menu)); check(m.rows[0] === '1080p' && /The fourth post/.test(m.menu) && m.rows[1] === 'Audio only' && m.rows[2]?.startsWith('MP4 file'), m.menu);
     check(told('inspect').some(m => m.kind === 'page' && m.url === `http://feed.localhost:${port}/someone/status/4`), 'asked about something else'); await p.close();
   },
   async 'a player in a closed corner gets the button too'() {
