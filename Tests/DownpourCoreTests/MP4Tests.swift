@@ -89,6 +89,45 @@ final class MP4Tests: XCTestCase {
         }
     }
 
+    /// Nobody wants to look at nothing for as long as a stream had been running when it was recorded.
+    func testBothBeginLate() throws {
+        for late in [3, 8, 100_000] as [Int64] {
+            var picture = Reel.picture(), sound = Reel.sound()
+            picture.start = late * 15360 + 7680; sound.start = late * 48000
+            let film = try joined(picture.inPieces, sound.inPieces)
+            XCTAssertEqual(film.tracks[1].shown[0], 0, accuracy: 0.0001)
+            XCTAssertEqual(film.tracks[0].shown[0], 0.5, accuracy: 0.0001)
+            XCTAssertEqual(film.seconds, 12.5, accuracy: 0.03)
+        }
+    }
+
+    /// Picture and sound in the same pieces. A table that doesn't say where its data begins means: after that of the table before.
+    func testTwoTablesInFrontOfAPiece() throws {
+        for (usesOffsets, isOldStyle) in [(true, false), (false, true), (false, false)] {
+            for isTerse in [false, true] {
+                var picture = Reel.picture(), sound = Reel.sound(count: 720)
+                sound.moments = sound.moments.map { var m = $0; m.data = Data(repeating: 7, count: 40); return m }
+                (picture.isTerse, sound.isTerse) = (isTerse, isTerse)
+                for (a, b) in [(picture, sound), (sound, picture)] {
+                    let film = try joined(Reel.together(a, b, usesOffsets: usesOffsets, isOldStyle: isOldStyle))
+                    try check(film.tracks[0], picture, "\(usesOffsets) \(isOldStyle)"); try check(film.tracks[1], sound, "\(usesOffsets) \(isOldStyle)")
+                }
+            }
+        }
+    }
+
+    /// As Microsoft's packagers count: ten million ticks in a second. After four minutes, that takes more than 32 bits.
+    func testAGapOnAFineClock() throws {
+        var picture = Reel.picture(count: 2000), sound = Reel.sound(count: 2000)
+        for i in picture.moments.indices { picture.moments[i].time = Int64(i) * 3072; picture.moments[i].length = 3072 }
+        sound.scale = 10_000_000; sound.missing = [70]
+        for i in sound.moments.indices { sound.moments[i].time = Int64(i) * 2_000_000; sound.moments[i].length = 2_000_000 }
+        let film = try joined(picture.inPieces, sound.inPieces)
+        try check(film.tracks[1], sound)
+        XCTAssertEqual(film.tracks[1].edits.map(\.from), [0, -1, 71 * 20 * 2_000_000])
+        XCTAssertEqual(film.seconds, 400, accuracy: 0.03)
+    }
+
     func testMissingPieces() throws {
         // What comes after the gap stays where it was. The last picture remains, and sound pauses.
         for isPicture in [true, false] {
@@ -172,6 +211,18 @@ final class MP4Tests: XCTestCase {
         // There must never be a video that has lost its sound.
         do { let r = try await mux((picture.inPieces, "mp4"), (picture.inPieces, "mp4")); XCTFail("made \(r)") } catch {}
         do { let r = try await mux((picture.inPieces, "mp4"), (Data("nonsense, but long enough".utf8), "mp4")); XCTFail("made \(r)") } catch {}
+        // Nor one that isn't a video at all, however friendly the server was about it.
+        setenv("DOWNPOUR_NO_TOOLS", "1", 1)
+        defer { unsetenv("DOWNPOUR_NO_TOOLS") }
+        let binary = Data((0..<4000).map { UInt8(truncatingIfNeeded: $0 * 7 + 1) })
+        for (what, name) in [(Data("{\"error\":\"token expired\",\"code\":4031}".utf8), "ts"), (Data(), "ts"), (binary, "ts"), (binary, "mp4"), (Data("<html><body>Please log in</body></html>".utf8), "mp3"), (Data("Not found, sorry about that".utf8), "avi"), (Data(), "avi")] {
+            do { let r = try await mux((what, name)); XCTFail("made \(r.lastPathComponent) of \(what.prefix(20))") } catch { XCTAssertTrue(error is DownloadError, "\(error)") }
+        }
+        // What Downpour doesn't know, but the site calls by a name of its own, is worth keeping.
+        for (what, name) in [(Data("ID3".utf8) + binary, "mp3"), (Data("RIFF....AVI LIST".utf8) + binary, "avi"), (Data([0x2E, 0x52, 0x4D, 0x46]) + binary, "rm")] {
+            let r = try await mux((what, name))
+            XCTAssertEqual(r.lastPathComponent, "output." + name)
+        }
     }
 
     /// The decoder's settings are at the front of the file in any case, but macOS goes by the name.
@@ -282,6 +333,14 @@ final class MP4Tests: XCTestCase {
         XCTAssertLessThan(peak - before, 300 << 20)
     }
 
+    /// A small file whose table names the same megabyte again and again.
+    func testTheSameBytesAgainAndAgain() throws {
+        var picture = Reel.picture(count: 1, size: 1 << 20..<1 << 20 + 1)
+        picture.repeats = 3000
+        XCTAssertThrowsError(try joined(picture.ordinary, Reel.sound().inPieces)) { XCTAssertEqual($0 as? DownloadError, .damaged) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("output.mp4").path))
+    }
+
     private var peak: Int {
         var info = rusage_info_v4()
         withUnsafeMutablePointer(to: &info) { $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { _ = proc_pid_rusage(getpid(), RUSAGE_INFO_V4, $0) } }
@@ -329,6 +388,8 @@ struct Reel {
     var id: UInt32 = 1, start: Int64 = 0, missing: Set<Int> = [], edits: [(Int64, Int64)] = [], language: UInt16 = 0x55C4, size: (UInt32, UInt32) = (1920, 1080), remark: String?
     var matrix = be([0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x4000_0000] as [UInt32])
     var isLong = false, tablesLast = false, isTerse = false, usualInHeader = false, usesOldPlaces = false, isPadded = false, hasOther = false, hasTimes = true
+    /// How often the table of an ordinary file names its first piece.
+    var repeats = 1
     /// Nonsense for the time of a piece, and for the number and the size of its samples.
     var nonsense: (time: UInt64, count: UInt32, size: UInt32)?
 
@@ -367,8 +428,38 @@ struct Reel {
     }
 
     var head: Data {
-        let usual = usualInHeader ? [1, UInt32(moments[0].length), 0, flags(moments.last!)] : [1, 0, 0, 0]
-        return el("ftyp", Data("iso6".utf8), be(UInt32(0)), Data("iso6".utf8)) + moov(trak(el("stsd", be([0, 1] as [UInt32]), kind) + el("stts", Data(count: 8)) + el("stsc", Data(count: 8)) + el("stsz", Data(count: 12)) + el("stco", Data(count: 8))), el("mvex", el("trex", be([0, id] + usual))))
+        return el("ftyp", Data("iso6".utf8), be(UInt32(0)), Data("iso6".utf8)) + moov(emptyTrak, el("mvex", trex))
+    }
+    private var trex: Data { el("trex", be([0, id] + (usualInHeader ? [1, UInt32(moments[0].length), 0, flags(moments.last!)] : [1, 0, 0, 0]))) }
+    private var emptyTrak: Data {
+        trak(el("stsd", be([0, 1] as [UInt32]), kind) + el("stts", Data(count: 8)) + el("stsc", Data(count: 8)) + el("stsz", Data(count: 12)) + el("stco", Data(count: 8)))
+    }
+
+    /// Both in the same pieces, each with a table of its own in front of it.
+    /// - Parameters:
+    ///   - usesOffsets: the tables say where their data is, counted from the beginning of the piece.
+    ///   - isOldStyle: the second says that its data begins 0 bytes after that of the first.
+    static func together(_ a: Reel, _ b: Reel, usesOffsets: Bool, isOldStyle: Bool) -> Data {
+        var b = b
+        b.id = 2
+        var file = el("ftyp", Data("iso6".utf8), be(UInt32(0)), Data("iso6".utf8)) + a.moov(a.emptyTrak + b.emptyTrak, el("mvex", a.trex, b.trex))
+        for n in 0..<max(a.pieces.count, b.pieces.count) {
+            let lists = [a, b].map { r in n < r.pieces.count ? Array(r.moments[r.pieces[n]]) : [] }, data = lists.map { $0.reduce(Data()) { $0 + $1.data } }
+            func moof(_ size: Int) -> Data {
+                var at = size + 8, trafs = Data()
+                for (i, (r, list)) in zip([a, b], lists).enumerated() where !list.isEmpty {
+                    let isFirst = trafs.isEmpty, isEven = r.isTerse && Set(list.map(\.data.count)).count == 1
+                    var flags: UInt32 = 0x100 | 0x400 | (isEven ? 0 : 0x200), place = Data()
+                    if usesOffsets || isFirst { flags |= 1; place = be(UInt32(at)) } else if isOldStyle { flags |= 1; place = be(UInt32(0)) }
+                    let rows = list.reduce(into: Data()) { $0 += be(UInt32($1.length)) + (isEven ? Data() : be(UInt32($1.data.count))) + be(r.flags($1)) }
+                    trafs += el("traf", el("tfhd", be([(usesOffsets ? 0x20000 : 0) | (isEven ? 0x10 : 0), r.id]), isEven ? be(UInt32(list[0].data.count)) : Data()), el("tfdt", be([0, UInt32(list[0].time)])), el("trun", be([flags, UInt32(list.count)]), place, rows))
+                    at += data[i].count
+                }
+                return el("moof", el("mfhd", be([0, UInt32(n)])), trafs)
+            }
+            file += moof(moof(0).count) + el("mdat", data[0], data[1])
+        }
+        return file
     }
 
     var inPieces: Data {
@@ -396,6 +487,7 @@ struct Reel {
 
     /// The tables of an ordinary file whose data begins at `at`.
     private func tables(_ at: Int) -> Data {
+        if repeats > 1 { return el("stsd", be([0, 1] as [UInt32]), kind) + el("stts", be([0, 1, UInt32(repeats), 512] as [UInt32])) + el("stsc", be([0, 1, 1, 1, 1] as [UInt32])) + el("stsz", be([0, UInt32(moments[0].data.count), UInt32(repeats)] as [UInt32])) + el("stco", be([0, UInt32(repeats)] + [UInt32](repeating: UInt32(at), count: repeats))) }
         var places: [Int] = [], at = at, runs: [UInt32] = []
         for (n, p) in pieces.enumerated() {
             places.append(at)

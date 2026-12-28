@@ -66,9 +66,14 @@ enum Muxer {
         }
     }
 
-    /// Nothing to join, so it stays as it is.
+    /// Nothing to join, so it stays as it is. Unless it isn't a video at all: a server can call an error message one, too.
     private static func keep(_ input: Input, in work: URL) throws -> URL {
-        let plain = work.appendingPathComponent("output." + (beginning(of: input.url).flatMap(ContentFinder.contents) == "video/x-matroska" ? "mkv" : input.container))
+        let head = beginning(of: input.url) ?? Data(), type = ContentFinder.contents(head)
+        // There are kinds of video that nobody here knows. Then the site knows better, as long as it doesn't call them by a name that is known.
+        guard type.map({ $0.hasPrefix("video/") || $0.hasPrefix("audio/") || $0 == ContentFinder.piece }) ?? (!head.isEmpty && !["ts", "aac", "mp4", "webm"].contains(input.container)) else {
+            throw DownloadError.unsupported("What the site sent isn’t a video. Try again later, or choose another quality.")
+        }
+        let plain = work.appendingPathComponent("output." + (type == "video/x-matroska" ? "mkv" : input.container))
         try? FileManager.default.removeItem(at: plain)
         try FileManager.default.moveItem(at: input.url, to: plain)
         if input.container == "mp4" { MP4Joiner.makePlayable(plain) }
