@@ -50,6 +50,8 @@ final class StreamReader {
         fileprivate var half: (moment: Moment, slice: Slice)?
         /// Whether pictures are shown in another order than they come, and whether some didn't say when they are shown.
         fileprivate var isShuffled = false, isGuessed = false
+        /// How many small packets there were, and how many of them are encrypted.
+        fileprivate var packets = 0, scrambled = 0
         fileprivate init(_ index: Int) { self.index = index }
     }
 
@@ -61,13 +63,15 @@ final class StreamReader {
         var format: Format?
         /// The encoder's packets are large. This is what has come of one, and with sound, what the one before has left.
         var data: [UInt8] = [], stamp: Stamp?, isOpen = false
-        /// How much of its head is still to come, and how many bytes in front belong to the packet before.
-        var head = 0, old = 0, isInStep = false
+        /// How much of its head is still to come, how many bytes in front belong to the packet before, and whether something is missing.
+        var head = 0, old = 0, isInStep = false, hasHole = false
+        /// The small packets are counted. This is what was in the last one, its number, and how many have come one after the other.
+        var last: [UInt8] = [], counter: UInt8 = 0, steps = 0
         init(_ lane: Lane, _ format: Format?) { self.lane = lane; self.format = format }
     }
 
-    /// What nobody could make anything of, in bytes.
-    private(set) var lost = 0
+    /// What nobody could make anything of, in bytes, and whether pictures or sound had holes.
+    private(set) var lost = 0, hasHoles = false
     /// Something came that isn't described. It could be sound.
     private(set) var hasDoubts = false
     /// How many moments have been read.
@@ -124,9 +128,10 @@ final class StreamReader {
         let p = try file.view(at, 188)
         guard isInStep, p[0] == 0x47 else { return try findStep() }
         at += 188
-        let number = Int(p[1] & 0x1F) << 8 | Int(p[2]), begins = p[1] & 0x40 != 0
-        // Damaged on the way, or nothing but a clock.
-        guard p[1] & 0x80 == 0, p[3] & 0x10 != 0 else { return }
+        let number = Int(p[1] & 0x1F) << 8 | Int(p[2]), begins = p[1] & 0x40 != 0, counter = p[3] & 15
+        // Damaged on the way, or nothing but a clock. Some servers count that as well.
+        guard p[1] & 0x80 == 0 else { return }
+        guard p[3] & 0x10 != 0 else { streams[number]?.counter = counter; return }
         let start = p[3] & 0x20 != 0 ? 5 + Int(p[4]) : 4
         guard start < 188 else { return }
         let body = UnsafeRawBufferPointer(rebasing: p[start...])
@@ -136,10 +141,24 @@ final class StreamReader {
             if let isUnknown = others[number] { hasDoubts = hasDoubts || isUnknown } else if number >= 0x20, number < 0x1FF0 { lost += 188 }
             return
         }
-        guard p[3] & 0xC0 == 0 else { throw DownloadError.protected }
+        s.lane.packets += 1
+        // A single one that says it is encrypted is only damaged.
+        guard p[3] & 0xC0 == 0 else {
+            (s.lane.scrambled, lost) = (s.lane.scrambled + 1, lost + 188)
+            if begins { try finish(s) } else { s.hasHole = true }
+            return
+        }
+        // They can be sent twice. When one is missing in between, there is a hole. But not every server counts.
+        let isNext = counter == (s.counter + 1) & 15
+        if counter == s.counter, body.elementsEqual(s.last) { return }
+        if !begins, !isNext, s.steps > 3 { s.hasHole = true }
+        (s.counter, s.steps) = (counter, isNext ? s.steps + 1 : 0)
+        s.last.removeAll(keepingCapacity: true)
+        s.last.append(contentsOf: body)
         if start > 5, p[5] & 0x80 != 0 { isTurn = true } // careful servers mark where the clock changes
         if begins {
             try finish(s)
+            s.hasHole = false
             guard body.count >= 9, body[0] == 0, body[1] == 0, body[2] == 1 else { return }
             s.isOpen = true
             s.head = 9 + Int(body[8])
@@ -182,7 +201,8 @@ final class StreamReader {
         var time = decoded
         if l.part == part {
             time = near(l.last, decoded + l.bias)
-            if time < l.last - 90_000 || time > l.last + (isTurn ? 45_000 : 20 * 90_000) { (part, l.bias, time) = (part + 1, 0, decoded) }
+            // Picture and sound from two files have to agree on this, and only one of them has the table that changed.
+            if time < l.last - 90_000 || time > l.last + (isTurn && only == nil ? 45_000 : 20 * 90_000) { (part, l.bias, time) = (part + 1, 0, decoded) }
             isTurn = false
         } else if let now {
             time = near(now, decoded)
@@ -266,6 +286,7 @@ final class StreamReader {
     private func finish(_ s: Stream) throws {
         guard s.isOpen else { return }
         s.isOpen = false
+        hasHoles = hasHoles || s.hasHole
         if s.lane.index == 0 { try readPicture(s) } else { try cut(s) }
         s.stamp = nil
     }
@@ -276,6 +297,8 @@ final class StreamReader {
     private func readPicture(_ s: Stream) throws {
         let l = s.lane, isHEVC = s.format == .hevc
         defer { s.data.removeAll(keepingCapacity: true) }
+        // After a missing picture, macOS goes on. At one with a hole, it stands still until the next key picture.
+        if s.hasHole { lost += s.data.count; return }
         guard var stamp = s.stamp ?? (l.place.part >= 0 ? Stamp(time: l.place.time + l.step, part: l.place.part) : nil) else { return }
         l.scale = 90_000
         var body: [UInt8] = [], head: [UInt8] = [], isKey = false, isTimed = s.stamp != nil
@@ -467,6 +490,7 @@ final class StreamReader {
     /// Cuts sound into its moments. The last one can go on in the next packet.
     private func cut(_ s: Stream) throws {
         let l = s.lane, data = s.data
+        if s.hasHole { s.isInStep = false }
         // What was left over before an advert has nothing to do with what comes now.
         var i = s.stamp.map { $0.part != l.anchor.part } == true ? s.old : 0
         try data.withUnsafeBytes { b in
@@ -491,7 +515,7 @@ final class StreamReader {
                 while end + 10 <= b.count, let more = Self.frame(b, end, format), more.isMore { end += more.length }
                 guard end <= b.count else { break }
                 guard f.samples > 0 else { throw DownloadError.unsupported("Downpour can’t join sound of this kind.") }
-                s.isInStep = true
+                s.isInStep = !s.hasHole
                 defer { i = end }
                 if l.scale == 0 { l.scale = Int64(f.rate) }
 
@@ -606,8 +630,10 @@ final class StreamTrack: MP4Joiner.Track {
             track.begin(m.time, part: m.part)
             try track.add(at: n, m.data.count, for: m.length, shift: m.shift, kind: UInt8(m.kind), isKey: m.isKey)
         }
+        guard reader.lanes.allSatisfy({ $0.scrambled <= 1 + $0.packets / 10 }) else { throw DownloadError.protected }
         let used = all.filter { !$0.samples.isEmpty }
         guard !used.isEmpty else { throw DownloadError.damaged }
+        used[0].isDamaged = reader.hasHoles
         // Better no MP4 at all than one that has lost something without a word.
         guard reader.lost <= reader.size / 10, isPicture != nil || !reader.hasDoubts || used.contains(where: { !$0.isPicture }) else { throw DownloadError.unsupported("Downpour can’t make sense of some parts of this video.") }
         source.hasSeveral = used.count > 1
@@ -683,6 +709,8 @@ private extension StreamReader.Kind {
         // macOS goes by these names. It doesn't notice a sound that calls itself "mp4a" and turns out to be an MP3.
         case .mpeg: return entry(mark[0] >> 1 & 3 == 1 ? ".mp3" : ".mp2")
         case .aac:
+            // Zero means that the loudspeakers are named inside the sound. An MP4 would have to repeat that.
+            guard channels > 0 else { return nil }
             // Without a word from the parser, what the head of each moment says has to do.
             let index = mark[0] >> 2 & 15, plain = [3, 25, 0, 0, 0, 4, 17, 0x40, 0x15] + [UInt8](repeating: 0, count: 11) + [5, 2, ((mark[0] >> 6) + 1) << 3 | index >> 1, index << 7 | UInt8(channels) << 3, 6, 1, 2]
             return entry("mp4a", MP4Joiner.box("esds", Data(count: 4), told ?? Data(plain)))

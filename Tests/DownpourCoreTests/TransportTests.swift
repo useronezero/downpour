@@ -160,6 +160,17 @@ final class TransportTests: XCTestCase {
             left.sounds.removeAll { $0.time / 90_000 == 3 }
             try check(joined(clip.packed(shape, hasSound: false), clip.loose(clock, missing: [3])), [left], "\(clock)")
         }
+        // The clock jumps ahead by a few seconds, and only the picture's table says that something is new. Both have to agree on what that means.
+        var stream = Packer(), shape = Clip.Shape()
+        clip.cut(0..<4).pack(shape, hasSound: false, into: &stream)
+        (shape.numbers, shape.clock) = ((0x1100, 0x200, 0x201), 90_000 * 11)
+        clip.cut(4..<8).pack(shape, hasSound: false, into: &stream)
+        let jumped = try joined(stream.data, clip.cut(0..<4).loose(90_000) + clip.cut(4..<8).loose(90_000 * 11)), sound = jumped.tracks[1], heard = sound.data.indices.filter { sound.data[$0] != silence }
+        XCTAssertEqual(heard.count, clip.sounds.count)
+        for (i, second) in [(130, 4), (229, 7)] {
+            let apart = Double(clip.sounds[clip.sounds.firstIndex { $0.time >= second * 90_000 }!].time - clip.pictures[i].shown) / 90_000
+            XCTAssertEqual(sound.shown[heard[clip.sounds.firstIndex { $0.time >= second * 90_000 }!]] - jumped.tracks[0].shown[i], apart, accuracy: 0.0113, "second \(second)")
+        }
         // The picture can be in pieces of the newer kind. They share the clock.
         var reel = Reel.picture()
         reel.start = 15360 * 10
@@ -222,6 +233,54 @@ final class TransportTests: XCTestCase {
         shape.clock += 90_000 * 3
         clip.cut(3..<6).pack(shape, into: &stream)
         try check(joined(stream.data), [clip])
+    }
+
+    /// What can happen to a packet on its way. One bad one must not cost more than the picture it belongs to.
+    func testDamagedPackets() throws {
+        let clip = Clip(), file = clip.packed(), packets = stride(from: 0, to: file.count, by: 188).map { file[$0..<$0 + 188] }
+        func number(_ p: Data) -> Int { Int(p[p.startIndex + 1] & 31) << 8 | Int(p[p.startIndex + 2]) }
+        /// One in the middle of a large packet, and which one that is.
+        func victim(_ stream: Int, _ from: Int) throws -> (packet: Int, large: Int) {
+            let ours = packets.indices.filter { number(packets[$0]) == stream }, isFirst = ours.map { packets[$0][packets[$0].startIndex + 1] & 0x40 != 0 }
+            let i = try XCTUnwrap(ours.indices.dropLast().first { i in isFirst[...i].count { $0 } > from && !isFirst[i] && !isFirst[i + 1] })
+            return (ours[i], isFirst[...i].count { $0 } - 1)
+        }
+        let picture = try victim(0x100, 40), sound = try victim(0x101, 20)
+        XCTAssertFalse(clip.pictures[picture.large].isKey)
+        var left = clip
+        left.pictures.remove(at: picture.large)
+        let rest = packets.indices.filter { number(packets[$0]) == 0x101 && $0 != sound.packet }.reduce(Data()) { d, i in d + packets[i].dropFirst(packets[i][packets[i].startIndex + 3] & 0x20 == 0 ? 4 : 5 + Int(packets[i][packets[i].startIndex + 4])) }
+        let whole = clip.sounds.filter { rest.range(of: Clip.adts($0.data)) != nil }
+        XCTAssertTrue([1, 2].contains(clip.sounds.count - whole.count), "\(clip.sounds.count) \(whole.count)")
+        func stream(_ change: (Int, Data) -> [Data]) -> Data { packets.enumerated().reduce(Data()) { d, p in change(p.offset, p.element).reduce(d, +) } }
+        func with(_ p: Data, _ at: Int, _ change: (inout UInt8) -> Void) -> Data { var p = p; change(&p[p.startIndex + at]); return p }
+
+        // The standard allows to send some twice.
+        try check(joined(stream { i, p in i % 5 == 2 ? [p, p] : [p] }), [clip], "some twice")
+        for (name, change) in [("missing", { _ in [] }), ("scrambled", { [with($0, 3) { $0 |= 0x80 }] })] as [(String, (Data) -> [Data])] {
+            let film = try joined(stream { i, p in i == picture.packet ? change(p) : [p] })
+            XCTAssertEqual(film.tracks[0].data, left.pictures.map(\.inMP4), name)
+            XCTAssertEqual(film.tracks[1].data, clip.sounds.map(\.data), name)
+            XCTAssertEqual(film.tracks[0].shown.last!, clip.pictures.last.map { Double($0.shown - clip.pictures[0].shown) / 90_000 }!, accuracy: 0.0001, name)
+            // A moment of sound that has lost a part would be a crack.
+            let other = try joined(stream { i, p in i == sound.packet ? change(p) : [p] })
+            XCTAssertEqual(other.tracks[0].data, clip.pictures.map(\.inMP4), name)
+            XCTAssertEqual(other.tracks[1].data.filter { $0 != silence }, whole.map(\.data), name)
+        }
+        // A server that doesn't count at all isn't damaged, nor is one that also counts packets with nothing but a clock.
+        try check(joined(stream { _, p in [with(p, 3) { $0 &= 0xF0 }] }), [clip], "always zero")
+        var counts: [Int: UInt8] = [:]
+        func next(_ p: Data) -> Data { counts[number(p), default: 0] &+= 1; return with(p, 3) { $0 = $0 & 0xF0 | counts[number(p)]! & 15 } }
+        try check(joined(stream { i, p in [next(p)] + (i % 7 == 0 ? [next(Data([0x47, p[p.startIndex + 1] & 31, p[p.startIndex + 2], 0x20, 183, 0] + [UInt8](repeating: 0xFF, count: 182)))] : []) }), [clip], "clocks")
+        // Whoever watches it should know why something is missing.
+        for (data, isDamaged) in [(file, false), (stream { i, p in i == picture.packet ? [] : [p] }, true)] {
+            var said: [String] = []
+            try data.write(to: folder.appendingPathComponent("a.ts"))
+            _ = try MP4Joiner.join([folder.appendingPathComponent("a.ts")], in: folder) { said.append($0) }
+            XCTAssertEqual(said, isDamaged ? [JoinInput.damage] : [])
+        }
+        // Everything is protected, or only the sound. An MP4 without it would be a bad surprise.
+        for ours in [[0x100, 0x101], [0x101]] { XCTAssertThrowsError(try joined(stream { _, p in ours.contains(number(p)) ? [with(p, 3) { $0 |= 0x80 }] : [p] })) { XCTAssertEqual($0 as? DownloadError, .protected) } }
     }
 
     // MARK: - Pictures that need a closer look
@@ -315,7 +374,9 @@ final class TransportTests: XCTestCase {
         }
         var said: [String] = []
         func mux(_ data: Data) async throws -> URL { let url = folder.appendingPathComponent("a.ts"); try data.write(to: url); said = []; return try await Muxer.mux([.init(url: url, container: "ts", isVideo: true)], in: folder) { said.append($0) } }
-        for (name, data) in [("MPEG-2", stream(0x02)), ("LATM", stream(0x11)), ("DTS", stream(0x82)), ("Opus", stream(0x06, Data([5, 4]) + Data("Opus".utf8))), ("after an advert", stream(0x02, isLate: true))] {
+        // Loudspeakers that the head of each moment doesn't name, but something inside.
+        let odd = clip.sounds.reduce(into: Packer()) { p, m in if m.time == clip.sounds[0].time { p.tables(map: 0x1000, [(0x0F, 0x101, Data())]) }; var a = Clip.adts(m.data); a[3] &= 0x3F; p.packet(of: 0x101, 0xC0, a, shown: m.time) }.data
+        for (name, data) in [("MPEG-2", stream(0x02)), ("loudspeakers of its own", odd), ("LATM", stream(0x11)), ("DTS", stream(0x82)), ("Opus", stream(0x06, Data([5, 4]) + Data("Opus".utf8))), ("after an advert", stream(0x02, isLate: true))] {
             let result = try await mux(data)
             XCTAssertEqual(result.lastPathComponent, "output.ts", name)
             XCTAssertEqual(try Data(contentsOf: result), data, name)
