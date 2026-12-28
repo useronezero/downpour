@@ -68,6 +68,9 @@ final class JoinInput {
         return d
     }
 
+    /// What to say when a few pieces had to be left out.
+    static let damage = "Some pieces of this video are damaged, so there are short gaps."
+
     /// Where these bytes are the next time. `isRight` can have a look at what comes there.
     func find(_ bytes: [UInt8], from start: Int, _ isRight: (Int) throws -> Bool) throws -> Int? {
         var at = max(0, start)

@@ -70,7 +70,9 @@ final class StreamReader {
 
     private let file: JoinInput, only: Bool?, isBare: Bool
     private var at = 0, isInStep = false, isOver = false
-    private var streams: [Int: Stream] = [:], others = Set<Int>(), strange = Set<Int>()
+    private var streams: [Int: Stream] = [:], strange = Set<Int>()
+    /// What can be left out, and whether nobody knows what it is.
+    private var others: [Int: Bool] = [:]
     private var map: Int?, tables: [Int: [UInt8]] = [:], known: [UInt8] = []
     /// The part that is being read, the last time in it, and whether something says that another one begins.
     private var part = 0, now: Int64?, isTurn = false
@@ -119,15 +121,15 @@ final class StreamReader {
         guard p[1] & 0x80 == 0, p[3] & 0x10 != 0 else { return }
         let start = p[3] & 0x20 != 0 ? 5 + Int(p[4]) : 4
         guard start < 188 else { return }
-        if start > 5, p[5] & 0x80 != 0 { isTurn = true }
         let body = UnsafeRawBufferPointer(rebasing: p[start...])
         if number == 0 || number == map { return try read(table: number, body, begins) }
         if strange.contains(number), begins { throw DownloadError.unsupported("Downpour can’t join a video of this kind.") }
         guard let s = streams[number] else {
-            if others.contains(number) { hasDoubts = true } else if number >= 0x20, number < 0x1FF0 { lost += 188 }
+            if let isUnknown = others[number] { hasDoubts = hasDoubts || isUnknown } else if number >= 0x20, number < 0x1FF0 { lost += 188 }
             return
         }
         guard p[3] & 0xC0 == 0 else { throw DownloadError.protected }
+        if start > 5, p[5] & 0x80 != 0 { isTurn = true } // careful servers mark where the clock changes
         if begins {
             try finish(s)
             guard body.count >= 9, body[0] == 0, body[1] == 0, body[2] == 1 else { return }
@@ -197,6 +199,9 @@ final class StreamReader {
         // It can also be one for later.
         guard end >= 8, t.count >= end + 4, t[5] & 1 == 1 else { return }
         tables[number] = []
+        // A damaged table would send everything in the wrong direction. But a server that always gets the checksum wrong is only odd.
+        let isIntact = t[..<(end + 4)].reduce(UInt32.max) { sum, b in (0..<8).reduce(sum ^ UInt32(b) << 24) { s, _ in s >> 31 == 1 ? s << 1 ^ 0x04C1_1DB7 : s << 1 } } == 0
+        guard isIntact || (number == 0 ? map == nil : known.isEmpty) else { return }
         if number == 0, t[0] == 0 {
             map = stride(from: 8, to: end - 3, by: 4).first { t[$0] | t[$0 + 1] != 0 }.map { Int(t[$0 + 2] & 31) << 8 | Int(t[$0 + 3]) }
         } else if t[0] == 2, end >= 12, known != Array(t[..<end]) {
@@ -207,7 +212,7 @@ final class StreamReader {
 
     private func follow(_ t: [UInt8]) throws {
         var now: [Int: Stream] = [:], pictures = 0, sounds = 0, i = 12 + (Int(t[10] & 15) << 8 | Int(t[11]))
-        (others, strange) = ([], [])
+        (others, strange) = ([:], [])
         while i + 5 <= t.count {
             let number = Int(t[i + 1] & 31) << 8 | Int(t[i + 2]), end = min(t.count, i + 5 + (Int(t[i + 3] & 15) << 8 | Int(t[i + 4]))), type = t[i]
             var name = "", language: [UInt8] = [], j = i + 5
@@ -242,9 +247,8 @@ final class StreamReader {
                 // The table can change while a packet is on its way.
                 if let old = streams[number], old.lane === lane, old.format == format { now[number] = old } else { now[number] = Stream(lane, format) }
             } else if only != nil || name == "text" || [0x05, 0x15, 0x86].contains(type) || (0x0A...0x0E).contains(type) || (0x16...0x19).contains(type) || (0x90...0x92).contains(type) {
-                // Subtitles, notes for the player and the like. They don't count.
-                others.insert(number)
-            } else if type == 0x06, !["Opus", "AV01", "AC-4", "DTS1", "DTS2", "DTS3", "VC-1"].contains(name) { others.insert(number) } else { strange.insert(number) }
+                others[number] = false // subtitles, notes for the player and the like
+            } else if type == 0x06, !["Opus", "AV01", "AC-4", "DTS1", "DTS2", "DTS3", "VC-1"].contains(name) { others[number] = true } else { strange.insert(number) }
         }
         for (number, old) in streams.sorted(by: { $0.key < $1.key }) where now[number] !== old { try finish(old) }
         isTurn = true
@@ -282,7 +286,7 @@ final class StreamReader {
         try s.data.withUnsafeBytes { b in
             var start: Int?, i = 2
             func unit(_ to: Int) throws {
-                guard var from = start else { return }
+                guard let from = start else { return }
                 var to = to
                 while to > from, b[to - 1] == 0 { to -= 1 }
                 guard to - from > (isHEVC ? 2 : 1) else { return }
@@ -296,7 +300,6 @@ final class StreamReader {
                     withUnsafeBytes(of: UInt32(to - from).bigEndian) { body.append(contentsOf: $0) }
                     body.append(contentsOf: b[from..<to])
                 }
-                from = to
             }
             while i < b.count, let found = memchr(b.baseAddress! + i, 1, b.count - i) {
                 i = b.baseAddress!.distance(to: found)
@@ -324,8 +327,8 @@ final class StreamReader {
             if !new.contains(where: { s in type(s) == main || known.contains { name($0) == name(s) } }) { l.kinds[current].sets += new; l.sets = []; return }
             sets += known.filter { k in !sets.contains { name($0) == name(k) } && type(k) != main }
         }
-        guard Set(sets.map(type)).isSuperset(of: format == .hevc ? [32, 33, 34] : [7, 8]) else { return } // the rest is still to come
-        guard isKey, l.kinds.count < 200 else { throw DownloadError.unsupported("The pictures of this video change in a way that can’t be joined.") }
+        guard Set(sets.map(type)).isSuperset(of: format == .hevc ? [32, 33, 34] : [7, 8]) || l.sets.count > 500 else { return } // the rest is still to come
+        guard isKey, l.kinds.count < 200, l.sets.count < 500 else { throw DownloadError.unsupported("The pictures of this video change in a way that can’t be joined.") }
         l.kind = l.kinds.firstIndex { k in k.format == format && l.sets.allSatisfy(k.sets.contains) } ?? l.kinds.count
         if l.kind == l.kinds.count { l.kinds.append(Kind(format: format, sets: current == nil || Set(l.sets.map(type)).count > 1 ? l.sets : sets)) }
         l.sets = []
@@ -361,7 +364,8 @@ final class StreamReader {
                     continue
                 }
                 if s.format == nil { s.format = Self.format(of: b, i) }
-                guard let format = s.format, let f = Self.frame(b, i, format), s.isInStep || i + f.length + 10 > b.count || Self.frame(b, i + f.length, format) != nil || isBare && b[i + f.length] == 0x49 else {
+                // Any two bytes can look like the beginning of a moment, but not when another one follows right behind it.
+                guard let format = s.format, let f = Self.frame(b, i, format), s.isInStep || f.samples > 0 && (i + f.length + 10 > b.count || Self.frame(b, i + f.length, format) != nil || isBare && b[i + f.length] == 0x49) else {
                     s.isInStep = false
                     lost += 1
                     i += 1
@@ -501,7 +505,9 @@ final class StreamTrack: MP4Joiner.Track {
             if let l = MP4Joiner.language(lane.language) { t.language = l }
             t.kinds = try lane.kinds.map { kind in
                 guard let made = kind.format.isPicture ? kind.pictureEntry : kind.soundEntry.map({ ($0, .zero) }) else { throw DownloadError.unsupported("Downpour can’t join a video of this kind.") }
-                if t.look.suffix(8) == Data(count: 8), kind.format.isPicture { t.look = t.look.prefix(36) + MP4Joiner.be(UInt32(made.1.width * 65536)) + MP4Joiner.be(UInt32(made.1.height * 65536)) }
+                // The stream can claim any size.
+                func side(_ v: CGFloat) -> Data { MP4Joiner.be(UInt32(clamping: Int64(checked: v * 65536) ?? 0)) }
+                if t.look.suffix(8) == Data(count: 8), kind.format.isPicture { t.look = t.look.prefix(36) + side(made.1.width) + side(made.1.height) }
                 return made.0
             }
         }

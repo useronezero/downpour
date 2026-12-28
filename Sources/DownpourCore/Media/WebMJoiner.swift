@@ -16,9 +16,11 @@ enum WebMJoiner {
         static let cues: UInt32 = 0x1C53BB6B, cue: UInt32 = 0xBB, cueTime: UInt32 = 0xB3, cuePlace: UInt32 = 0xB7, cueTrack: UInt32 = 0xF7, cueCluster: UInt32 = 0xF1
     }
 
-    /// - Parameter inputs: one file with everything, or one with the picture and one with the sound.
+    /// - Parameters:
+    ///   - inputs: one file with everything, or one with the picture and one with the sound.
+    ///   - say: gets a sentence for the user if something is missing.
     /// - Returns: the new file, in the folder `work`.
-    static func join(_ inputs: [URL], in work: URL) throws -> URL {
+    static func join(_ inputs: [URL], in work: URL, say: (String) -> Void = { _ in }) throws -> URL {
         let tracks = try JoinInput.pick(inputs) { try Track($0, isPicture: $1) }
         let isWebM = tracks.allSatisfy(\.isWebM), result = work.appendingPathComponent(isWebM ? "output.webm" : "output.mkv")
         let out = try JoinOutput(result, size: 1 << 16 + (inputs.count == 1 ? tracks[0].file.count : tracks.reduce(0) { $0 + $1.file.count }))
@@ -77,6 +79,7 @@ enum WebMJoiner {
         try out.fill(length(out.count - start, width: 8) + index + space(room - index.count), at: start - 8)
         try out.fill(withUnsafeBytes(of: (Double(end) / Double(tick)).bitPattern.bigEndian) { Data($0) }, at: start + tracksAt - 8)
         try out.finish()
+        if tracks.contains(where: { $0.damaged > 0 }) { say(JoinInput.damage) }
         return result
     }
 
@@ -122,7 +125,8 @@ enum WebMJoiner {
         private var place = 0, segment = 0, cluster: Int?, clusterTime: Int64 = 0
         private var last: Int64?, counted: Int64 = 0, isCut = false
         /// Where the last block begins, how many clusters there are, how many of them are damaged, and what is there twice because of that.
-        private var good = 0, clusters = 0, damaged = 0, lost = 0, seen: Int64?, isFirst = false
+        private var good = 0, clusters = 0, lost = 0, seen: Int64?, isFirst = false
+        private(set) var damaged = 0
         /// Some codecs decode their pictures in another order than they show them.
         private var isShuffled = false
 

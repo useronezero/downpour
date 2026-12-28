@@ -6,11 +6,13 @@ enum Muxer {
     struct Input { var url: URL; var container: String; var isVideo: Bool }
 
     /// Returns the finished file, whose extension says what it turned out to be.
-    /// - Parameter soundOnly: leaves out the picture. This works for MP4.
-    static func mux(_ given: [Input], in work: URL, soundOnly: Bool = false) async throws -> URL {
+    /// - Parameters:
+    ///   - soundOnly: leaves out the picture. This works for MP4.
+    ///   - say: gets a sentence for the user if the file isn't quite what they expect.
+    static func mux(_ given: [Input], in work: URL, soundOnly: Bool = false, say: (String) -> Void = { _ in }) async throws -> URL {
         // Sites aren't always right about what they send.
         let inputs = given.map { Input(url: $0.url, container: container(of: $0.url) ?? $0.container, isVideo: $0.isVideo) }, files = inputs.map(\.url), kinds = Set(inputs.map(\.container))
-        if soundOnly { return try MP4Joiner.join(files, in: work, soundOnly: true) }
+        if soundOnly { return try MP4Joiner.join(files, in: work, soundOnly: true, say: say) }
         // A file that is complete can have more in it than a picture and a sound, such as other languages. And an MP3 is one.
         if inputs.count == 1, isComplete(inputs[0]) { return try keep(inputs[0], in: work) }
         // Everything else makes a second copy.
@@ -18,8 +20,8 @@ enum Muxer {
 
         var problem: DownloadError?
         do {
-            if kinds == ["webm"] { return try WebMJoiner.join(files, in: work) }
-            if !kinds.contains("webm") { return try MP4Joiner.join(files, in: work) }
+            if kinds == ["webm"] { return try WebMJoiner.join(files, in: work, say: say) }
+            if !kinds.contains("webm") { return try MP4Joiner.join(files, in: work, say: say) }
         } catch let e as DownloadError {
             // Others may still make something of it. When there is no room, or it is protected, they can't do better.
             switch e { case .damaged, .unsupported: problem = e; default: throw e }
@@ -39,7 +41,10 @@ enum Muxer {
             if kinds == ["mp4"], problem != .damaged, try await passthrough(inputs, to: mp4) { return mp4 }
         }
         guard inputs.count == 1 else { throw problem ?? .unsupported("The sound and picture of this video don’t fit together. Try another quality.") }
-        return try keep(inputs[0], in: work)
+        let file = try keep(inputs[0], in: work)
+        if problem == .damaged { say("Much of this video is damaged, so it may not play to the end.") }
+        else if file.pathExtension == "ts" { say("Not everything in this video fits into an MP4, so it stays a .ts file. VLC and IINA play it.") }
+        return file
     }
 
     private static func isComplete(_ input: Input) -> Bool {

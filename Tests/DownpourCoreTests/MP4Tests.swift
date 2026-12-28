@@ -157,6 +157,14 @@ final class MP4Tests: XCTestCase {
             try check(film.tracks[0], left, name)
             XCTAssertEqual(film.seconds, 12, accuracy: 0.03, name)
         }
+        // The user gets to know, and nothing is said when all is well.
+        var said: [String] = []
+        for bad in [[], [7]] as [Set<Int>] {
+            let file = folder.appendingPathComponent("said.mp4")
+            try harmed(bad, noise).write(to: file)
+            _ = try MP4Joiner.join([file], in: folder) { said.append($0) }
+        }
+        XCTAssertEqual(said, ["Some pieces of this video are damaged, so there are short gaps."])
         // If it is a lot, that isn't a video any more.
         XCTAssertThrowsError(try joined(harmed(Set(18..<36), noise), Reel.sound().inPieces)) { XCTAssertEqual($0 as? DownloadError, .damaged) }
         XCTAssertThrowsError(try joined(harmed(Set(stride(from: 3, to: 36, by: 5)), noise), Reel.sound().inPieces)) { XCTAssertEqual($0 as? DownloadError, .damaged) }
@@ -232,10 +240,17 @@ final class MP4Tests: XCTestCase {
         // Nor one that isn't a video at all, however friendly the server was about it.
         setenv("DOWNPOUR_NO_TOOLS", "1", 1)
         defer { unsetenv("DOWNPOUR_NO_TOOLS") }
-        let binary = Data((0..<4000).map { UInt8(truncatingIfNeeded: $0 * 7 + 1) })
+        let binary = Data((0..<4000).map { UInt8(truncatingIfNeeded: $0 * 7 + 1) }), noise = Data((0..<20_000).map { UInt8(truncatingIfNeeded: $0 &* 31 / 7) })
         for (what, name) in [(Data("{\"error\":\"token expired\",\"code\":4031}".utf8), "ts"), (Data(), "ts"), (binary, "ts"), (binary, "mp4"), (Data("<html><body>Please log in</body></html>".utf8), "mp3"), (Data("Not found, sorry about that".utf8), "avi"), (Data(), "avi")] {
             do { let r = try await mux((what, name)); XCTFail("made \(r.lastPathComponent) of \(what.prefix(20))") } catch { XCTAssertTrue(error is DownloadError, "\(error)") }
         }
+        // Most of it is noise. It is kept, but not without a word.
+        let bad = picture.inPieces.prefix(4000) + noise, file = folder.appendingPathComponent("bad.mp4")
+        try bad.write(to: file)
+        var said: [String] = []
+        let result = try await Muxer.mux([.init(url: file, container: "mp4", isVideo: true)], in: folder) { said.append($0) }
+        XCTAssertEqual(try Data(contentsOf: result), bad)
+        XCTAssertEqual(said, ["Much of this video is damaged, so it may not play to the end."])
         // What Downpour doesn't know, but the site calls by a name of its own, is worth keeping.
         for (what, name) in [(Data("ID3".utf8) + binary, "mp3"), (Data("RIFF....AVI LIST".utf8) + binary, "avi"), (Data([0x2E, 0x52, 0x4D, 0x46]) + binary, "rm")] {
             let r = try await mux((what, name))
