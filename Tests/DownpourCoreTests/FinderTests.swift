@@ -955,6 +955,49 @@ final class FinderTests: XCTestCase {
         XCTAssertEqual(left.map(\.name), ["Big Buck Bunny.mp4"])
     }
 
+    /// What the user has ticked must not get lost when something else takes its place.
+    func testWhoTakesOver() async throws {
+        let photo = file("image/jpeg", 50_000), list = "application/vnd.apple.mpegurl"
+        let site = try PageServer(["/": html("<title>Item</title><video src=/movie.mp4></video><a href=/get/5>Get it</a><a href=/large.jpg><img src=/small.jpg></a><video src=/v/720.m3u8></video>"), "/movie.mp4": file("video/mp4", 50_000), "/get/5": .init(body: Data(), headers: ["Location": "/a.zip"], status: 302), "/a.zip": file("application/zip"),
+                                   "/large.jpg": photo, "/small.jpg": photo, "/v/master.m3u8": text(Self.master, list), "/v/720.m3u8": text(Self.inner, list), "/v/360.m3u8": text(Self.inner, list), "/v/720b.m3u8": text(Self.inner, list)])
+        @Sendable func at(_ path: String) -> URL { URL(string: site.base.absoluteString + path)! }
+        // The engine and the overview come once the rest is in the list.
+        let f = finder(at("/")) { _, _, _ in try await Task.sleep(for: .milliseconds(700)); return Self.film("7", "The film", heights: [360, 720, 1080], at: "https://tube.example/7", urls: [at("/movie.mp4"), at("/v/720.m3u8")].map(\.absoluteString)) }
+        f.start()
+        var all: [Int: Found] = [:], heirs: [String: String] = [:]
+        while true {
+            let (p, news) = f.news()
+            news.forEach { all[$0.id] = $0 }
+            for f in news where f.isGone { heirs[f.url.lastPathComponent] = f.heir.flatMap { all[$0] }?.url.absoluteString }
+            if p.isDone { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(heirs, ["movie.mp4": "https://tube.example/7", "720.m3u8": "https://tube.example/7"])
+        XCTAssertTrue(all.values.allSatisfy { $0.heir == nil || $0.isGone })
+        // A stream that stood for its qualities is replaced as well, and one that isn't there has nobody in its place.
+        var finds = Finds(most: 100)
+        func add(_ path: String, _ origin: Finds.Note.Origin, inner: [String] = [], files: [String] = [], labels: [String] = []) -> Int? {
+            let url = URL(string: "https://a.com/" + path)!
+            var note = Finds.Note(tip: Tip(url: url, way: .stream, page: url), origin: origin, inner: Set(inner.map { "a.com/" + $0 }), files: files.map { ["a.com/" + $0] })
+            note.isAsked = true
+            return finds.add(Found(id: 0, kind: .video, name: path, url: url, page: url, choices: labels.map { MediaChoice(id: $0, label: $0, ext: "mp4", url: url) }, request: RequestSpec(url: url)), note)
+        }
+        XCTAssertEqual([add("low.m3u8", .stream), add("master.m3u8", .stream, inner: ["low.m3u8"], labels: ["360p"])], [0, 1])
+        XCTAssertEqual(finds.news().map(\.heir), [1, nil])
+        XCTAssertEqual(add("film", .engine, files: ["master.m3u8", "other.mp4"], labels: ["1080p"]), 2)
+        XCTAssertEqual(finds.news().map { [$0.id, $0.heir] }, [[1, 2], [2, nil]], "and through that also for the first")
+        finds.lose(2)
+        XCTAssertEqual(finds.news().map { [$0.id, $0.heir] }, [[1, nil], [2, nil]])
+        finds.lose(1)
+        XCTAssertEqual(finds.news().filter(\.isGone).map { [$0.id, $0.heir] }, [[1, nil]])
+        // Both of them come before anybody has looked again.
+        finds = Finds(most: 100)
+        XCTAssertEqual(add("low.m3u8", .stream), 0)
+        XCTAssertEqual(finds.news().map(\.heir), [nil])
+        _ = (add("master.m3u8", .stream, inner: ["low.m3u8"], labels: ["360p"]), add("film", .engine, files: ["master.m3u8", "other.mp4"], labels: ["1080p"]))
+        XCTAssertEqual(finds.news().filter { $0.id != 1 }.map { [$0.id, $0.heir] }, [[0, 2], [2, nil]])
+    }
+
     func testOnePictureInManySizes() async throws {
         let photo = file("image/jpeg", 90_000), widths = [320, 640, 960, 1280, 1920]
         var replies: [String: PageServer.Reply] = [:], body = "<title>P</title>"
@@ -1274,6 +1317,9 @@ final class FinderTests: XCTestCase {
         // a post leads: without its own part for YouTube, it would treat that as a page like any other.
         let (_, engine) = try await look("/channel", true)
         XCTAssertEqual(Dictionary(uniqueKeysWithValues: zip(engine.asked.map(\.path), engine.options.map { $0.last ?? "" })), ["/channel": "default,-youtube.*", "/player/2": "default,-youtube.*", "/video/22439234": "default,-youtube.*,-generic"])
+        // Nobody knows what is on a page that can't be read.
+        let shy = try await look("/missing", true), other = try await look("/missing", false)
+        XCTAssertEqual([shy.1.asked.count, other.1.asked.count], [0, 1])
         XCTAssertEqual(Border(around: nil, leavesOutYouTube: false).options(isRead: false), [])
         let f = ContentFinder(page: URL(string: "https://www.youtube.com/watch?v=dQw4w9WgXcQ")!, border: Border(around: nil, leavesOutYouTube: true)) { _, _, _ in XCTFail("asked"); return [:] }
         let (progress, none, _) = try await finish(f)

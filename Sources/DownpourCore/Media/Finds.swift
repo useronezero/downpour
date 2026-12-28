@@ -421,6 +421,20 @@ struct Finds {
         settle()
         tidy()
         defer { changed = [] }
-        return changed.sorted().filter(shown.contains).map { list[$0] }
+        return changed.sorted().filter(shown.contains).map { id in
+            var find = list[id]
+            find.heir = heir(of: id)
+            return find
+        }
+    }
+
+    /// Who stands for one that has gone. That can have been replaced in its turn.
+    private func heir(of id: Int) -> Int? {
+        var heir = id
+        for _ in list where list[heir].isGone {
+            guard let next = notes[heir].keeper ?? notes[heir].twin else { return nil }
+            heir = next
+        }
+        return heir == id || list[heir].isGone ? nil : heir
     }
 }

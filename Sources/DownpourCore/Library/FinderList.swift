@@ -37,11 +37,23 @@ public struct FinderList: Sendable {
                 hasMoved = true
             }
             finds[f.id] = f.isGone ? nil : f
-            if f.isGone { ticked.remove(f.id); taken.remove(f.id); wishes[f.id] = nil }
+        }
+        for f in news where f.isGone {
+            if let heir = f.heir, finds[heir] != nil { pass(f.id, on: heir) }
+            ticked.remove(f.id)
+            taken.remove(f.id)
+            wishes[f.id] = nil
         }
         // On a page with one video, that is what the user came for.
         if isUntouched, hasMoved { ticked = count(of: .video) == 1 ? Set(order[.video]!).subtracting(taken) : [] }
         return hasMoved
+    }
+
+    /// Something else has taken its place in the list. The user wants the same with that.
+    private mutating func pass(_ id: Int, on heir: Int) {
+        if taken.contains(id) { setTaken([heir]) } else if ticked.contains(id), !taken.contains(heir) { ticked.insert(heir) }
+        guard let wish = wishes[id], wishes[heir] == nil else { return }
+        if let quality = Quality(wish) { choose(quality, for: [heir]) } else { wishes[heir] = wish }
     }
 
     // MARK: Showing

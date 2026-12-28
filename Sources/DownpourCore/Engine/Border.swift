@@ -61,8 +61,6 @@ final class Border: @unchecked Sendable {
     /// and page that is built into it has to be somewhere it may go.
     func isHarmless(_ text: String, at page: URL) async -> Bool {
         if leavesOutYouTube, Self.hasYouTube(text, at: page) { return false }
-        await prepare()
-        if lock.withLock({ isHomeInside == true }) { return true }
         let most = 30_000, scan = PageScan.html(text, at: page, most: most), named = PageScan.addresses(in: text, at: page, most: most).map(\.url)
         // With as many as that, there is no telling what else is there.
         guard !Task.isCancelled, max(scan.references.count, scan.extras.count, named.count) < most else { return false }
