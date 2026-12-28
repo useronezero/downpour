@@ -319,6 +319,13 @@ final class FinderTests: XCTestCase {
         for (path, expected) in [("/moved", []), ("/shy", ["/shy"]), ("/harmless/0", ["/harmless/0"]), ("/harmless/1", ["/harmless/1", "/player/good", "/player/shy"])] { let list = try await asked(path); XCTAssertEqual(list, expected, path) }
         let own = try await asked("/harmful/0", isInside: true)
         XCTAssertEqual(own, ["/harmful/0"], "a page that is in there itself")
+
+        // The same goes for the button on a video.
+        for (path, expected) in [("/harmful/0", false), ("/harmful/3", false), ("/moved", false), ("/shy", true), ("/harmless/0", true)] {
+            let page = URL(string: site.base.absoluteString + path)!, border = Border(around: page, isLocal: { $0 == "localhost" }, leadsHome: { _ in false })
+            let isShown = await MediaInspector.isForEngine(page, as: RequestSpec(url: page), proxy: nil, border)
+            XCTAssertEqual(isShown, expected, path)
+        }
     }
 
     func testManyPictures() async throws {

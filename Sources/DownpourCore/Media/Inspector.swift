@@ -183,15 +183,12 @@ public enum MediaInspector {
     ///   - leavesOutYouTube: for the extension from Google's store, which must have nothing to do with it.
     ///   - renew: gets a newer engine, and says whether there was one.
     public static func inspectPage(_ page: URL, as visitor: RequestSpec? = nil, leavesOutYouTube: Bool = false, proxy: ProxySettings? = nil, renew: (@Sendable () async -> Bool)? = nil) async -> MediaOffer {
-        let border = Border(around: page, proxy: proxy, leavesOutYouTube: leavesOutYouTube), isRead = leavesOutYouTube && !isVideoPage(page)
-        // The engine doesn't get to see a page that has something from there.
-        if isRead {
-            let text = try? await Fetcher((visitor ?? RequestSpec(url: page)).aimed(at: page), proxy: proxy, border: border).text(page)
-            guard let text, !Border.hasYouTube(text.0, at: text.1) else { return MediaOffer(choices: [], problem: "No downloadable video was found on this page.") }
-        } else if leavesOutYouTube, Border.isYouTube(page) { return MediaOffer(choices: [], problem: "This extension can’t save videos from this site.") }
+        let border = Border(around: page, proxy: proxy, leavesOutYouTube: leavesOutYouTube), isKnown = isVideoPage(page)
+        if leavesOutYouTube, Border.isYouTube(page) { return MediaOffer(choices: [], problem: "This extension can’t save videos from this site.") }
+        if !isKnown, await !isForEngine(page, as: visitor ?? RequestSpec(url: page), proxy: proxy, border) { return MediaOffer(choices: [], problem: "No downloadable video was found on this page.") }
         for attempt in 0... {
             do {
-                var info = try await EngineRoom.shared.read(page, as: visitor, ["--no-playlist", "--playlist-items", "1"] + border.options(isRead: isRead))
+                var info = try await EngineRoom.shared.read(page, as: visitor, ["--no-playlist", "--playlist-items", "1"] + border.options(isRead: !isKnown))
                 if let first = (info["entries"] as? [[String: Any]])?.first { info = first }
                 return offer(info, page: page)
             } catch let problem as EngineRoom.Problem {
@@ -200,6 +197,15 @@ public enum MediaInspector {
             } catch { return MediaOffer(choices: [], problem: DownloadError(error).message) }
         }
         fatalError("not reached")
+    }
+
+    /// The engine goes wherever a page leads. So it doesn't get to see one that leads into the user's own network, or to what it
+    /// has to leave out. One that can't be read here may still be fine, unless that was the reason.
+    static func isForEngine(_ page: URL, as visitor: RequestSpec, proxy: ProxySettings?, _ border: Border) async -> Bool {
+        do {
+            let (text, address) = try await Fetcher(visitor.aimed(at: page), proxy: proxy, border: border).text(page)
+            return await border.isHarmless(text, at: address)
+        } catch DownloadError.http(300..<400) { return false } catch { return !border.leavesOutYouTube }
     }
 
     // MARK: Wording
