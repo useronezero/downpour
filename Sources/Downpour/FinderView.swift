@@ -22,6 +22,8 @@ final class FinderModel {
     private(set) var page: URL?
     private(set) var title: String?
     private(set) var isLooking = false
+    /// The browser is still going through the page, and what it comes across will follow.
+    private(set) var isBrowserLooking = false
     /// The user has stopped it before it was done.
     private(set) var wasStopped = false
     private(set) var progress = ContentFinder.Progress()
@@ -121,6 +123,7 @@ final class FinderModel {
         // The browser could be closed in the middle of it, and then there would be no end to the waiting.
         listensUntil = Date().addingTimeInterval(isAll ? 0.6 : 20)
         isLooking = true
+        isBrowserLooking = !isAll
         wasStopped = false
         guard timer == nil else { return }
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.update() } }
@@ -140,6 +143,9 @@ final class FinderModel {
         if progress != now { progress = now }
         if isDone { rest() }
     }
+
+    /// For the user. Once everything has been looked at here, it depends on the browser.
+    var doing: String { progress.isDone && isBrowserLooking ? "Looking through the page in your browser" : progress.doing.isEmpty ? "Looking" : progress.doing }
 
     private func rest() {
         timer?.invalidate()
@@ -324,7 +330,7 @@ struct FinderView: View {
                 HStack(spacing: 14) {
                     // Without a title, the name of the website takes its place. Then this says which page.
                     Text(model.title == nil ? address(of: model.page) : model.page?.host ?? "").truncationMode(.middle).layoutPriority(model.title == nil ? 0 : 1)
-                    if model.isLooking { Text(model.progress.doing.isEmpty ? "Looking" : model.progress.isDone ? "Looking through the page in your browser" : model.progress.doing) }
+                    if model.isLooking { Text(model.doing) }
                 }
                 .foregroundStyle(.secondary).lineLimit(1)
             }

@@ -9,6 +9,8 @@ struct Tip: Sendable {
     /// turns out that this stands for an address somewhere else.
     var headers: [String: String] = [:]
     var listener: Site?
+    /// The name and password in its address, for the server that it is on.
+    var login: Login?
     /// The page it is on, which can be one inside the main page.
     var page: URL
     /// What addresses on that page are relative to, if that isn't the page itself.

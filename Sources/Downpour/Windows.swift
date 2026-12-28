@@ -214,7 +214,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
         case "close": close(key)
         default: break
         }
-        return ["windows": finders.count, "title": model.title ?? "", "isLooking": model.isLooking, "names": model.shown.compactMap { model.list[$0]?.name }, "ticked": model.list.ticked.count, "taken": model.shown.filter { model.download(of: $0) != nil }.count]
+        return ["windows": finders.count, "title": model.title ?? "", "isLooking": model.isLooking, "doing": model.doing, "names": model.shown.compactMap { model.list[$0]?.name }, "ticked": model.list.ticked.count, "taken": model.shown.filter { model.download(of: $0) != nil }.count]
     }
     #endif
 

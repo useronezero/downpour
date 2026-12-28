@@ -255,9 +255,16 @@ final class FinderTests: XCTestCase {
         XCTAssertEqual(Set(site.requests), ["/", "/photo.jpg"])
         // The browser is on such a page. Loading it once more could cancel something.
         let shop = try PageServer(["/order/cancel": html("<a href=/a.zip>a</a>"), "/b.zip": file("application/zip")])
-        let (_, found, _) = try await finish(finder(shop.base.appendingPathComponent("order/cancel"), [Lead(url: shop.base.appendingPathComponent("b.zip"), way: .link)]))
+        let order = shop.base.appendingPathComponent("order/cancel"), browser = RequestSpec(url: order, userAgent: "Browser")
+        let (_, found, _) = try await finish(finder(order, [Lead(url: shop.base.appendingPathComponent("b.zip"), way: .link)], visitor: browser))
         XCTAssertEqual(found.map(\.name), ["b.zip"])
         XCTAssertEqual(shop.requests, ["/b.zip"])
+        // "Your order has been cancelled", and nothing else that it could pass on.
+        _ = try await finish(finder(order, visitor: browser))
+        XCTAssertEqual(shop.requests, ["/b.zip"])
+        // If the user has typed that in, they want to go there.
+        _ = try await finish(finder(order))
+        XCTAssertEqual(shop.requests, ["/b.zip", "/order/cancel", "/a.zip"])
     }
 
     // MARK: Hostile pages
@@ -1115,6 +1122,46 @@ final class FinderTests: XCTestCase {
         XCTAssertEqual(left.first { $0.url.path == "/recording.ts" }?.kind, .video)
     }
 
+    func testLinksThatSayWhatTheyAre() async throws {
+        let texts = ["PDF", "View PDF", "Annual report (PDF, 2 MB)", "Report [pdf, 1.2MB]", "The minutes of the meeting that the board held in the spring of 2026 as PDF", "EPUB (illustrated)"]
+        let others = ["Our people", "How to open a PDF that somebody has sent to you by mail", "Zipper", "csvs"]
+        var replies = Dictionary(uniqueKeysWithValues: texts.indices.map { ("/view/\($0)", file("application/pdf", 40_000 + $0)) } + others.indices.map { ("/about/\($0)", html("a page")) })
+        replies["/"] = html("<title>Papers</title>" + texts.enumerated().map { "<a href=/view/\($0)>\($1)</a>" }.joined() + others.enumerated().map { "<a href=/about/\($0)>\($1)</a>" }.joined())
+        let site = try PageServer(replies), (_, left, _) = try await finish(finder(site.base.appendingPathComponent("/")))
+        XCTAssertEqual(left.map(\.url.path).sorted(), texts.indices.map { "/view/\($0)" })
+        XCTAssertEqual(left.first { $0.title == texts[2] }?.name, "Annual report.pdf")
+        XCTAssertFalse(site.requests.contains { $0.hasPrefix("/about") }, "nothing speaks for a file")
+    }
+
+    func testAPlainListOfSongs() async throws {
+        let list = "#EXTM3U\r\n#EXTINF:123,Somebody - Something\r\n01 Something.mp3\r\n#EXTINF:-1 x=\"1\",On air\r\nhttp://127.0.0.1:1/air.mp3\r\n\r\n# a remark\r\n../other/Größe.mp3\r\nC:\\Music\\mine.mp3\r\n", songs = PageScan.songs(list, at: URL(string: "https://a.com/music/all.m3u")!)
+        XCTAssertEqual(songs.map(\.url.absoluteString), ["https://a.com/music/01%20Something.mp3", "http://127.0.0.1:1/air.mp3", "https://a.com/other/Gr%C3%B6%C3%9Fe.mp3"])
+        XCTAssertEqual(songs.map(\.title), ["Somebody - Something", "On air", nil])
+        XCTAssertEqual(songs.map(\.seconds), [123, nil, nil])
+        XCTAssertEqual(PageScan.songs(String(repeating: "a.mp3\n", count: 9000), at: here).count, 500)
+        let site = try PageServer(["/": html("<title>Songs</title><a href=/music/all.m3u>Play all</a>"), "/music/all.m3u": text(list.replacingOccurrences(of: "http://127.0.0.1:1/", with: "/"), "audio/x-mpegurl"), "/music/01%20Something.mp3": file("audio/mpeg")])
+        let (_, left, _) = try await finish(finder(site.base.appendingPathComponent("/")))
+        XCTAssertEqual(left.first { $0.name == "01 Something.mp3" }.map { [$0.title, $0.detail] }, ["Somebody - Something", "2:03"])
+    }
+
+    /// Some pages have the name and password for their files in the links.
+    func testALoginInAnAddress() async throws {
+        let elsewhere = try PageServer(["/moved.zip": file("application/zip")]), away = "http://localhost:\(elsewhere.base.port!)"
+        let files = try PageServer(["/a%20b.zip": file("application/zip", 40_000), "/jump.zip": .init(body: Data(), headers: ["Location": away + "/moved.zip"], status: 302)], login: "guest:s@cret"), port = files.base.port!
+        let site = try PageServer(["/": html("<title>Files</title><a href='http://guest:s%40cret@127.0.0.1:\(port)/a%20b.zip'>a</a><a href='http://guest:s%40cret@127.0.0.1:\(port)/jump.zip'>b</a><a href='ftp://me:mine@ftp.example.com/c.zip'>c</a><a href=/d.zip>d</a>"), "/d.zip": file("application/zip")]), page = site.base.appendingPathComponent("/")
+        let (_, left, _) = try await finish(ContentFinder(page: page, border: Border(around: page, isLocal: { _ in false }, leadsHome: { _ in false })) { _, _, _ in throw Engine.nothing })
+        XCTAssertEqual(left.map(\.name), ["a b.zip", "jump.zip", "d.zip", "c.zip"])
+        XCTAssertEqual(left.first?.size, 40_000)
+        XCTAssertFalse(left.contains { $0.url.absoluteString.contains("@") }, "nobody needs to see it")
+        // The download gets both, and gives them to that server alone.
+        var list = FinderList()
+        list.add(left)
+        XCTAssertEqual(left.map { list.offer(for: $0.id)?.request.login.map { [$0.user, $0.password] } }, [["guest", "s@cret"], ["guest", "s@cret"], nil, ["me", "mine"]])
+        XCTAssertEqual(Set(files.logins), ["guest:s@cret"])
+        XCTAssertEqual([elsewhere.logins, site.logins], [[], []])
+        XCTAssertEqual(elsewhere.requests, ["/moved.zip"])
+    }
+
     func testManyLinksWithoutAName() async throws {
         var replies = ["/": html("<title>Papers</title>" + (1...700).map { "<a href='/download.php?id=\($0)'>Paper number \($0) (PDF)</a>" }.joined())]
         for n in 1...700 { replies["/download.php?id=\(n)"] = file("application/pdf", 20_000 + n) }
@@ -1276,6 +1323,27 @@ final class FinderTests: XCTestCase {
         for n in 0..<500 { _ = add(&videos, .video, .media, "/v/\(n)") { $0.origin = .engine; $0.files = (0..<200).map { ["example.com/f/\(n)/\($0).mp4"] } } }
         XCTAssertEqual(videos.news().filter { !$0.isGone }.count, 500)
         XCTAssertLessThan(Date().timeIntervalSince(begun), 4)
+    }
+
+    /// A course with eighty lessons. Not all of their playlists are read, but all of them are there.
+    func testMorePlaylistsThanAreRead() async throws {
+        let list = "application/vnd.apple.mpegurl"
+        var replies: [String: PageServer.Reply] = [:]
+        for n in 1...80 { replies["/\(n)/lesson.m3u8"] = text("#EXTM3U\n#EXT-X-TARGETDURATION:60\n#EXTINF:\(20 + n),\n\(n)a.ts\n#EXT-X-ENDLIST", list) }
+        replies["/"] = html("<title>Course</title>" + (1...80).map { "<a href='/\($0)/lesson.m3u8'>Lesson number \($0)</a>" }.joined())
+        replies["/app"] = html("<title>Course</title><script src=/app.js></script>"); replies["/app.js"] = text((1...80).map { "play('/\($0)/lesson.m3u8')" }.joined(separator: ";"), "text/javascript")
+        let site = try PageServer(replies), (progress, left, _) = try await finish(finder(site.base.appendingPathComponent("/")), 60)
+        XCTAssertEqual(Set(left.map(\.name)), Set((1...80).map { "Lesson number \($0).mp4" }))
+        XCTAssertNil(progress.note, "nothing is missing")
+        XCTAssertEqual(site.requests.count, 61)
+        // It may have its sound in another playlist, and only the engine will know about that.
+        let unread = left.filter { $0.detail == nil }
+        XCTAssertEqual(unread.count, 20)
+        XCTAssertTrue(unread.allSatisfy { find in find.choices.count == 5 && find.choices.allSatisfy { if case .tool(find.url, "", _, _)? = $0.source { true } else { false } } })
+        // What a script says may be an example, or long gone. Without a look at it, that can't be told.
+        let (note, some, _) = try await finish(finder(site.base.appendingPathComponent("app")), 60)
+        XCTAssertEqual(some.count, 60)
+        XCTAssertEqual(note.note?.contains("may be more"), true)
     }
 
     /// There is one name after another to look up in a playlist like this, and nothing to gain.

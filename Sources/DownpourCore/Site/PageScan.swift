@@ -563,6 +563,24 @@ enum PageScan {
         return result
     }
 
+    /// The songs in a plain list, as old players and radio stations use it: an address in each line, and before that, how long
+    /// it is and what it is called: "#EXTINF:123,Somebody - Something".
+    static func songs(_ text: String, at address: URL, most: Int = 500) -> [Episode] {
+        var result: [Episode] = [], title: String?, seconds: Double?
+        for line in text.split(whereSeparator: \.isNewline) {
+            if result.count >= most { break }
+            let line = line.prefix(2000).trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("#EXTINF:") {
+                let parts = line.dropFirst(8).split(separator: ",", maxSplits: 1)
+                (seconds, title) = (parts.first.flatMap { Self.seconds(String($0)) }, parts.count > 1 ? tidy(Array(parts[1].utf8)) : nil)
+            } else if !line.hasPrefix("#"), let url = resolve(line, address) {
+                result.append(Episode(url: url, title: title, seconds: seconds))
+                (title, seconds) = (nil, nil)
+            }
+        }
+        return result
+    }
+
     /// "1:02:03", "62:03" or "3723".
     static func seconds(_ text: String) -> Double? {
         let parts = text.split(separator: ":").map { Double($0.trimmingCharacters(in: .whitespaces)) }
