@@ -75,7 +75,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // The sound of a batch finishing should be one sound, not fifty.
         if center.settings.playSound, !d.record.inQueue { NSSound(named: "Glass")?.play() }
         // Nobody is there to see it if the Mac is about to go to sleep.
-        if center.settings.showCompleteWindow, !d.record.inQueue, d.record.after == .nothing { return windows.showComplete(d) }
+        if center.settings.showCompleteWindow, !d.record.inQueue, d.record.after == .nothing, !windows.isInFinder(d) { return windows.showComplete(d) }
         windows.closeCard(d)
         guard !NSApp.isActive, Bundle.main.bundleIdentifier != nil else { return }
         let content = UNMutableNotificationContent()

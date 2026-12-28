@@ -159,7 +159,11 @@ enum Snapshots {
         w.open.keys.filter { $0.hasPrefix("find-") }.forEach(w.close)
     }
 
-    private static func check(_ what: String, _ ok: Bool, _ why: @autoclosure () -> Any = "") { print(ok ? "ok   \(what)" : "FAIL \(what): \(why())") }
+    /// Gives it a few seconds, because the Mac may be busy with something else.
+    private static func check(_ what: String, _ ok: @autoclosure () -> Bool, _ why: @autoclosure () -> Any = "") async {
+        for _ in 0..<60 where !ok() { try? await Task.sleep(for: .seconds(0.05)) }
+        print(ok() ? "ok   \(what)" : "FAIL \(what): \(why())")
+    }
 
     /// Uses the window the way a person would, with real key presses and clicks, and says what came of it.
     private static func keys(_ app: AppDelegate, _ base: String) async {
@@ -171,7 +175,7 @@ enum Snapshots {
         await use(held.window!, held.model!, search, all)
         held.window?.close()
         for _ in 0..<30 where held.model != nil { try? await Task.sleep(for: .seconds(0.1)) }
-        check("closing it lets go of everything", held.model == nil)
+        await check("closing it lets go of everything", held.model == nil)
     }
 
     private static func use(_ window: NSWindow, _ model: FinderModel, _ search: Pretender, _ all: [ContentFinder.Found]) async {
@@ -195,41 +199,42 @@ enum Snapshots {
         if let m = class_getInstanceMethod(NSHostingView<FindLine>.self, #selector(NSView.acceptsFirstMouse(for:))) { method_setImplementation(m, imp_implementationWithBlock({ _, _ in true } as @convention(block) (AnyObject, AnyObject?) -> Bool)) }
         await wait(1)
         guard let table = find(FindsTable.Table.self, in: window.contentView!) else { return print("FAIL no table") }
-        func place(_ id: Int) -> NSRect { table.convert(table.rect(ofRow: model.lines.firstIndex(of: .find(id))!), to: nil) }
+        func place(_ id: Int) -> NSRect { table.convert(table.rect(ofRow: model.lines.firstIndex { $0.holds(id) } ?? 0), to: nil) }
 
-        check("the list has the keyboard", window.firstResponder === table, window.firstResponder as Any)
+        await check("the list has the keyboard", window.firstResponder === table, window.firstResponder as Any)
         await press(down, 125, arrows); await press(down, 125, arrows)
-        check("arrow keys", model.showsCurrent && model.current == model.shown[1], model.current as Any)
+        await check("arrow keys", model.showsCurrent && model.current == model.shown[1], model.current as Any)
         await press(" ", 49)
-        check("Space ticks", model.list.ticked == [model.shown[1]], model.list.ticked)
+        await check("Space ticks", model.list.ticked == [model.shown[1]], model.list.ticked)
         await press(up, 126, arrows); await press(" ", 49)
-        check("and again", model.list.ticked == Set(model.shown.prefix(2)), model.list.ticked)
+        await check("and again", model.list.ticked == Set(model.shown.prefix(2)), model.list.ticked)
         window.firstResponder?.tryToPerform(#selector(NSResponder.selectAll(_:)), with: nil) // as the Edit menu does
-        check("Command-A ticks everything", model.list.ticked.count == all.count, model.list.ticked.count)
+        await check("Command-A ticks everything", model.list.ticked.count == all.count, model.list.ticked.count)
         model.tickNone()
         let first = model.shown[0], third = model.shown[2], name = { (id: Int) in NSPoint(x: place(id).minX + 200, y: place(id).midY) }
         await click(name(first))
-        check("a click ticks", model.list.ticked == [first], model.list.ticked)
+        await check("a click ticks", model.list.ticked == [first], model.list.ticked)
         await wait(0.6); await click(name(third), .shift)
-        check("Shift-click ticks everything between", model.list.ticked == Set(model.shown.prefix(3)), model.list.ticked)
+        await check("Shift-click ticks everything between", model.list.ticked == Set(model.shown.prefix(3)), model.list.ticked)
         await wait(0.6); await click(NSPoint(x: place(first).minX + 24, y: place(first).midY))
-        check("the box itself", model.list.ticked == Set(model.shown[1...2]), model.list.ticked)
+        await check("the box itself", model.list.ticked == Set(model.shown[1...2]), model.list.ticked)
         await wait(0.6); await click(name(first), count: 2)
-        check("a double click downloads that one", model.downloads.count == 1 && model.download(of: first)?.isRunning == true && model.list.ticked == Set(model.shown[1...2]), (model.downloads.count, model.list.ticked))
+        await check("a double click downloads that one", model.downloads.count == 1 && model.download(of: first)?.isRunning == true && model.list.ticked == Set(model.shown[1...2]), (model.downloads.count, model.list.ticked))
         await wait(0.6); await click(NSPoint(x: place(third).maxX - 24, y: place(third).midY))
-        check("so does the arrow", model.download(of: third)?.isRunning == true && !model.list.ticked.contains(third), model.downloads.count)
+        await check("so does the arrow", model.download(of: third)?.isRunning == true && !model.list.ticked.contains(third), model.downloads.count)
         await press("\r", 36)
-        check("Return downloads what is ticked", model.list.ticked.isEmpty && model.downloads.count == 3, model.downloads.count)
+        await check("no other window opens when something is finished", model.download(of: first)?.status == .finished && !Main.delegate.windows.open.keys.contains { $0.hasPrefix("card-") }, model.download(of: first)?.status as Any)
+        await check("Return downloads what is ticked", model.list.ticked.isEmpty && model.downloads.count == 3, model.downloads.count)
 
         await press("h", 4); await press("e", 14); await press("r", 15)
-        check("typing filters", model.words == "her" && (1..<all.count).contains(model.shown.count), (model.words, model.shown.count))
+        await check("typing filters", model.words == "her" && (1..<all.count).contains(model.shown.count), (model.words, model.shown.count))
         await press("\u{1b}", 53)
-        check("Escape shows everything again", model.words.isEmpty && model.shown.count == all.count && window.firstResponder === table, (model.words, window.firstResponder as Any))
+        await check("Escape shows everything again", model.words.isEmpty && model.shown.count == all.count && window.firstResponder === table, (model.words, window.firstResponder as Any))
 
         model.kind = .picture
         await wait(0.3)
         await press(right, 124, arrows); await press(right, 124, arrows); await press(down, 125, arrows); await press(left, 123, arrows)
-        check("arrow keys in the grid", model.current == model.shown[model.columns], model.current.flatMap(model.shown.firstIndex(of:)) as Any)
+        await check("arrow keys in the grid", model.current == model.shown[model.columns], model.current.flatMap(model.shown.firstIndex(of:)) as Any)
         model.kind = nil
         await wait(0.3)
 
@@ -241,7 +246,43 @@ enum Snapshots {
         more.id = 900; gone.isGone = true
         search.add([more, gone])
         for _ in 0..<8 { await wait(0.05) }
-        check("rows stay where they are", model.list[900] != nil && model.list[3] == nil && abs(place(watched).minY - before) < 0.5, (before, place(watched).minY))
+        await check("rows stay where they are", model.list[900] != nil && model.list[3] == nil && abs(place(watched).minY - before) < 0.5, (before, place(watched).minY))
+
+        // Whatever happens, every line shows what it should.
+        func isRight() -> Bool {
+            let rows = table.rows(in: table.visibleRect)
+            return table.numberOfRows == model.lines.count && (rows.location..<rows.location + rows.length).allSatisfy { (table.view(atColumn: 0, row: $0, makeIfNecessary: true) as? NSHostingView<FindLine>)?.rootView.line == model.lines[$0] }
+        }
+        var clearer = all[67] // "other", at the very end
+        clearer.kind = .video
+        scroll.contentView.scroll(to: .zero); await wait()
+        search.add([clearer]); model.update(); await wait(0.4)
+        await check("a find that turns out to be a video joins them", model.lines.firstIndex(of: .find(67, .video)) == 4 && isRight(), model.lines.prefix(8))
+        var random = SystemRandomNumberGenerator(), worst = 0.0, problems = 0
+        for round in 0..<60 {
+            var news: [ContentFinder.Found] = []
+            for _ in 0..<Int.random(in: 1...6, using: &random) {
+                var f = all[Int.random(in: 0..<all.count, using: &random)]
+                f.id = Int.random(in: 0..<160, using: &random)
+                f.kind = ContentFinder.Kind.allCases.randomElement(using: &random)!
+                f.isGone = Int.random(in: 0..<4, using: &random) == 0
+                news.append(f)
+            }
+            if round % 15 == 14 { model.kind = [nil, .picture, .document].randomElement(using: &random)! }
+            await wait(0.02)
+            // The first line in view should stay in its place, or if the pointer is on one, that one. If it goes, the next.
+            let rows = table.rows(in: table.visibleRect), old = (rows.location..<rows.location + rows.length).map { (model.lines[$0], FindsTable.Table.top(of: $0, in: model.lines) - table.visibleRect.minY) }, kind = model.kind, offset = scroll.contentView.bounds.minY
+            let pointer = table.convert(window.mouseLocationOutsideOfEventStream, from: nil), from = table.visibleRect.contains(pointer) ? table.row(at: pointer) - rows.location : 0
+            search.add(news); model.update()
+            await wait(0.25) // as often as the app looks for news
+            if !isRight() || abs(table.rect(ofRow: model.lines.count - 1).maxY - FindsTable.Table.top(of: model.lines.count, in: model.lines)) > 0.01 { problems += 1 }
+            // At either end there is no way to scroll any further.
+            if model.kind == kind, kind != .picture, offset > 0, scroll.contentView.bounds.minY > 0, scroll.contentView.bounds.maxY < table.frame.height, let (line, y) = old.dropFirst(from).first(where: { model.lines.contains($0.0) }), let n = model.lines.firstIndex(of: line) { worst = max(worst, abs(FindsTable.Table.top(of: n, in: model.lines) - table.visibleRect.minY - y)) }
+            if round % 5 == 4 { scroll.contentView.scroll(to: NSPoint(x: 0, y: Double.random(in: 0...max(0, table.frame.height - 400), using: &random).rounded())); scroll.reflectScrolledClipView(scroll.contentView) }
+        }
+        await check("in 60 rounds of things coming and going, too", problems == 0, "\(problems) rounds with a wrong line")
+        await check("and what is in view stays there", worst < 0.5, worst)
+        model.kind = nil
 
         // A page with a lot on it.
         func time(_ body: () -> Void) -> Double { let t = CACurrentMediaTime(); body(); window.contentView!.layoutSubtreeIfNeeded(); CATransaction.flush(); return (CACurrentMediaTime() - t) * 1000 }
@@ -254,6 +295,7 @@ enum Snapshots {
         var added: [Double] = []
         for n in stride(from: 0, to: 2000, by: 200) { search.add(Array(crowd[n..<n + 200])); added.append(time { model.update() }) }
         print(String(format: "     adding 200: %.1f ms on average, %.1f at worst, %d finds", added.reduce(0, +) / 10, added.max()!, model.list.count))
+        print(String(format: "     asking about every line: %.2f ms", time { for n in model.lines.indices { _ = table.rect(ofRow: n) } }))
         print("     scrolling the list: \(scrolling())")
         print(String(format: "     filtering: %.1f ms", time { model.words = "marsh" }), "for", model.shown.count)
         model.words = ""

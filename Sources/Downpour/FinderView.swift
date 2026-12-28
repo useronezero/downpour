@@ -14,7 +14,8 @@ extension ContentFinder: PageSearch {}
 @MainActor @Observable
 final class FinderModel {
     typealias Kind = FinderList.Kind
-    enum Line: Hashable { case title(Kind), find(Int), pictures([Int]) }
+    /// A find that turns out to be of another type leaves its line, and gets a new one with its own kind.
+    enum Line: Hashable { case title(Kind), find(Int, Kind), pictures([Int]) }
     enum When { case atOnce, inTurn, later }
 
     /// Nil until the user has said which.
@@ -43,6 +44,8 @@ final class FinderModel {
     @ObservationIgnored let cache = NSCache<NSURL, NSImage>()
     /// Gives the keyboard to the list.
     @ObservationIgnored var takeKeyboard: () -> Void = {}
+    /// Opens the window of a download.
+    @ObservationIgnored let showProgress: (Download) -> Void
     /// Typing in the list is looking for something. This passes the key on to the field for that.
     @ObservationIgnored var startTyping: (NSEvent) -> Void = { _ in }
 
@@ -60,8 +63,9 @@ final class FinderModel {
     static var pretender: ((URL, [ContentFinder.Lead], RequestSpec) -> any PageSearch)? = Echo.isWanted ? Echo.init : nil
     #endif
 
-    init(center: DownloadCenter) {
+    init(center: DownloadCenter, showProgress: @escaping (Download) -> Void) {
         self.center = center
+        self.showProgress = showProgress
         thumbnails = Thumbnails(proxy: center.settings.proxy)
         cache.totalCostLimit = 128 << 20
     }
@@ -156,7 +160,7 @@ final class FinderModel {
         if let kind, list.count(of: kind) == 0 { self.kind = nil; return }
         let groups = list.groups(kind, matching: words), ids = groups.flatMap(\.ids)
         let new: [Line] = kind == .picture ? stride(from: 0, to: ids.count, by: columns).map { .pictures(Array(ids[$0..<min($0 + columns, ids.count)])) }
-            : groups.flatMap { g in (kind == nil ? [.title(g.kind)] : []) + g.ids.map(Line.find) }
+            : groups.flatMap { g in (kind == nil ? [.title(g.kind)] : []) + g.ids.map { .find($0, g.kind) } }
         if shown != ids { shown = ids }
         if lines != new { lines = new }
     }
@@ -218,6 +222,8 @@ final class FinderModel {
 
     /// Nil if it hasn't been taken, or has been removed from the list of downloads since.
     func download(of id: Int) -> Download? { downloads[id].flatMap { center[$0.id] } }
+    /// Whether this window says what becomes of it.
+    func isShowing(_ d: Download) -> Bool { downloads.values.contains { $0 === d } }
 }
 
 extension FinderList.Kind {

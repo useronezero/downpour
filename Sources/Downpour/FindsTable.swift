@@ -60,34 +60,43 @@ struct FindsTable: NSViewRepresentable {
 
         func show(_ new: [FinderModel.Line], _ wanted: Filter) {
             guard new != lines || wanted != filter else { return }
-            let old = lines, clip = enclosingScrollView?.contentView
-            guard wanted == filter, !old.isEmpty else {
-                (lines, filter) = (new, wanted)
-                reloadData()
-                return clip?.scroll(to: .zero) ?? ()
+            let isOther = wanted != filter, old = lines, was = old.map(\.first), now = new.map(\.first), before = Set(was), after = Set(now)
+            // The line that must not move: the one under the pointer, or else the first in view. If it goes, the next one.
+            let view = visibleRect, pointer = window.map { convert($0.mouseLocationOutsideOfEventStream, from: nil) }, isPointing = pointer.map(view.contains) == true
+            let start = isPointing ? row(at: pointer!) : rows(in: view).location
+            let fixed = old.indices.contains(start) && !isOther ? (start..<old.count).lazy.compactMap { n in now.firstIndex(of: was[n]).map { (old: n, new: $0) } }.first : nil
+            let isAbove = fixed.map { !was[..<$0.old].elementsEqual(now[..<$0.new]) } == true
+            (lines, filter) = (new, wanted)
+            if isOther { reloadData() } else {
+                // What happens in view is shown happening, but it is over before there can be more. What happens above
+                // it isn't shown.
+                let motion: NSTableView.AnimationOptions = isAbove || old.isEmpty ? [] : .effectFade
+                NSAnimationContext.beginGrouping()
+                NSAnimationContext.current.duration = 0.18
+                beginUpdates()
+                removeRows(at: IndexSet(was.indices.filter { !after.contains(was[$0]) }), withAnimation: motion)
+                insertRows(at: IndexSet(now.indices.filter { !before.contains(now[$0]) }), withAnimation: motion)
+                endUpdates()
+                NSAnimationContext.endGrouping()
+                // A line of pictures goes by the first, and can have got others.
+                enumerateAvailableRowViews { [model] row, n in
+                    if let v = row.view(atColumn: 0) as? NSHostingView<FindLine>, new.indices.contains(n), v.rootView.line != new[n] { v.rootView = FindLine(line: new[n], model: model) }
+                }
             }
-            // The line that must not move: the one under the pointer, or else the first in view.
-            let pointer = window.map { convert($0.mouseLocationOutsideOfEventStream, from: nil) }, anchor = pointer.flatMap { visibleRect.contains($0) ? row(at: $0) : nil } ?? rows(in: visibleRect).location
-            let isAtTop = visibleRect.minY <= 0, before = Set(old.map(\.first)), after = Dictionary(new.enumerated().map { ($1.first, $0) }) { a, _ in a }
-            let gone = IndexSet(old.indices.filter { after[old[$0].first] == nil }), fresh = IndexSet(new.indices.filter { !before.contains(new[$0].first) })
-            let kept = old.indices.contains(anchor) ? old[anchor...].firstIndex { after[$0.first] != nil } : nil
-            let place = kept.map { rect(ofRow: $0).minY }, isAbove = kept.map { k in gone.contains { $0 < k } || fresh.contains { $0 < after[old[k].first]! } } ?? false
-            lines = new
-            // What happens in view is shown happening. What happens above it isn't.
-            let moves: NSTableView.AnimationOptions = isAbove ? [] : .effectFade
-            beginUpdates()
-            removeRows(at: gone, withAnimation: moves)
-            insertRows(at: fresh, withAnimation: moves)
-            endUpdates()
-            // A line of pictures can have got more of them.
-            for n in new.indices where !fresh.contains(n) { if case .pictures = new[n], let v = view(atColumn: 0, row: n, makeIfNecessary: false) as? NSHostingView<FindLine> { v.rootView = FindLine(line: new[n], model: model) } }
-            guard let kept, let place, let clip, isAbove, !(isAtTop && pointer.map(visibleRect.contains) != true) else { return }
-            clip.scroll(to: NSPoint(x: 0, y: max(0, clip.bounds.minY + rect(ofRow: after[old[kept].first]!).minY - place)))
+            // Tables only guess how high the lines are that have never been in view. They would correct that later on, and
+            // move what is in view by a little. Once they have been asked about every line, they know.
+            for n in new.indices { _ = rect(ofRow: n) }
+            guard let clip = enclosingScrollView?.contentView else { return }
+            if isOther { clip.scroll(to: .zero) }
+            else if let fixed, isAbove, isPointing || view.minY > 0 { clip.scroll(to: NSPoint(x: 0, y: max(0, view.minY + Self.top(of: fixed.new, in: new) - Self.top(of: fixed.old, in: old)))) }
             enclosingScrollView?.reflectScrolledClipView(clip)
         }
 
+        /// Where a line begins.
+        static func top(of n: Int, in lines: [FinderModel.Line]) -> CGFloat { lines[..<n].reduce(0) { $0 + FindLine.height(of: $1) } }
+
         func numberOfRows(in tableView: NSTableView) -> Int { lines.count }
-        func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat { FindLine.height(of: lines[row], isFirst: row == 0) }
+        func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat { FindLine.height(of: lines[row]) }
         func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { false }
 
         func tableView(_ tableView: NSTableView, viewFor column: NSTableColumn?, row: Int) -> NSView? {
@@ -129,8 +138,11 @@ struct FindsTable: NSViewRepresentable {
 
 private extension FinderModel.Line {
     /// Tells lines apart. One of pictures goes by its first.
-    var first: FinderModel.Line { if case .pictures(let ids) = self { .find(ids[0]) } else { self } }
-    func holds(_ id: Int) -> Bool { switch self { case .title: false; case .find(let n): n == id; case .pictures(let ids): ids.contains(id) } }
+    var first: FinderModel.Line { if case .pictures(let ids) = self { .find(ids[0], .picture) } else { self } }
+}
+
+extension FinderModel.Line {
+    func holds(_ id: Int) -> Bool { switch self { case .title: false; case .find(let n, _): n == id; case .pictures(let ids): ids.contains(id) } }
 }
 
 // MARK: - One line
@@ -142,7 +154,7 @@ struct FindLine: View {
     private static let margin: CGFloat = 16, gap: CGFloat = 12
 
     static func columns(in width: CGFloat) -> Int { max(2, Int((width - margin * 2 + gap) / (126 + gap))) }
-    static func height(of line: FinderModel.Line, isFirst: Bool) -> CGFloat { switch line { case .title: isFirst ? 34 : 42; case .find: 56; case .pictures: 152 } }
+    static func height(of line: FinderModel.Line) -> CGFloat { switch line { case .title: 38; case .find: 56; case .pictures: 152 } }
     /// Lines of the same sort can take each other's place while scrolling.
     var sort: String { switch line { case .title: "title"; case .find: "find"; case .pictures: "pictures" } }
 
@@ -151,7 +163,7 @@ struct FindLine: View {
         case .title(let kind):
             Text(kind.title).font(.callout.weight(.medium)).foregroundStyle(.secondary).accessibilityAddTraits(.isHeader)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading).padding(.horizontal, Self.margin).padding(.bottom, 6)
-        case .find(let id): if let f = model.list[id] { FindRow(f: f, model: model) }
+        case .find(let id, _): if let f = model.list[id] { FindRow(f: f, model: model) }
         case .pictures(let ids):
             HStack(spacing: Self.gap) {
                 // By place rather than by picture, so that a line can be used again for others. The last line has the
@@ -178,7 +190,7 @@ private struct FindRow: View {
                 Text(f.name).font(.body.weight(.medium)).foregroundStyle(.primary).lineLimit(1).truncationMode(.middle)
                 if d != nil || caption != nil {
                     HStack(spacing: 14) {
-                        if let d { Text(Words.status(d)).foregroundStyle(d.tint).layoutPriority(1) }
+                        if let d { FindStatus(d: d, model: model).layoutPriority(1) }
                         if let caption { Text(caption) }
                     }
                     .lineLimit(1)
@@ -226,7 +238,7 @@ private struct FindTile: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(f.name).truncationMode(.middle)
                 HStack {
-                    if let d { Text(Words.status(d)).foregroundStyle(d.tint) } else { Text(f.detail ?? "") }
+                    if let d { FindStatus(d: d, model: model) } else { Text(f.detail ?? "") }
                     Spacer(minLength: 0)
                     Text(model.list.size(of: f.id).map { Words.size($0) } ?? "")
                 }
@@ -282,6 +294,17 @@ private struct FindButton: View {
     var body: some View {
         IconButton(symbol: isTaken ? "checkmark" : "arrow.down", title: isTaken ? "Download again" : "Download this one") { model.download([f.id], .atOnce) }
             .accessibilityLabel(isTaken ? "Download \(f.name) again" : "Download \(f.name) now")
+    }
+}
+
+/// How far a download is that came from here. A click opens its window, which says more.
+private struct FindStatus: View {
+    let d: Download
+    let model: FinderModel
+
+    var body: some View {
+        Button(Words.status(d)) { model.showProgress(d) }.buttonStyle(.plain).foregroundStyle(d.tint)
+            .help(Words.problem(d) ?? "Show this download")
     }
 }
 

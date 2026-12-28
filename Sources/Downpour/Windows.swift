@@ -97,10 +97,10 @@ final class WindowManager: NSObject, NSWindowDelegate {
         cards[d.id]?.isUpdatingLink = true
     }
 
-    private func showCard(_ d: Download, floating: Bool) {
+    private func showCard(_ d: Download, floating: Bool, takesKeyboard: Bool = true) {
         let key = "card-\(d.id)", state = cards[d.id] ?? CardState()
         cards[d.id] = state
-        panel(key, title: d.isProvisional ? "New download" : d.record.name, floating: floating) { DownloadCard(d: d, center: self.center, windows: self, state: state) }
+        panel(key, title: d.isProvisional ? "New download" : d.record.name, floating: floating, takesKeyboard: takesKeyboard) { DownloadCard(d: d, center: self.center, windows: self, state: state) }
         onClose[key] = { [unowned self] in
             cards[d.id] = nil
             // Closing the question means no. Closing anything later only hides it.
@@ -130,7 +130,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
             if Trace.isOn { return Trace.note("panel Download finished") }
             if w.isMiniaturized { w.deminiaturize(nil) }
             w.orderFrontRegardless()
-        } else { showCard(d, floating: false); open[key]?.title = "Download finished" }
+        } else { showCard(d, floating: false, takesKeyboard: false); open[key]?.title = "Download finished" }
     }
 
     func showLinks(_ links: [LinkItem], title: String?) {
@@ -148,7 +148,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
 
     func failed(_ d: Download) {
         // An open card already shows what went wrong. Otherwise open one, unless it is one of a batch.
-        if open["card-\(d.id)"] == nil, !d.record.inQueue, !d.isProvisional, center.settings.showProgressWindow { showProgress(d) }
+        if open["card-\(d.id)"] == nil, !d.record.inQueue, !d.isProvisional, !isInFinder(d), center.settings.showProgressWindow { showProgress(d) }
     }
 
     func allDone(_ action: WhenDone) {
@@ -182,16 +182,19 @@ final class WindowManager: NSObject, NSWindowDelegate {
     ///   - isAll: false if the browser is still going through the page, and more will come.
     @discardableResult
     func showFinder(on page: URL, title: String? = nil, leads: [ContentFinder.Lead] = [], visitor: RequestSpec? = nil, isAll: Bool = true) -> FinderModel {
-        let old = finders.first { $0.value.page == page }, model = old?.value ?? FinderModel(center: center)
+        let old = finders.first { $0.value.page == page }, model = old?.value ?? newFinder()
         model.look(at: page, title: title, leads: leads, visitor: visitor, isAll: isAll)
         show(model, old?.key ?? "find-\(UUID())")
         return model
     }
 
     /// The same for a page that the user still has to name. If they have just copied an address, it is probably that.
-    func showFinder() { show(FinderModel(center: center), "find-\(UUID())", address: Links.copied ?? "") }
+    func showFinder() { show(newFinder(), "find-\(UUID())", address: Links.copied ?? "") }
 
+    private func newFinder() -> FinderModel { FinderModel(center: center) { [unowned self] in showProgress($0) } }
     func isOpen(_ model: FinderModel) -> Bool { finders.values.contains { $0 === model } }
+    /// What came from one of these windows is followed there, so no other needs to open for it.
+    func isInFinder(_ d: Download) -> Bool { finders.values.contains { $0.isShowing(d) } }
 
     private func show(_ model: FinderModel, _ key: String, address: String = "") {
         finders[key] = model
@@ -308,7 +311,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
         open[key]?.makeKeyAndOrderFront(nil)
     }
 
-    private func panel<V: View>(_ key: String, title: String, floating: Bool = true, @ViewBuilder _ content: () -> V) {
+    private func panel<V: View>(_ key: String, title: String, floating: Bool = true, takesKeyboard: Bool = true, @ViewBuilder _ content: () -> V) {
         if open[key] == nil {
             let host = NSHostingController(rootView: content())
             host.sizingOptions = [.preferredContentSize]
@@ -330,7 +333,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
             place(p)
         }
         if Trace.isOn { return Trace.note("panel \(title)") }
-        open[key]?.makeKeyAndOrderFront(nil)
+        if takesKeyboard { open[key]?.makeKeyAndOrderFront(nil) }
         open[key]?.orderFrontRegardless()
     }
 
