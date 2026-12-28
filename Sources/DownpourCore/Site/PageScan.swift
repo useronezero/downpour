@@ -415,7 +415,7 @@ enum PageScan {
             text += Array(repeating: UInt8(ascii: "="), count: (4 - text.count % 4) % 4)
             return Data(base64Encoded: Data(text))
         }
-        guard let start = decoded(r.lowerBound..<r.lowerBound + 16), start.allSatisfy({ $0 >= 32 && $0 < 127 || $0 >= 9 && $0 <= 13 }) else { return nil }
+        guard r.count >= 16, r.upperBound <= b.count, let start = decoded(r.lowerBound..<r.lowerBound + 16), start.allSatisfy({ $0 >= 32 && $0 < 127 || $0 >= 9 && $0 <= 13 }) else { return nil }
         return decoded(r.lowerBound..<min(r.upperBound, r.lowerBound + 1 << 20)).map { Array($0) }
     }
 

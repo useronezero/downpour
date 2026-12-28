@@ -630,4 +630,34 @@ final class FinderTests: XCTestCase {
             XCTAssertLessThan(Date().timeIntervalSince(begun), 6, String(text.prefix(30))) // a fraction of that when optimised
         }
     }
+
+    /// Pages can say anything, and nothing they say may stop the app. Put together at random from what these functions look
+    /// for, and from what has gone wrong before, such as the digits of other scripts.
+    func testGarbage() {
+        var state: UInt64 = 20_261_228
+        func random(_ n: Int) -> Int { state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407; return Int((state >> 33) % UInt64(n)) }
+        let bits = ["http", "https://", "https:\\/\\/", "//", "/", "\\", "\\u002F", "\\u00", "\\x2", "\\x2F", "%", "%2", "%2F", "%3A%2F%2F", "&", "&amp;", "&#", "&#x", ";", "\"", "'", "`", "<", ">", "<a href=", "<img srcset=", "<script>", "</script>", "<source src=", "<iframe src=", "<rss><channel><item><enclosure url=", "<!--", "=", "==", "+", "-", "_", ".", "..", ",", " ", "\n", "\t", "\0", "\u{FEFF}", "\u{202E}",
+                    "aHR0c", "aHR0cHM6Ly9", "Ly9", "aHR0cHM6Ly9jZG4uZXhhbXBsZS9hLm1wNA==", "A", "x", "X", "é", "漢字", "😀", "٣٤", "९०", "12", "1920", "1920x1080", "٣٤x٥٦", "99999999999999999999", "w_", "h_", "w=", "?w=", "?url=", "#", ":", "@", "@2x", "-large", "thumb", "original", "cdn.example", "www.", "youtube.com/watch?v=", "youtu.be/", "vimeo.com/", "upload.wikimedia.org/wikipedia/commons/thumb/a/ab/", "px-", ".mp4", ".m3u8", ".jpg", ".zip", ".tar.gz", ".7z.001", "1:02:03", "duration", "{", "}", "[", "]", "null"]
+        let deadline = Date().addingTimeInterval(6), base = URL(string: "https://site.example/folder/page.html?x=1")!
+        var tried = 0
+        while Date() < deadline {
+            let text = (0..<random(14) + 1).map { _ in bits[random(bits.count)] }.joined()
+            _ = PageScan.html(text, at: base)
+            _ = PageScan.feed(text, at: base)
+            _ = PageScan.css(text, at: base)
+            _ = PageScan.seconds(text)
+            _ = ContentFinder.clean(text, on: base)
+            _ = ContentFinder.remains(of: text)
+            _ = ContentFinder.height(text)
+            _ = ContentFinder.contents(Data(text.utf8))
+            _ = ContentFinder.isLocal(text)
+            for url in PageScan.addresses(in: text, at: base).map(\.url) + [URL(string: text, relativeTo: base), URL(string: "https://a.example/" + text), URL(string: "https://" + text)].compactMap({ $0?.absoluteURL }) {
+                _ = ContentFinder.version(of: url)
+                _ = ContentFinder.judge(url, type: text, disposition: "attachment; filename=" + text, wanted: text, title: text)
+                _ = (ContentFinder.key(url), ContentFinder.file(behind: url), ContentFinder.video(at: url), ContentFinder.mayPlay(url), ContentFinder.isNoise(url), ContentFinder.isLibrary(url), ContentFinder.saysDownload(url, text), ContentFinder.isDecoration(url, width: nil, height: nil))
+            }
+            tried += 1
+        }
+        XCTAssertGreaterThan(tried, 300)
+    }
 }
