@@ -123,6 +123,33 @@ final class TransportTests: XCTestCase {
         XCTAssertEqual(result.tracks[1].data.count { $0 == silence }, 152, accuracy: 2) // its last pictures are shown a little later
     }
 
+    /// A loop hardly ever has a whole number of moments of sound. What is too much or too little adds up, and after an hour
+    /// nobody would speak in step any more. The sound may never be further off than one moment.
+    func testLoops() throws {
+        for count in [22, 23, 24, 25] { // in half a second, where there is room for 23.4
+            var clip = Clip(seconds: 60), shape = Clip.Shape(), n = 0
+            clip.sounds = (0..<120).flatMap { loop in (0..<count).map { i in n += 1; return Clip.Sound(time: Int64(loop) * 45_000 + Int64(i) * 1920, data: Data([1, UInt8(n >> 7 & 127 | 1 << 7), UInt8(n & 127 | 1 << 7)]) + Data(repeating: 9, count: 60)) } }
+            shape.perPacket = 1
+            let film = try joined(clip.packed(shape)), sound = film.tracks[1], times = Dictionary(uniqueKeysWithValues: clip.sounds.map { ($0.data, Double($0.time - clip.pictures[0].shown) / 90_000) })
+            let late = sound.data.indices.compactMap { i in times[sound.data[i]].map { sound.shown[i] - film.tracks[0].shown[0] - $0 } }
+            XCTAssertLessThan(late.map(abs).max()!, 0.0214, "\(count)")
+            XCTAssertGreaterThan(late.count, min(n - 1, 2811), "\(count): no more is left out than has to be")
+        }
+    }
+
+    /// Some servers note when something has arrived instead of when it plays. To fill and to cut each time would crackle.
+    func testAClockThatTrembles() throws {
+        for much in [15.0, 30] {
+            var clip = Clip(seconds: 30), g = Generator(seed: 3)
+            for i in stride(from: 5, to: clip.sounds.count, by: 5) { clip.sounds[i].time += Int64(Double.random(in: -much...much, using: &g) * 90) }
+            XCTAssertEqual(try joined(clip.packed()).tracks[1].data, clip.sounds.map(\.data), "\(much) ms")
+        }
+        // A single time that makes no sense doesn't cost more than that.
+        var clip = Clip()
+        clip.sounds[100].time += 90_000 / 2
+        XCTAssertEqual(try joined(clip.packed()).tracks[1].data, clip.sounds.map(\.data))
+    }
+
     func testMissingPieces() throws {
         for missing in [[2], [2, 3, 7], [9]] as [Set<Int>] {
             var shape = Clip.Shape()
@@ -153,6 +180,21 @@ final class TransportTests: XCTestCase {
             XCTAssertEqual(sound.lengths, [Int64](repeating: step, count: 250), name)
             if let box { XCTAssertEqual(sound.kinds[0].range(of: Data(box.utf8)).map { sound.kinds[0][$0.upperBound...] }, Data([0x10, 0x11, 0x40]), "what ffmpeg writes for it") }
         }
+    }
+
+    /// After an advert, the sound can be of another kind, whose moments last longer or shorter. Silence is one of those that follow.
+    func testAnotherKindOfSoundAfterAnAdvert() throws {
+        let clip = Clip(seconds: 4), frame = Data([0x0B, 0x77, 0, 0, 0x14, 0x40, 0x43, 0xE1]) + Data(repeating: 1, count: 760)
+        var stream = Packer(), shape = Clip.Shape()
+        stream.tables(map: 0x1000, [(0x1B, 0x100, Data()), (0x81, 0x101, Data())])
+        for m in clip.pictures { stream.packet(of: 0x100, 0xE0, clip.annexB(m, true), shown: m.shown, decoded: m.time) }
+        for n in 0..<110 { stream.packet(of: 0x101, 0xBD, frame, shown: Int64(n) * 2880) } // half a second less than the picture
+        shape.numbers = (0x1100, 0x200, 0x201)
+        clip.pack(shape, into: &stream)
+        let film = try joined(stream.data), sound = film.tracks[1], first = try XCTUnwrap(sound.data.firstIndex(of: clip.sounds[0].data))
+        XCTAssertGreaterThan(first, 110 + 20)
+        XCTAssertEqual(Set(sound.lengths[110..<first]), [1024])
+        XCTAssertEqual(sound.shown[first] - film.tracks[0].shown[120], Double(clip.sounds[0].time - clip.pictures[0].shown) / 90_000, accuracy: 0.0113)
     }
 
     /// Sound in pieces of its own, which say in a tag when they play.

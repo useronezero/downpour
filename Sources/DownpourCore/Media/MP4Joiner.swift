@@ -236,8 +236,8 @@ enum MP4Joiner {
         final func add(at: Int = 0, _ size: Int, for length: Int64, shift: Int64, kind: UInt8, isKey: Bool) throws {
             guard samples.count < Self.most else { throw DownloadError.unsupported("This video is too long to be joined.") }
             if parts.isEmpty { parts = [(0, 0)] }
-            // Pieces can overlap a little. Time never goes backwards, but what is shown stays in its place.
-            let time = parts[parts.count - 1].first == samples.count ? clock : max(clock, samples[samples.count - 1].time + 1)
+            // Pieces can overlap a little. Time never goes backwards, but what is shown stays in its place. Sound is put in order later.
+            let time = !isPicture || parts[parts.count - 1].first == samples.count ? clock : max(clock, samples[samples.count - 1].time + 1)
             samples.append(Sample(at: at, time: time, size: UInt32(size), shift: Int32(clamping: isPicture ? clock + shift - time : shift), kind: kind, isKey: isKey))
             clock += length
         }
@@ -281,7 +281,7 @@ enum MP4Joiner {
             guard let last = range.last else { return }
             let length = max(0, stop - samples[last].time)
             for i in range {
-                let time = max(samples[i].time + by, i > 0 ? samples[i - 1].time + 1 : .min), late = time - samples[i].time - by
+                let time = max(samples[i].time + by, isPicture && i > 0 ? samples[i - 1].time + 1 : .min), late = time - samples[i].time - by
                 samples[i].time = time
                 // The first pictures of a part can be decoded while the last of the part before are still to be shown.
                 if isPicture { samples[i].shift = Int32(clamping: Int64(samples[i].shift) - late) }
@@ -290,11 +290,11 @@ enum MP4Joiner {
         }
 
         /// macOS shows everything in the shape of the first kind. An advert in front can have another one than the film, so the
-        /// kind of most pictures goes first.
+        /// kind of most pictures goes first. But if that is made by another codec, players that use ffmpeg couldn't open the file.
         private func putFilmFirst() {
             var counts = [Int](repeating: 0, count: 256)
             for s in samples { counts[Int(s.kind)] += 1 }
-            guard let film = kinds.indices.max(by: { counts[$0] < counts[$1] }), film > 0 else { return }
+            guard let film = kinds.indices.filter({ kinds[$0][4..<8] == kinds[0][4..<8] }).max(by: { counts[$0] < counts[$1] }), film > 0 else { return }
             kinds.swapAt(0, film)
             looks.swapAt(0, film)
             for i in samples.indices { samples[i].kind = samples[i].kind == 0 ? UInt8(film) : samples[i].kind == film ? 0 : samples[i].kind }
@@ -338,23 +338,32 @@ enum MP4Joiner {
         ///   plays the beginning of the film.
         private func closeGaps() -> [(time: Int64, length: Int64)] {
             let old = samples, end = clock
-            var breaks: [(time: Int64, length: Int64)] = [], next = 0, late: Int64 = 0
+            var breaks: [(time: Int64, length: Int64)] = [], next = 0, late: Int64 = 0, skip: Int64 = 0
+            /// How much later the next one comes than this one ends.
+            func gap(_ n: Int) -> Int64 { let i = ends[n].sample; return i + 1 < old.count ? old[i + 1].time - old[i].time - ends[n].length : 0 }
             samples = []
             clock = old[0].time
             for i in old.indices {
-                if i > 0, next < ends.count, ends[next].sample == i - 1 {
-                    let step = max(1, ends[next].length), silence = old[i].kind < silences.count ? silences[Int(old[i].kind)] : nil
-                    late += old[i].time - old[i - 1].time - ends[next].length
-                    next += 1
-                    if let silence, late > scale / 50, late / step < Self.most / 2 - samples.count {
-                        for _ in 0..<(late + step / 2) / step { samples.append(Sample(at: -old[i].at, time: clock, size: UInt32(silence.count), shift: 0, kind: old[i].kind, isKey: true)); clock += step; late -= step }
-                    } else if late > scale / 20, breaks.count < 10_000 {
+                let isAfterGap = i > 0 && next < ends.count && ends[next].sample == i - 1
+                if isAfterGap { (late, next) = (late + gap(next), next + 1) }
+                let length = next < ends.count && ends[next].sample == i ? ends[next].length : (i + 1 < old.count ? old[i + 1].time : end) - old[i].time
+                if isAfterGap {
+                    // Silence is of the same kind as what comes after it, and as long. After an advert, that can be another one than before.
+                    let step = max(1, length), silence = old[i].kind < silences.count ? silences[Int(old[i].kind)] : nil, most = max(scale / 50, step * 3 / 4)
+                    // Nobody notices a little. And a clock that trembles comes back by itself: making up for that would crackle.
+                    var later = late
+                    let stays = abs(late) > most && (next..<min(next + 8, ends.count)).allSatisfy { later += gap($0); return (late > 0 ? later : -later) > most || old[ends[$0].sample].time > old[i].time + 5 * scale }
+                    // As many moments as come closest to it.
+                    let n = stays ? (abs(late) + step / 2) / step : 0
+                    skip = late < 0 ? n : 0
+                    if n > 0, late > 0, let silence, n < Self.most / 2 - samples.count {
+                        for _ in 0..<n { samples.append(Sample(at: -old[i].at, time: clock, size: UInt32(silence.count), shift: 0, kind: old[i].kind, isKey: true)); clock += step; late -= step }
+                    } else if n > 0, late > scale / 20, breaks.count < 10_000 {
                         breaks.append((clock, min(shared(late), 1 << 48)))
                         late = 0
                     }
                 }
-                let length = next < ends.count && ends[next].sample == i ? ends[next].length : (i + 1 < old.count ? old[i + 1].time : end) - old[i].time
-                if late < -scale / 20, late + length < scale / 100 { late += length; continue }
+                if skip > 0 { (skip, late) = (skip - 1, late + length); continue }
                 samples.append(old[i])
                 samples[samples.count - 1].time = clock
                 clock += length

@@ -523,8 +523,8 @@ final class StreamReader {
                     s.stamp = nil
                     let time = MP4Joiner.convert(t.time, from: 90_000, to: l.scale), expected = l.anchor.time + count(l)
                     if t.part != l.anchor.part { (l.anchor, l.done, l.end) = (Stamp(time: time, part: t.part), 0, .min) }
-                    // It counts better than the clock does, until they are too far apart.
-                    else if abs(time - expected) > l.scale / 20 { (l.anchor.time, l.done) = (time, 0) }
+                    // Some clocks tremble a little. Everything else is for the joiner to make good, or it would add up.
+                    else if abs(time - expected) > l.scale / 200 { (l.anchor.time, l.done) = (time, 0) }
                 } else if l.anchor.part < 0 { l.anchor.part = 0 }
 
                 if l.kind.map({ l.kinds[$0].mark != f.mark || l.kinds[$0].format != format }) ?? true {
@@ -538,9 +538,9 @@ final class StreamReader {
                 let kind = l.kind!, time = l.anchor.time + count(l)
                 l.done += Int64(f.samples)
                 let stop = l.anchor.time + count(l)
-                // Pieces can overlap. What has been there already isn't needed twice.
-                guard (time + stop) / 2 > l.end else { lost += end - i; continue }
-                l.end = stop
+                // Pieces can overlap. What has been there long ago isn't needed twice. The rest is for the joiner to decide.
+                guard stop + l.scale / 10 > l.end else { lost += end - i; continue }
+                l.end = max(l.end, stop)
                 if l.kinds[kind].start.count < 4096 { l.kinds[kind].start += b[i..<end] }
                 ready.append(Moment(track: l.index, data: Array(b[i + f.head..<end]), time: time, length: stop - time, kind: kind, part: l.anchor.part))
             }
