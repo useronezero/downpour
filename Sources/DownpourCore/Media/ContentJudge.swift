@@ -317,8 +317,8 @@ extension ContentFinder {
         /// Takes the size out of a name or a folder, and notes it.
         func strip(_ text: String) -> String {
             var text = text
-            if let r = text.range(of: #"(?<![0-9a-z])\d{2,5}x\d{2,5}(?![0-9a-z])"#, options: [.regularExpression, .caseInsensitive]) {
-                let size = text[r].lowercased().split(separator: "x").compactMap { Int($0) }
+            // "\d" would also find the digits of other scripts, which `Int` can't read.
+            if let r = text.range(of: #"(?<![0-9a-z])[0-9]{2,5}x[0-9]{2,5}(?![0-9a-z])"#, options: [.regularExpression, .caseInsensitive]), case let size = text[r].lowercased().split(separator: "x").compactMap({ Int($0) }), size.count == 2 {
                 (result.width, result.height) = (size[0], size[1])
                 width = size.max()
                 text.removeSubrange(r)

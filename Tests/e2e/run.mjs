@@ -250,14 +250,6 @@ const tests = {
   async 'names with accents'() { await click('#named'); await goesToDownpour('naïve résumé.zip', file('naïve résumé.zip', 1 * MB)); },
   async 'pictures stay in the browser'() { await click('#picture'); await staysInBrowser('photo.png', file('photo.png', 0.5 * MB)); },
   async 'a server that never answers us'() { const t = Date.now(); await click('#late'); await staysInBrowser('late.zip', file('late.zip', 1 * MB)); return `browser finished it after ${((Date.now() - t) / 1000).toFixed(0)}s`; },
-  async 'a video goes on when it is picked again in the browser'() {
-    const pick = (visit, q) => { const url = `${base}/brief/${visit}/${q}.m3u8`; return tellApp({ type: 'grab', url, page: base + '/brief', title: 'Brief film', choice: { id: 'p' + q, label: q + 'p', ext: 'mp4', url, source: { hls: { playlist: url } } } }); };
-    const saved = () => JSON.parse(fs.readFileSync(path.join(home, 'downloads.json'))).filter(d => d.name.startsWith('Brief film')), height = n => execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v', '-show_entries', 'stream=height', '-of', 'csv=p=0', path.join(ours, n)], { encoding: 'utf8' }).trim();
-    await pick('first', 720); await until('the refusal', () => saved()[0]?.status === 'failed' && saved()[0].received > 1e6, 25);
-    await pick('other', 360); await landed(ours, 'Brief film.mp4'); check(height('Brief film.mp4') === '360', 'another quality is another download'); await until('the first to be left alone', () => saved()[0].status === 'failed');
-    await pick('second', 720); await landed(ours, 'Brief film (1).mp4'); check(height('Brief film (1).mp4') === '720', 'the wrong one');
-    const n = seen.filter(q => q.path.startsWith('/brief/second/') && q.path.endsWith('.ts')).length; check(n === 7, `${n} of 12 pieces`); return 'six pieces kept';
-  },
   async 'a button on the video that plays, which makes itself small'() {
     const p = await front(base + '/plays'), first = await see(p, 'the button', s => s.kind === 'button' && !s.small), [v, w] = [await boxOf(p, 'v'), await boxOf(p, 'w')];
     check(first.says === 'Download' && isOn(first.at, v), 'not on the video: ' + JSON.stringify(first)); await sleep(300); await shot(p, 'button');
@@ -269,6 +261,14 @@ const tests = {
     const listed = await p.evaluate(`document.body.querySelectorAll('downpour-button').length + ' ' + (document.querySelector('downpour-button').shadowRoot === null)`); check(listed === '0 true', listed);
     if (!isFirefox) { await until('the full screen', async () => { await p.run('Page.bringToFront'); return p.evaluate(`v.requestFullscreen().then(() => true, () => false)`); }); await goes(p, 'it to leave the full screen alone'); await p.evaluate(`document.exitFullscreen()`); await see(p, 'it to come back', s => s.kind === 'button'); }
     await p.close();
+  },
+  async 'a video goes on when it is picked again in the browser'() {
+    const pick = (visit, q) => { const url = `${base}/brief/${visit}/${q}.m3u8`; return tellApp({ type: 'grab', url, page: base + '/brief', title: 'Brief film', choice: { id: 'p' + q, label: q + 'p', ext: 'mp4', url, source: { hls: { playlist: url } } } }); };
+    const saved = () => JSON.parse(fs.readFileSync(path.join(home, 'downloads.json'))).filter(d => d.name.startsWith('Brief film')), height = n => execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v', '-show_entries', 'stream=height', '-of', 'csv=p=0', path.join(ours, n)], { encoding: 'utf8' }).trim();
+    await pick('first', 720); await until('the refusal', () => saved()[0]?.status === 'failed' && saved()[0].received > 1e6, 25);
+    await pick('other', 360); await landed(ours, 'Brief film.mp4'); check(height('Brief film.mp4') === '360', 'another quality is another download'); await until('the first to be left alone', () => saved()[0].status === 'failed');
+    await pick('second', 720); await landed(ours, 'Brief film (1).mp4'); check(height('Brief film (1).mp4') === '720', 'the wrong one');
+    const n = seen.filter(q => q.path.startsWith('/brief/second/') && q.path.endsWith('.ts')).length; check(n === 7, `${n} of 12 pieces`); return 'six pieces kept';
   },
   async 'video button: choose a quality'() {
     const p = await front(base + '/watch'); await see(p, 'the button', s => s.kind === 'button'); await choose(p, '.main');
