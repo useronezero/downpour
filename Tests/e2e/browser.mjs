@@ -51,9 +51,11 @@ export async function launch({ binary, profile, env, host, downloads, headless =
     return { run, evaluate, targetId, sessionId };
   }
 
+  // GitHub's Macs can be so short of everything that Chrome starts the extension anew. Tests that fail then should say so.
+  const born = Date.now(), starts = [];
   let notes, loaded; // Chrome's page about extensions, which lists what goes wrong in one, but only in developer mode; and which one it is
   const browser = {
-    call, log: () => log, onEvent: l => listeners.add(l),
+    call, starts, log: () => log, onEvent: l => listeners.add(l),
     async load(folder) { notes = await browser.page('chrome://extensions/'); await notes.evaluate('chrome.developerPrivate.updateProfileConfiguration({ inDeveloperMode: true })'); return loaded = (await call('Extensions.loadUnpacked', { path: folder })).id; },
     async page(url) {
       const { targetId } = await call('Target.createTarget', { url });
@@ -77,7 +79,13 @@ export async function launch({ binary, profile, env, host, downloads, headless =
       for (let n = 0; n < 60; n++) {
         const { targetInfos } = await call('Target.getTargets');
         const w = targetInfos.find(t => t.type === 'service_worker' && t.url.includes(extensionId));
-        if (w) return attach(w.targetId);
+        if (w) {
+          const t = await attach(w.targetId), evaluate = t.evaluate;
+          listeners.add(m => { if (m.sessionId === t.sessionId && m.method === 'Runtime.executionContextCreated') starts.push((Date.now() - born) / 1000); });
+          await t.run('Runtime.enable');
+          // When it has just been started, it is there a moment before `chrome` is.
+          return Object.assign(t, { evaluate: async e => { for (let n = 0; ; n++) try { return await evaluate(e); } catch (x) { if (n > 50 || !/chrome is not defined/.test(x.message)) throw x; await sleep(100); } } });
+        }
         await sleep(100);
       }
       throw new Error('the extension did not start');

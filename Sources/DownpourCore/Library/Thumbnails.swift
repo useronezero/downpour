@@ -3,9 +3,19 @@ import ImageIO
 
 /// Small pictures of what was found on a page. They are fetched a few at a time, as the visitor the page knows.
 public actor Thumbnails {
-    private let session: URLSession
-    private let border: Border
-    private let jar = URLSessionConfiguration.ephemeral.httpCookieStorage
+    private let border: Border, proxy: ProxySettings?
+    /// Somebody with certain cookies, and the connections that send them. They only go in once, before anything is asked for, see `Cookies`.
+    private final class Visit {
+        let cookies: [BrowserCookie], session: URLSession
+        /// How many pictures are being fetched with it.
+        var guests = 0
+        init(_ visitor: RequestSpec, _ proxy: ProxySettings?) {
+            cookies = visitor.cookies
+            session = URLSession(configuration: .download(jar: Cookies(visitor).jar, proxy: proxy, perHost: 3))
+        }
+        deinit { session.invalidateAndCancel() }
+    }
+    private var visits: [Visit] = []
     /// How many more may be fetched right now, and who is waiting for that.
     private var free = 5
     private var waiting: [CheckedContinuation<Void, Never>] = []
@@ -17,9 +27,8 @@ public actor Thumbnails {
     public init(on page: URL, proxy: ProxySettings? = nil) { self.init(proxy: proxy, border: proxy == nil ? Border(around: page) : Border(around: page, leadsHome: { _ in false })) }
     init(proxy: ProxySettings? = nil, border: Border) {
         self.border = border
-        session = URLSession(configuration: .download(jar: jar, proxy: proxy, perHost: 3))
+        self.proxy = proxy
     }
-    deinit { session.invalidateAndCancel() }
 
     /// Where to get a picture of it, if there is one. Like the find itself, it isn't asked for at an address that
     /// could do something when visited with the user's cookies.
@@ -39,12 +48,22 @@ public actor Thumbnails {
         return Self.shrink(data, to: side)
     }
 
+    /// Nearly all pictures on a page belong to the same visitor. If they don't, a few are remembered: more than are fetched at the same time.
+    private func visit(by visitor: RequestSpec) -> Visit {
+        if let known = visits.first(where: { $0.cookies == visitor.cookies }) { return known }
+        if visits.count > 7, let i = visits.firstIndex(where: { $0.guests == 0 }) { visits.remove(at: i) }
+        visits.append(Visit(visitor, proxy))
+        return visits.last!
+    }
+
     private func fetch(_ spec: RequestSpec) async -> Data? {
-        spec.fill(jar)
+        let visit = visit(by: spec)
+        visit.guests += 1
+        defer { visit.guests -= 1 }
         var request = spec.urlRequest()
         request.timeoutInterval = 20
         request.setValue("image/avif,image/webp,image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
-        guard let (body, response) = try? await session.bytes(for: request, delegate: Guide(spec, border)) else { return nil }
+        guard let (body, response) = try? await visit.session.bytes(for: request, delegate: Guide(spec, border)) else { return nil }
         guard let http = response as? HTTPURLResponse, http.statusCode == 200, http.expectedContentLength <= Self.mostBytes else { body.task.cancel(); return nil }
         var data = Data()
         do { for try await byte in body { data.append(byte); if data.count > Self.mostBytes { body.task.cancel(); return nil } } } catch { return nil }

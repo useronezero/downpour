@@ -162,6 +162,51 @@ final class FinderTests: XCTestCase {
         XCTAssertEqual(video.size, 30_000)
     }
 
+    /// Everybody wants to know the cookies while servers hand out new ones all the time. Apple's jars crash if that happens at the same moment.
+    func testCookiesThatChangeAllTheTime() async throws {
+        let names = (0..<300).map { "/\($0).zip" }
+        var pages = Dictionary(uniqueKeysWithValues: names.enumerated().map { ($1, file("application/zip", 30_000, ["Set-Cookie": "seen=\($0); Path=/"])) })
+        pages["/"] = .init(body: Data(names.map { "<a href=\($0)>a</a>" }.joined().utf8), headers: ["Set-Cookie": "first=1; Path=/"])
+        for _ in 0..<4 {
+            let site = try PageServer(pages), page = site.base.appendingPathComponent("/"), visitor = RequestSpec(url: page, cookies: (0..<12).map { .init(name: "mine\($0)", value: "v", domain: "127.0.0.1") })
+            let s = ContentSearch(page: page, title: "Files", leads: nil, visitor: visitor, proxy: nil, renew: nil, border: Border(around: page, isLocal: { _ in false }, leadsHome: { _ in false }), reader: { _, _, _ in throw Engine.nothing })
+            let tip = Tip(url: page, way: .link, text: nil, headers: [:], listener: Site(page), page: page, picture: nil), isDone = OSAllocatedUnfairLock(initialState: false)
+            s.start()
+            let curious = (0..<4).map { n in Task.detached { var looks = 0; while !isDone.withLock({ $0 }) { let c = s.spec(for: tip).cookies; XCTAssertGreaterThanOrEqual(c.count, 12); looks += 1; if n == 0, looks % 50 == 0, looks <= 500 { s.add([], [.init(name: "late", value: "\(looks)", domain: "127.0.0.1")]) } } } }
+            for _ in 0..<1500 where !s.news().0.isDone { try await Task.sleep(for: .milliseconds(20)) }
+            isDone.withLock { $0 = true }; for c in curious { await c.value }
+            XCTAssertTrue(s.news().0.isDone); XCTAssertEqual(site.requests.filter { $0.hasSuffix(".zip") }.count, 300)
+            XCTAssertTrue(s.spec(for: tip).cookies.contains { $0.name == "seen" }); XCTAssertTrue(s.spec(for: tip).cookies.contains { $0.name == "late" })
+            s.stop()
+        }
+    }
+
+    /// URLSession has a jar of its own, and another one as soon as there is something that it doesn't know.
+    func testCookiesForURLSessionAndForOthers() async throws {
+        let site = try PageServer(["/a": .init(body: Data("a".utf8), headers: ["Set-Cookie": "a=1; Path=/"]), "/b": .init(body: Data(), headers: ["Set-Cookie": "b=2; Path=/", "Location": "/c"], status: 302), "/c": html("c"), "/d": .init(body: Data("d".utf8), headers: ["Set-Cookie": "d=3; Path=/"])])
+        func cookie(_ name: String, _ domain: String = "127.0.0.1") -> RequestSpec { RequestSpec(url: site.base, cookies: [.init(name: name, value: "0", domain: domain)]) }
+        let c = Cookies(cookie("mine")), guide = Guide(cookie("mine"), Border(around: site.base, isLocal: { _ in false }, leadsHome: { _ in false }), c)
+        func names() -> Set<String> { Set(c.all(for: site.base).map(\.name)) }
+        func session() -> URLSession { URLSession(configuration: .download(jar: c.jar, proxy: nil, perHost: 2), delegate: guide, delegateQueue: nil) }
+        func ask(_ s: URLSession, _ path: String) async throws { let (_, r) = try await s.data(from: site.base.appendingPathComponent(path)); c.keep(from: r as! HTTPURLResponse, by: s) }
+
+        let first = session(), jar = c.jar
+        try await ask(first, "a"); try await ask(first, "b")
+        XCTAssertEqual(names(), ["mine", "a", "b"], "also what comes with a redirect")
+        XCTAssertTrue(c.jar === jar, "it has got them by itself")
+        XCTAssertEqual(site.cookies["/c"]?.last.map { Set($0.components(separatedBy: "; ")) }, ["mine=0", "a=1", "b=2"])
+        c.add(RequestSpec(url: site.base)); XCTAssertTrue(c.jar === jar, "nothing new")
+        // The browser says more, and what was under way comes back.
+        c.add(cookie("late")); c.add(cookie("other", "elsewhere.example"))
+        let second = session(); XCTAssertFalse(c.jar === jar)
+        try await ask(second, "c")
+        XCTAssertEqual(site.cookies["/c"]?.last.map { Set($0.components(separatedBy: "; ")) }, ["mine=0", "a=1", "b=2", "late=0"])
+        let now = c.jar; try await ask(second, "b"); try await ask(first, "a"); XCTAssertTrue(c.jar === now, "nothing new")
+        try await ask(first, "d"); XCTAssertFalse(c.jar === now, "the second one doesn't know what the first one was told")
+        XCTAssertEqual(names(), ["mine", "a", "b", "late", "d"]); XCTAssertEqual(c.all.count, 6)
+        [first, second].forEach { $0.invalidateAndCancel() }
+    }
+
     /// "/unfurl?url=https://elsewhere/cat.jpg": the page has asked its own server for something about a picture on another one.
     func testNobodyElseHearsWhatTheBrowserSaid() async throws {
         let elsewhere = try PageServer(["/cat.jpg": file("image/jpeg", 50_000)]), away = elsewhere.base.absoluteString

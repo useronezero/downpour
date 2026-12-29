@@ -3,8 +3,18 @@ const $ = id => document.getElementById(id);
 
 // "?tab=" lets the tests open this as an ordinary page.
 const asked = new URLSearchParams(location.search).get('tab');
-const tab = asked ? await chrome.tabs.get(+asked) : (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
-const send = message => chrome.runtime.sendMessage({ ...message, tabId: tab?.id });
+const here = asked ? chrome.tabs.get(+asked) : chrome.tabs.query({ active: true, currentWindow: true }).then(l => l[0]);
+const send = async message => chrome.runtime.sendMessage({ ...message, tabId: (await here)?.id });
+
+/** A button that has the app do something, after which there is nothing left to do here. It works before anything else does: whoever is quick mustn't click in vain. */
+const hand = (id, type, words = () => 'App not found') => { $(id).onclick = async () => { if (await send({ type })) close(); else ($(id).querySelector('span') ?? $(id)).textContent = words(); }; };
+let s; // what the background says of the app and this site
+hand('find', 'find');
+hand('links', 'links', () => s?.online ? 'No links here' : 'App not found');
+hand('grab', 'site');
+$('open').onclick = () => { send({ type: 'show' }).then(close, close); };
+
+const tab = await here;
 const isPage = /^https?:/.test(tab?.url ?? '');
 
 // What the browser has seen is known already. The rest needs the app, which opening this must not start, and takes the
@@ -27,7 +37,7 @@ if (isPage) {
   ask();
 }
 
-const s = await send({ type: 'status' });
+s = await send({ type: 'status' });
 $('status').textContent = s.online ? 'Connected' : s.installed ? 'The app isn’t open. It opens when you download something.' : 'Open the Downpour app once to connect it.';
 $('status').classList.toggle('bad', !s.installed);
 $('capture').checked = s.settings.captureOn;
@@ -39,12 +49,6 @@ $('find').disabled = s.isForbidden;
 const arrange = () => { $('captureHere').hidden = !isPage || !$('capture').checked; $('videoHere').hidden = !isPage || !$('video').checked; };
 arrange();
 
-/** A button that has the app do something, after which there is nothing left to do here. */
-const hand = (id, type, words = 'App not found') => { $(id).onclick = async () => { if (await send({ type })) close(); else ($(id).querySelector('span') ?? $(id)).textContent = words; }; };
-hand('find', 'find');
-hand('links', 'links', s.online ? 'No links here' : 'App not found');
-hand('grab', 'site');
-$('open').onclick = () => { send({ type: 'show' }); close(); };
 $('capture').onchange = e => { send({ type: 'set', values: { captureOn: e.target.checked } }); arrange(); };
 $('video').onchange = e => { send({ type: 'set', values: { captureVideo: e.target.checked } }); arrange(); };
 $('onSite').onchange = e => { send({ type: 'skip', host: s.host, on: !e.target.checked }); };

@@ -259,7 +259,7 @@ const tellApp = m => new Promise((resolve, reject) => { const s = net.connect(pa
 process.on('exit', () => { try { execFileSync('pkill', ['-KILL', '-f', path.join(app, 'Contents/MacOS/Downpour')]); } catch {} });
 await startApp();
 const isFirefox = /firefox/i.test(binary);
-const browser = await (isFirefox ? firefox : chromium).launch({ binary, profile: path.join(dir, 'profile'), env: world, host: helper, downloads: theirs, replace: { 'rules.js': rules } });
+const began = Date.now(), browser = await (isFirefox ? firefox : chromium).launch({ binary, profile: path.join(dir, 'profile'), env: world, host: helper, downloads: theirs, replace: { 'rules.js': rules } });
 const id = await browser.load(extension);
 const worker = await browser.worker();
 await until('the browser to connect', () => fs.existsSync(path.join(home, 'browser-connected')));
@@ -628,10 +628,11 @@ const tests = {
     await popup.evaluate(`${at('Thunder')}.querySelector('.row').click()`); await landed(ours, 'Thunder over the harbour.mp4'); await until('the light to go out with the popup', async () => !await lit()); await p.close();
   },
   async 'links to a file host, magnets and torrents go through the link service'() {
-    const p = await front(base + '/hosted'), asked = t => services.log.filter(c => JSON.stringify(c).includes(t)).length; await until('the settings', () => isFirefox ? sleep(1500).then(() => true) : worker.evaluate(`chrome.storage.local.get('settings').then(s => s.settings?.serviceHosts?.includes('hoster.test') && s.settings.takesTorrents)`)); await sleep(300);
+    await until('the settings', () => isFirefox ? sleep(1500).then(() => true) : worker.evaluate(`chrome.storage.local.get('settings').then(s => s.settings?.serviceHosts?.includes('hoster.test') && s.settings.takesTorrents)`));
+    const p = await front(base + '/hosted'), asked = t => services.log.filter(c => JSON.stringify(c).includes(t)).length; await sleep(300 * slack); // until the page has read them as well
     const same = async (name, size) => { const { sha256 } = await (await fetch(`${services.url}/sha/${encodeURIComponent(name)}?size=${size}`)).json(); await until(name, () => { const f = path.join(ours, name); return fs.existsSync(f) && sha(fs.readFileSync(f)) === sha256; }, 25); };
     await p.click('#file'); await same('Rain 1MB.bin', 1e6); check(await p.evaluate('location.pathname') === '/hosted', 'left the page');
-    const before = fs.readdirSync(ours).length; await p.click('#magnet'); await until('what the magnet holds', () => fs.readdirSync(ours).length > before && asked('addMagnet') === 1, 60); // Downpour leaves 20 s between two torrents
+    await p.click('#magnet'); await until('what the magnet holds', () => fs.existsSync(path.join(ours, 'single cached Fog.bin')), 60); check(asked('addMagnet') === 1, 'asked more than once'); // Downpour leaves 20 s between two torrents
     await p.click('#torrent'); await until('what the torrent holds', () => fs.existsSync(path.join(ours, 'cached Mist.bin')), 60); check(!fs.existsSync(path.join(ours, 'mist.torrent')) && !fs.existsSync(path.join(theirs, 'mist.torrent')), 'the .torrent file is there as well');
     check(!services.leaks().length, JSON.stringify(services.leaks())); if (!isFirefox) check(!(await inBrowser()).some(d => /Rain|mist/.test(d.name)), 'in the browser as well'); await p.close();
   },
@@ -658,8 +659,9 @@ const tests = {
   async 'a whole website, from the popup'() {
     const p = await browser.page(base + '/');
     const tab = await worker.evaluate(`chrome.tabs.query({}).then(l => l.find(t => t.url === '${base}/').id)`);
-    const popup = await browser.page(`chrome-extension://${id}/popup.html?tab=${tab}`);
-    await sleep(700); await popup.evaluate(`document.getElementById('grab').click()`);
+    // On a slow Mac, the popup has to wait for what the background says. Whoever is quicker than that mustn't click in vain.
+    await worker.evaluate(`void setTimeout(() => { for (const end = Date.now() + 2000; Date.now() < end;); }, 0)`); await sleep(50);
+    const popup = await browser.page(`chrome-extension://${id}/popup.html?tab=${tab}`); await popup.evaluate(`document.getElementById('grab').click()`);
     await until('the window', () => /window Grab a website/.test(fs.readFileSync(trace, 'utf8'))); await p.close();
   },
   async 'switching off in the popup reaches the app and back'() {
@@ -708,7 +710,7 @@ for (const name of names) {
   // These stop the app, or have it wait for a link, so everything else has to be done with it first.
   const alone = /^(the app is|a new link)/.test(name);
   if (alone) await Promise.all(running);
-  running.push(tests[name]().then(note => console.log(`  ok   ${name}${note ? ' — ' + note : ''}`), e => { failed++; console.log(`  FAIL ${name}: ${e.message}`); }));
+  running.push(tests[name]().then(note => console.log(`  ok   ${name}${note ? ' — ' + note : ''}`), e => { failed++; console.log(`  FAIL ${name}: ${e.message}${browser.starts?.length > 1 ? ` (the extension was started at ${browser.starts.map(s => s.toFixed(1)).join(', ')} s, this ended at ${((Date.now() - began) / 1000).toFixed(1)} s)` : ''}`); }));
   if (alone) await Promise.all(running); else await sleep(450);
 }
 await Promise.all(running);

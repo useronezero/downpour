@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Downpour",
   "description": "Sends downloads and videos to the Downpour app on this Mac.",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "minimum_chrome_version": "116",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwiYSW4UZOY+l6v2dwSLE81OWhdwJhx+3INBnVNV0Zby/+i30iOtviJ4hXwUUPSp38W/3n4s/BNhucXVSM1cuc9ydtKVSoc6jZ80HJq7+6p2qcyasA6LzLu2cLA/I3DlT7is0YZbQNzLH9lxhtCYmvmcqYozQYrcUgS87vXta/XLqo6ztBilAm7kXd7nFXESDxlfDOgZHPIqqgwariG9Ya63K2kEK2NDDuXOMa4lxKw3aGrGC3Fqnz5scABOvsiGbWgg2xT2tF9F2YDZ6UAiGK6pglvMEdh5xr04ThtLRmDdYXtN3VUpEcTtWevBqsspizIeiK81sk+6++93Tn+M39QIDAQAB",
   "permissions": ["contextMenus", "cookies", "downloads", "nativeMessaging", "scripting", "storage", "webRequest"],

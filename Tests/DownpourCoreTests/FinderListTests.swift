@@ -285,6 +285,27 @@ final class ThumbnailTests: XCTestCase {
         XCTAssertNil(missing)
     }
 
+    /// Many servers hand out a cookie with every picture. Apple's jars crash if somebody else puts something into one at the same moment.
+    func testAServerThatSetsACookieWithEveryPicture() async throws {
+        let one = try png(8, 8), site = try PageServer(Dictionary(uniqueKeysWithValues: (0..<250).map { ("/\($0).png", PageServer.Reply(type: "image/png", body: one, headers: ["Set-Cookie": "seen=\($0); Path=/"])) }))
+        let visitor = (0..<12).map { BrowserCookie(name: "mine\($0)", value: "v", domain: "127.0.0.1") }, page = site.base
+        for _ in 0..<12 {
+            let t = Thumbnails(on: page), list = (0..<250).map { found(page.appendingPathComponent("\($0).png"), page: page, cookies: visitor) }
+            let got = await withTaskGroup(of: Bool.self) { g in list.forEach { f in g.addTask { await t.picture(of: f, side: 8) != nil } }; return await g.reduce(0) { $0 + ($1 ? 1 : 0) } }
+            XCTAssertEqual(got, 250)
+        }
+        XCTAssertTrue(site.cookies.values.joined().allSatisfy { $0.contains("mine0=v") && $0.contains("mine11=v") })
+    }
+
+    /// What was found by one visitor is asked for with their cookies only, also if others are being served at the same time.
+    func testEverybodyKeepsTheirCookies() async throws {
+        let one = PageServer.Reply(type: "image/png", body: try png(8, 8)), site = try PageServer(Dictionary(uniqueKeysWithValues: (0..<90).map { ("/\($0).png", one) })), page = site.base, t = Thumbnails(on: page)
+        await withTaskGroup(of: Void.self) { g in
+            for n in 0..<90 { let f = found(page.appendingPathComponent("\(n).png"), page: page, cookies: [.init(name: "who", value: "\(n % 30)", domain: "127.0.0.1")]); g.addTask { let p = await t.picture(of: f, side: 8); XCTAssertNotNil(p) } }
+        }
+        for n in 0..<90 { XCTAssertEqual(site.cookies["/\(n).png"], ["who=\(n % 30)"]) }
+    }
+
     func testAPageOnTheInternetGetsNothingFromHome() async throws {
         let picture = PageServer.Reply(type: "image/png", body: try png(300, 200)), router = try PageServer(["/a.png": picture, "/b.png": picture])
         let web = try PageServer(["/hop.png": .init(body: Data(), headers: ["Location": router.base.absoluteString.replacingOccurrences(of: "127.0.0.1", with: "localhost") + "/b.png"], status: 302), "/fine.png": picture])

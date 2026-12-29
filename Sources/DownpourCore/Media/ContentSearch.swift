@@ -53,15 +53,32 @@ final class ContentSearch: @unchecked Sendable {
     let renew: (@Sendable () async -> Bool)?
     let reader: ContentFinder.Reader
     /// Cookies, and the connections that send them. Every redirect gets those that belong there.
-    private struct Desk {
-        let jar = URLSessionConfiguration.ephemeral.httpCookieStorage
-        let session: URLSession
+    private final class Desk: @unchecked Sendable {
+        let cookies: Cookies
+        private let guide: Guide, proxy: ProxySettings?, lock = NSLock()
+        private var jar: HTTPCookieStorage?
+        /// The last one is in use. Somebody may be about to ask something with one of the others, so all of them stay until the end.
+        private var sessions: [URLSession] = []
+
         init(_ visitor: RequestSpec, _ proxy: ProxySettings?, _ border: Border) {
-            // As many connections as there can be requests, so that none of them runs out of time while it waits for one.
-            session = URLSession(configuration: .download(jar: jar, proxy: proxy, perHost: 16), delegate: Guide(visitor, border), delegateQueue: nil)
-            add(visitor)
+            cookies = Cookies(EngineRoom.strangerToYouTube(visitor))
+            guide = Guide(visitor, border, cookies)
+            self.proxy = proxy
         }
-        func add(_ visitor: RequestSpec) { EngineRoom.strangerToYouTube(visitor).fill(jar) }
+        deinit { sessions.forEach { $0.invalidateAndCancel() } }
+
+        func add(_ visitor: RequestSpec) { cookies.add(EngineRoom.strangerToYouTube(visitor)) }
+        var session: URLSession {
+            lock.withLock {
+                let now = cookies.jar
+                if let last = sessions.last, now === jar { return last }
+                jar = now
+                // As many connections as there can be requests, so that none of them runs out of time while it waits for one.
+                let new = URLSession(configuration: .download(jar: now, proxy: proxy, perHost: 16), delegate: guide, delegateQueue: nil)
+                sessions.append(new)
+                return new
+            }
+        }
     }
     /// For what the page itself names, and for what others do. The second one has nothing that belongs to the page's website.
     private let inside: Desk, outside: Desk
@@ -129,8 +146,6 @@ final class ContentSearch: @unchecked Sendable {
         inside = Desk(me, proxy, border)
         outside = Desk(stranger, proxy, border)
     }
-
-    deinit { inside.session.invalidateAndCancel(); outside.session.invalidateAndCancel() }
 
     // MARK: - Dividing the work
 
@@ -309,7 +324,7 @@ final class ContentSearch: @unchecked Sendable {
     /// - Parameter all: what comes with it is on other servers, such as the key to a video on the page's own. Everybody who
     ///   could be meant keeps their cookies. Each of them only ever goes where it belongs.
     func spec(for tip: Tip, led to: URL? = nil, all: [URL]? = nil) -> RequestSpec {
-        let jar = (tip.isForeign ? outside : inside).jar
+        let known = (tip.isForeign ? outside : inside).cookies
         var r = visitor(isForeign: tip.isForeign).aimed(at: tip.url, from: tip.page)
         if !tip.headers.isEmpty, tip.listener == Site(tip.url) {
             func said(_ name: String) -> String? { tip.headers.first { $0.key.lowercased() == name }?.value }
@@ -320,10 +335,10 @@ final class ContentSearch: @unchecked Sendable {
         if let login = tip.login { r.use(login) }
         // Those that the page has just handed out, too. Without them, the download could fail.
         let addresses = [tip.url] + (to.map { [$0] } ?? [])
-        var cookies = addresses.flatMap { jar?.cookies(for: $0) ?? [] }
+        var cookies = addresses.flatMap(known.all(for:))
         if let all {
             let sites = Set((addresses + all + [tip.page, page]).compactMap { $0.host.map { GrabPlan.domain($0.lowercased()) } })
-            cookies = (jar?.cookies ?? []).filter { sites.contains(GrabPlan.domain($0.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")))) }
+            cookies = known.all.filter { sites.contains(GrabPlan.domain($0.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")))) }
         }
         r.cookies = cookies.reduce(into: []) { list, c in
             let cookie = BrowserCookie(name: c.name, value: c.value, domain: c.domain, path: c.path, secure: c.isSecure, hostOnly: !c.domain.hasPrefix("."))
@@ -372,9 +387,10 @@ final class ContentSearch: @unchecked Sendable {
     }
 
     private func send(_ request: URLRequest, for tip: Tip) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
-        let session = (tip.isForeign ? outside : inside).session
-        let (body, response) = if tip.login == nil { try await session.bytes(for: request) } else { try await session.bytes(for: request, delegate: Guide(spec(for: tip), border)) }
+        let desk = tip.isForeign ? outside : inside, session = desk.session
+        let (body, response) = if tip.login == nil { try await session.bytes(for: request) } else { try await session.bytes(for: request, delegate: Guide(spec(for: tip), border, desk.cookies)) }
         guard let http = response as? HTTPURLResponse else { throw DownloadError.network("Unexpected answer.") }
+        desk.cookies.keep(from: http, by: session)
         if [429, 503].contains(http.statusCode), let wish = http.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init), let host = request.url?.host?.lowercased() { lock.withLock { breaks[host, default: Break()].wish = wish } }
         return (body, http)
     }

@@ -111,11 +111,13 @@ final class Border: @unchecked Sendable {
 
 /// Follows redirects the way a browser would, but not across the border.
 final class Guide: SessionGuard, @unchecked Sendable {
-    private let border: Border
-    init(_ spec: RequestSpec, _ border: Border) { self.border = border; super.init(spec) }
+    private let border: Border, cookies: Cookies?
+    /// - Parameter cookies: where to put those that somebody hands out on the way.
+    init(_ spec: RequestSpec, _ border: Border, _ cookies: Cookies? = nil) { self.border = border; self.cookies = cookies; super.init(spec) }
 
     override func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                              newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        cookies?.keep(from: response, by: session)
         let next = spec.redirected(request, of: task.originalRequest)
         Task { [border] in
             if let url = next?.url, await border.mayPass(url) { completionHandler(next) } else { completionHandler(nil) }
