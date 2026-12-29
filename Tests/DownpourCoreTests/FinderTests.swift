@@ -172,9 +172,21 @@ final class FinderTests: XCTestCase {
             let s = ContentSearch(page: page, title: "Files", leads: nil, visitor: visitor, proxy: nil, renew: nil, border: Border(around: page, isLocal: { _ in false }, leadsHome: { _ in false }), reader: { _, _, _ in throw Engine.nothing })
             let tip = Tip(url: page, way: .link, text: nil, headers: [:], listener: Site(page), page: page, picture: nil), isDone = OSAllocatedUnfairLock(initialState: false)
             s.start()
-            let curious = (0..<4).map { n in Task.detached { var looks = 0; while !isDone.withLock({ $0 }) { let c = s.spec(for: tip).cookies; XCTAssertGreaterThanOrEqual(c.count, 12); looks += 1; if n == 0, looks % 50 == 0, looks <= 500 { s.add([], [.init(name: "late", value: "\(looks)", domain: "127.0.0.1")]) } } } }
+            // Threads of their own: the search shares its few with everybody else who is written that way, and there may be no more than three.
+            let curious = DispatchGroup()
+            for n in 0..<3 {
+                Thread.detachNewThread { [curious] in
+                    curious.enter(); defer { curious.leave() }
+                    var looks = 0
+                    while !isDone.withLock({ $0 }) {
+                        let c = s.spec(for: tip).cookies; XCTAssertGreaterThanOrEqual(c.count, 12); looks += 1
+                        if n == 0, looks % 50 == 0, looks <= 500 { s.add([], [.init(name: "late", value: "\(looks)", domain: "127.0.0.1")]) }
+                        if looks % 20 == 0 { usleep(200) }
+                    }
+                }
+            }
             for _ in 0..<1500 where !s.news().0.isDone { try await Task.sleep(for: .milliseconds(20)) }
-            isDone.withLock { $0 = true }; for c in curious { await c.value }
+            isDone.withLock { $0 = true }; try await Task.sleep(for: .milliseconds(50)); XCTAssertEqual(curious.wait(timeout: .now() + 5), .success)
             XCTAssertTrue(s.news().0.isDone); XCTAssertEqual(site.requests.filter { $0.hasSuffix(".zip") }.count, 300)
             XCTAssertTrue(s.spec(for: tip).cookies.contains { $0.name == "seen" }); XCTAssertTrue(s.spec(for: tip).cookies.contains { $0.name == "late" })
             s.stop()
