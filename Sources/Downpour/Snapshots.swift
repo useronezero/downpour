@@ -29,6 +29,7 @@ enum Snapshots {
             if let page = ProcessInfo.processInfo.environment["DOWNPOUR_PAGE"].flatMap(URL.init(string:)) { await visit(page, app, end, shoot); exit(0) }
             if part == "keys" { await keys(app, base); exit(0) }
             if part == "finder" { await finder(app, base, end, shoot); exit(0) }
+            if part == "links" { await links(app, end, shoot); exit(0) }
             if !isDark { shoot("main", "main-empty") }
 
             let finished = ["annual-report-2026.pdf": "/quick?size=4200000", "Field recordings.zip": "/quick?size=88000000", "Keynote handout.pages": "/quick?size=1900000"].map { c.add(offer($0.value, $0.key)) }
@@ -104,6 +105,9 @@ enum Snapshots {
             drop.orderFront(nil)
             try? await Task.sleep(for: .seconds(0.4))
             save(drop, folder.appendingPathComponent("drop.png"))
+            w.countDown(to: .sleep) { _ in }
+            try? await Task.sleep(for: .seconds(0.4))
+            shoot("power", "countdown")
             exit(0)
         }
         #endif
@@ -134,6 +138,29 @@ enum Snapshots {
         add(.program, "BirdSongID.dmg", "Tells you what you are hearing", 84_600_000)
         add(.other, "north-loop.gpx", "The same walk for your GPS")
         return list
+    }
+
+    /// The settings for links, what is shown of something that was copied, and a torrent on its way.
+    private static func links(_ app: AppDelegate, _ end: String, _ shoot: (String, String) -> Void) async {
+        let c = app.center, w = app.windows
+        func wait(_ s: Double = 0.6) async { try? await Task.sleep(for: .seconds(s)) }
+        w.showSettings(.links); await wait(); shoot("settings", "links-none-\(end)")
+        c.settings.watchClipboard = true
+        c.settings.services = [ServiceChoice(.realDebrid, isOn: true), ServiceChoice(.torBox, isOn: true), ServiceChoice(.allDebrid, isOn: true), ServiceChoice(.debridLink), ServiceChoice(.premiumize)]
+        let day = 86400.0
+        w.services.pretend([.realDebrid: .good(ServiceAccount(name: "marsh_heron", isPremium: true, until: Date(timeIntervalSince1970: 1_804_000_000))), .torBox: .good(ServiceAccount(name: "heron@example.com", isPremium: true, until: Date(timeIntervalSince1970: 1_800_000_000 + 40 * day))), .allDebrid: .bad("AllDebrid doesn’t accept this key.")])
+        await wait(); shoot("settings", "links-some-\(end)")
+        for (name, list) in [("one", ["https://downloads.example.org/field-recordings-2026.zip"]), ("many", ["https://downloads.example.org/dawn-chorus.mp4", "https://downloads.example.org/north-loop.pdf", "https://downloads.example.org/lapwing.mp3", "https://downloads.example.org/a.zip", "https://downloads.example.org/b.zip"])] {
+            w.showCopied(list.map { Links.Copied(url: URL(string: $0)!) }); await wait(); shoot("copied", "copied-\(name)-\(end)")
+        }
+        guard ProcessInfo.processInfo.environment["DOWNPOUR_SERVICES"] != nil else { return }
+        let magnet = URL(string: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Sounds+of+the+marsh")!
+        let asked = c.add(.init(request: RequestSpec(url: magnet)), provisional: true); c.begin(asked); w.ask(about: asked)
+        for _ in 0..<60 where asked.live.contents.count < 2 { await wait(0.2) }
+        await wait(); shoot("card-\(asked.id)", "torrent-asking-\(end)")
+        w.accept(asked, name: asked.record.name, folder: asked.record.folder, later: false); w.showMain()
+        for _ in 0..<40 where !asked.live.isElsewhere || asked.live.fraction ?? 0 < 0.2 { await wait(0.2) }
+        await wait(0.3); shoot("card-\(asked.id)", "torrent-elsewhere-\(end)"); shoot("main", "torrent-main-\(end)")
     }
 
     private static func finder(_ app: AppDelegate, _ base: String, _ end: String, _ shoot: (String, String) -> Void) async {

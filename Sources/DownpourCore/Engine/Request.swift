@@ -41,6 +41,13 @@ public struct RequestSpec: Codable, Equatable, Sendable {
     public var userAgent: String?
     public var headers: [String: String]
     public var cookies: [BrowserCookie]
+    /// How the browser has asked for something that comes with it, such as the key of an encrypted stream. Only goes to that very address.
+    public var others: [Other] = []
+    public struct Other: Codable, Equatable, Sendable {
+        public var url: URL
+        public var headers: [String: String]
+        public init(url: URL, headers: [String: String]) { self.url = url; self.headers = headers }
+    }
     /// One for each server that wants to know who is asking. There can be several along a chain of redirects.
     public var logins: [Login] = []
 
@@ -55,7 +62,7 @@ public struct RequestSpec: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.init(url: try c.decode(URL.self, forKey: .url))
-        c.read(.headers, &headers); c.read(.cookies, &cookies); c.read(.logins, &logins)
+        c.read(.headers, &headers); c.read(.cookies, &cookies); c.read(.logins, &logins); c.read(.others, &others)
         referrer = try? c.decodeIfPresent(String.self, forKey: .referrer)
         userAgent = try? c.decodeIfPresent(String.self, forKey: .userAgent)
     }
@@ -94,6 +101,7 @@ public struct RequestSpec: Codable, Equatable, Sendable {
             if key == "origin", !isHome, value.lowercased().hasPrefix("https:"), target.scheme?.lowercased() != "https" { continue }
             r.setValue(value, forHTTPHeaderField: name)
         }
+        if let other = others.first(where: { $0.url == target }) { for (name, value) in other.headers where !Self.managed.contains(name.lowercased()) { r.setValue(value, forHTTPHeaderField: name) } }
         r.setValue(userAgent ?? Self.defaultUserAgent, forHTTPHeaderField: "User-Agent")
         // What the browser said to this server is right as it is. Others get to know less.
         let referrer = referrer.flatMap { $0.isEmpty ? nil : $0 }
@@ -177,6 +185,10 @@ public enum DownloadError: Error, Equatable, Codable, Sendable {
     case protected
     case damaged
     case unsupported(String)
+    /// A link service couldn't do it, for a reason that the user may want to look into.
+    case service(String)
+    /// The file host wants a password for this very file.
+    case passwordRequired
 
     public var message: String {
         switch self {
@@ -198,9 +210,13 @@ public enum DownloadError: Error, Equatable, Codable, Sendable {
         case .insecure(let why): return "The connection isn't secure: \(why)"
         case .damaged: return "The file keeps arriving damaged. Something between this Mac and the server is changing it."
         case .protected: return "This video is protected by DRM and can't be downloaded."
-        case .unsupported(let why): return why
+        case .unsupported(let why), .service(let why): return why
+        case .passwordRequired: return "This file has a password."
         }
     }
+
+    /// For a video whose key everybody gets, but not this one.
+    static let wrongKey = unsupported("The key that this site gives out doesn’t fit the video. Play it in the browser, and try again from there.")
 
     /// The same link will never work, but a new link to the same file would.
     public var needsFreshLink: Bool { if case .linkExpired = self { return true } else { return self == .differentFile } }

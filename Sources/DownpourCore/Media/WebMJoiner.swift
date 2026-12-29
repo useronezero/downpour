@@ -91,6 +91,7 @@ enum WebMJoiner {
             guard let b = try? file.box(at, file.count), b.id != ID.cluster else { break }
             at = b.id == ID.segment ? b.contents.lowerBound : b.contents.upperBound
             if b.id == ID.segment { start = at; if b.isCut { return false } }
+            if b.id == ID.tracks, (try? file.isLocked(b)) == true { return false }
             if b.id == ID.info { hasLength = (try? file.boxes(b.contents))?.contains { $0.id == ID.duration } == true }
             if b.id == ID.cues { hasIndex = true }
             // The index can also be at the end. Then something at the front says where.
@@ -170,7 +171,7 @@ enum WebMJoiner {
                     isShuffled = try file.data(p.contents.prefix(6)) == Data("V_MPEG".utf8)
                     entry += try file.data(p.whole)
                 default:
-                    if p.id == ID.encodings, try file.boxes(p.contents).contains(where: { try $0.id == ID.encoding && file.boxes($0.contents).contains { $0.id == ID.encryption } }) { throw DownloadError.protected }
+                    if p.id == ID.encodings, try file.isLocked(p) { throw DownloadError.protected }
                     if p.id == ID.pace { pace = Int64(clamping: try file.value(p.contents)).clamped(to: 0...60_000_000_000) }
                     entry += try file.data(p.whole)
                 }
@@ -309,6 +310,12 @@ private extension JoinInput {
             at = b.contents.upperBound
         }
         return list
+    }
+
+    /// Whether something in here is encrypted. The tracks tell how they are encoded, and that is one of the ways.
+    /// - Parameter depth: so many can be inside each other. In a file that is made to cause trouble, there could be a million.
+    func isLocked(_ b: Box, depth: Int = 3) throws -> Bool {
+        try boxes(b.contents).contains { try $0.id == WebMJoiner.ID.encryption || depth > 0 && [WebMJoiner.ID.track, WebMJoiner.ID.encodings, WebMJoiner.ID.encoding].contains($0.id) && isLocked($0, depth: depth - 1) }
     }
 
     /// Numbers say how long they are by how many zeros they begin with. The largest possible one means "unknown".

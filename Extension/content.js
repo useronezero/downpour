@@ -66,11 +66,21 @@
     .row:hover, .row:focus-visible { background: rgba(67, 185, 211, .28); }
     .row b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .row span { color: #A9C3CD; font-variant-numeric: tabular-nums; text-align: right; }
+    .head { display: flex; align-items: center; gap: 10px; padding: 6px 10px 4px; }
+    .picture { position: relative; flex: none; width: 76px; height: 43px; border-radius: 7px; background: rgba(67, 185, 211, .22); overflow: hidden; cursor: pointer; }
+    .picture:disabled { cursor: default; }
+    .picture img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+    .picture i { position: absolute; top: 50%; left: 50%; transform: translate(-38%, -50%); border: solid transparent; border-width: 7px 0 7px 11px; border-left-color: #8FDDEC; }
+    .sound .picture i { transform: translate(-50%, -50%); width: 14px; height: 14px; border: 0; background: linear-gradient(#8FDDEC 0 0) 0 60% / 2.5px 40% no-repeat, linear-gradient(#8FDDEC 0 0) 50% 50% / 2.5px 100% no-repeat, linear-gradient(#8FDDEC 0 0) 100% 45% / 2.5px 55% no-repeat; }
+    .length { position: absolute; right: 3px; bottom: 3px; padding: 0 4px; border-radius: 4px; background: rgba(10, 22, 30, .78); font-size: 10px; font-weight: 600; line-height: 14px; }
+    .name { flex: 1; min-width: 0; font-weight: 600; line-height: 1.3; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+    .few .head + .choices { margin-top: -2px; }
+    [hidden] { display: none !important; }
     hr { height: 1px; margin: 5px 10px; border: 0; background: rgba(255, 255, 255, .12); }
     .note { padding: 8px 10px; color: #D5E3E8; }
     .quiet, .heading { color: #8FA9B4; font-size: 12px; }
     .quiet { padding-top: 3px; }
-    .heading { padding: 5px 10px 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .heading { padding: 5px 10px 2px; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .looking { color: #A9C3CD; }
     .looking i { display: inline-block; width: 2px; height: 10px; margin-right: 3px; border-radius: 1px; background: #8FDDEC; animation: fall .9s ease-in infinite; vertical-align: -1px; }
     .looking i:nth-child(2) { animation-delay: .2s; } .looking i:nth-child(3) { animation-delay: .45s; margin-right: 9px; }
@@ -107,7 +117,11 @@
   function build() {
     if (host) return;
     host = document.createElement('downpour-button');
+    // A page that has claimed this name for itself would be let in by the browser, see `ElementInternals.shadowRoot`. A plain box can't be claimed.
+    if (host.matches(':defined')) host = document.createElement('div');
     root = host.attachShadow({ mode: 'closed' });
+    // Should a page find its way in here all the same, it still can't press anything.
+    root.addEventListener('click', e => { if (!fromUser.has(e)) e.stopImmediatePropagation(); }, true);
     try { // An adopted sheet works even on pages that forbid inline styles.
       const sheet = new CSSStyleSheet();
       sheet.replaceSync(css);
@@ -127,14 +141,15 @@
   handlers.pointerout = () => shrinkSoon();
   handlers.mousedown = e => e.preventDefault(); // leaves the keyboard where it is
   handlers.focusin = () => { if (root.activeElement?.matches(':focus-visible')) grow(); };
-  // Nothing from outside can send anything in here, so whatever arrives inside is from the user.
+  const fromUser = new WeakSet(); // the clicks that are passed on in there
   handlers.click = e => {
-    const inner = e.detail ? root.elementFromPoint(e.clientX, e.clientY) : root.activeElement;
-    inner?.closest('button')?.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: e.detail }));
+    const inner = e.detail ? root.elementFromPoint(e.clientX, e.clientY) : root.activeElement, click = new MouseEvent('click', { bubbles: true, detail: e.detail });
+    fromUser.add(click);
+    inner?.closest('button')?.dispatchEvent(click);
   };
   handlers.keydown = e => {
     if (e.key === 'Escape' && menu) { close(); main.focus(); return choose(); }
-    const step = { ArrowDown: 1, ArrowUp: -1 }[e.key], all = [...menu?.querySelectorAll('button') ?? []];
+    const step = { ArrowDown: 1, ArrowUp: -1 }[e.key], all = [...menu?.querySelectorAll('button:not(:disabled)') ?? []];
     if (!step || !all.length) return;
     e.preventDefault();
     (all[all.indexOf(root.activeElement) + step] ?? all.at(step > 0 ? 0 : -1)).focus();
@@ -229,11 +244,13 @@
 
   const begun = new WeakMap(); // player → when it was given what it plays
   function listen(place) {
-    for (const type of ['loadstart', 'loadedmetadata', 'playing', 'pause', 'emptied']) place.addEventListener(type, e => {
+    for (const type of ['loadstart', 'loadedmetadata', 'durationchange', 'playing', 'pause', 'emptied']) place.addEventListener(type, e => {
       if (!e.isTrusted) return;
+      // What a script feeds to a player only has a length once all of it is there.
+      if (type === 'durationchange') { const known = past.get(numbers.get(e.target)); if (known && e.target.isConnected) known.duration = e.target.duration; return; }
       if (type === 'loadstart') return void begun.set(e.target, performance.now());
       if (type === 'emptied') greeted.delete(e.target); // the next video in the same player deserves a button in full again
-      else meet(e.target);
+      else { meet(e.target); if (type !== 'pause') jotSoon(); }
       pause = 500;
       choose();
     }, true);
@@ -464,9 +481,10 @@
 
   let line; // to the background, while the menu is open
   function close() {
+    dim();
     menu?.remove();
     menu = null;
-    line?.disconnect();
+    try { line?.disconnect(); } catch {} // the extension has been updated in the meantime
     line = null;
     wrap.classList.remove('open');
     main.setAttribute('aria-expanded', 'false');
@@ -506,7 +524,7 @@
       line.onMessage.addListener(found => {
         if (menu !== mine || !foot.isConnected) return;
         isAnswered = true;
-        fill(list, found, pick);
+        fill(list, found, pick, undefined, (place, isGoing) => { if (place) shine(numbered.get(place.n)?.deref(), isGoing); else dim(); });
         fit();
         if (!hasFocus && found.groups.length && !found.isMissing) { hasFocus = true; list.querySelector('.row').focus(); }
       });
@@ -531,6 +549,173 @@
   addEventListener('pointerdown', () => { if (menu) { close(); choose(); } }, true);
   addEventListener('keydown', e => { if (menu && e.key === 'Escape') { close(); choose(); } }, true);
 
+  // ------------------------------------------------------------ Which video is which
+
+  const numbers = new WeakMap(), numbered = new Map(); // player → its number, and back
+  let lastNumber = 0;
+  function numberOf(m) {
+    if (!numbers.has(m)) numbers.set(m, ++lastNumber);
+    const n = numbers.get(m); if (!numbered.has(n)) numbered.set(n, new WeakRef(m)); // it can have been forgotten, see `past`
+    return n;
+  }
+
+  /** What a player is in, from the inside out, also through elements that keep their parts to themselves. */
+  function boxesAround(m) {
+    const out = [];
+    for (let n = m.parentElement ?? m.getRootNode().host; n && n !== document.documentElement && out.length < 60; n = n.parentElement ?? n.getRootNode().host) if (!(n instanceof HTMLFormElement)) out.push(n);
+    return out;
+  }
+  /** Of those, the ones that have nothing to do with another player. Many posts have two in the same place, one of them for a preview. */
+  function landOf(m, all) {
+    const mine = boxesAround(m), a = m.getBoundingClientRect();
+    const isRival = o => { const b = o.getBoundingClientRect(), wide = Math.min(a.right, b.right) - Math.max(a.left, b.left), high = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top); return o !== m && b.width * b.height > 4000 && !(wide > 0 && high > 0 && wide * high > .5 * b.width * b.height); };
+    const others = new Set(all.filter(isRival).flatMap(boxesAround)), end = mine.findIndex(b => others.has(b));
+    return { land: end < 0 ? mine : mine.slice(0, end), isShared: end >= 0 };
+  }
+
+  const tidy = text => (text ?? '').replace(/\s+/g, ' ').trim();
+  /** Whether a text says more than that there is a video. */
+  const says = text => text.length > 1 && /\p{L}\p{L}/u.test(text.replace(/https?:\S+|\b(?:videos?|audio|player|play(?:ing|back)?|paused?|watch|media|embed(?:ded)?|iframe|html5|jw|kaltura|brightcove|youtube|vimeo|dailymotion|facebook|twitter|instagram|tiktok|content|posts?|clips?|reels?|stor(?:y|ies)|tweets?|gifs?|loading|(?:un)?mute[d]?|sound|volume|full ?screen|timeline|your|home|feed|autoplay|live|view|more|open|close|click|tap|to|this|the|an?|of|in|on|is|untitled|title|thumbnail|poster|preview|image|photo|picture|menu|button|options?|share|like|comments?|download|\d+)\b/giu, ''));
+  const HEADS = 'h1, h2, h3, h4, h5, h6, [role=heading], [slot=title], [itemprop=name], figcaption, [id*=title i]:not([id*=subtitle i]), [class*=title i]:not([class*=subtitle i]), [class*=caption i], [data-testid*=title i], [data-e2e*=desc i]';
+  const isVisible = e => !e.checkVisibility || e.checkVisibility();
+
+  /** What is being said in the film, which many players write on it. */
+  const isSpoken = (h, m) => { if (!h.matches('[class*=caption i]') || /^(h\d|figcaption)$/.test(h.localName)) return false; const a = m.getBoundingClientRect(), b = h.getBoundingClientRect(); return b.left < a.right && b.right > a.left && b.top < a.bottom - 2 && b.bottom > a.top; };
+
+  /** Who a post is from, which many have as a heading. */
+  const WHO = '[data-e2e*=author i], [data-e2e*=username i], [class*=author i], [class*=actor i]';
+
+  const titles = new Map(); // a possible title → the box of the player that has it, or null if there are several
+  /** Whether a title is about this video alone. Many players only say in the language of the page that they are one, and some sites begin every post with who it is from. */
+  function isOwn(title, m, land) {
+    const box = land.at(-1) ?? m, known = titles.get(title), old = known?.deref();
+    if (known !== null) titles.set(title, old?.isConnected && old !== box ? null : new WeakRef(box));
+    if (titles.size > 1000) titles.delete(titles.keys().next().value);
+    return titles.get(title) !== null;
+  }
+
+  /** What a player shows, going by what is nearest to it: what it is called itself, a heading, or else the text of the post. */
+  function titleOf(m, land) {
+    // What is outside of a post isn't about the video in it.
+    const own = t => t && isOwn(t, m, land), end = land.findIndex(b => b.matches('article, [role=article]'));
+    for (const b of [m, ...end < 0 ? land : land.slice(0, end + 1)]) {
+      for (const name of ['post-title', 'video-title', 'data-title', 'data-video-title', 'aria-label', 'title']) { const t = tidy(b.getAttribute(name)); if (t.length < 400 && says(t) && own(t)) return t; }
+      if (b === m || b === document.body && land.length > 1 && window === top) continue;
+      const heads = [...b.querySelectorAll(HEADS)].slice(0, 60).filter(h => !h.contains(m) && isVisible(h) && !isSpoken(h, m) && !h.matches(WHO)), isBefore = h => h.compareDocumentPosition(m) & Node.DOCUMENT_POSITION_FOLLOWING;
+      const head = heads.filter(isBefore).reverse().map(text).find(own) || heads.filter(h => !isBefore(h)).map(text).find(own);
+      if (head) return head;
+    }
+    return wordsIn(land);
+  }
+  const isPost = b => b.matches('article, [role=article], li'), text = e => { const t = tidy(e.innerText ?? e.textContent); return t.length < 400 && says(t) ? t : ''; };
+  /** The text of the post that a player is in. */
+  function wordsIn(land) {
+    const post = land.find(isPost) ?? land.at(-1);
+    if (!post || post === document.body) return '';
+    return [...post.querySelectorAll('[data-testid=tweetText], [dir], [lang], p')].slice(0, 60).filter(isVisible).map(text).reduce((a, b) => b.length > a.length ? b : a, '');
+  }
+
+  const web = address => { if (!address) return; try { const u = new URL(address, document.baseURI); return /^https?:$/.test(u.protocol) ? u.href : undefined; } catch { return undefined; } };
+  /** The picture that stands in for a video until it plays. */
+  function posterOf(m, land) {
+    const named = m.poster || land.map(b => b.getAttribute('poster')).find(Boolean);
+    if (named) return web(named);
+    const a = m.getBoundingClientRect(), covers = i => { const b = i.getBoundingClientRect(); return b.width > .6 * a.width && b.height > .5 * a.height && Math.abs(b.left - a.left) < .4 * a.width && Math.abs(b.top - a.top) < .5 * a.height; };
+    return web([...land.at(-1)?.querySelectorAll('img') ?? []].slice(0, 60).find(covers)?.currentSrc);
+  }
+  /** What it shows right now, small. Browsers keep that to themselves if it is from another site, and a black picture is no help. */
+  function stillOf(m) {
+    const width = 192, height = 108, { videoWidth: w, videoHeight: h } = m;
+    if (m.localName !== 'video' || m.readyState < 2 || !w || !h) return;
+    try {
+      const c = make('canvas', { width, height }), g = c.getContext('2d', { willReadFrequently: true }), zoom = Math.max(width / w, height / h);
+      g.drawImage(m, (w - width / zoom) / 2, (h - height / zoom) / 2, width / zoom, height / zoom, 0, 0, width, height);
+      const all = g.getImageData(0, 0, width, height).data; let low = 255, high = 0;
+      for (let i = 1; i < all.length; i += 4 * 37) { low = Math.min(low, all[i]); high = Math.max(high, all[i]); }
+      return high - low > 20 ? c.toDataURL('image/jpeg', .72) : undefined;
+    } catch { return undefined; }
+  }
+
+  /** Everything that is written on a player and what it is in, where many sites keep the address of the video, or its number. */
+  function notesOn(m, land) {
+    const own = [m, ...m.querySelectorAll('source'), ...land.filter(b => b !== document.body)], near = own.length > 1 && land.at(-1) !== document.body ? [...land.at(-1).querySelectorAll('a[href], img[src]')].slice(0, 80) : [];
+    const text = own.flatMap(b => [...b.attributes]).map(a => a.value.slice(0, 20000)).join(' ') + ' ' + near.map(e => e.href || e.src).join(' ');
+    return text.replace(/\\u0026/g, '&').replace(/\\\//g, '/').slice(0, 200000);
+  }
+
+  const past = new Map(), noted = new WeakMap(); // number of a player → what was known of it, and player → what that was about
+  let jotting;
+  /**
+   * Notes down what each player shows, while it is there: pages that go on for ever take their players out again. Only where
+   * there are many, and when the page has nothing else to do.
+   */
+  function jotSoon() {
+    jotting ??= setTimeout(() => { jotting = undefined; if (globalThis.requestIdleCallback) requestIdleCallback(jot, { timeout: 1500 }); else jot(); }, 300);
+  }
+  function jot(deadline) {
+    const all = [...players.keys()].filter(m => m.isConnected), what = m => m.currentSrc;
+    if (all.length < 2) return;
+    for (const m of all) {
+      if (noted.get(m) === what(m) || !m.duration || !fits(m, true)) continue;
+      noted.set(m, what(m));
+      const { land, isShared } = landOf(m, all);
+      past.delete(numberOf(m));
+      past.set(numberOf(m), { on: m.localName, source: about(m).source, begun: begun.get(m), duration: m.duration, title: isShared ? titleOf(m, land).slice(0, 200) : '', words: isShared ? wordsIn(land).slice(0, 200) : '', poster: posterOf(m, land), notes: notesOn(m, land).slice(0, 4000) });
+      if (past.size > 60) { const oldest = past.keys().next().value; past.delete(oldest); numbered.delete(oldest); }
+      if (deadline && !deadline.didTimeout && deadline.timeRemaining() < 4) return jotSoon(); // the others have to wait, but not for ever
+    }
+  }
+
+  /** What the players here show, for a list of everything on the page. `marks` are what could be written next to them, see `marksOf` in rules.js. */
+  function introduce(marks) {
+    explore();
+    const all = [...players.keys()].filter(m => m.isConnected), far = m => { const b = m.getBoundingClientRect(); return Math.max(0, b.top - innerHeight, -b.bottom); }, here = all.filter(m => fits(m, true) || m === player).map(m => [far(m), m]).sort(([a], [b]) => a - b).slice(0, 60).map(([, m]) => m), isMany = here.length > 1 || past.size > 1;
+    const found = notes => marks.filter(k => notes.includes(k));
+    const now = here.map(m => {
+      const { land, isShared } = landOf(m, all), { left, top: above, width, height } = m.getBoundingClientRect(), still = stillOf(m), poster = posterOf(m, land);
+      return { ...about(m), n: numberOf(m), on: m.localName, duration: Number.isFinite(m.duration) ? m.duration : undefined, title: (isShared || isMany ? titleOf(m, land) : '').slice(0, 200) || (window === top || !says(tidy(document.title)) ? '' : tidy(document.title).slice(0, 200)),
+        picture: still ?? poster, poster, marks: found(notesOn(m, land)), isMine: m === player, isPlaying: !m.paused, isSeen: (window === top || players.get(m) > 0) && above < innerHeight && above + height > 0 && left < innerWidth && left + width > 0, top: above };
+    });
+    // The first to have a title didn't know yet that others have the same.
+    now.forEach((p, i) => { if (titles.get(p.title) === null) p.title = titleOf(here[i], landOf(here[i], all).land).slice(0, 200); });
+    const gone = [...past].filter(([n]) => { const m = numbered.get(n)?.deref(); return !m?.isConnected; }).map(([n, p]) => ({ n, on: p.on, source: p.source, age: p.begun === undefined ? undefined : performance.now() - p.begun, duration: Number.isFinite(p.duration) ? p.duration : undefined, title: titles.get(p.title) === null ? p.words : p.title, picture: p.poster, poster: p.poster, marks: found(p.notes), isGone: true }));
+    return [...now, ...gone];
+  }
+
+  // A light on one player, for somebody who wants to know which one a list means.
+  let light, lit, following;
+  function shine(m, isGoing) {
+    if (!m?.isConnected) return dim();
+    if (isGoing) m.scrollIntoView({ block: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
+    if (!light) {
+      light = document.createElement('downpour-light');
+      const inner = light.attachShadow({ mode: 'closed' }), ring = make('div');
+      Object.assign(light.style, { all: 'initial', position: 'fixed', inset: '0', zIndex: '2147483646', pointerEvents: 'none', overflow: 'hidden', opacity: '0', transition: 'opacity .16s' });
+      Object.assign(ring.style, { position: 'absolute', boxSizing: 'border-box', borderRadius: '12px', boxShadow: '0 0 0 3px #43B9D3, 0 0 0 200vmax rgba(8, 20, 28, .5)' });
+      inner.append(ring);
+      light.ring = ring;
+    }
+    lit = m;
+    const front = frontOf(m);
+    if (light.parentNode !== front) front.append(light);
+    const place = () => {
+      if (lit !== m || !m.isConnected) return;
+      const { left, top: above, width, height } = boxOf(m), isThere = above < innerHeight && above + height > 0;
+      Object.assign(light.ring.style, { left: `${left - 2}px`, top: `${above - 2}px`, width: `${width + 4}px`, height: `${height + 4}px` });
+      light.style.opacity = isThere ? '1' : '0';
+      following = requestAnimationFrame(place);
+    };
+    cancelAnimationFrame(following);
+    following = requestAnimationFrame(place);
+  }
+  function dim() {
+    lit = null;
+    cancelAnimationFrame(following);
+    if (!light) return;
+    light.style.opacity = '0';
+    setTimeout(() => { if (!lit) light?.remove(); }, 200);
+  }
+
   // ------------------------------------------------------------ What the background has to say
 
   chrome.runtime.onMessage.addListener((m, _, reply) => {
@@ -540,6 +725,8 @@
       setTimeout(() => { if (player) reply({ ...playing(), frame: window === top ? undefined : location.href }); }, player ? 0 : 250);
       return true;
     }
+    if (m.type === 'who-plays') reply(introduce(Array.isArray(m.marks) ? m.marks : []));
+    if (m.type === 'point-at') { if (m.n) shine(numbered.get(m.n)?.deref(), m.isGoing); else dim(); }
     if (m.type === 'what-plays') { explore(); reply([...players.keys()].filter(p => p.isConnected && !p.paused).slice(0, 20).map(about)); }
     if (m.type === 'bar') {
       // What a player has shown already, or what is still there after scrolling, is no news.

@@ -56,10 +56,10 @@ struct GrabView: View {
     @State private var goal = Goal.files
     @State private var address: String
     @State private var types: Set<String> = []
-    @AppStorage("grabDepth") private var depth = 1
-    @AppStorage("grabReach") private var reach = GrabPlan.Reach.site
-    @AppStorage("grabMinimum") private var minimum = 0
-    @AppStorage("grabKeepsFolders") private var keepsFolders = false
+    @AppStorage("grabDepth", store: .own) private var depth = 1
+    @AppStorage("grabReach", store: .own) private var reach = GrabPlan.Reach.site
+    @AppStorage("grabMinimum", store: .own) private var minimum = 0
+    @AppStorage("grabKeepsFolders", store: .own) private var keepsFolders = false
     @State private var saveIn = SaveIn.site
     @FocusState private var isTyping: Bool
 
@@ -143,7 +143,7 @@ struct GrabView: View {
                     HStack(spacing: 5) {
                         Text("At least")
                         TextField("", value: $minimum, format: .number).textFieldStyle(.roundedBorder).labelsHidden().frame(width: 54).multilineTextAlignment(.trailing)
-                        Text("KB")
+                        Text("kB")
                     }
                 }
             }

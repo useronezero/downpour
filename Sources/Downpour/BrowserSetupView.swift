@@ -8,6 +8,8 @@ struct BrowserSetupView: View {
     private let installed = Browsers.installed
 
     private var browser: Browsers.Browser? { installed.first { $0.id == id } }
+    private var needsNewAddOn: Bool { browser.map { link.needNewAddOn.contains($0.name) } ?? false }
+    private var isStray: Bool { browser.map { link.strayNames.contains($0.name) } ?? false }
     private var isConnected: Bool { browser.map { b in link.names.contains(b.name) || link.names.contains(b.app.deletingPathExtension().lastPathComponent) } ?? false }
 
     var body: some View {
@@ -25,7 +27,11 @@ struct BrowserSetupView: View {
                 }
                 Divider()
                 HStack {
-                    if isConnected {
+                    if needsNewAddOn {
+                        Label("\(browser.name) still has the add-on from another version of Downpour. Drag the new one there.", systemImage: "arrow.triangle.2.circlepath").foregroundStyle(Palette.lightning).fixedSize(horizontal: false, vertical: true)
+                    } else if isStray {
+                        Label("\(browser.name) uses a copy of the extension that gets no updates. Click Remove on its card there, then drag this folder onto the page.", systemImage: "arrow.triangle.2.circlepath").foregroundStyle(Palette.lightning).fixedSize(horizontal: false, vertical: true)
+                    } else if isConnected {
                         Label("Connected to \(browser.name)", systemImage: "checkmark.circle.fill").foregroundStyle(Palette.water)
                     } else {
                         ProgressView().controlSize(.small)
@@ -45,6 +51,7 @@ struct BrowserSetupView: View {
         .padding(24)
         .frame(width: 470)
         .tint(Palette.water)
+        .onAppear { if let old = installed.first(where: { link.needNewAddOn.contains($0.name) || link.strayNames.contains($0.name) }) { id = old.id } }
     }
 
     @ViewBuilder private func chromium(_ browser: Browsers.Browser) -> some View {
@@ -104,8 +111,7 @@ struct BrowserSetupView: View {
 
     private func open(_ page: String, in browser: Browsers.Browser, copying text: String? = nil) {
         guard let url = URL(string: page) else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text ?? page, forType: .string)
+        Clipboard.put(text ?? page)
         NSWorkspace.shared.open([url], withApplicationAt: browser.app, configuration: NSWorkspace.OpenConfiguration())
     }
 }

@@ -460,16 +460,6 @@ extension Links {
         guard !text.isEmpty else { return nil }
         return find(in: text.contains("://") ? text : "https://" + text).first.flatMap { $0.host?.contains(".") == true || $0.host == "localhost" ? $0 : nil }
     }
-
-    /// The address on the clipboard. Newer versions of macOS ask the user before an app may look there by itself, unless
-    /// they have allowed it for good. That would be more of a bother than pasting, so then it isn't even tried.
-    @MainActor static var copied: String? {
-        guard !Trace.isOn, !Snapshots.isRunning else { return nil }
-        if #available(macOS 15.4, *), NSPasteboard.general.accessBehavior != .alwaysAllow { return nil }
-        guard let text = NSPasteboard.general.string(forType: .string), text.count < 4000 else { return nil }
-        let links = find(in: text)
-        return links.count == 1 ? links[0].absoluteString : nil
-    }
 }
 
 // MARK: - Where to put it

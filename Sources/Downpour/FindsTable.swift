@@ -279,10 +279,7 @@ private struct FindActions: ViewModifier {
                 Button("Download") { model.download([f.id], .atOnce) }
                 Button("Add to queue") { model.download([f.id], .later) }
                 Divider()
-                Button("Copy address") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(f.url.absoluteString, forType: .string)
-                }
+                Button("Copy address") { Clipboard.put(f.url.absoluteString) }
                 Button("Open the page it is on") { NSWorkspace.shared.open(f.page) }
             }
             .accessibilityElement(children: .contain)

@@ -109,6 +109,21 @@ final class StreamTests: XCTestCase {
         XCTAssertEqual(late.record.error, .linkExpired(410))
     }
 
+    /// A queue that keeps its files up to date needs what the browser has said for the next look. But nobody looks at a video again.
+    func testAVideoKeepsNoSecrets() async throws {
+        let server = try PageServer(Clip(seed: 6).replies(at: "film")), c = center()
+        c.settings.queues[0].keepsUpToDate = true
+        var offer = offer(server, "film")
+        offer.request.headers = ["X-Token": "secret"]
+        offer.request.others = [.init(url: server.base.appendingPathComponent("key"), headers: ["Authorization": "Bearer secret"])]
+        let d = c.add(offer)
+        c.enqueue([d]); c.startQueue()
+        try await see("the film") { d.status == .finished && d.record.ready == nil }
+        XCTAssertTrue(d.record.request.others.isEmpty && d.record.request.headers.isEmpty)
+        c.save()
+        XCTAssertNil(try Data(contentsOf: home.appendingPathComponent("support/downloads.json")).range(of: Data("secret".utf8)))
+    }
+
     /// What it should be in the end.
     private func joined(_ clip: Clip) throws -> Data {
         let work = home.appendingPathComponent("expected"), whole = home.appendingPathComponent("whole.mp4")

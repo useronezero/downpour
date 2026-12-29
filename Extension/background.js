@@ -1,6 +1,6 @@
 import './files.js';
 import { dig, digPlayers, wake } from './dig.js';
-import { addressOf, classify, cleanTitle, cookiesToSend, defaults, extensionOf, hostOf, isSamePage, isWeb, kinOf, leadsFrom, marksIn, mayMention, merge, nameOf, nameOfFile, namesSet, needsTool, newestFirst, onHost, playedBy, referrerFor, remember, shouldTake, storeForbids, summary, tally, willBeSaved, withChange } from './rules.js';
+import { addressOf, classify, cleanTitle, clock, cookiesToSend, defaults, extensionOf, hostOf, isSamePage, isSound, isWeb, kinOf, leadsFrom, lengthOf, marksIn, marksOf, matchUp, mayBeKey, mayMention, merge, nameOf, nameOfFile, namesSet, needsTool, newestFirst, onHost, playedBy, referrerFor, remember, shouldTake, storeForbids, summary, tally, willBeSaved, withChange } from './rules.js';
 
 // Firefox calls it "browser", and has the same functions there.
 const chrome = globalThis.browser ?? globalThis.chrome;
@@ -55,9 +55,19 @@ function connect() {
     for (const [id, w] of [...waiting]) { waiting.delete(id); w(null); }
   });
   hello();
+  sayWhere(mine);
   return port;
 }
 const hello = () => post({ type: 'hello', browser: browserName(), version: chrome.runtime.getManifest().version });
+/**
+ * The app keeps one folder up to date, and has left a mark in it. A copy that was loaded from anywhere else doesn't have that, and would stay as
+ * it is for ever. The user has to know, but can't be expected to look for it. Firefox and the store look after copies of their own.
+ */
+async function sayWhere(mine) {
+  if (isFirefox || isFromStore) return;
+  const mark = await fetch(chrome.runtime.getURL('folder.json')).then(r => r.json()).then(m => m.id, () => '');
+  if (port === mine) post({ type: 'folder', mark });
+}
 /** A text that was cut in the middle of an emoji is no text any more, and the app couldn't read any of the message that it is in. */
 const post = message => port.postMessage(JSON.parse(JSON.stringify(message), (_, v) => typeof v === 'string' ? v.toWellFormed() : v));
 
@@ -216,13 +226,14 @@ const eager = new Set();
  * A click on a file, which the browser hasn't asked for yet, see catch.js. Resolves with whether that is taken care of.
  * @param isFar it would have opened in a window of its own, so it doesn't belong to the frame it was in
  */
-async function catchFirst({ url, name, isQuiet, isFar, isClick }, tab, sender) {
+async function catchFirst({ url, name, isQuiet, isFar, isClick, isHosted }, tab, sender) {
+  if (/^magnet:/i.test(url)) return settings.takesTorrents && deliver({ type: 'magnet', url, page: tab.url, title: tab.title });
   const frame = frameOf(sender), page = pages.get(tab.id);
   if (isClick) eager.delete(tab.id); else if (eager.has(tab.id)) return false; else eager.add(tab.id);
   if (isDeclined(url)) return false;
-  if (!shouldTake({ url, filename: name ?? '' }, { method: 'GET', type: 'main_frame' }, tab.url, settings)) return false;
+  if (!isHosted && !shouldTake({ url, filename: name ?? '' }, { method: 'GET', type: 'main_frame' }, tab.url, settings)) return false;
   const answer = await ask({
-    type: 'download', open: true, isFirst: true, url, name: extensionOf(name) ? name : undefined, page: frame ?? tab.url, title: tab.title,
+    type: 'download', open: true, isFirst: true, isHosted, url, name: extensionOf(name) ? name : undefined, page: frame ?? tab.url, title: tab.title,
     ...await asBrowser([url], null, { ...visitor(tab, frame), isLink: isFar || !frame }), ...(isQuiet ? { referrer: '' } : {}),
   }, 18);
   if (answer?.taken === true) return true;
@@ -231,7 +242,7 @@ async function catchFirst({ url, name, isQuiet, isFar, isClick }, tab, sender) {
   if (declined.size > 100) declined.delete(declined.keys().next().value);
   // Many pages go on to say thank you, and then there is nobody left to send the browser to the file.
   // One that has only changed its address is still there, and mustn't do it as well.
-  return !!page && pages.get(tab.id) !== page && answer?.kind !== 'page' && saveHere(url, tab).then(() => true, () => false);
+  return !!page && pages.get(tab.id) !== page && answer?.kind !== 'page' && (!isHosted || globalThis.downpourFiles.isFile(url, settings, name)) && saveHere(url, tab).then(() => true, () => false);
 }
 
 /** Has the browser save something. In Chrome, what an extension downloads never belongs to a private window, so that gets a tab. */
@@ -243,11 +254,10 @@ const saveHere = (url, tab) => isFirefox ? chrome.downloads.download({ url, inco
 // simply carries on, so a download is never lost.
 if (!isFirefox) chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
   takeOver(item).catch(() => false).then(async taken => {
-    if (taken) {
-      await chrome.downloads.cancel(item.id).catch(() => {});
-      await chrome.downloads.erase({ id: item.id }).catch(() => {});
-    }
-    try { suggest(); } catch {}
+    if (taken) await chrome.downloads.erase({ id: item.id }).catch(() => {});
+    // What is gone needs no name any more, and Chrome would note that as an error. The user can have cancelled it as well.
+    const [left] = await chrome.downloads.search({ id: item.id, state: 'in_progress' }).catch(() => [item]);
+    if (left) try { suggest(); } catch {}
   });
   return true;
 });
@@ -304,6 +314,7 @@ const closeEmpty = tabId => chrome.tabs.get(tabId).then(t => { if (t.url === 'ab
 /** Asked for by hand. Falls back to the browser if the app can't be reached. */
 async function add(url, tab, frame, isLink) {
   if (isFromStore && storeForbids(url)) return;
+  if (/^magnet:/i.test(url)) return void await deliver({ type: 'magnet', url, page: tab?.url, title: tab?.title });
   const page = tab?.url ?? (await pageOf(-1)).url, who = tab ? visitor(tab, frame) : { page, pages: [page].filter(isWeb) };
   if (await deliver({ type: 'add', url, page, ...await asBrowser([url], null, { ...who, isLink }) }) || !isWeb(url)) return;
   await saveHere(url, tab);
@@ -315,17 +326,17 @@ async function add(url, tab, frame, isLink) {
  * tabId → { finds, pieces, requests, frames, before }. `finds` are playlists and media files: [{ key, kind, url, size, ext,
  * mime, headers, cookies, by, posted, scripted, unsure, frame, time, heard }], see `remember` in rules.js. `by` is where the
  * page is from that has asked for it, if that isn't the one in the tab. `requests` could say
- * more: [{ url, headers, frame }]. `frames` are the pages inside the page: [[id, address]]. `before` are the finds from
+ * more: [{ url, headers, frame }]. `keys` are what could open an encrypted stream, in the same form. `frames` are the pages inside the page: [[id, address]]. `before` are the finds from
  * before the page has changed its address: the video that plays can be one of them.
  */
 const caught = new Map();
-const nothing = () => ({ finds: [], pieces: [], requests: [], frames: [], before: [] });
+const nothing = () => ({ finds: [], pieces: [], requests: [], keys: [], frames: [], before: [] });
 const at = tabId => caught.get(tabId) ?? caught.set(tabId, nothing()).get(tabId);
 
 let saving = null;
 /** Something has come or gone. A page can do that as often as it likes, so what follows from it happens now and then. */
-function changed(tabId) {
-  tellPage(tabId);
+function changed(tabId) { tellPage(tabId); save(); }
+function save() {
   saving ??= setTimeout(() => {
     saving = null;
     const short = ({ kin, ...find }) => find;
@@ -361,7 +372,7 @@ function turn(tabId, url, next) {
   while (earlier.size > 100) earlier.delete(earlier.keys().next().value);
   newPage(tabId, url, next?.isPosted);
   // With only another address, a page still has its frames and its players, and what those have loaded: often the next video already.
-  const there = next?.known ?? earlier.get(nameOfEarlier(tabId, url)) ?? (known && { ...nothing(), frames: known.frames, before: [...known.before, ...known.finds].slice(-60) });
+  const there = next?.known ?? earlier.get(nameOfEarlier(tabId, url)) ?? (known && { ...nothing(), frames: known.frames, keys: known.keys, before: [...known.before, ...known.finds].slice(-60) });
   if (there) caught.set(tabId, there);
   unhush(tabId); // nobody is searching this one
   if (known || there?.finds.length) changed(tabId);
@@ -387,15 +398,16 @@ chrome.webRequest.onResponseStarted.addListener(async d => {
   if (isFromStore && storeForbids(d.url)) return;
   if (d.type === 'sub_frame' && d.tabId >= 0) { const tab = known ?? at(d.tabId); tab.frames = [...tab.frames.filter(([id]) => id !== d.frameId), [d.frameId, d.url]].slice(-100); }
 
-  const found = classify(answer);
-  if (!found && !mayMention(answer)) return;
+  const found = classify(answer), isKey = mayBeKey(answer);
+  if (!found && !isKey && !mayMention(answer)) return;
   // The page itself is frame 0, even if it has another number before it is shown.
-  const tabId = d.tabId < 0 ? await tabOf(d.initiator ?? d.originUrl) : d.tabId, frame = d.parentFrameId < 0 ? 0 : Math.max(0, d.frameId);
+  const tabId = d.tabId < 0 ? await tabOf(d.initiator ?? d.originUrl, d.incognito) : d.tabId, frame = d.parentFrameId < 0 ? 0 : Math.max(0, d.frameId);
   if (tabId < 0) return;
   if (found) {
     const item = { ...found, key: d.url.split('#')[0], url: d.url, headers: seen?.headers ?? {}, cookies: seen && [...seen.cookies, ...namesSet(d.responseHeaders)], by: d.type === 'main_frame' ? undefined : originOf(d.initiator ?? d.originUrl), posted: d.method !== 'GET', scripted: d.type === 'xmlhttprequest', frame, time: seen?.time ?? now(), heard: now() };
     if (remember(known ?? at(tabId), item) && !known) changed(tabId);
   }
+  if (isKey) { const tab = known ?? at(tabId); tab.keys = [...tab.keys.filter(k => k.url !== d.url), { url: d.url, headers: withoutPrivate(seen?.headers), frame }].slice(-20); }
   if (mayMention(answer)) {
     const tab = known ?? at(tabId);
     tab.requests = [...tab.requests.filter(r => r.url !== d.url), { url: d.url, headers: withoutPrivate(seen?.headers), frame }].slice(-150);
@@ -403,14 +415,24 @@ chrome.webRequest.onResponseStarted.addListener(async d => {
 }, { urls: WEB, types: TYPES }, ['responseHeaders', ...EXTRA]);
 
 /** Some sites do their fetching in a service worker, which belongs to no tab. Then it is for the one where the site was used last, if only inside another page. */
-async function tabOf(site) {
+async function tabOf(site, isPrivate) {
   if (!isWeb(site)) return -1;
-  const isIts = url => url?.startsWith(new URL(site).origin + '/'), all = await chrome.tabs.query({}), its = all.filter(t => isIts(t.url));
-  const open = its.length ? its : all.filter(t => caught.get(t.id)?.frames.some(([, url]) => isIts(url)));
-  return open.sort((a, b) => b.active - a.active || (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0))[0]?.id ?? -1;
+  const isIts = url => url?.startsWith(new URL(site).origin + '/'), has = t => isIts(t.url) || caught.get(t.id)?.frames.some(([, url]) => isIts(url));
+  const all = (await chrome.tabs.query({})).filter(t => has(t) && (isPrivate ?? t.incognito) === t.incognito), its = all.filter(t => isIts(t.url));
+  // Only Firefox says whether it was in a private window. Elsewhere, what could be from one isn't for anybody: with it come cookies and keys.
+  if (all.some(t => t.incognito !== all[0].incognito)) return -1;
+  return (its.length ? its : all).sort((a, b) => b.active - a.active || (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0))[0]?.id ?? -1;
 }
 
-chrome.tabs.onRemoved.addListener(tabId => { pages.get(tabId)?.leave(); for (const map of [caught, pages, coming, arrived, hushed, eager]) map.delete(tabId); });
+chrome.tabs.onRemoved.addListener(async tabId => {
+  await restored;
+  pages.get(tabId)?.leave(); for (const map of [caught, pages, coming, arrived, hushed, eager]) map.delete(tabId);
+  // Nobody can go back to its pages any more. So nothing is remembered of them, which is what PRIVACY.md promises.
+  for (const name of earlier.keys()) if (name.startsWith(`${tabId} `)) earlier.delete(name);
+  for (const [name, a] of answers) if (a.tabId === tabId) answers.delete(name);
+  for (const [ref, s] of shown) if (s.tab.id === tabId) shown.delete(ref);
+  save();
+});
 // Sites like YouTube go from page to page without loading one, and browsers bring back earlier pages as they were.
 chrome.tabs.onUpdated.addListener(async (tabId, { status, url }) => {
   if (!url && status !== 'loading') return;
@@ -464,7 +486,7 @@ const mayShow = (tab, frame) => settings.captureVideo && !onHost(hostOf(tab.url)
 
 // ---------------------------------------------------------------- What can be downloaded there
 
-const answers = new Map(); // what the app has said: → { until, answer }
+const answers = new Map(); // what the app has said: → { until, answer, tabId }
 const nameOfAnswer = (kind, url, tab) => [kind, url, tab.incognito, tab.cookieStoreId].join(' ');
 const remembered = name => { const known = answers.get(name); return known && Date.now() < known.until ? known.answer : null; };
 
@@ -477,9 +499,9 @@ const remembered = name => { const known = answers.get(name); return known && Da
 function inspect(kind, item, tab, from) {
   const name = nameOfAnswer(kind, item.url, tab), known = remembered(name);
   if (known) return known;
-  const entry = { until: Infinity }, look = async () => {
+  const entry = { until: Infinity, tabId: tab.id }, look = async () => {
     const who = visitor(tab, item.by ?? from.frame, item.url), message = { type: 'inspect', open: from.isChosen, kind, url: item.url, page: who.page };
-    const offer = await ask({ ...message, ...await asBrowser(kind === 'page' ? [item.url] : [item.url, tab.url], item, who) }, kind === 'page' ? 45 : 20);
+    const offer = await ask({ ...message, ...keysFor(kind === 'stream' && item, tab), ...await asBrowser(kind === 'page' ? [item.url] : [item.url, tab.url], item, who) }, kind === 'page' ? 45 : 20);
     // Reading a page takes seconds, so once is enough. Playlists change, and what didn't work may work soon.
     entry.until = Date.now() + (!offer ? 0 : !offer.choices?.length ? 1 : kind === 'page' ? 15 : 2) * 60e3;
     return offer && { ...offer, choices: offer.choices ?? [], url: item.url, item };
@@ -490,9 +512,19 @@ function inspect(kind, item, tab, from) {
   return entry.answer;
 }
 
+/** How the page has asked for the keys of its streams, for one of them. */
+const keysFor = (item, tab) => { const keys = item ? (caught.get(tab.id)?.keys ?? []).filter(k => k.frame === item.frame && Object.keys(k.headers).length) : []; return keys.length ? { keys } : {}; };
+
 /** What the player on a tab that has the button says about itself. */
 const playerOn = tabId => Promise.race([chrome.tabs.sendMessage(tabId, { type: 'has-player' }).catch(() => null), sleep(300)]);
 const START = 'No video found yet. Start playing it, then try again.';
+
+/** The players on a tab, also in the frames, and what each says about itself. `finds` are what they could be showing. */
+async function castOf(tab, finds) {
+  const marks = [...new Set(finds.flatMap(f => marksOf(f.url)))].slice(0, 800), frames = [...new Set([0, ...(caught.get(tab.id)?.frames ?? []).map(([id]) => id)])].slice(0, 40);
+  const ask = frame => Promise.race([chrome.tabs.sendMessage(tab.id, { type: 'who-plays', marks }, { frameId: frame }).catch(() => null), sleep(2500)]);
+  return (await Promise.all(frames.map(async frame => { const all = await ask(frame); return Array.isArray(all) ? all.map(p => ({ ...p, frame })) : []; }))).flat().slice(0, 300);
+}
 
 /**
  * Finds out what can be downloaded on a tab. Calls `show` with what is known so far, and again whenever there is more.
@@ -500,7 +532,8 @@ const START = 'No video found yet. Start playing it, then try again.';
  *   ago it was given what it plays (`age`), the `versions` that the page names, the address of the `frame` it is in, and of
  *   the `post` it belongs to, on pages with many of them. `isChosen` says that the user has asked for this. Without that,
  *   the app only looks at what the browser has fetched itself: a page could name any address, and have the pointer end up
- *   on the button. `isPopup` leaves the engine alone, and the app closed.
+ *   on the button. `isPopup` leaves the engine alone, and the app closed. `isAhead` is only there to have answers ready.
+ *   `isList` is for the popup, which isn't about any player in particular.
  */
 async function offers(tab, from, show) {
   if (isFromStore && (storeForbids(tab.url) || storeForbids(from.frame))) return show({ groups: [], problem: 'The Chrome Web Store doesn’t allow this extension to save videos from this site.' });
@@ -541,7 +574,8 @@ async function offers(tab, from, show) {
     return isFromStore && last?.addresses?.some(storeForbids) ? null : last;
   };
   const streams = items.map(() => null), pageFirst = needsTool(places[0]), playing = { ...from, isPost: hasPost };
-  let page;
+  let page, players = [];
+  const meeting = from.isAhead ? Promise.resolve() : castOf(tab, list).then(p => { players = p; });
   const looking = items.map(async (i, n) => { const o = await inspect('stream', i, tab, from); streams[n] = o && { ...o, item: i }; });
   if (isFed) looking.push(...near(files.map(f => f.item).filter(i => i.scripted && !i.posted), 6).map(async i => {
     const n = files.findIndex(f => f.item === i), file = files[n], [mine] = file.choices;
@@ -555,26 +589,44 @@ async function offers(tab, from, show) {
   const update = () => {
     if (left && isEarly) return;
     const all = merge({ streams: streams.filter(Boolean), files: files.filter(f => !f.isWaiting), page, pageFirst, playing }), own = from.on ? playedBy(playing, all, pageFirst && page?.choices.length ? page : undefined) : null;
-    const found = all.filter(o => !o.item?.isOld || own?.includes(o)), groups = [];
+    const found = all.filter(o => !o.item?.isOld || own?.includes(o)), groups = [], who = matchUp(found, players, now());
+    // What the user can see comes first, from the top of the page to the bottom.
+    const place = o => { const p = who.get(o); return p?.isSeen ? p.top + (p.frame ? 1e5 : 0) : Infinity; };
+    // The popup isn't part of a private window, so it mustn't load anything for one. And a page can hear what is loaded in it, also by the
+    // menu, so that must not have an address from another frame.
+    const pictureOf = p => (from.isList ? tab.incognito : p?.frame !== from.frameId) && !p?.picture?.startsWith('data:') ? undefined : p?.picture;
+    // Firefox lets a page read what the menu on it says. What the frame of another site shows is none of its business, nor the other way round.
+    const siteAt = frame => originOf(frame ? state.frames.find(([id]) => id === frame)?.[1] : tab.url), here = originOf(from.frame ?? tab.url);
+    const isSecret = (o, p) => isFirefox && !from.isList && [o === page ? 0 : o.item?.frame, p?.frame].some(f => f !== undefined && f !== from.frameId && siteAt(f) !== here);
+    if (from.isList) found.sort((a, b) => place(a) === place(b) ? 0 : place(a) - place(b));
     for (const [n, o] of found.entries()) {
-      if (!rows.has(o)) rows.set(o, group(o, o.title || title, tab, from.frame));
-      const isElsewhere = n === own?.length;
-      // Files are one line each, so they form a group together.
-      if (n && !isElsewhere && files.includes(o) && files.includes(found[n - 1])) groups.at(-1).rows.push(...rows.get(o));
-      else groups.push({ rows: [...rows.get(o)], note: o.note, isElsewhere, heading: o === page && page.title !== title && (found.length > 1 || hasPost) ? page.title : undefined });
+      // The only film of a page is called like the page. A frame around it is often called after nothing but the player.
+      const p = who.get(o), isOnly = !!p && players.filter(q => !q.isGone && (p.frame || !q.frame)).length === 1, said = isOnly && p.frame ? '' : p?.title, name = o === page || o.title && files.includes(o) ? o.title : said || o.title;
+      if (!rows.has(o)) rows.set(o, group(o, name || title, tab, from.frame, from.isList));
+      for (const { ref } of rows.get(o)) if (shown.has(ref)) shown.get(ref).title = name || title;
+      const isHushed = isSecret(o, p), isElsewhere = !from.isList && n === own?.length, isFile = files.includes(o) && !p, last = groups.at(-1), isOwn = !from.isList && (own ? n < own.length : !n);
+      // Files of which nothing is known are one line each, so they form a group together.
+      if (isHushed) { groups.push({ rows: rows.get(o).map(r => ({ ...r, label: /^(\d{3,4}p\w*|\w{2,5} file|Audio only)$/.test(r.label) ? r.label : 'Video' })), isElsewhere, who: { title: 'A video of another site', lasts: clock(lengthOf(o) || p?.duration) } }); continue; }
+      if (isFile && last?.isFile && !isElsewhere) { last.rows.push(...rows.get(o)); last.isList = true; last.who = undefined; continue; }
+      const lasts = clock(lengthOf(o) || p?.duration), label = o === page && o.title || said || o.title || (found.length === 1 || isOnly ? title : '');
+      groups.push({ rows: [...rows.get(o)], note: o.note, isElsewhere, isFile, isList: isFile && !!o.title,
+        heading: !from.isList && o === page && page.title !== title && (found.length > 1 || hasPost) ? page.title : undefined,
+        who: isOwn || !from.isList && !p?.title && !p?.picture ? undefined : { title: label || (!from.isList ? '' : o.item && isSound(o.item) ? 'Sound on this page' : 'Another video on this page'), picture: pictureOf(p), lasts, isSound: p?.on === 'audio' || !!o.item && isSound(o.item), place: p && !p.isGone && (from.isList || p.frame === from.frameId) ? { n: p.n, frame: p.frame } : undefined } });
     }
+    for (const g of groups) { delete g.isFile; if (g.isList && from.isList) delete g.who; }
     // The popup says how much there is, and waits to be asked for the rest.
     const more = from.isPopup && !left && (!page || list.some(i => i.unsure)) ? groups.length || items.length ? 'Look for more' : 'Look for video' : undefined;
     const problem = groups.length || left ? undefined : more ? summary(tally(state.finds)) || 'Nothing found yet' : whyNot(streams, page);
     const isMissing = !!groups[0]?.isElsewhere, missing = !isMissing || left || more ? undefined : from.isEmpty ? START : whyNot(streams, page);
-    show({ title, groups, isLooking: left > 0, pageFirst, isMissing, missing, problem, more });
+    show({ title, groups, count: found.length, isMixed: found.some(o => o.item && isSound(o.item)), isLooking: left > 0, pageFirst, isMissing, missing, problem, more });
   };
   for (const w of work) w.then(() => { left--; update(); });
   // The app knows most playlists in no time. Waiting this long for them saves the list from jumping about.
-  await Promise.race([Promise.all(looking), sleep(500)]);
+  await Promise.race([Promise.all([...looking, meeting]), sleep(500)]);
   isEarly = false;
   if (left) update();
-  await Promise.all(work);
+  meeting.then(update);
+  await Promise.all([...work, meeting]);
 }
 function whyNot(streams, page) {
   const problem = streams.find(s => s?.problem && !s.item.unsure)?.problem ?? page?.problem;
@@ -586,17 +638,18 @@ function whyNot(streams, page) {
 // The page only gets labels and a number to refer to each choice by. Cookies and addresses stay here.
 const shown = new Map();
 let nextChoice = 1;
-function group(offer, title, tab, frame) {
+function group(offer, title, tab, frame, isList) {
+  const isOnly = isList && offer.choices.length === 1;
   return offer.choices.map(choice => {
     const ref = nextChoice++;
     shown.set(ref, { choice, item: offer.item, title, tab, frame });
     if (shown.size > 2000) shown.delete(shown.keys().next().value);
-    return { ref, label: choice.label, detail: choice.detail, size: choice.size };
+    return { ref, label: isOnly && choice.label === 'Video' ? 'Download' : choice.label, detail: choice.detail, size: choice.size };
   });
 }
 async function grab(ref) {
   const s = shown.get(ref);
-  return !!s && deliver({ type: 'grab', url: s.choice.url, choice: s.choice, title: s.title, page: s.tab.url, ...await asBrowser([s.item.url, s.tab.url], s.item, visitor(s.tab, s.item.by ?? s.frame, s.item.url)) });
+  return !!s && deliver({ type: 'grab', url: s.choice.url, choice: s.choice, title: s.title, page: s.tab.url, ...keysFor(s.item.kind === 'stream' && s.item, s.tab), ...await asBrowser([s.item.url, s.tab.url], s.item, visitor(s.tab, s.item.by ?? s.frame, s.item.url)) });
 }
 
 // ---------------------------------------------------------------- Links on a page
@@ -778,7 +831,7 @@ const isPopup = sender => !!sender.url?.startsWith(chrome.runtime.getURL(''));
 const tabFor = async (sender, m) => !isPopup(sender) ? sender.tab : m.tabId != null ? chrome.tabs.get(m.tabId) : null;
 const frameOf = sender => sender.frameId ? sender.url : undefined;
 /** What a page says about the player that the button is on. */
-const playerIn = ({ on, source, duration, age, isEmpty, versions, post }, sender) => ({ on, source, duration, age, isEmpty, versions, post, frame: frameOf(sender) });
+const playerIn = ({ on, source, duration, age, isEmpty, versions, post }, sender) => ({ on, source, duration, age, isEmpty, versions, post, frame: frameOf(sender), frameId: sender.frameId });
 /** The user has touched the page while it was being searched. From here on, it is theirs. */
 function giveBack(tabId) {
   const page = pages.get(tabId);
@@ -811,7 +864,7 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
         else arrived.set(tab.id, Date.now()), chrome.tabs.sendMessage(tab.id, { type: 'bar', text: '' }, { frameId: 0 }).catch(() => {});
         return true;
       // The pointer is on its way to the button. By the time it is pressed, there can be an answer.
-      case 'prepare': offers(tab, playerIn(m, sender), () => {}).catch(() => {}); return true;
+      case 'prepare': offers(tab, { ...playerIn(m, sender), isAhead: true }, () => {}).catch(() => {}); return true;
       case 'theirs': giveBack(tab.id); return true;
       case 'grab': return grab(m.ref);
       case 'find': return find(tab);
@@ -830,6 +883,8 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
       case 'skip': await change(...m.on ? [{ skipHost: m.host }] : settings.skipHosts.filter(h => onHost(m.host, [h])).map(unskipHost => ({ unskipHost }))); return true;
       case 'quiet': keepQuiet(m.host, m.on); return true;
       case 'show': tell({ type: 'show', open: true }); return true;
+      // Somebody points at a video in the list, and the page shows which one that is.
+      case 'point-at': await chrome.tabs.sendMessage(tab.id, { type: 'point-at', n: m.n, isGoing: m.isGoing }, m.n ? { frameId: m.frame } : {}).catch(() => {}); return true;
       case 'links': return chooseLinks(tab, false);
       case 'site': return grabSite(tab);
     }
@@ -841,11 +896,13 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
 // The menu on videos and the popup stay connected while they are open, because the list comes in several parts.
 chrome.runtime.onConnect.addListener(port => {
   let isOpen = true;
-  port.onDisconnect.addListener(() => { isOpen = false; });
+  port.onDisconnect.addListener(() => { isOpen = false; void chrome.runtime.lastError; }); // it says so if the page has been put aside
   port.onMessage.addListener(async m => {
     await ready;
     const tab = await tabFor(port.sender, m).catch(() => null);
     const isLooking = isPopup(port.sender) && !m.isChosen, player = isPopup(port.sender) ? tab && await playerOn(tab.id) : playerIn(m, port.sender);
-    if (tab) offers(tab, { ...player, isChosen: !isLooking, isPopup: isLooking }, found => { if (isOpen) port.postMessage(found); }).catch(() => port.disconnect());
+    if (tab) offers(tab, { ...player, isChosen: !isLooking, isPopup: isLooking, isList: isPopup(port.sender) }, found => { if (isOpen) port.postMessage(found); }).catch(() => port.disconnect());
+    // Closing the popup turns the light off.
+    if (tab && isPopup(port.sender)) port.onDisconnect.addListener(() => { chrome.tabs.sendMessage(tab.id, { type: 'point-at' }).catch(() => {}); });
   });
 });

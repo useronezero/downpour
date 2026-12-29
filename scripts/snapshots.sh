@@ -1,6 +1,6 @@
 #!/bin/bash
 # Saves pictures of every window, filled with made-up downloads. Nothing shows on the screen.
-# Usage: snapshots.sh <output folder> ["finder" for only that window, or "keys" to have it used with keyboard and mouse]
+# Usage: snapshots.sh <output folder> ["finder" for only that window, "keys" to have it used with keyboard and mouse, or "links" for link services and copied links]
 set -euo pipefail
 cd "$(dirname "$0")/.."; mkdir -p "$1"; OUT="$(cd "$1" && pwd)"; T="$(mktemp -d)"
 trap 'kill $SERVER 2>/dev/null; rm -rf "$T"' EXIT; SERVER=

@@ -23,6 +23,32 @@ globalThis.downpourFiles = (() => {
     return settings.skipExtensions?.includes(ending) ? undefined : ending;
   }
 
+  /**
+   * What the pages of file hosts look like. An address that leads to a file has a number in it, or something like one: "/file/0a1b2c",
+   * "/x7k2m9q4h1zz/Rain.rar.html", "/?0a1b2c3d4e", "/#!0A1b2C". All others have names: "/premium.html", "/?op=login". The app has the
+   * same rules for the services that only say which sites they know, see `HostPage` there. Tests/services/links.txt is for both.
+   */
+  const NAMED = /^\/(?:[a-z]{2}(?:[-_][a-z]{2})?\/)?(?:(?:log-?(?:in|out)|sign-?(?:in|up|out)|regist(?:er|ration)|join|o?auth|account|profile|users?|premium|vip|free|payments?|pricing|prices|plans?|tarifs?|upgrade|buy|orders?|invoices?|faq|help|support|tickets?|contact|about|terms|tos|privacy|legal|dmca|abuse|report|copyright|affiliates?|partners?|resellers?|ref(?:erral)?|search|tags?|category|news|blog|articles?|forum|topic|api(?!\/files?\/)|password|unsubscribe)(?![a-z])|(?:confirm|activat|verif|reset|forgot|upload|my-?(?:account|files|page|profile))|r\/)/i;
+  /** A file, whatever it is called: "/file/abc", "/d/abc". One host in two gives its files twelve letters, and now and then there is no number among them. */
+  const FILED = /^\/(?:files?|folders?|dir|drive|get|view|archive|[adefilstuv]|dl)\/[^/]|^\/(?:embed-)?(?=[a-z]*[jqxz])[a-z]{12}(?:[./]|$)/;
+  const NUMBERED = /(?<![a-z\d])(?:(?=[a-z\d]{5})(?=[a-z]*\d)(?=\d*[a-z])|\d{6})/i, MIXED = /(?<![A-Za-z\d])(?=[A-Za-z]{5})[A-Za-z]*?[a-z][A-Z]/;
+  const ASKED = /[?&](?:(?:id|d|f|fid|file|code|surl|hash|v)=)?([^&=]+)(?=&|$)/gi;
+  const ENDS = /\.(?!html?$|php\d?$|aspx?$|jsp$|cgi$|pl$)[a-z][a-z\d]{1,7}$|\.(?:7z|3gp|3g2|3mf)$/i;
+
+  /** A page of a file host, behind which a link service finds a file. Everything else there is left alone. */
+  function isHosted(url, settings) {
+    let u; try { u = new URL(url); } catch { return false; }
+    if (!settings?.serviceHosts?.length || settings.captureOn === false || !/^https?:$/.test(u.protocol) || isWithin(u.hostname, settings.skipHosts)) return false;
+    const host = u.hostname, site = settings.serviceHosts.filter(h => isWithin(host, [h])).sort((a, b) => b.length - a.length)[0];
+    if (!site) return false;
+    let path = u.pathname; try { path = decodeURIComponent(path); } catch {}
+    // "s12.hoster.com/d/0a1b2c/Rain.rar" is the file itself, which the host gives out after its own page, and "hoster.com/setup.exe" is the host's own.
+    const front = host.slice(0, -site.length - 1).replace(/^www$/, ''), isFile = ENDS.test(path);
+    if (front && (isFile || /\d/.test(front)) || isFile && !path.includes('/', 1) || NAMED.test(path)) return false;
+    const asked = [...u.search.matchAll(ASKED)].map(m => m[1]);
+    return FILED.test(path) || /^#(?:F?!|\/file\/)./.test(u.hash) || asked.some(a => /^[a-z\d]{10,}$/i.test(a)) || [path, u.hash, ...asked].some(t => NUMBERED.test(t) || MIXED.test(t));
+  }
+
   return {
     /**
      * @param name what the link wants the file to be called: empty if it only says that this is a download, null if not even that
@@ -33,6 +59,7 @@ globalThis.downpourFiles = (() => {
       return ending !== undefined && (name != null || SAVED.has(ending) || PLAYED.has(ending) || SHOWN.has(ending) && SAYS.test(label));
     },
     isSaved: (url, settings) => SAVED.has(endingOf(url, settings)),
+    isHosted,
     isWithin,
   };
 })();

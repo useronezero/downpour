@@ -5,13 +5,21 @@ import SwiftUI
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    let center = DownloadCenter(startsWorking: false)
+    let center = DownloadCenter(startsWorking: false, desk: ServiceDesk(home: DownloadCenter.defaultHome, base: AppDelegate.services))
+    /// The tests have a server that plays all link services.
+    private static func services(_ id: ServiceID) -> URL? {
+        #if DEBUG
+        ProcessInfo.processInfo.environment["DOWNPOUR_SERVICES"].flatMap { URL(string: "\($0)/\(id.rawValue)") }
+        #else
+        nil
+        #endif
+    }
     let engine = VideoEngine()
     let updater = Updater()
     lazy var windows = WindowManager(center: center, engine: engine, updater: updater)
     lazy var browser = BrowserLink(center: center, windows: windows)
     private var statusItem: StatusItem?
-    private var clipboard: ClipboardWatcher?
+    private var clipboard: Clipboard?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if Installer.offerToMove() { return }
@@ -24,10 +32,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = MainMenu.make(target: self)
         NSApp.servicesProvider = self
         center.credentials = Logins.find
+        center.serviceKey = { ServiceKeys.find($0) }
+        center.desk.onChange = { [weak browser] in DispatchQueue.main.async { MainActor.assumeIsolated { browser?.sendSettings() } } }
         center.onReady = { [unowned self] d, info in browser.ready(d, info) }
         center.onFailed = { [unowned self] d, _ in if !browser.failed(d) { windows.failed(d) } }
         center.onFinished = { [unowned self] d in celebrate(d) }
-        center.onAllDone = { [unowned self] action in windows.allDone(action) }
+        let goodbye = Goodbye(center: center, windows: windows)
         center.onOpen = { NSWorkspace.shared.open($0) }
         center.onSettings = { [unowned self] _ in applySettings() }
         applySettings()
@@ -40,7 +50,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Give the network a moment to come back.
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { MainActor.assumeIsolated { self?.center.reconnectAll() } }
         }
-        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.updateDock() } }
+        // Also while a menu or a dialog is open.
+        RunLoop.main.add(Timer(timeInterval: 1, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.updateDock(); goodbye.look() } }, forMode: .common)
 
         updater.start(center)
         browser.problems = Browsers.register()
@@ -61,7 +72,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let s = center.settings
         if s.showMenuBarIcon, statusItem == nil { statusItem = StatusItem(center: center, windows: windows) }
         if !s.showMenuBarIcon { statusItem?.remove(); statusItem = nil }
-        if s.watchClipboard, clipboard == nil { clipboard = ClipboardWatcher { [unowned self] url in windows.showNew(for: DownloadCenter.Offer(request: RequestSpec(url: url))) } }
+        if s.watchClipboard, clipboard == nil { clipboard = Clipboard(center) { [unowned self] links in windows.showCopied(links) } }
         if !s.watchClipboard { clipboard = nil }
         windows.setDropTarget(s.showDropTarget)
         browser.sendSettings()
@@ -139,6 +150,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         else { center.runningQueues.forEach { center.stopQueue($0) } }
     }
     @objc func toggleLimit() { center.settings.limitOn.toggle() }
+    @objc func toggleAwake() { center.settings.staysAwake.toggle() }
+    @objc func toggleSleep() { center.settings.sleepsWhenDone.toggle() }
     @objc func showAcknowledgements() { if let file = Bundle.main.url(forResource: "Acknowledgements", withExtension: "txt") { NSWorkspace.shared.open(file) } }
     @objc func showAbout() {
         NSApp.activate()
@@ -155,6 +168,12 @@ extension AppDelegate: NSMenuItemValidation {
         case #selector(toggleLimit):
             item.title = "Limit speed to \(Words.speed(Double(center.settings.limit)))"
             item.state = center.settings.limitOn ? .on : .off
+            return true
+        case #selector(toggleAwake):
+            item.state = center.settings.staysAwake ? .on : .off
+            return true
+        case #selector(toggleSleep):
+            item.state = center.settings.sleepsWhenDone ? .on : .off
             return true
         case #selector(toggleDropTarget):
             item.state = center.settings.showDropTarget ? .on : .off
@@ -208,7 +227,8 @@ enum MainMenu {
         ])
         _ = menu("Downloads", [
             item("Pause all", #selector(AppDelegate.pauseAll), ".", [.command, .shift]), item("Resume all", #selector(AppDelegate.resumeAll), "r", [.command, .shift]), .separator(),
-            item("Start queue", #selector(AppDelegate.toggleQueue), "k"), item("Limit speed", #selector(AppDelegate.toggleLimit), "l"),
+            item("Start queue", #selector(AppDelegate.toggleQueue), "k"), item("Limit speed", #selector(AppDelegate.toggleLimit), "l"), .separator(),
+            item("Keep this Mac awake until everything is done", #selector(AppDelegate.toggleAwake)), item("Then put it to sleep", #selector(AppDelegate.toggleSleep)),
         ])
         let window = menu("Window", [
             item("Downloads", #selector(AppDelegate.showMainWindow), "0"), item("Drop target", #selector(AppDelegate.toggleDropTarget), "d", [.command, .shift]), .separator(),
@@ -217,29 +237,4 @@ enum MainMenu {
         NSApp.windowsMenu = window
         return bar
     }
-}
-
-/// Notices links to files as they are copied.
-@MainActor
-final class ClipboardWatcher {
-    private var timer: Timer?
-    private var seen = NSPasteboard.general.changeCount
-
-    init(found: @escaping (URL) -> Void) {
-        timer = Timer.scheduledTimer(withTimeInterval: 0.8, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                let board = NSPasteboard.general
-                guard board.changeCount != self.seen else { return }
-                self.seen = board.changeCount
-                guard let text = board.string(forType: .string), text.count < 4000 else { return }
-                let links = Links.find(in: text)
-                guard links.count == 1, let url = links.first, text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("http") else { return }
-                let types = Main.delegate.center.settings.categories.flatMap(\.extensions)
-                if types.contains(url.pathExtension.lowercased()) { found(url) }
-            }
-        }
-    }
-
-    deinit { timer?.invalidate() }
 }

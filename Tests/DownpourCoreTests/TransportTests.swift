@@ -634,6 +634,8 @@ struct Clip {
         var splitsSound = false, hasPadding = false, hasDelimiters = true, disguise = Data()
     }
     var pictures: [Picture] = [], sounds: [Sound] = [], settings: [Data], extra: Data?, rate = 48000, settingsEverywhere = false
+    /// What it is encrypted with, if it is.
+    var lock: Lock?
 
     /// Made by a real encoder: 640 by 360, and 1280 by 720.
     static let usual = [hex("6764001eacd940a02ff970110000030001000003003c0f162d96"), hex("68e938f2c8b0")], large = [hex("6764001facd9405005bb0110000003001000000303c0f1831960"), hex("68ebe3cb22c0")]
@@ -672,7 +674,7 @@ struct Clip {
     }
 
     func annexB(_ p: Picture, _ hasDelimiter: Bool) -> Data {
-        let units = (hasDelimiter ? [Data([0x09, 0xF0])] : []) + (p.isKey || settingsEverywhere ? settings + [extra].compactMap { p.time > 0 ? $0 : nil } : []) + p.units
+        let units = (hasDelimiter ? [Data([0x09, 0xF0])] : []) + (p.isKey || settingsEverywhere ? settings + [extra].compactMap { p.time > 0 ? $0 : nil } : []) + p.units.map { lock?.unit($0) ?? $0 }
         return units.enumerated().reduce(Data()) { $0 + ($1.offset < 2 ? [0, 0, 0, 1] : [0, 0, 1]) + $1.element }
     }
 
@@ -680,6 +682,8 @@ struct Clip {
         let n = d.count + 7, index: UInt8 = rate == 48000 ? 3 : 6
         return Data([0xFF, 0xF1, 0x40 | index << 2, 0x80 | UInt8(n >> 11), UInt8(n >> 3 & 255), UInt8(n & 7) << 5 | 0x1F, 0xFC]) + d
     }
+
+    private func moment(_ d: Data) -> Data { let a = Self.adts(d, rate: rate); return lock?.sound(a, clear: 23) ?? a }
 
     func packed(_ shape: Shape = .init(), hasPicture: Bool = true, hasSound: Bool = true) -> Data {
         var p = Packer()
@@ -692,14 +696,14 @@ struct Clip {
         var left = Data()
         for second in 0...max(pictures.last!.piece, Int((sounds.last?.time ?? 0) / 90_000)) where !shape.missing.contains(second) {
             p.add(shape.disguise)
-            let picture: (type: UInt8, number: Int, about: Data) = (0x1B, shape.numbers.picture, Data()), sound: (type: UInt8, number: Int, about: Data) = (0x0F, shape.numbers.sound, Data())
+            let picture: (type: UInt8, number: Int, about: Data) = (lock == nil ? 0x1B : 0xDB, shape.numbers.picture, Data()), sound: (type: UInt8, number: Int, about: Data) = (lock == nil ? 0x0F : 0xCF, shape.numbers.sound, Data())
             p.tables(map: shape.numbers.map, (hasPicture ? [picture] : []) + (hasSound ? [sound] : []), filler: shape.filler)
             var all: [(at: Int64, write: (inout Packer) -> Void)] = []
             if hasPicture { for m in pictures where m.piece == second { all.append((m.time, { $0.packet(of: shape.numbers.picture, 0xE0, annexB(m, shape.hasDelimiters), shown: m.shown + shape.clock, decoded: m.time + shape.clock) })) } }
             let list = hasSound ? sounds.filter { Int($0.time / 90_000) == second } : []
             for i in stride(from: 0, to: list.count, by: shape.perPacket) {
                 let some = list[i..<min(list.count, i + shape.perPacket)]
-                var body = left + some.reduce(Data()) { $0 + Self.adts($1.data, rate: rate) }
+                var body = left + some.reduce(Data()) { $0 + moment($1.data) }
                 left = Data()
                 if shape.splitsSound, i + shape.perPacket < list.count { left = body.suffix(33); body = body.dropLast(33) }
                 all.append((some.first!.time - shape.lead, { [body] in $0.packet(of: shape.numbers.sound, 0xC0, body, shown: some.first!.time + (shape.soundClock ?? shape.clock)) }))
@@ -717,12 +721,12 @@ struct Clip {
                 d += Data("ID3".utf8) + Data([4, 0, 0, 0, 0, 0, UInt8(frame.count + 10)])
                 d += Data("PRIV".utf8) + Data([0, 0, 0, UInt8(frame.count), 0, 0]) + frame
             }
-            d += list.reduce(Data()) { $0 + Self.adts($1.data) }
+            d += list.reduce(Data()) { $0 + moment($1.data) }
         }
     }
 
     /// Made by this Mac's own encoder: a flash and a beep of a tenth of a second at every full second.
-    static func encoded(seconds: Int, width: Int, height: Int, format: AudioFormatID = kAudioFormatMPEG4AAC, in folder: URL) async throws -> Clip {
+    static func encoded(seconds: Int, width: Int, height: Int, format: AudioFormatID = kAudioFormatMPEG4AAC, isNoisy: Bool = false, in folder: URL) async throws -> Clip {
         let file = folder.appendingPathComponent(UUID().uuidString + ".mp4"), writer = try AVAssetWriter(outputURL: file, fileType: .mp4)
         let eye = AVAssetWriterInput(mediaType: .video, outputSettings: [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: width, AVVideoHeightKey: height, AVVideoCompressionPropertiesKey: [AVVideoMaxKeyFrameIntervalKey: 30]])
         let ear = AVAssetWriterInput(mediaType: .audio, outputSettings: [AVFormatIDKey: format, AVSampleRateKey: 48000, AVNumberOfChannelsKey: 2, AVEncoderBitRateKey: format == kAudioFormatMPEG4AAC ? 128_000 : 48_000])
@@ -733,7 +737,7 @@ struct Clip {
         var pcm = AudioStreamBasicDescription(mSampleRate: 48000, mFormatID: kAudioFormatLinearPCM, mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked, mBytesPerPacket: 8, mFramesPerPacket: 1, mBytesPerFrame: 8, mChannelsPerFrame: 2, mBitsPerChannel: 32, mReserved: 0), about: CMAudioFormatDescription?
         CMAudioFormatDescriptionCreate(allocator: nil, asbd: &pcm, layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &about)
         // The writer lets one of them wait until the other has caught up.
-        var p = 0, a = 0
+        var p = 0, a = 0, noise = Generator(seed: 17)
         while p < seconds * 30 || a < seconds * 30 {
             var isBusy = false
             if p < seconds * 30, eye.isReadyForMoreMediaData {
@@ -741,6 +745,7 @@ struct Clip {
                 CVPixelBufferCreate(nil, width, height, kCVPixelFormatType_32BGRA, nil, &buffer)
                 CVPixelBufferLockBaseAddress(buffer!, [])
                 memset(CVPixelBufferGetBaseAddress(buffer!)!, p % 30 < 3 ? 235 : 20, CVPixelBufferGetDataSize(buffer!))
+                if isNoisy { for i in stride(from: 0, to: CVPixelBufferGetDataSize(buffer!) - 8, by: 8) { CVPixelBufferGetBaseAddress(buffer!)!.storeBytes(of: noise.next(), toByteOffset: i, as: UInt64.self) } }
                 CVPixelBufferUnlockBaseAddress(buffer!, [])
                 pictures.append(buffer!, withPresentationTime: CMTime(value: CMTimeValue(p), timescale: 30))
                 (p, isBusy) = (p + 1, true)

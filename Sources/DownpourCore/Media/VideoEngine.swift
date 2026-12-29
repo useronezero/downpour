@@ -230,6 +230,14 @@ actor EngineRoom {
 
     static func isYouTube(_ page: URL) -> Bool { ["youtube.com", "youtu.be"].contains { page.host?.lowercased() == $0 || page.host?.lowercased().hasSuffix("." + $0) == true } }
 
+    /// The same visitor for what Downpour itself asks. It mustn't tell YouTube who is looking: whether a video takes an account is
+    /// for the engine to find out.
+    static func strangerToYouTube(_ visitor: RequestSpec) -> RequestSpec {
+        var r = visitor
+        r.cookies.removeAll { c in URL(string: "https://" + c.domain.trimmingCharacters(in: CharacterSet(charactersIn: "."))).map(isYouTube) ?? false }
+        return r
+    }
+
     /// - Parameter work: a folder that it may write to.
     static func run(_ page: URL, as visitor: RequestSpec?, _ options: [String], in work: URL? = nil, proxy: ProxySettings? = .current, deadline: Double? = nil, onLine: (@Sendable (String) -> Void)? = nil) async throws -> Tool.Result {
         let fm = FileManager.default, desk = desks.appendingPathComponent(UUID().uuidString, isDirectory: true), cache = Tool.folder.appendingPathComponent("cache", isDirectory: true)

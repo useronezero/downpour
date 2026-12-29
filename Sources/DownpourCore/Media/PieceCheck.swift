@@ -3,8 +3,9 @@ import Foundation
 /// What a piece of a video tells about its way here. A file that is fetched in parts is checked where they meet, but a piece
 /// comes all at once. And some networks send the beginning of an answer twice, while others cut off its end.
 enum PieceCheck {
-    /// Signs of damage. They are no proof, because some sites make all of their pieces like that.
-    enum Flaw { case repeated, uneven, unpadded }
+    /// Signs of damage. They are no proof, because some sites make all of their pieces like that. The last one says that a piece has
+    /// been opened, and nobody can make anything of it. If that isn't damage, the key is wrong.
+    enum Flaw { case repeated, uneven, unpadded, strange }
 
     /// Whether it is a page or a message. Some sites send one when they have had enough, and call it a success.
     static func isMessage(_ d: Data) -> Bool {

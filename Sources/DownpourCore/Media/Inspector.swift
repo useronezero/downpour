@@ -203,7 +203,7 @@ public enum MediaInspector {
     /// has to leave out. One that can't be read here may still be fine, unless that was the reason.
     static func isForEngine(_ page: URL, as visitor: RequestSpec, proxy: ProxySettings?, _ border: Border) async -> Bool {
         do {
-            let (text, address) = try await Fetcher(visitor.aimed(at: page), proxy: proxy, border: border).text(page)
+            let (text, address) = try await Fetcher(EngineRoom.strangerToYouTube(visitor).aimed(at: page), proxy: proxy, border: border).text(page)
             return await border.isHarmless(text, at: address)
         } catch DownloadError.unsupported { return false } catch { return !border.leavesOutYouTube }
     }

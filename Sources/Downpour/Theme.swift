@@ -26,7 +26,7 @@ enum Words {
     static func size(_ bytes: Int64?) -> String { bytes.map { $0.formatted(.byteCount(style: .file, allowedUnits: [.kb, .mb, .gb, .tb], spellsOutZero: false)) } ?? "Unknown" }
 
     static func speed(_ bytesPerSecond: Double) -> String {
-        guard bytesPerSecond >= 1 else { return "0 KB/s" }
+        guard bytesPerSecond >= 1 else { return "0 kB/s" }
         return size(Int64(bytesPerSecond)) + "/s"
     }
 
@@ -64,7 +64,7 @@ enum Words {
             return percent(d.progress).map { "Paused at \($0)" } ?? "Paused"
         case .failed: return d.record.error?.needsFreshLink == true ? "Link expired" : "Stopped"
         case .running:
-            switch d.live.phase {
+            switch d.phase {
             case .connecting, .idle: return "Connecting"
             case .retrying: return "Trying again"
             case .offline: return "Waiting for network"
@@ -80,15 +80,19 @@ enum Words {
 
 extension Download {
     /// Whether a new address could be of any use. For a video on a page, Downpour gets that itself.
-    @MainActor var hasLink: Bool { switch record.source { case .tool, .site: false; default: true } }
+    @MainActor var hasLink: Bool { switch record.source { case .tool, .site, .service: false; default: true } }
 
     /// Where it comes from.
-    @MainActor var host: String { Snapshots.isRunning ? "downloads.example.com" : record.request.url.host ?? "" }
+    @MainActor var host: String {
+        if case .service(let order) = record.source, order.isTorrent { return "Torrent" }
+        if Snapshots.isRunning { return "downloads.example.com" }
+        return record.request.url.host ?? ""
+    }
 
     @MainActor var tint: Color {
         switch status {
         case .failed: record.error?.needsFreshLink == true ? Palette.lightning : Palette.clay
-        case .running: [.retrying, .offline].contains(live.phase) ? Palette.lightning : Palette.water
+        case .running: [.retrying, .offline].contains(phase) ? Palette.lightning : isElsewhere ? Palette.rain : Palette.water
         case .paused, .queued: Palette.rain
         case .finished: Palette.water
         }
@@ -100,6 +104,7 @@ extension Download {
             // These end up as folders.
             if case .site = record.source { return NSWorkspace.shared.icon(for: .folder) }
             if case .zip(let entries) = record.source, entries.count > 1 { return NSWorkspace.shared.icon(for: .folder) }
+            if case .service(let order) = record.source, order.isTorrent, contents.count != 1 { return NSWorkspace.shared.icon(for: .folder) }
         }
         if status == .finished, FileManager.default.fileExists(atPath: record.file.path) { return NSWorkspace.shared.icon(forFile: record.file.path) }
         return IconCache.icon(for: record.name)
@@ -110,6 +115,8 @@ import UniformTypeIdentifiers
 
 @MainActor enum IconCache {
     private static var icons: [String: NSImage] = [:]
+    /// For something that nobody has asked for yet. A torrent usually ends up as a folder.
+    static func icon(for name: String, at url: URL) -> NSImage { url.isMagnet ? NSWorkspace.shared.icon(for: .folder) : icon(for: name) }
     static func icon(for name: String) -> NSImage {
         let ext = (name as NSString).pathExtension.lowercased()
         if let known = icons[ext] { return known }

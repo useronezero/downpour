@@ -5,7 +5,7 @@
   if (window.__downpourCatches) return;
   window.__downpourCatches = true;
   const chrome = typeof globalThis.browser?.runtime?.connect === 'function' ? globalThis.browser : globalThis.chrome;
-  const { isFile, isWithin } = downpourFiles;
+  const { isFile, isHosted, isWithin } = downpourFiles;
   const send = message => { try { return chrome.runtime.sendMessage(message).catch(() => null); } catch { return Promise.resolve(null); } };
 
   let settings; // nothing is caught before they are known
@@ -30,13 +30,15 @@
     removeEventListener('click', atLast);
     // Where a link goes in this window is known below. This one opens another, or can't be seen there. It is looked at
     // after everybody on the page has had their say.
-    if (link && clicked.isPlain && !link.isContentEditable && (!globalThis.navigation || isElsewhere(link))) addEventListener('click', atLast);
+    if (link && clicked.isPlain && !link.isContentEditable && (!globalThis.navigation || isElsewhere(link) || /^magnet:/i.test(link.href))) addEventListener('click', atLast);
   }, true);
 
   function atLast(e) {
     removeEventListener('click', atLast);
     const { link } = clicked;
-    if (e.isTrusted && !e.defaultPrevented && link.href && isTaken(link.href, link.getAttribute('download'))) e.preventDefault();
+    if (!e.isTrusted || e.defaultPrevented || !link.href) return;
+    if (/^magnet:/i.test(link.href)) { if (settings?.takesTorrents && settings.captureOn !== false && !isWithin(location.hostname, settings.skipHosts) && !isStill(passing, link.href)) { e.preventDefault(); if (!isStill(asked, link.href)) hand(link.href, null, link, true); } }
+    else if (isTaken(link.href, link.getAttribute('download'))) e.preventDefault();
   }
   const isElsewhere = link => !/^(_self)?$/i.test(link.target || document.querySelector('base[target]')?.target || '');
 
@@ -51,7 +53,10 @@
     if (isStill(passing, url)) { passing.delete(url); return false; }
     if (isStill(asked, url)) return true; // a double click
     const isClick = performance.now() - clicked.time < 4000, link = isClick && clicked.link?.href === url ? clicked.link : undefined;
-    if (!left || isClick && !clicked.isPlain || isWithin(location.hostname, settings?.skipHosts) || !isFile(url, settings, name, link ? [link.textContent.slice(0, 300), link.title, link.ariaLabel].join('\n') : '')) return false;
+    if (!left || isClick && !clicked.isPlain || isWithin(location.hostname, settings?.skipHosts)) return false;
+    // At a file host itself, a click leads from one of its pages to the next. Coming from elsewhere, it is about the file.
+    const isAtHost = isWithin(location.hostname.replace(/^www\./, ''), settings?.serviceHosts);
+    if (!isFile(url, settings, name, link ? [link.textContent.slice(0, 300), link.title, link.ariaLabel].join('\n') : '') && !(link && !isAtHost && isHosted(url, settings))) return false;
     left = 0;
     hand(url, name, link, isClick);
     return true;
@@ -59,10 +64,10 @@
 
   async function hand(url, name, link, isClick) {
     asked.set(url, Infinity);
-    const mine = visit, at = isClick ? clicked : { x: innerWidth, y: innerHeight - 80 }, isQuiet = !!link && (link.referrerPolicy === 'no-referrer' || link.relList.contains('noreferrer')), isFar = !!link && isElsewhere(link);
-    let note; const wait = setTimeout(() => { note = show(url, at); }, 400);
+    const mine = visit, at = isClick ? clicked : { x: innerWidth, y: innerHeight - 80 }, isQuiet = !!link && (link.referrerPolicy === 'no-referrer' || link.relList.contains('noreferrer')), isFar = !!link && !/^magnet:/i.test(url) && isElsewhere(link);
+    let note; const wait = setTimeout(() => { if (mine === visit) note = show(url, at); }, 400);
     // As in the browser, a page can't choose a name for what is on another site.
-    const message = { type: 'catch', url, name: name && new URL(url).origin !== location.origin ? '' : name, isQuiet, isFar, isClick };
+    const message = { type: 'catch', url, name: name && new URL(url).origin !== location.origin ? '' : name, isQuiet, isFar, isClick, isHosted: isHosted(url, settings) };
     const isDone = await Promise.race([send(message), new Promise(r => setTimeout(r, 25000))]);
     clearTimeout(wait);
     note?.remove();
@@ -75,7 +80,7 @@
     const a = document.createElement('a');
     a.href = url;
     if (name != null) a.download = name;
-    if (link) { a.target = link.target; a.rel = link.rel; a.referrerPolicy = link.referrerPolicy; }
+    if (link) { a.target = isFar ? link.target : '_self'; a.rel = link.rel; a.referrerPolicy = link.referrerPolicy; }
     passing.set(url, performance.now() + 2000);
     a.click();
   }
@@ -100,7 +105,7 @@
 
   function show(url, { x, y }) {
     const { make } = downpourList, host = new URL(url).hostname.replace(/^www\./, '');
-    const text = make('p', { role: 'status' }, `Downpour is waiting for ${host.length > 40 ? '…' + host.slice(-40) : host}`);
+    const text = make('p', { role: 'status' }, host ? `Downpour is waiting for ${host.length > 40 ? '…' + host.slice(-40) : host}` : 'Opening Downpour');
     const note = document.createElement('downpour-note');
     const root = note.attachShadow({ mode: 'closed' });
     try { const sheet = new CSSStyleSheet(); sheet.replaceSync(css); root.adoptedStyleSheets = [sheet]; } catch { root.append(make('style', {}, css)); }

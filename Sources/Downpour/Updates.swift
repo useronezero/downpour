@@ -14,8 +14,8 @@ final class Updater {
     private(set) var release: GitHubRelease?
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private weak var center: DownloadCenter?
-    @ObservationIgnored @AppStorage("skippedVersion") private var skipped = ""
-    @ObservationIgnored @AppStorage("lastUpdateCheck") private var lastCheck = 0.0
+    @ObservationIgnored @AppStorage("skippedVersion", store: .own) private var skipped = ""
+    @ObservationIgnored @AppStorage("lastUpdateCheck", store: .own) private var lastCheck = 0.0
 
     let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
 
@@ -67,7 +67,10 @@ final class Updater {
                 defer { try? FileManager.default.removeItem(at: work) }
                 let zip = work.appendingPathComponent("Downpour.zip"), size = Double(max(1, asset.size))
                 try await asset.fetch(to: zip) { done in Task { @MainActor in if case .fetching = self.state { self.state = .fetching(min(1, Double(done) / size)) } } }
-                let app = try await Installer.unpack(zip, in: work)
+                // On the disk where the app is. It couldn't take its place from another one, and some people have their home folder on one.
+                let near = try FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: Bundle.main.bundleURL, create: true)
+                defer { try? FileManager.default.removeItem(at: near) }
+                let app = try await Installer.unpack(zip, in: near)
                 try Installer.check(app, version: release.version)
                 _ = try FileManager.default.replaceItemAt(Bundle.main.bundleURL, withItemAt: app)
                 state = .ready
@@ -199,7 +202,9 @@ enum Installer {
         p.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
         p.arguments = ["-x", "-k", zip.path, out.path]
         try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
-            p.terminationHandler = { $0.terminationStatus == 0 ? c.resume() : c.resume(throwing: DownloadError.damaged) }
+            // It has just been compared with its checksum. So if it can't be unpacked, there isn't enough room.
+            let size = (try? zip.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            p.terminationHandler = { $0.terminationStatus == 0 ? c.resume() : c.resume(throwing: DownloadError.diskFull(needed: Int64(size) * 2)) }
             do { try p.run() } catch { p.terminationHandler = nil; c.resume(throwing: error) }
         }
         return out.appendingPathComponent("Downpour.app")

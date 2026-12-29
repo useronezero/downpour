@@ -13,15 +13,17 @@ public enum MediaSource: Codable, Equatable, Sendable {
     case zip(entries: [ZipIndex.Entry])
     /// A whole website, to read offline.
     case site(plan: GrabPlan)
+    /// Something that a link service gets for the user: from a file host, or a torrent.
+    case service(order: ServiceOrder)
 
-    public var isVideo: Bool { switch self { case .hls, .dash, .tool: true; case .zip, .site: false } }
+    public var isVideo: Bool { switch self { case .hls, .dash, .tool: true; case .zip, .site, .service: false } }
     /// The addresses come from a browser. Once they have expired, only the browser can get new ones.
     public var needsBrowser: Bool { switch self { case .hls, .dash: true; default: false } }
 }
 
 /// Everything there is to fetch for a stream.
 struct StreamPlan: Equatable {
-    struct Key: Equatable, Hashable { var url: URL; var iv: Data }
+    struct Key: Equatable, Hashable { var url: URL; var iv: Data; var method: PieceCipher.Method }
     struct Part: Equatable {
         var url: URL
         var range: Range<Int64>?
@@ -172,7 +174,7 @@ extension StreamPlan {
 
             case .tool(let page, let format, let quality, _): return try await self.page(page, format, quality ?? "max", as: visitor, isFresh: isFresh, proxy: proxy)
             case .zip(let entries): return zip(entries, of: visitor)
-            case .site: throw DownloadError.unsupported("Not a stream.")
+            case .site, .service: throw DownloadError.unsupported("Not a stream.")
             }
         } catch DownloadError.http(let code) where source.needsBrowser && [401, 403, 404, 410].contains(code) { throw DownloadError.linkExpired(code) }
     }
@@ -207,17 +209,14 @@ extension StreamPlan {
         var parts: [Part] = []
         var currentMap: HLSPlaylist.Map?
         for s in list.segments {
+            // Without an explicit IV, the segment's sequence number is used. A map should have one. If it doesn't, ffmpeg takes that of
+            // the segment behind it, too.
+            func key(_ k: HLSPlaylist.Key?) -> Key? { k.map { Key(url: $0.url, iv: $0.iv ?? Data(count: 8) + MP4Joiner.be(UInt64(s.sequence)), method: $0.method) } }
             if let map = s.map, map != currentMap {
-                parts.append(Part(url: map.url, range: map.range, key: map.key.flatMap { k in k.iv.map { Key(url: k.url, iv: $0) } }, isHead: true))
+                parts.append(Part(url: map.url, range: map.range, key: key(map.key), isHead: true))
                 currentMap = map
             }
-            // Without an explicit IV, the segment's sequence number is used.
-            let key = s.key.map { k -> Key in
-                var iv = Data(repeating: 0, count: 8)
-                withUnsafeBytes(of: UInt64(s.sequence).bigEndian) { iv.append(contentsOf: $0) }
-                return Key(url: k.url, iv: k.iv ?? iv)
-            }
-            parts.append(Part(url: s.url, range: s.range, key: key, duration: s.duration))
+            parts.append(Part(url: s.url, range: s.range, key: key(s.key), duration: s.duration))
         }
         guard !parts.isEmpty else { throw DownloadError.unsupported("This playlist is empty.") }
         let ext = list.segments.first?.url.pathExtension.lowercased() ?? ""

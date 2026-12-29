@@ -70,6 +70,7 @@ enum Browsers {
     static func register() -> Set<String> {
         guard Bundle.main.bundleURL.pathExtension == "app" else { return [] }
         unpackExtension()
+        if mark?.isEmpty ?? true { leaveMark(UUID().uuidString) }
         placeHelper()
         // Tests run with their own home folder and must not touch the user's browsers.
         guard ProcessInfo.processInfo.environment["DOWNPOUR_HOME"] == nil else { return [] }
@@ -130,6 +131,10 @@ enum Browsers {
         return manifest?["version"] as? String
     }
 
+    /// Only the folder that is kept up to date has this in it. The extension tells us what it has found, so that a copy from elsewhere is noticed.
+    static var mark: String? { (try? Data(contentsOf: extensionFolder.appendingPathComponent("folder.json"))).flatMap { try? JSONDecoder().decode([String: String].self, from: $0) }?["id"] }
+    private static func leaveMark(_ id: String) { try? JSONEncoder().encode(["id": id]).write(to: extensionFolder.appendingPathComponent("folder.json"), options: .atomic) }
+
     private static func unpackExtension() {
         let fm = FileManager.default
         if let bundled = Bundle.main.url(forResource: "Downpour", withExtension: "xpi"), !fm.contentsEqual(atPath: bundled.path, andPath: addOn.path) {
@@ -137,6 +142,8 @@ enum Browsers {
             try? fm.copyItem(at: bundled, to: addOn)
         }
         guard let bundled = Bundle.main.url(forResource: "Extension", withExtension: nil), version(of: bundled) != version(of: extensionFolder) else { return }
+        let known = mark
+        defer { if let known { leaveMark(known) } }
         try? fm.createDirectory(at: extensionFolder, withIntermediateDirectories: true)
         // Replace the contents and keep the folder, since browsers remember the folder.
         for old in (try? fm.contentsOfDirectory(at: extensionFolder, includingPropertiesForKeys: nil)) ?? [] { try? fm.removeItem(at: old) }
@@ -153,6 +160,11 @@ final class BrowserLink {
     var names: [String] { Set(clients.values).sorted() }
     /// Browsers that macOS keeps Downpour away from.
     var problems = Set<String>()
+    /// Firefox keeps a copy of its own of the add-on, which only the user can replace. In these it is from another version of the app.
+    private(set) var needNewAddOn = Set<String>()
+    /// Those that have loaded the extension from another folder than the one that is kept up to date, and in which browser they are.
+    private var strays: [SocketServer.Client: String] = [:]
+    var strayNames: [String] { Set(strays.values).sorted() }
 
     @ObservationIgnored private let center: DownloadCenter
     @ObservationIgnored private let windows: WindowManager
@@ -170,6 +182,8 @@ final class BrowserLink {
     /// windows they are for. One that has been closed isn't opened again.
     private struct Search { weak var model: FinderModel? }
     @ObservationIgnored private var searches: [String: Search] = [:]
+    /// Extensions of another version than the one in this app, and when they have last said something.
+    @ObservationIgnored private var outdated: [SocketServer.Client: Date] = [:]
 
     init(center: DownloadCenter, windows: WindowManager) { self.center = center; self.windows = windows }
 
@@ -180,28 +194,62 @@ final class BrowserLink {
         server = SocketServer { [weak self] client, message in
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.received(message, from: client) } }
         } onClose: { [weak self] client in
-            DispatchQueue.main.async { MainActor.assumeIsolated { self?.clients[client] = nil } }
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.forget(client) } }
         }
         return server != nil
     }
 
+    private func forget(_ client: SocketServer.Client) { clients[client] = nil; outdated[client] = nil; strays[client] = nil }
+
     func stop() { server?.stop() }
     func sendSettings() { server?.broadcast(settingsMessage("settings")) }
 
-    private func settingsMessage(_ type: String) -> [String: Any] {
+    private func settingsMessage(_ type: String, saysVersion: Bool = true) -> [String: Any] {
         let s = center.settings
         return ["type": type, "captureOn": s.captureOn, "captureVideo": s.captureVideo, "captureMinimum": s.captureMinimum, "skipHosts": s.skipHosts,
-                "skipExtensions": s.skipExtensions, "extensionVersion": Browsers.bundledVersion ?? ""]
+                "skipExtensions": s.skipExtensions, "extensionVersion": saysVersion ? Browsers.bundledVersion ?? "" : "",
+                // Links that a service can do something with. Ordinary pages at those sites are left alone.
+                "serviceHosts": s.catchesHosts ? center.desk.domains : [], "takesTorrents": center.desk.isOpen]
     }
+
+    /// After an update of the app, the browser goes on with the extension that it has, until that hears of the new version. Then it
+    /// loads the files anew at once, and forgets what it was about to do. The click that has brought it here would go to the browser,
+    /// and come back as a second download of the same file. So it only hears of it after it has said nothing for longer than it ever
+    /// waits for an answer.
+    private func renewOnceQuiet(_ client: SocketServer.Client) {
+        guard outdated[client] != nil else { return }
+        let now = Date()
+        outdated[client] = now
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.quietTime) { [weak self] in MainActor.assumeIsolated {
+            guard let self, self.outdated[client] == now else { return }
+            self.outdated[client] = nil
+            client.send(self.settingsMessage("welcome"))
+            // One from the right folder begins anew at once, and has another connection then. One from elsewhere has tried that in vain.
+            DispatchQueue.main.asyncAfter(deadline: .now() + min(10, Self.quietTime)) { [weak self] in MainActor.assumeIsolated {
+                if let self, let name = self.clients[client], !self.needNewAddOn.contains(name) { self.strays[client] = name }
+            } }
+        } }
+    }
+    private static let quietTime: TimeInterval = {
+        #if DEBUG
+        if let test = ProcessInfo.processInfo.environment["DOWNPOUR_QUIET"].flatMap(TimeInterval.init) { return test }
+        #endif
+        return 60
+    }()
 
     // MARK: - Messages
 
     private func received(_ m: [String: Any], from client: SocketServer.Client) {
+        defer { renewOnceQuiet(client) }
         switch m["type"] as? String {
         case "hello":
             clients[client] = m["browser"] as? String ?? "browser"
             FileManager.default.createFile(atPath: marker.path, contents: nil)
-            client.send(settingsMessage("welcome"))
+            let isOther = m["version"] as? String != Browsers.bundledVersion, name = clients[client]!
+            outdated[client] = isOther ? Date() : nil
+            if isOther, Browsers.installed.contains(where: { $0.family == .firefox && $0.name == name }) { needNewAddOn.insert(name) } else { needNewAddOn.remove(name) }
+            client.send(settingsMessage("welcome", saysVersion: !isOther))
+        case "folder": if let mark = Browsers.mark, let name = clients[client] { strays[client] = m["mark"] as? String == mark ? nil : name }
         case "show": windows.showMain()
         case "download": return takeOver(m, client)
         case "add":
@@ -211,6 +259,9 @@ final class BrowserLink {
                 let offer = DownloadCenter.Offer(request: request, name: m["name"] as? String, page: page(m))
                 take(offer, continuing: center.claimFreshLink(offer))
             }
+        case "magnet":
+            guard let text = m["url"] as? String, text.utf8.count < 32_768, let url = URL(string: text), url.isMagnet, center.desk.isOpen else { return client.send(["type": "answer", "id": m["id"] ?? NSNull(), "taken": false]) }
+            take(DownloadCenter.Offer(request: RequestSpec(url: url), page: page(m)), continuing: nil)
         case "inspect": return inspect(m, client)
         #if DEBUG
         // Lets the tests press these buttons.
@@ -219,6 +270,10 @@ final class BrowserLink {
             updater.check()
             Task { while updater.state == .looking { try? await Task.sleep(for: .milliseconds(50)) }; updater.install(); while updater.state != .ready, !updater.isFailed { try? await Task.sleep(for: .milliseconds(50)) }; Trace.note("update \(updater.state)") }
         case "test-finder": return client.send(["type": "answer", "id": m["id"] ?? NSNull()].merging(windows.tryFinder(on: m["page"] as? String, m["do"] as? String)) { $1 })
+        case "test-browsers": return client.send(["type": "answer", "id": m["id"] ?? NSNull(), "names": names, "strays": strayNames, "mark": Browsers.mark ?? ""])
+        case "test-copied":
+            center.settings.watchClipboard = m["watches"] as? Bool ?? false
+            return client.send(["type": "answer", "id": m["id"] ?? NSNull(), "address": Clipboard.address(center) ?? NSNull()])
         case "test-await": center.downloads.filter { $0.record.error?.needsFreshLink == true }.forEach(center.awaitLink)
         case "test-engine":
             let engine = windows.engine
@@ -250,7 +305,9 @@ final class BrowserLink {
         // What the browser has sent itself is right as it is. The page something was chosen from is not meant for
         // every server in full.
         let from = m["referrer"] as? String, referrer = m["exact"] as? Bool == true ? from : from.flatMap(URL.init(string:)).flatMap { RequestSpec.referrer(from: $0, to: url) }
-        return RequestSpec(url: url, referrer: referrer, userAgent: m["userAgent"] as? String, headers: m["headers"] as? [String: String] ?? [:], cookies: cookies)
+        var r = RequestSpec(url: url, referrer: referrer, userAgent: m["userAgent"] as? String, headers: m["headers"] as? [String: String] ?? [:], cookies: cookies)
+        r.others = (m["keys"] as? [[String: Any]] ?? []).prefix(20).compactMap { k in web(k["url"]).map { .init(url: $0, headers: k["headers"] as? [String: String] ?? [:]) } }
+        return r
     }
 
     private func page(_ m: [String: Any]) -> URL? { web(m["page"]) }
@@ -266,9 +323,18 @@ final class BrowserLink {
         // Nobody has clicked on this many files without answering any of the questions. That's a page having its way, and
         // the browser knows how to deal with those.
         guard let id = m["id"], let request = request(m), center.downloads.filter(\.isProvisional).count < 15 else { return client.send(["type": "answer", "id": m["id"] ?? NSNull(), "taken": false]) }
-        let offer = DownloadCenter.Offer(request: request, name: m["name"] as? String, size: number(m["size"]), page: page(m))
-        let fresh = strangers.contains(request.url) ? nil : center.claimFreshLink(offer), d = fresh ?? center.add(offer, provisional: true)
+        var offer = DownloadCenter.Offer(request: request, name: m["name"] as? String, size: number(m["size"]), page: page(m))
         let isFirst = m["isFirst"] as? Bool == true
+        // What the browser is about to save already is there for the taking.
+        offer.mayUseService = isFirst
+        if m["isHosted"] as? Bool == true, center.desk.services(for: request.url).isEmpty { return client.send(["type": "answer", "id": id, "taken": false, "kind": "page"]) }
+        let fresh = strangers.contains(request.url) ? nil : center.claimFreshLink(offer), d = fresh ?? center.add(offer, provisional: true)
+        if fresh == nil, case .service = d.record.source {
+            // A service has it, perhaps after a while. The browser would only show a page about it.
+            client.send(["type": "answer", "id": id, "taken": true])
+            center.begin(d)
+            return present(d)
+        }
         questions[d.id] = Question(client: client, id: id, url: request.url, mime: m["mime"] as? String, size: offer.size, isFreshLink: fresh != nil, isFirst: isFirst)
         if fresh != nil { windows.showProgress(d) } else { center.begin(d) }
         // The browser won't wait for ever before asking its own questions. If it hasn't started yet, there is more time.

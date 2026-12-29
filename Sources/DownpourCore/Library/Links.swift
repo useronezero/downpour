@@ -4,12 +4,12 @@ public enum Links {
     /// What Downpour can download from.
     public static let schemes: Set<String> = ["http", "https", "ftp", "ftps"]
 
-    /// Finds web addresses in pasted text, one or many.
+    /// Finds web addresses in pasted text, one or many. Magnet links as well, which name a torrent.
     public static func find(in text: String) -> [URL] {
         var seen = Set<URL>()
         return text.split(whereSeparator: { $0.isWhitespace || $0 == "\"" || $0 == "<" || $0 == ">" })
-            .flatMap { expand(trimmed($0)) }
-            .filter { schemes.contains($0.scheme?.lowercased() ?? "") && $0.host != nil && seen.insert($0).inserted }
+            .flatMap { word in word.contains(":") ? expand(trimmed(word)) : [] } // Whatever has no scheme isn't an address, however many "[1-9000]" there are in a text.
+            .filter { ($0.isMagnet || schemes.contains($0.scheme?.lowercased() ?? "") && $0.host != nil) && seen.insert($0).inserted }
     }
 
     /// Without the full stop or bracket of the sentence around it.
@@ -23,7 +23,8 @@ public enum Links {
     /// "photo[01-20].jpg" → twenty addresses. Also understands "[a-f]". Anything else is returned as it is.
     /// - Parameter room: refuses to make more than this, so that a few brackets can't fill the memory.
     public static func expand(_ pattern: String, room: Int = 10_000, patterns: Int = 4) -> [URL] {
-        guard let match = pattern.range(of: #"\[(\d+-\d+|[a-z]-[a-z]|[A-Z]-[A-Z])\]"#, options: .regularExpression) else {
+        // A torrent can be called "Rain [01-12]".
+        guard !pattern.lowercased().hasPrefix("magnet:"), let match = pattern.range(of: #"\[(\d+-\d+|[a-z]-[a-z]|[A-Z]-[A-Z])\]"#, options: .regularExpression) else {
             return URL(string: pattern).map { [$0] } ?? []
         }
         guard patterns > 0 else { return [] }
@@ -39,6 +40,56 @@ public enum Links {
         guard !values.isEmpty, values.count <= room else { return [] }
         // A second pattern in the same address is expanded too.
         return values.flatMap { expand(pattern.replacingCharacters(in: match, with: $0), room: room / values.count, patterns: patterns - 1) }
+    }
+
+    // MARK: The clipboard
+
+    /// Something that was copied and could be downloaded.
+    public struct Copied: Equatable, Sendable {
+        public var url: URL
+        /// What the link said, if it was on a page.
+        public var text: String?
+        public init(url: URL, text: String? = nil) { self.url = url; self.text = text }
+        /// What to ask for. The page of a video isn't worth anything by itself.
+        public var offer: DownloadCenter.Offer {
+            guard MediaInspector.isVideoPage(url) else { return .init(request: RequestSpec(url: url)) }
+            return .init(request: RequestSpec(url: url), name: (text.flatMap { $0.count > 2 ? $0.replacingOccurrences(of: "/", with: "-") : nil } ?? "Video") + ".mp4", source: .tool(page: url, format: "", quality: "best", ext: "mp4"), page: url, needsTitle: true)
+        }
+        /// What to call it before anybody has asked for it.
+        public var name: String {
+            if let name = url.magnetName { return name }
+            if url.isMagnet { return "Torrent" }
+            let last = url.lastPathComponent
+            if !(last as NSString).pathExtension.isEmpty { return FileNaming.sanitize(last) }
+            if let text, text.count > 2 { return text }
+            return last.count > 1 ? "\(url.host ?? "")/…/\(last)" : url.host ?? ""
+        }
+    }
+
+    /// What is worth downloading of something that was copied: links to files, to pages of videos, to file hosts that a link
+    /// service knows, and to torrents. People copy addresses of ordinary pages all day long, and those are left alone.
+    /// - Parameter html: the same piece of a web page as it was written, with all the addresses that nobody sees.
+    public static func copied(text: String?, html: Data?, settings: Settings, desk: ServiceDesk) -> [Copied] {
+        let files = Set(settings.categories.flatMap(\.extensions)).subtracting(settings.skipExtensions), pictures = Set(settings.category(id: "pictures").extensions)
+        func isWorthIt(_ u: URL, isLoose: Bool) -> Bool {
+            if u.isMagnet { return desk.isOpen }
+            let ending = u.pathExtension.lowercased()
+            // Next to a text there are always some pictures. Only a link that somebody has copied for itself is about one.
+            return files.contains(ending) && (isLoose || !pictures.contains(ending)) || !desk.services(for: u).isEmpty || MediaInspector.isVideoPage(u)
+        }
+        var seen = Set<URL>(), found: [Copied] = []
+        func add(_ u: URL, _ text: String?, isLoose: Bool) { if found.count < 2000, isWorthIt(u, isLoose: isLoose), seen.insert(u).inserted { found.append(Copied(url: u, text: text)) } }
+        let plain = text.map(find) ?? []
+        plain.forEach { add($0, nil, isLoose: true) }
+        if let html, let base = URL(string: "https://nowhere.invalid/") {
+            let page = Links.text(of: html)
+            for r in PageScan.html(page, at: base).references where (r.kind == .link || r.kind == .media) && r.url.host != base.host {
+                // Some file hosts keep the key to a file behind the "#".
+                add(r.fragment.flatMap { URL(string: r.url.absoluteString + "#" + $0) } ?? r.url, r.text?.trimmingCharacters(in: .whitespacesAndNewlines), isLoose: false)
+            }
+            if page.contains("magnet:?") { find(in: page.replacingOccurrences(of: "&amp;", with: "&")).filter(\.isMagnet).forEach { add($0, nil, isLoose: false) } }
+        }
+        return found
     }
 
     // MARK: Lists

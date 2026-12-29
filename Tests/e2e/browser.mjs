@@ -51,9 +51,10 @@ export async function launch({ binary, profile, env, host, downloads, headless =
     return { run, evaluate, targetId, sessionId };
   }
 
+  let notes, loaded; // Chrome's page about extensions, which lists what goes wrong in one, but only in developer mode; and which one it is
   const browser = {
     call, log: () => log, onEvent: l => listeners.add(l),
-    async load(folder) { return (await call('Extensions.loadUnpacked', { path: folder })).id; },
+    async load(folder) { notes = await browser.page('chrome://extensions/'); await notes.evaluate('chrome.developerPrivate.updateProfileConfiguration({ inDeveloperMode: true })'); return loaded = (await call('Extensions.loadUnpacked', { path: folder })).id; },
     async page(url) {
       const { targetId } = await call('Target.createTarget', { url });
       const t = await attach(targetId);
@@ -81,7 +82,12 @@ export async function launch({ binary, profile, env, host, downloads, headless =
       }
       throw new Error('the extension did not start');
     },
-    close: () => new Promise(r => { p.on('exit', r); p.kill(); setTimeout(() => p.kill('SIGKILL'), 3000).unref(); }),
+    /** Fails if the extension has left any errors behind. */
+    async close() {
+      const noted = await notes?.evaluate(`chrome.developerPrivate.getExtensionInfo('${loaded}').then(i => [...i.runtimeErrors, ...i.manifestErrors].map(e => (e.occurrences ?? 1) + 'x ' + e.message))`) ?? [];
+      await new Promise(r => { p.on('exit', r); p.kill(); setTimeout(() => p.kill('SIGKILL'), 3000).unref(); });
+      if (noted.length) throw new Error('the extension has logged ' + noted.join(', '));
+    },
   };
   await Promise.race([call('Browser.getVersion'), sleep(15000).then(() => { throw new Error('browser did not start: ' + log.slice(-500)); })]);
   return browser;

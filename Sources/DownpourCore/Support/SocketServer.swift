@@ -8,13 +8,16 @@ public final class SocketServer: @unchecked Sendable {
         fileprivate var source: DispatchSourceRead?
         fileprivate var buffer = Data()
         private let writer = DispatchQueue(label: "downpour.socket.write")
+        private var isClosed = false // only on that queue
 
         fileprivate init(fd: Int32) { self.fd = fd }
 
         public func send(_ message: [String: Any]) {
             guard var line = try? JSONSerialization.data(withJSONObject: message) else { return }
             line.append(10)
-            writer.async { [fd] in
+            writer.async { [self] in
+                // An answer can come after the browser has gone. By then, its number may be that of a file that is being downloaded.
+                guard !isClosed else { return }
                 line.withUnsafeBytes { raw in
                     var p = raw.baseAddress!, left = raw.count
                     while left > 0 {
@@ -26,7 +29,7 @@ public final class SocketServer: @unchecked Sendable {
             }
         }
         /// Closes only after everything already sent has been written.
-        fileprivate func close() { writer.async { [fd] in Darwin.close(fd) } }
+        fileprivate func close() { writer.async { [self] in isClosed = true; Darwin.close(fd) } }
         public static func == (a: Client, b: Client) -> Bool { a === b }
         public func hash(into h: inout Hasher) { h.combine(ObjectIdentifier(self)) }
     }

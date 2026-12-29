@@ -4,14 +4,16 @@ import SwiftUI
 
 /// Speed in the menu bar, and a small panel with everything that is downloading.
 @MainActor
-final class StatusItem: NSObject {
+final class StatusItem: NSObject, NSPopoverDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let center: DownloadCenter
+    private let windows: WindowManager
     private let popover = NSPopover()
     private var timer: Timer?
 
     init(center: DownloadCenter, windows: WindowManager) {
         self.center = center
+        self.windows = windows
         super.init()
         let image = Bundle.main.image(forResource: "MenuBar") ?? NSImage(systemSymbolName: "arrow.down.circle", accessibilityDescription: nil)
         image?.isTemplate = true
@@ -23,6 +25,7 @@ final class StatusItem: NSObject {
         item.button?.target = self
         item.button?.action = #selector(toggle)
         popover.behavior = .transient
+        popover.delegate = self
         let host = NSHostingController(rootView: MenuBarPanel(center: center, windows: windows) { [weak self] in self?.popover.performClose(nil) })
         host.sizingOptions = [.preferredContentSize]
         popover.contentViewController = host
@@ -38,6 +41,9 @@ final class StatusItem: NSObject {
         let text = center.speed > 1000 ? " " + Words.speed(center.speed) : ""
         if item.button?.title != text { item.button?.title = text }
     }
+
+    func popoverWillShow(_ notification: Notification) { windows.isPanelOpen = true }
+    func popoverDidClose(_ notification: Notification) { windows.isPanelOpen = false }
 
     @objc private func toggle() {
         guard let button = item.button else { return }
@@ -62,7 +68,7 @@ struct MenuBarPanel: View {
                 .frame(maxWidth: .infinity).padding(.vertical, 26)
             } else {
                 Reservoir(center: center).padding(10)
-                VStack(spacing: 12) { ForEach(center.active.prefix(5)) { row($0) } }.padding(.horizontal, 16).padding(.bottom, 14).padding(.top, 4)
+                VStack(spacing: 12) { ForEach(center.active.prefix(5)) { d in Row(d: d) { close(); windows.showProgress(d) } } }.padding(.horizontal, 16).padding(.bottom, 14).padding(.top, 4)
                 if center.active.count > 5 { Text("and \(center.active.count - 5) more").font(.callout).foregroundStyle(.secondary).padding(.bottom, 12) }
             }
             Divider()
@@ -80,18 +86,22 @@ struct MenuBarPanel: View {
         .tint(Palette.water)
     }
 
-    private func row(_ d: Download) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(alignment: .firstTextBaseline) {
-                Text(d.record.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
-                Spacer(minLength: 10)
-                Text(Words.percent(d.progress) ?? Words.size(d.received)).font(.numerals(15)).foregroundStyle(d.tint)
+    private struct Row: View {
+        let d: Download
+        let open: () -> Void
+        var body: some View {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text(d.record.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 10)
+                    Text(Words.percent(d.progress) ?? (d.isElsewhere ? "0%" : Words.size(d.received))).font(.numerals(15)).foregroundStyle(d.tint)
+                }
+                Gauge(spans: d.live.spans, speed: 0, isActive: false, tint: d.tint, radius: 3).frame(height: 14)
             }
-            Gauge(spans: d.live.spans, speed: 0, isActive: false, tint: d.tint, radius: 3).frame(height: 14)
+            .contentShape(Rectangle())
+            .onTapGesture(perform: open)
+            .accessibilityAddTraits(.isButton)
         }
-        .contentShape(Rectangle())
-        .onTapGesture { close(); windows.showProgress(d) }
-        .accessibilityAddTraits(.isButton)
     }
 }
 
@@ -107,7 +117,7 @@ final class DockProgress: NSView {
             return
         }
         let view = tile.contentView as? DockProgress ?? DockProgress(frame: NSRect(x: 0, y: 0, width: 128, height: 128))
-        guard tile.contentView !== view || abs(view.progress - progress) > 0.004 else { return }
+        guard tile.contentView !== view || abs(view.progress - progress) >= 0.01 else { return }
         view.progress = progress
         tile.contentView = view
         tile.display()

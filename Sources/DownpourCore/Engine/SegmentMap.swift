@@ -53,8 +53,10 @@ public struct SegmentMap: Equatable {
     ///
     /// - Parameters:
     ///   - overdue: connections that have been silent for unusually long. They lose their range as well.
+    ///   - delay: how many seconds it will take until this connection gets anything.
+    ///   - worth: how many seconds of work there must be on top of that, so that another request is worth it.
     ///   - speedOf: bytes per second of a connection, or nil if it is too new to judge.
-    public mutating func claim(by owner: Int, minSplit: Int64, overdue: Set<Int> = [], speedOf: (Int) -> Double?) -> Claim? {
+    public mutating func claim(by owner: Int, minSplit: Int64, overdue: Set<Int> = [], delay: Double = 0, worth: Double = 1, speedOf: (Int) -> Double?) -> Claim? {
         func isFree(_ s: Segment) -> Bool { !s.isDone && s.owner == nil }
         func isStuck(_ s: Segment) -> Bool { !s.isDone && s.owner.map { $0 != owner && overdue.contains($0) } == true }
         if let i = segments.firstIndex(where: isFree) ?? segments.firstIndex(where: isStuck) {
@@ -82,15 +84,16 @@ public struct SegmentMap: Equatable {
             return left >= 2 * minSplit ? split(v, keeping: left / 2, for: owner) : nil
         }
 
-        // Another request costs a round trip, so leave alone anything that is about to finish.
-        guard longest >= 1 else { return nil }
+        // Another request costs a few round trips, so leave alone anything that is about to finish.
+        guard longest >= worth + delay else { return nil }
 
         let victimSpeed = speedOf(victimOwner) ?? average
         let mySpeed = max(speedOf(owner) ?? average, 1)
-        let keep = Int64(Double(left) * victimSpeed / (victimSpeed + mySpeed))
+        // Until this one gets anything, the other one goes on alone.
+        let keep = Int64((Double(left) + delay * mySpeed) * victimSpeed / (victimSpeed + mySpeed))
 
-        if keep < max(64 << 10, Int64(victimSpeed / 2)) {
-            guard mySpeed > victimSpeed * 2 else { return nil }
+        if keep < max(64 << 10, Int64(victimSpeed * worth / 2)) {
+            guard mySpeed > victimSpeed * 2, longest > delay * 2 else { return nil }
             segments[v].owner = owner
             segments[v].reserved = segments[v].written
             return Claim(segment: segments[v], evicted: victimOwner)
@@ -188,6 +191,23 @@ public struct SegmentMap: Equatable {
             add(b, s.end, written: max(b, s.written), reserved: max(b, s.reserved), owner: s.isDone ? nil : s.owner)
         }
         segments = result
+    }
+
+    /// Takes back the last bytes of a finished stretch, because nobody has compared it with its neighbour yet. Whoever fetches them
+    /// again compares what comes before them first, and so finds out if the stretch arrived damaged.
+    public mutating func reopen(_ range: Range<Int64>, last count: Int64) {
+        guard let i = segments.firstIndex(where: { $0.start < range.upperBound && $0.end >= range.upperBound }), segments[i].isDone else { return }
+        let s = segments[i], start = max(s.start, range.lowerBound), end = range.upperBound, kept = max(start, end - count)
+        var parts: [Segment] = []
+        func add(_ a: Int64, _ b: Int64, written: Int64) {
+            guard a < b else { return }
+            parts.append(Segment(id: nextID, start: a, end: b, written: written, reserved: written, owner: nil))
+            nextID += 1
+        }
+        add(s.start, start, written: start)
+        add(start, end, written: kept)
+        add(end, s.end, written: s.end)
+        segments.replaceSubrange(i...i, with: parts)
     }
 
     /// Merges finished neighbours so the list stays short on very long downloads.

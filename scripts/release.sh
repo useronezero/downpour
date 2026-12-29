@@ -25,9 +25,9 @@ if [ -n "${NOTARY_PROFILE:-}" ]; then
   xcrun notarytool submit "$OUT/Downpour.dmg" --keychain-profile "$NOTARY_PROFILE" --wait
   xcrun stapler staple "$OUT/Downpour.dmg"
 fi
-scripts/make-extension.sh chrome "$OUT/Downpour-extension-Chrome.zip"
 cp "$OUT/Downpour.app/Contents/Resources/Downpour.xpi" "$OUT/Downpour-extension-Firefox.xpi"
-FILES=(Downpour.dmg Downpour.zip Downpour-extension-Chrome.zip Downpour-extension-Firefox.xpi)
+# Not the one for Chrome: whoever loads it from a file of their own never gets a newer one. The app has it, and keeps it up to date.
+FILES=(Downpour.dmg Downpour.zip Downpour-extension-Firefox.xpi)
 rm -f "$OUT"/*-source.tar.gz
 if [ "${SOURCES:-no}" = yes ]; then scripts/get-engine.sh --sources .build/engine; cp .build/engine/*-source.tar.gz "$OUT/"; FILES+=(yt-dlp-source.tar.gz mutagen-source.tar.gz); fi
 (cd "$OUT" && shasum -a 256 "${FILES[@]}" > SHA256SUMS)

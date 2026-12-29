@@ -41,6 +41,13 @@ public struct Login: Codable, Equatable, Sendable {
 }
 
 extension URL {
+    /// "https://x.com/a?token=b" → "https://x.com/a"
+    var withoutQuery: URL {
+        var parts = URLComponents(url: self, resolvingAgainstBaseURL: true)
+        parts?.query = nil
+        return parts?.url ?? URL(string: "about:blank")!
+    }
+
     /// The same address without "name:password@", and what was there.
     public var separated: (url: URL, user: String?, password: String?) {
         guard user != nil || password != nil, var parts = URLComponents(url: self, resolvingAgainstBaseURL: true) else { return (self, nil, nil) }

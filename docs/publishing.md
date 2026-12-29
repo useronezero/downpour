@@ -8,7 +8,7 @@
 4. Commit and push: `git push origin main`
 5. Then push a tag: `git tag v1.2.0 && git push origin v1.2.0`
 
-Wait until the [tests](../.github/workflows/test.yml) for `main` are green before you push the tag. GitHub then tests the app once more (without the browsers), builds it from that tag and publishes it ([release.yml](../.github/workflows/release.yml)). Everyone who has Downpour is offered it within a day. `scripts/release.sh` makes the same files on your own Mac.
+Wait until the [tests](../.github/workflows/test.yml) for `main` are green before you push the tag. GitHub then tests the app once more (without the browsers), builds it from that tag and publishes it ([release.yml](../.github/workflows/release.yml)). Everyone who has Downpour is offered it within a day. `SOURCES=yes scripts/release.sh` makes the same files on your own Mac.
 
 A release also contains the source of yt-dlp and of mutagen, a part of it (`yt-dlp-source.tar.gz` and `mutagen-source.tar.gz`). Their license, the GPL, asks for that: whoever gets the app must be able to get the source of these from the same place. So keep them there for as long as the app is there, and if you hand the app to people in another way, add them.
 
@@ -53,6 +53,8 @@ The form asks for these:
 ## Firefox
 
 Regular Firefox only installs extensions that Mozilla has signed. That is free, and for an extension that isn't listed in their store it takes a few minutes.
+
+Mozilla's [rules](https://extensionworkshop.com/documentation/publish/add-on-policies/) also count what an extension hands to a program on the same Mac. So the manifest says which data that is (`data_collection_permissions`), and Firefox shows it to people who add the extension. The rules don't allow data from private windows to be stored either. Downpour keeps such downloads in its list like all others (see [PRIVACY.md](../PRIVACY.md)), so that has to change before Mozilla gets to see it.
 
 1. Create an account and API keys at [addons.mozilla.org](https://addons.mozilla.org/developers/addon/api/key/).
 2. Unpack `Downpour-extension-Firefox.xpi` from a release into a folder, and in it run: `npx web-ext sign --channel=unlisted --api-key=… --api-secret=…`

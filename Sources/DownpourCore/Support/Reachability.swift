@@ -13,15 +13,19 @@ public final class Reachability: @unchecked Sendable {
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
             // "requiresConnection" covers on-demand VPNs: worth trying.
-            let now = path.status != .unsatisfied
-            let (changed, listeners): (Bool, [(Bool) -> Void]) = self.lock.withLock {
-                let changed = self.online != now
-                self.online = now
-                return (changed, Array(self.observers.values))
-            }
-            if changed { listeners.forEach { $0(now) } }
+            self.become(path.status != .unsatisfied)
         }
         monitor.start(queue: DispatchQueue(label: "downpour.reachability"))
+    }
+
+    /// The tests call this as well, because they can't unplug anything.
+    func become(_ now: Bool) {
+        let (changed, listeners): (Bool, [(Bool) -> Void]) = lock.withLock {
+            let changed = online != now
+            online = now
+            return (changed, Array(observers.values))
+        }
+        if changed { listeners.forEach { $0(now) } }
     }
 
     public var isOnline: Bool { lock.withLock { online } }

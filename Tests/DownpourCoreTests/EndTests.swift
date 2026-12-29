@@ -1,0 +1,124 @@
+import XCTest
+@testable import DownpourCore
+
+/// Every download has to come to an end, whatever happens in the middle of it.
+final class EndTests: XCTestCase {
+    private var folder: URL!
+    override func setUpWithError() throws {
+        folder = FileManager.default.temporaryDirectory.appendingPathComponent("end-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    }
+    override func tearDown() { try? FileManager.default.removeItem(at: folder) }
+
+    private final class Run {
+        let job: SegmentedDownload, limiter: RateLimiter, body: Data, hasEnded: XCTestExpectation
+        private(set) var result: Result<URL, DownloadError>?
+        init(_ server: MiniServer, _ connections: Int, _ limiter: RateLimiter, _ folder: URL, _ name: String) {
+            var options = EngineOptions()
+            options.connections = connections
+            self.limiter = limiter; body = server.body; hasEnded = XCTestExpectation(description: name)
+            job = SegmentedDownload(spec: RequestSpec(url: server.url), part: folder.appendingPathComponent(name + ".part"), state: folder.appendingPathComponent(name + ".state"), options: options, limiters: [limiter])
+            job.onEvent = { [weak self] event in
+                switch event {
+                case .ready: return
+                case .finished(let file): self?.result = .success(file)
+                case .failed(let error): self?.result = .failure(error)
+                }
+                self?.hasEnded.fulfill()
+            }
+        }
+        /// Whether somebody waits for the speed limit, and somebody before it has nothing to do.
+        var hasIdlersInFront: Bool {
+            let s = job.snapshot(), waits = s.connections.lastIndex { $0.status == .waiting }
+            return waits.map { w in s.connections[..<w].contains { $0.status == .idle } } ?? false
+        }
+        var isWhole: Bool { (try? result?.get()).flatMap { try? Data(contentsOf: $0) } == body }
+    }
+
+    /// Who waits for the speed limit has no request under way. When the limit is taken away, or there are to be fewer connections, somebody has to go on
+    /// with its range.
+    /// Whoever wants eight connections and gets one has to know why.
+    func testTheServerAllowsOnlyOne() async throws {
+        let body = Data((0..<2_000_000).map { UInt8(truncatingIfNeeded: $0 &* 31 >> 7) })
+        weak var server: FlexServer?
+        let real = try FlexServer { q in (server?.active ?? 0) > 1 ? .init(status: 503) : FlexServer.file(body, q, speed: 400_000) }
+        server = real
+        var options = EngineOptions()
+        options.connections = 8
+        let job = SegmentedDownload(spec: RequestSpec(url: real.url()), part: folder.appendingPathComponent("one"), state: folder.appendingPathComponent("one.state"), options: options, limiters: [])
+        async let file = job.run()
+        var seen = Set<Int?>()
+        while job.snapshot().received < 1_500_000 { seen.insert(job.snapshot().allowed); try await Task.sleep(for: .milliseconds(50)) }
+        XCTAssertTrue(seen.contains(1), "\(seen)")
+        let got = try await Data(contentsOf: file)
+        XCTAssertTrue(got == body)
+        // A server without a limit has none to speak of.
+        let free = try FlexServer { FlexServer.file(body, $0, speed: 400_000) }, other = SegmentedDownload(spec: RequestSpec(url: free.url()), part: folder.appendingPathComponent("two"), state: folder.appendingPathComponent("two.state"), options: options, limiters: [])
+        async let whole = other.run()
+        while other.snapshot().received < 1_500_000 { XCTAssertNil(other.snapshot().allowed); try await Task.sleep(for: .milliseconds(50)) }
+        _ = try await whole
+    }
+
+    func testNobodyWaitsForALimitThatHasGone() async throws {
+        let servers = try (0..<6).map { try MiniServer(size: 560_000 + $0 * 40_000) }
+        let runs = servers.enumerated().map { Run($1, 4, RateLimiter(bytesPerSecond: 200_000), folder, "\($0)") }
+        runs.forEach { $0.job.start() }
+        var met = 0
+        try await withThrowingTaskGroup(of: Bool.self) { group in
+            for (i, run) in runs.enumerated() {
+                group.addTask {
+                    while run.result == nil {
+                        try await Task.sleep(for: .milliseconds(5))
+                        guard run.hasIdlersInFront else { continue }
+                        if i % 3 == 2 { run.job.setConnections(1) } else { run.limiter.limit = 0; run.job.limitChanged() }
+                        return true
+                    }
+                    return false
+                }
+            }
+            for try await isMet in group where isMet { met += 1 }
+        }
+        XCTAssertGreaterThan(met, 0, "it never came to that")
+        await fulfillment(of: runs.map(\.hasEnded), timeout: 12)
+        XCTAssertEqual(runs.map(\.isWhole), runs.map { _ in true })
+    }
+
+    /// With several downloads under one limit, everybody waits for a few seconds after each piece. Meanwhile, others can fetch the last that is missing. This
+    /// takes 21 seconds, and there are three groups at once because it doesn't come to that with every file.
+    func testSeveralDownloadsUnderOneLimitAllEnd() async throws {
+        let servers = try (0..<12).map { try MiniServer(size: 920_000 + $0 * 21_000) }, limiters = (0..<3).map { _ in RateLimiter(bytesPerSecond: 200_000) }
+        let runs = servers.enumerated().map { Run($1, 16, limiters[$0 % 3], folder, "\($0)") }
+        runs.forEach { $0.job.start() }
+        await fulfillment(of: runs.map(\.hasEnded), timeout: 45)
+        XCTAssertEqual(runs.map(\.isWhole), runs.map { _ in true })
+    }
+
+    /// Where there is only one request for everything, it stops reading for as long as the limit wants.
+    func testALimitThatHasGoneHoldsNobodyBack() async throws {
+        let clip = Data(repeating: 200, count: 3_000_000), server = try PageServer(["/film.ts": .init(type: "video/mp2t", body: clip)]), limiter = RateLimiter(bytesPerSecond: 20_000)
+        let part = StreamPlan.Part(url: server.base.appendingPathComponent("film.ts"), duration: 1)
+        let job = PieceDownload([.init(isVideo: true, request: RequestSpec(url: server.base), parts: [part], container: "ts", id: "x")], work: folder, connections: 4, proxy: nil, limiters: [limiter])
+        let begun = Date(), task = Task { try await job.run {} }
+        try await Task.sleep(for: .seconds(1))
+        limiter.limit = 0
+        job.limitChanged()
+        let files = try await task.value
+        XCTAssertLessThan(Date().timeIntervalSince(begun), 5)
+        XCTAssertEqual(try Data(contentsOf: files[0]), clip)
+    }
+
+    /// Of a stream, there is always another piece to ask for. That is no reason to ask for one after the other as fast as the server can say no.
+    func testAServerThatSaysNoIsLeftInPeace() async throws {
+        for status in [503, 403] {
+            var replies: [String: PageServer.Reply] = [:]
+            for i in 0..<400 { replies["/\(i).ts"] = i < 10 ? .init(type: "video/mp2t", body: Data(repeating: UInt8(200 + i), count: 3000)) : .init(body: Data("no".utf8), status: status) }
+            let server = try PageServer(replies), parts = (0..<400).map { StreamPlan.Part(url: server.base.appendingPathComponent("\($0).ts"), duration: 1) }
+            let job = PieceDownload([.init(isVideo: true, request: RequestSpec(url: server.base), parts: parts, container: "ts", id: "\(status)")], work: folder, connections: 16, proxy: nil, limiters: [])
+            let task = Task { try await job.run {} }
+            try await Task.sleep(for: .seconds(5))
+            task.cancel()
+            _ = await task.result
+            XCTAssertLessThan(server.requests.count, 120, "\(status)")
+        }
+    }
+}

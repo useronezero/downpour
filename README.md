@@ -9,7 +9,7 @@
 ## Install
 
 1. [Download Downpour](https://github.com/useronezero/downpour/releases/latest/download/Downpour.dmg), open the file, and drag Downpour onto Applications.
-2. Open Downpour. The first time, macOS says that it can't check the app. Click **Done**, go to **System Settings > Privacy & Security**, scroll down, and click **Open Anyway**.
+2. Open Downpour. The first time, macOS says that it can't check the app. Click **Done**, go to **System Settings > Privacy & Security**, scroll down, click **Open Anyway**, and confirm with your password.
 3. Downpour shows you how to [connect your browser](#connect-your-browser).
 
 Step 2 is needed because Apple only vouches for apps from developers who pay for that. If you'd rather not take our word for it, all of the source is here, and every release is [built from it in public](.github/workflows/release.yml). Only yt-dlp, the part that understands sites like YouTube, comes ready-made from [its own project](https://github.com/yt-dlp/yt-dlp).
@@ -20,7 +20,7 @@ If you use Terminal, this does steps 1 and 2 for you:
 curl -fsSL https://raw.githubusercontent.com/useronezero/downpour/main/scripts/get.sh | bash
 ```
 
-After that, Downpour tells you when there is a new version, and installs it when you say so.
+After that, Downpour tells you when there is a new version, and installs it when you say so. The extension in your browser is renewed with it. Only in Firefox, you have to add the new one yourself, the same way as the first time.
 
 ## Connect your browser
 
@@ -31,16 +31,17 @@ Downpour shows you this window when you open it for the first time. Later it is 
 **Chrome, Edge, Brave, Arc, Vivaldi, Opera and others built on Chrome**
 1. Open the page for extensions: `chrome://extensions`, `edge://extensions` or `brave://extensions`.
 2. Turn on **Developer mode**. The switch is at the top right, in Edge on the left. Leave it on, because without it the browser turns the extension off again.
-3. Drag the folder **Downpour extension** from Downpour's window onto that page. You can also click **Load unpacked** there and drag it into the window that opens.
+3. Drag the folder **Downpour extension** from Downpour's window onto that page. You can also click **Load unpacked** there and drag it into the window that opens. Take the folder itself and not a copy, because Downpour keeps it up to date. If a browser has a copy, Downpour tells you.
 4. Downpour says that it is connected. Do the same in every browser you use.
+5. In most of them, the Downpour icon is behind the puzzle piece next to the address bar at first. Click that, and then the pin next to Downpour (in Edge, the eye), to always see it.
 
-**Firefox Developer Edition and Nightly**
+**Firefox Developer Edition and Nightly**, version 140 or newer
 1. Open `about:config`, search for `xpinstall.signatures.required`, and set it to `false`.
 2. Drag **Downpour for Firefox** from Downpour's window onto a Firefox window, and click **Add**.
 
 **Firefox:** not yet. It only accepts extensions that Mozilla has signed.
 
-**Safari** gives extensions no access to downloads. Drag links onto the Downpour window or its drop target (**Window > Drop target**), paste them with **+**, or have Downpour offer to download links you copy (**Settings > General**).
+**Safari** gives extensions no access to downloads. Drag links onto the Downpour window or its drop target (**Window > Drop target**), paste them with **+**, or have Downpour offer to download links you copy (**Settings > Links**).
 
 If another download manager's extension is on, turn it off. Otherwise both grab the same downloads.
 
@@ -58,7 +59,7 @@ If another download manager's extension is on, turn it off. Otherwise both grab 
 **Speed**
 - Splits each file over up to 32 connections. When one is done, it takes over part of what the slowest one still has to do.
 - Adapts to servers that allow fewer.
-- Limits speed or data when you want it to, for everything or for one download.
+- Limits the speed when you want it to, for everything or for one download, and how much is downloaded in a day.
 
 **Never starting over**
 - Continues after a lost connection, a restart, or a crash, if the server allows it.
@@ -68,21 +69,33 @@ If another download manager's extension is on, turn it off. Otherwise both grab 
 **Your browser**
 - Click on any file, on any site, and it goes straight to Downpour, before the browser has asked for it. That works for links, buttons, countdown pages and pop-ups, and even for links that only work once.
 - What doesn't look like a file beforehand is taken over the moment the browser is about to save it. If Downpour can't get something, the browser simply carries on.
+- What browsers show rather than save, such as a PDF or a picture, stays there, unless the link says that it is a download.
 - Hold Option while clicking to use the browser instead.
 
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/popup-dark.png"><img src="docs/popup-light.png" width="300" align="right" alt="The list behind the Downpour icon in the browser: each video of the page with its picture, title, length and qualities"></picture>
+
 **Videos and music**
-- A **Download** button appears on every video by itself. Click it and pick a quality, up to 8K, or only the sound.
+- A **Download** button appears on videos by itself. If there are several, it is on the one that plays or that you point at. Click it and pick a quality, up to 8K, or only the sound.
+- The Downpour icon next to the address bar lists the videos that a page has loaded, with their pictures, titles and lengths, so you can see which one is which.
 - YouTube and more than 1,000 other sites are understood directly. The engine for that, [yt-dlp](https://github.com/yt-dlp/yt-dlp), is built in and keeps itself up to date (you can turn that off), so there is nothing else to install.
-- Elsewhere, whatever a player fetches is caught as it plays.
+- Elsewhere, video and sound are caught as the player fetches them.
 - **Find downloadable content** goes through a whole page, with its players, scripts, data and embedded pages, and lists every video, song, picture, document and archive it can find.
 - No extension? Paste the address of a page into Downpour.
 
+<br clear="right">
+
 <p align="center"><img src="docs/videos.png" width="49%" alt="The button on a video, opened: qualities with running times and sizes, songs from the same page, and “Find downloadable content” at the bottom"> <img src="docs/finder.png" width="49%" alt="Everything found on a page: videos with a choice of quality, music, pictures, documents and more"></p>
+
+**File hosts and torrents**
+- With a premium account at Real-Debrid, AllDebrid, Debrid-Link, TorBox or Premiumize, files from 1fichier, Rapidgator and many other hosts come at full speed. Enter its key under **Settings > Links**. You can use several, in an order of your choice.
+- Magnet links and .torrent files work with them too: the service fetches the torrent, you choose the files, and Downpour downloads them.
 
 **Many files at once**
 - Choose from all the links on a page, or search a whole website for pictures, music or documents.
+- Copy links, or a piece of a web page with links in it, and Downpour offers to download the files, if you turn that on (**Settings > Links**).
 - Save a website to read offline.
 - Queues with their own schedule. They can try again after errors, keep files up to date, and put the Mac to sleep or shut it down when they are done.
+- Your Mac stays awake until everything has been downloaded, even with the lid closed if you want that. Then it can go to sleep by itself, unless somebody is using it.
 - Numbered series: `https://example.com/photo[01-20].jpg`
 - Look inside a ZIP before downloading it, and take only the files you need.
 
@@ -95,6 +108,7 @@ If another download manager's extension is on, turn it off. Otherwise both grab 
 | Refresh download address | **Update link** |
 | Site grabber | **File > Grab a website** |
 | Scheduler, queues, synchronization queue | **Settings > Queues** |
+| Turn off computer when done | **Settings > General > Then put it to sleep**, or **Options** in the window of a download |
 | Download limits | **Settings > Speed** |
 | Connection exceptions for a server | **Settings > Speed** |
 | Categories | **Settings > Folders** |
@@ -103,20 +117,23 @@ If another download manager's extension is on, turn it off. Otherwise both grab 
 | Import and export, `.ef2` files | **File > Import a list**, **File > Export links** |
 | Virus checking | macOS checks downloaded apps itself. For another scanner: **Settings > General > Hand it to a program** |
 
-What IDM has and Downpour doesn't: about 30 languages (Downpour is in English), MMS, and dial-up.
+What IDM has and Downpour doesn't: about 30 languages (Downpour is in English), proxies that want a password, MMS, and dial-up.
 
 ## Good to know
 
 - Many connections help most when a server limits the speed of each one. They can't make your internet connection faster than it is.
-- Videos protected by DRM (Netflix, Disney+ and similar, and some on other sites) and live streams can't be downloaded.
+- Videos protected by DRM (Netflix, Disney+ and similar, and some on other sites) and live streams can't be downloaded. Videos that are only encrypted in the streaming standard's own way can.
+- Torrents need a link service. Downpour doesn't fetch them from other people's computers itself.
 - 4K from YouTube needs a player such as [IINA](https://iina.io) or VLC on many Macs, because Apple's own can't show it. 1080p and below play everywhere.
+- Closing the lid puts a MacBook to sleep as always, unless you turn on **Settings > General > Even with the lid closed**. That works while it is plugged in. The screen turns off, and the Mac goes to sleep after the last download, or if you unplug it or a second screen.
+- In private windows, the extension only works if you allow that in the browser's settings for it. What you download there is in Downpour's list like everything else.
 - A file that a page puts together itself, or sends as the answer to a form, stays with the browser, because nobody can ask for it a second time.
 - Please only download what you have the right to.
 - Scripts can add downloads too: `open "downpour://add?url=https://example.com/file.zip"`. Downpour asks first, and fetches nothing before you say yes.
 
 ## Privacy
 
-Downpour has no accounts and collects nothing. It talks to the servers you download from, and to GitHub to look for new versions of itself and of its video engine. You can turn both off. [The details](PRIVACY.md).
+Downpour has no accounts and collects nothing. It talks to the servers you download from, to your link service if you have set one up, and to GitHub, to look for new versions of itself and of its video engine. You can turn that last part off. [The details](PRIVACY.md).
 
 ## Build it yourself
 

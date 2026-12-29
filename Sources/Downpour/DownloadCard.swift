@@ -29,22 +29,29 @@ struct DownloadCard: View {
     @State private var inside = Inside.closed
     /// Which files of the ZIP to take.
     @State private var picked = Set<Int64>()
+    /// Which files of a torrent to take. All of them, until the user takes some away.
+    @State private var wanted = Set<String>()
+    @State private var password = ""
+
+    private var isTorrent: Bool { if case .service(let order) = d.record.source { order.isTorrent } else { false } }
+    private var torrentFiles: [RemoteFile] { isTorrent && d.contents.count > 1 ? d.contents : [] }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             header
-            if stage == .running { figures }
+            if stage == .running { Figures(d: d) }
             VStack(spacing: 8) {
-                Gauge(spans: spans, speed: d.speed, isActive: d.isRunning && [.downloading, .connecting].contains(d.live.phase), tint: d.tint)
-                    .frame(height: stage == .running ? 120 : stage == .asking ? 44 : 10)
+                // While the user chooses among the files of a torrent, there is nothing to see yet.
+                if stage != .asking || torrentFiles.isEmpty { Level(d: d, isDone: stage == .done).frame(height: stage == .running ? 120 : stage == .asking ? 44 : 10) }
                 if stage != .done { caption }
             }
             trouble
             switch stage {
             case .asking:
                 if case .open(let index) = inside { ZipContents(index: index, picked: $picked) }
+                if !torrentFiles.isEmpty { TorrentContents(files: torrentFiles, picked: $wanted) }
                 destination
-            case .running: if showsConnections { connectionList }
+            case .running: if showsConnections { ConnectionList(d: d) }
             case .done: EmptyView()
             }
             actions
@@ -55,13 +62,14 @@ struct DownloadCard: View {
         .animation(.smooth(duration: 0.3), value: stage)
         .onAppear { name = d.record.name; follow(); if Snapshots.isRunning, isZip { look() } }
         .onChange(of: d.record.name) { if !nameIsMine { name = d.record.name; follow() } }
+        .onChange(of: d.contents, initial: true) { wanted = Set(d.contents.map(\.path)) }
     }
 
     // MARK: Top
 
     private var header: some View {
         HStack(spacing: 14) {
-            Image(nsImage: stage == .asking ? IconCache.icon(for: name) : d.icon).resizable().frame(width: 48, height: 48)
+            Image(nsImage: stage == .asking && !isTorrent ? IconCache.icon(for: name) : d.icon).resizable().frame(width: 48, height: 48)
                 .onDrag { stage == .done ? NSItemProvider(contentsOf: d.record.file) ?? NSItemProvider() : NSItemProvider() }
                 .help(stage == .done ? "Drag this to wherever you need the file" : "")
             VStack(alignment: .leading, spacing: 5) {
@@ -74,7 +82,8 @@ struct DownloadCard: View {
                 HStack {
                     Text(stage == .done ? summary : d.host).lineLimit(1).truncationMode(.middle)
                     Spacer()
-                    if stage == .asking { Text(d.total != nil ? Words.size(d.total) : d.live.phase == .connecting ? "Checking size" : "Size unknown").monospacedDigit() }
+                    if stage == .asking, d.isElsewhere { if let size = torrentSize { Text(Words.size(size)).monospacedDigit() } }
+                    else if stage == .asking { Text(d.record.total != nil ? Words.size(d.record.total) : d.phase == .connecting ? "Checking size" : "Size unknown").monospacedDigit() }
                 }
                 .foregroundStyle(.secondary)
             }
@@ -87,36 +96,112 @@ struct DownloadCard: View {
         return "\(size) in \(time), \(Words.speed(average)) on average"
     }
 
-    private var figures: some View {
-        HStack(alignment: .lastTextBaseline, spacing: 30) {
-            Text(Words.percent(d.progress) ?? (d.isRunning ? Words.size(d.received) : "0%")).font(.numerals(54)).foregroundStyle(d.tint).contentTransition(Snapshots.isRunning ? .identity : .numericText())
-            Spacer()
-            // Dashes would only draw attention to there being nothing to say.
-            if d.speed > 0 { figure(Words.speed(d.speed), "Speed") }
-            if d.speed > 0, let left = Words.time(d.eta) { figure(left, "Time left") }
+    // MARK: What moves
+    // These change several times a second. As views of their own, so that the rest of the window isn't made again with them.
+
+    private struct Figures: View {
+        let d: Download
+        var body: some View {
+            HStack(alignment: .lastTextBaseline, spacing: 30) {
+                // Not `.numericText()`: with a number that changes several times a second, it costs more than everything else in this
+                // window together, and macOS 27.2 keeps about 100 MB for it, even after the window has been closed.
+                let fades = d.progress != nil && !Snapshots.isRunning
+                // Each character by itself, so that only those fade that change, and quickly enough to be done before the next one.
+                HStack(spacing: 0) { ForEach(Array(share.enumerated()), id: \.offset) { Text(String($0.element)).contentTransition(fades ? .opacity : .identity) } }
+                    .font(.numerals(54)).foregroundStyle(d.tint).animation(fades ? .easeOut(duration: 0.2) : nil, value: share)
+                    .accessibilityElement(children: .ignore).accessibilityLabel(share)
+                Spacer()
+                if d.isRunning, let speed = d.live.speedElsewhere { figure(Words.speed(speed), "At your link service") }
+                // Dashes would only draw attention to there being nothing to say.
+                if d.speed > 0 { figure(Words.speed(d.speed), "Speed") }
+                if d.speed > 0, let left = Words.time(d.eta) { figure(left, "Time left") }
+            }
+            .padding(.vertical, -6)
         }
-        .padding(.vertical, -6)
-        .animation(.default, value: d.progress)
-    }
 
-    private func figure(_ value: String, _ label: String) -> some View {
-        VStack(alignment: .trailing, spacing: 0) {
-            Text(value).font(.numerals(24, .medium)).contentTransition(Snapshots.isRunning ? .identity : .numericText())
-            Text(label).font(.callout).foregroundStyle(.secondary)
+        private var share: String { Words.percent(d.progress) ?? (d.isRunning && !d.isElsewhere ? Words.size(d.received) : "0%") }
+
+        private func figure(_ value: String, _ label: String) -> some View {
+            VStack(alignment: .trailing, spacing: 0) {
+                Text(value).font(.numerals(24, .medium))
+                Text(label).font(.callout).foregroundStyle(.secondary)
+            }
         }
     }
 
-    // MARK: Gauge
+    private struct Level: View {
+        let d: Download
+        let isDone: Bool
+        var body: some View { Gauge(spans: spans, speed: d.speed, isActive: d.isRunning && [.downloading, .connecting].contains(d.phase), tint: d.tint) }
 
-    private var spans: [Stretch] {
-        if stage == .done { return [Stretch(start: 0, filled: 1, end: 1, active: false)] }
-        if !d.live.spans.isEmpty { return d.live.spans }
-        return d.isRunning && d.total == nil ? [] : [Stretch(start: 0, filled: d.progress ?? 0, end: 1, active: false)]
+        private var spans: [Stretch] {
+            if isDone { return [Stretch(start: 0, filled: 1, end: 1, active: false)] }
+            if !d.live.spans.isEmpty { return d.live.spans }
+            return d.isRunning && d.total == nil ? [] : [Stretch(start: 0, filled: d.progress ?? 0, end: 1, active: false)]
+        }
     }
+
+    private struct Amount: View {
+        let d: Download
+        let isAsking: Bool
+        var body: some View { Text(text).monospacedDigit() }
+
+        private var text: String {
+            if isAsking, d.status == .paused { return "Nothing has been fetched yet" }
+            if isAsking { return d.status == .finished ? "Already downloaded while you decide" : d.isElsewhere ? Words.status(d) : d.received > 0 ? "Already fetching, \(Words.size(d.received)) so far" : Words.status(d) }
+            if d.isElsewhere, d.isRunning { return d.total.map { "About \(Words.size($0))" } ?? " " }
+            guard let total = d.total else { return Words.size(d.received) }
+            return "\(Words.size(d.received)) of \(d.live.totalIsExact ? "" : "about ")\(Words.size(total))"
+        }
+    }
+
+    /// How many connections there are, and a button that shows them.
+    private struct Connections: View {
+        let d: Download
+        @Binding var isOpen: Bool
+        var body: some View {
+            if let text {
+                Button { withAnimation(.smooth(duration: 0.25)) { isOpen.toggle() } } label: {
+                    HStack(spacing: 4) { Text(text); Image(systemName: "chevron.down").imageScale(.small).rotationEffect(.degrees(isOpen ? 180 : 0)) }
+                }
+                .buttonStyle(.plain).help(d.live.allowed == nil ? "Show what each connection is doing" : "The server turns away all others. Downpour asks again now and then")
+            } else if d.status == .paused { Text("Paused") } else { StatusText(d: d) }
+        }
+
+        private var text: String? {
+            guard d.isRunning, d.phase == .downloading else { return nil }
+            let n = d.live.connections.count { $0.status == .receiving || $0.status == .waiting }
+            guard n > 0 else { return nil }
+            return (n == 1 ? "1 connection" : "\(n) connections") + (d.live.allowed.map { n >= $0 } == true ? ", the server’s limit" : "")
+        }
+    }
+
+    private struct ConnectionList: View {
+        let d: Download
+        var body: some View {
+            ScrollView {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 26), count: 2), spacing: 6) {
+                    ForEach(Array(d.live.connections.enumerated()), id: \.element.id) { n, c in
+                        HStack {
+                            Text("\(n + 1)").foregroundStyle(.tertiary).frame(width: 18, alignment: .trailing)
+                            Text(c.status == .receiving ? Words.speed(c.speed) : c.status == .connecting ? "Connecting" : c.status == .waiting ? "Holding back" : "Idle")
+                                .foregroundStyle(c.status == .receiving ? .primary : .secondary)
+                            Spacer()
+                            Text(Words.size(c.received)).foregroundStyle(.secondary)
+                        }
+                        .font(.callout).monospacedDigit()
+                    }
+                }
+            }
+            .frame(height: 164)
+        }
+    }
+
+    // MARK: Below the gauge
 
     private var caption: some View {
         HStack {
-            Text(amount).monospacedDigit()
+            Amount(d: d, isAsking: stage == .asking)
             Spacer()
             if stage == .asking, isZip {
                 switch inside {
@@ -127,14 +212,9 @@ struct DownloadCard: View {
                 }
             }
             if stage == .running {
-                if let connections {
-                    Button { withAnimation(.smooth(duration: 0.25)) { showsConnections.toggle() } } label: {
-                        HStack(spacing: 4) { Text(connections); Image(systemName: "chevron.down").imageScale(.small).rotationEffect(.degrees(showsConnections ? 180 : 0)) }
-                    }
-                    .buttonStyle(.plain).help("Show what each connection is doing")
-                } else { Text(d.status == .paused ? "Paused" : Words.status(d)) }
+                Connections(d: d, isOpen: $showsConnections)
                 Spacer()
-                Text(!d.isRunning || d.resumable == nil ? " " : d.resumable! ? "Can be paused" : "Can't be paused")
+                Text(!d.isRunning || d.resumable == nil ? " " : d.isElsewhere ? "Then it comes here" : d.resumable! ? "Can be paused" : "Can’t be paused")
             }
         }
         .font(.callout).foregroundStyle(.secondary)
@@ -155,40 +235,11 @@ struct DownloadCard: View {
     }
 
     /// The chosen files, or nil for the archive as it is.
+    private var torrentSize: Int64? { let sizes = d.contents.compactMap(\.size); return sizes.isEmpty ? nil : sizes.reduce(0) { $0.plus($1) } }
+    private var someFiles: [String]? { torrentFiles.isEmpty || wanted.count == torrentFiles.count ? nil : torrentFiles.map(\.path).filter(wanted.contains) }
     private var picking: [ZipIndex.Entry]? {
         guard case .open(let index) = inside, picked.count < index.entries.count else { return nil }
         return index.entries.filter { picked.contains($0.id) }
-    }
-
-    private var amount: String {
-        if stage == .asking, d.status == .paused { return "Nothing has been fetched yet" }
-        if stage == .asking { return d.status == .finished ? "Already downloaded while you decide" : d.received > 0 ? "Already fetching, \(Words.size(d.received)) so far" : Words.status(d) }
-        guard let total = d.total else { return Words.size(d.received) }
-        return "\(Words.size(d.received)) of \(d.live.totalIsExact ? "" : "about ")\(Words.size(total))"
-    }
-
-    private var connections: String? {
-        guard d.isRunning, d.live.phase == .downloading else { return nil }
-        let n = d.live.connections.count { $0.status == .receiving || $0.status == .waiting }
-        return n == 0 ? nil : n == 1 ? "1 connection" : "\(n) connections"
-    }
-
-    private var connectionList: some View {
-        ScrollView {
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 26), count: 2), spacing: 6) {
-                ForEach(Array(d.live.connections.enumerated()), id: \.element.id) { n, c in
-                    HStack {
-                        Text("\(n + 1)").foregroundStyle(.tertiary).frame(width: 18, alignment: .trailing)
-                        Text(c.status == .receiving ? Words.speed(c.speed) : c.status == .connecting ? "Connecting" : c.status == .waiting ? "Holding back" : "Idle")
-                            .foregroundStyle(c.status == .receiving ? .primary : .secondary)
-                        Spacer()
-                        Text(Words.size(c.received)).foregroundStyle(.secondary)
-                    }
-                    .font(.callout).monospacedDigit()
-                }
-            }
-        }
-        .frame(height: 164)
     }
 
     // MARK: Problems and their fixes
@@ -223,6 +274,22 @@ struct DownloadCard: View {
                     Label(error == .differentFile ? error.message : "This link has expired", systemImage: "link").fontWeight(.medium).foregroundStyle(d.tint).fixedSize(horizontal: false, vertical: true)
                 }
                 UpdateLinkFields(d: d, center: center) { state.isUpdatingLink = false }
+            }
+        } else if d.record.error == .passwordRequired {
+            Panel {
+                Text("This file has a password. The page that the link is from usually says which.").fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    SecureField("Password", text: $password).textFieldStyle(.roundedBorder).labelsHidden().onSubmit { if !password.isEmpty { center.unlock(d, password: password) } }
+                    Button("Continue") { center.unlock(d, password: password) }.disabled(password.isEmpty)
+                }
+            }
+        } else if case .service(let problem)? = d.record.error, case .service(let order)? = d.record.source {
+            Panel {
+                Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(d.tint).fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button("Link services…") { windows.showSettings(.links) }
+                    if let url = order.isTorrent ? d.record.page : d.record.request.url { Button("Open web page") { NSWorkspace.shared.open(url) } }
+                }
             }
         } else if let problem = Words.problem(d) {
             Panel { Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(d.tint).fixedSize(horizontal: false, vertical: true) }
@@ -325,9 +392,9 @@ struct DownloadCard: View {
                 Button("Cancel", role: .cancel) { windows.closeCard(d) }.keyboardShortcut(.cancelAction)
                 Spacer()
                 if d.status == .failed { Button("Try again") { center.begin(d) } }
-                later.disabled(d.status == .finished && picking == nil || picking?.isEmpty == true)
-                primary(picking.map { $0.count == 1 ? "Download 1 file" : "Download \($0.count) files" } ?? "Download") { accept(later: false) }
-                    .disabled(d.status == .failed || picking?.isEmpty == true)
+                later.disabled(d.status == .finished && picking == nil || picking?.isEmpty == true || someFiles?.isEmpty == true)
+                primary((picking?.count ?? someFiles?.count).map { $0 == 1 ? "Download 1 file" : "Download \($0) files" } ?? "Download") { accept(later: false) }
+                    .disabled(d.status == .failed || picking?.isEmpty == true || someFiles?.isEmpty == true)
             case .running:
                 options
                 Spacer()
@@ -336,7 +403,7 @@ struct DownloadCard: View {
                 else if d.canPause { primary("Pause") { center.pause(d) } }
                 else { primary(d.status == .failed ? "Try again" : "Resume") { center.begin(d) } }
             case .done:
-                Toggle("Don't show this again", isOn: Binding { !center.settings.showCompleteWindow } set: { center.settings.showCompleteWindow = !$0 }).foregroundStyle(.secondary)
+                Toggle("Don’t show this again", isOn: Binding { !center.settings.showCompleteWindow } set: { center.settings.showCompleteWindow = !$0 }).foregroundStyle(.secondary)
                 Spacer()
                 Button("Close") { windows.closeCard(d) }.keyboardShortcut(.cancelAction)
                 Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([d.record.file]); windows.closeCard(d) }
@@ -346,7 +413,7 @@ struct DownloadCard: View {
     }
 
     private func accept(later: Bool, queue: String = Queue.main) {
-        windows.accept(d, name: name, folder: folder, later: later, queue: queue, picking: picking)
+        windows.accept(d, name: name, folder: folder, later: later, queue: queue, picking: picking, files: someFiles)
     }
 
     @ViewBuilder private var later: some View {

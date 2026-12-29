@@ -35,6 +35,8 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
     private var meter = SpeedMeter()
     private var failures = 0
     private var lastProblem: DownloadError?
+    /// When something last came.
+    private var lastNews = monotonicNow()
     private var stopping: [() -> Void] = []
     private var lastSave = 0.0
 
@@ -98,7 +100,7 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
                 workers.forEach { $0.meter.sample($0.bytes, at: now) }
                 if !isRunning { return .stop }
                 if map?.isComplete == true, workers.isEmpty { return .done }
-                if let lastProblem, workers.isEmpty, lastProblem.isPermanent || failures > 8 || starts > 5 { return .fail(lastProblem) }
+                if let lastProblem, workers.isEmpty, lastProblem.isPermanent || failures > 8 && now - lastNews > options.patience || starts > 5 { return .fail(lastProblem) }
                 // One too many may have been a passing problem. Try again now and then.
                 if wanted < most, now > growAt { wanted += 1; growAt = now + 10 }
                 if map?.isComplete != true, workers.count < (map == nil || !canResume ? 1 : wanted), failures == 0 || workers.isEmpty { return .more }
@@ -297,6 +299,7 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
         w.position += Int64(count)
         let isDone: Bool = lock.withLock {
             w.bytes += Int64(count)
+            lastNews = monotonicNow()
             guard map != nil else { streamed += Int64(count); return false }
             return map!.commit(for: w.id)
         }

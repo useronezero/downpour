@@ -83,10 +83,34 @@ enum Muxer {
     static func container(of file: URL) -> String? {
         guard let head = beginning(of: file), head.count >= 12 else { return nil }
         if head.starts(with: [0x1A, 0x45, 0xDF, 0xA3]) { return "webm" }
-        if ["ftyp", "styp", "moov", "moof", "sidx"].contains(String(decoding: head[4..<8], as: UTF8.self)) { return "mp4" }
+        if ["ftyp", "styp", "moov", "moof", "sidx", "emsg", "prft"].contains(String(decoding: head[4..<8], as: UTF8.self)) { return "mp4" }
         if head.count == 377, head[0] == 0x47, head[188] == 0x47, head[376] == 0x47 { return "ts" }
         if head[0] == 0xFF, head[1] & 0xF6 == 0xF0 { return "aac" }
         return nil
+    }
+
+    /// Whether there are pictures and sound in a film, and not only noise that looks like them from the outside. macOS says so when it
+    /// decodes them. What it doesn't know is no reason for doubt, and neither is one damaged place, or a silent one that needed no key.
+    /// - Parameter times: where to look, in seconds. The first is where it begins.
+    static func isReadable(_ film: URL, at times: [Double]) async -> Bool {
+        let asset = AVURLAsset(url: film)
+        for (type, settings) in [(AVMediaType.video, [kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)]), (.audio, [AVFormatIDKey: Int(kAudioFormatLinearPCM)])] {
+            guard let track = try? await asset.loadTracks(withMediaType: type).first else { continue }
+            var good = 0, bad = 0
+            for time in times {
+                guard let reader = try? AVAssetReader(asset: asset), case let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings), reader.canAdd(output) else { continue }
+                reader.timeRange = CMTimeRange(start: CMTime(seconds: time, preferredTimescale: 600), duration: CMTime(value: 2, timescale: 1))
+                reader.add(output)
+                reader.startReading()
+                // A single moment of noise can pass for sound. Two seconds of it can't.
+                var isThere = false
+                while output.copyNextSampleBuffer() != nil { isThere = true }
+                if (reader.error as? AVError)?.code == .decodeFailed { bad += 1 } else if isThere { good += 1 }
+            }
+            // Not every film has pictures that can stand alone, except for the first. Then it can only be read from there.
+            if type == .video ? bad > 0 && good == 0 : bad > good { return false }
+        }
+        return true
     }
 
     private static func run(_ ffmpeg: URL, _ inputs: [Input], to output: URL, extra: [String]) async throws -> Bool {

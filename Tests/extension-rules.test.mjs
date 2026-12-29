@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import test from 'node:test';
 import '../Extension/files.js';
-import { addressOf, classify, cleanTitle, cookiesToSend, defaults, isSamePage, leadsFrom, marksIn, mayMention, merge, nameOf, nameOfFile, namesSet, needsTool, newestFirst, playedBy, referrerFor, remember, shouldTake, storeForbids, summary, tally, willBeSaved } from '../Extension/rules.js';
+import { clock, marksOf, matchUp, addressOf, classify, cleanTitle, cookiesToSend, defaults, isSamePage, leadsFrom, marksIn, mayMention, merge, nameOf, nameOfFile, namesSet, needsTool, newestFirst, playedBy, referrerFor, remember, shouldTake, storeForbids, summary, tally, willBeSaved } from '../Extension/rules.js';
 
 const item = o => ({ url: 'https://dl.example.com/a.zip', filename: 'a.zip', totalBytes: 5e6, ...o });
 const get = { method: 'GET' };
@@ -288,4 +289,54 @@ test('names', () => {
   for (const [title, url] of [['Rain - BBC News', 'https://www.bbc.co.uk/'], ['Rain | Vimeo', 'https://player.vimeo.com/video/1'], ['Rain - Watch on SiteName', 'https://sitename.to/']]) assert.equal(cleanTitle(title, url), 'Rain');
   assert(needsTool('https://m.youtube.com/watch?v=1') && !needsTool('https://notyoutube.com/'));
   assert(storeForbids('https://m.youtube.com/watch?v=1') && storeForbids('https://youtu.be/x') && storeForbids('https://www.youtube-nocookie.com/embed/x') && !storeForbids('https://vimeo.com/1'));
+});
+
+test('knows the pages behind which a link service finds a file', () => {
+  const { isHosted } = globalThis.downpourFiles, settings = { ...defaults, serviceHosts: ['hoster.test', '1fichier.com'] }, is = (url, more) => isHosted(url, { ...settings, ...more });
+  for (const url of ['https://hoster.test/file/abc123', 'https://www.hoster.test/abc123/rain.rar.html', 'https://1fichier.com/?a1b2c3d4e5', 'https://hoster.test/#!abcdef', 'https://down.hoster.test/d/abc123']) assert(is(url), url);
+  for (const url of ['https://hoster.test/', 'https://hoster.test/faq', 'https://hoster.test/premium/plans', 'https://hoster.test/login?next=somewhere', 'https://nothoster.test/file/abc123', 'ftp://hoster.test/file/abc123', 'nonsense']) assert(!is(url), url);
+  assert(!is('https://hoster.test/file/abc123', { captureOn: false })); assert(!is('https://hoster.test/file/abc123', { skipHosts: ['hoster.test'] })); assert(!is('https://hoster.test/file/abc123', { serviceHosts: [] })); assert(!isHosted('https://hoster.test/file/abc123', undefined));
+});
+
+test('finds out which player shows what', () => {
+  const offer = (url, lasts, item) => ({ url, lasts, choices: [{ label: 'Video' }], item }), at = n => `https://cdn.test/v/${n}/i.m3u8`, names = (offers, players, now = 0) => { const m = matchUp(offers, players, now); return offers.map(o => m.get(o)?.t ?? '-').join(' '); };
+  assert.deepEqual(marksOf('https://v.redd.it/abcd1234xyz/HLSPlaylist.m3u8?a=1&v=1'), ['v.redd.it/abcd1234xyz/HLSPlaylist.m3u8?a=1&v=1', 'v.redd.it/abcd1234xyz/HLSPlaylist.m3u8', 'abcd1234xyz']); assert.deepEqual(marksOf('nonsense'), []); assert.deepEqual(marksOf('https://cdn.test/1920x1080/i.mp4'), ['cdn.test/1920x1080/i.mp4']);
+  // By its own address, by what is written next to it, by the frame, and by when it began and how long it lasts.
+  assert.equal(names([offer(at('one11'), 10)], [{ t: 'a', source: at('one11') }, { t: 'b', duration: 10 }]), 'a');
+  assert.equal(names([offer(at('one111'), 10), offer(at('two222'), 10)], [{ t: 'a', duration: 10, marks: [] }, { t: 'b', duration: 10, marks: ['one111'] }]), 'b a');
+  assert.equal(names([offer(at('x'), 10, { frame: 7, time: 0 })], [{ t: 'a', frame: 0, duration: 10, marks: [] }, { t: 'b', frame: 7, duration: 10, marks: [] }]), 'b');
+  assert.equal(names([offer(at('x'), 6.02, { time: 1000 }), offer(at('y'), 6.03, { time: 60000 })], [{ t: 'late', duration: 6.02, age: 2000, marks: [] }, { t: 'early', duration: 6.02, age: 61000, marks: [] }], 62000), 'early late');
+  // What says nothing is no reason to guess: a number that is on both, another length, two that could be it.
+  assert.equal(names([offer(at('one111'), 10)], [{ t: 'a', duration: 30, marks: ['one111'] }, { t: 'b', duration: 40, marks: ['one111'] }]), '-');
+  assert.equal(names([offer(at('x'), 10)], [{ t: 'a', duration: 10, marks: [] }, { t: 'b', duration: 10, marks: [] }]), '-'); assert.equal(names([offer(at('x'), 0)], [{ t: 'a', marks: [] }]), '-');
+  // A video can come in two versions, and both are its.
+  assert.equal(names([offer(at('one111') + '?hls', 10), offer(at('one111') + '?dash', 10)], [{ t: 'a', duration: 10, marks: ['one111'] }, { t: 'b', duration: 20, marks: [] }]), 'a a');
+  assert.deepEqual([87, 3723, 0.4, NaN, 1e9].map(clock), ['1:27', '1:02:03', undefined, undefined, undefined]);
+});
+
+test('never gives a video the name of another one', () => {
+  const at = n => `https://cdn.test/v/${n}/i.m3u8`, offer = (url, lasts, time) => ({ url, lasts, choices: [{ label: 'Video' }], item: { kind: 'stream', frame: 0, time } }), file = (url, time) => ({ url, choices: [{ url }], item: { kind: 'file', frame: 0, time } });
+  const names = (offers, players, now) => { const m = matchUp(offers, players, now); return offers.map(o => m.get(o)?.t ?? '-').join(' '); }, marks = ['rain1111', 'snow2222', 'hail3333'];
+  // A course has one player and all of its lessons in an attribute around it. Three have been watched, and the last one is there now.
+  assert.equal(names([offer(at('rain1111'), 100, 1000), offer(at('snow2222'), 200, 21000), offer(at('hail3333'), 300, 41000)], [{ t: 'now', duration: 300, age: 21000, frame: 0, marks }], 62000), '- - now');
+  // The player says itself which file it plays, and the page has links to the others next to it.
+  assert.equal(names([file('https://cdn.test/a-abc111.mp4', 1000), file('https://cdn.test/b-abc222.mp4', 21000)], [{ t: 'b', source: 'https://cdn.test/b-abc222.mp4', duration: 200, age: 41000, frame: 0, marks: ['abc111'] }], 62000), '- b');
+  // The next one is loaded ahead, and the page has a link to it. A second player keeps the first from being the only one.
+  assert.equal(names([offer(at('now11111'), 100, 1000), offer(at('next2222'), 240, 3000)], [{ t: 'now', duration: 100, age: 61000, frame: 0, marks: ['next2222'] }, { t: 'advert', duration: 15, age: 61000, frame: 0, marks: [] }], 62000), 'now -');
+  // An app has gone from one page to another, where something lasts as long as what was there before.
+  assert.equal(names([offer(at('new'), 30.1, 60000)], [{ t: 'holiday', duration: 30, age: 600000, frame: 0, marks: [], isGone: true }], 62000), '-');
+  // What was loaded ahead and only plays much later is still that player's.
+  assert.equal(names([offer(at('ahead'), 30.1, 1000)], [{ t: 'ahead', duration: 30, age: 5000, frame: 0, marks: [], isGone: true }], 62000), 'ahead');
+});
+
+test('agrees with the app about the pages of file hosts', () => {
+  const lines = fs.readFileSync(new URL('services/links.txt', import.meta.url), 'utf8').split('\n').filter(l => l && !l.startsWith('#')).map(l => l.split(' '));
+  for (const [what, site, url] of lines) assert.equal(globalThis.downpourFiles.isHosted(url, { ...defaults, serviceHosts: ['another.test', site] }), what === 'file', url);
+  assert(lines.length > 80);
+  // The service may know a whole site and a part of it.
+  assert(globalThis.downpourFiles.isHosted('https://s1.hoster.test/d/abc123', { ...defaults, serviceHosts: ['hoster.test', 's1.hoster.test'] }));
+});
+
+test('leaves the ordinary pages of file hosts to the browser', () => {
+  for (const path of ['payment?webmaster=123456', 'support/how-it-works', 'tarifs.html', 'sign-up?ref=abcdef1', 'affiliate/12345678', 'dmca-policy/report-abuse']) assert(!globalThis.downpourFiles.isHosted('https://hoster.test/' + path, { ...defaults, serviceHosts: ['hoster.test'] }), path);
 });

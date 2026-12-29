@@ -472,9 +472,9 @@ final class MP4Tests: XCTestCase {
 
 // MARK: - A maker and a reader of small MP4 files
 
-private func be<T: FixedWidthInteger>(_ list: [T]) -> Data { list.reduce(into: Data()) { d, v in withUnsafeBytes(of: v.bigEndian) { d.append(contentsOf: $0) } } }
-private func be<T: FixedWidthInteger>(_ v: T) -> Data { be([v]) }
-private func el(_ type: String, _ body: Data...) -> Data { let all = body.reduce(Data(), +); return be(UInt32(all.count + 8)) + Data(type.utf8) + all }
+func be<T: FixedWidthInteger>(_ list: [T]) -> Data { list.reduce(into: Data()) { d, v in withUnsafeBytes(of: v.bigEndian) { d.append(contentsOf: $0) } } }
+func be<T: FixedWidthInteger>(_ v: T) -> Data { be([v]) }
+func el(_ type: String, _ body: Data...) -> Data { let all = body.reduce(Data(), +); return be(UInt32(all.count + 8)) + Data(type.utf8) + all }
 
 /// Makes small MP4 files, either with one table for everything, or in pieces with a table each.
 struct Reel {
@@ -488,6 +488,8 @@ struct Reel {
     var repeats = 1
     /// Nonsense for the time of a piece, and for the number and the size of its samples.
     var nonsense: (time: UInt64, count: UInt32, size: UInt32)?
+    /// How its samples are encrypted, if it is in pieces.
+    var cover: Cover?
 
     static func entry(_ type: String, _ inside: Data) -> Data {
         el(type, Data(count: 6), be(UInt16(1)), ["avc1", "av01", "encv", "hev1"].contains(type) ? Data(count: 16) + be([1920, 1080] as [UInt16]) + Data(count: 50) : Data(count: 8) + be([2, 16, 0, 0] as [UInt16]) + be(UInt32(48000 << 16)), inside)
@@ -528,7 +530,8 @@ struct Reel {
     }
     private var trex: Data { el("trex", be([0, id] + (usualInHeader ? [1, UInt32(moments[0].length), 0, flags(moments.last!)] : [1, 0, 0, 0]))) }
     private var emptyTrak: Data {
-        trak(el("stsd", be([0, 1] as [UInt32]), kind) + el("stts", Data(count: 8)) + el("stsc", Data(count: 8)) + el("stsz", Data(count: 12)) + el("stco", Data(count: 8)))
+        let kinds = cover?.kinds(kind, isPicture) ?? [kind]
+        return trak(el("stsd", be([0, UInt32(kinds.count)]), kinds.reduce(Data(), +)) + el("stts", Data(count: 8)) + el("stsc", Data(count: 8)) + el("stsz", Data(count: 12)) + el("stco", Data(count: 8)) + (cover?.groupsAtTheFront == true ? cover!.groups(isPicture) : Data()))
     }
 
     /// Both in the same pieces, each with a table of its own in front of it.
@@ -540,7 +543,7 @@ struct Reel {
         b.id = 2
         var file = el("ftyp", Data("iso6".utf8), be(UInt32(0)), Data("iso6".utf8)) + a.moov(a.emptyTrak + b.emptyTrak, el("mvex", a.trex, b.trex))
         for n in 0..<max(a.pieces.count, b.pieces.count) {
-            let lists = [a, b].map { r in n < r.pieces.count ? Array(r.moments[r.pieces[n]]) : [] }, data = lists.map { $0.reduce(Data()) { $0 + $1.data } }
+            let lists = [a, b].map { r in n < r.pieces.count ? Array(r.moments[r.pieces[n]]) : [] }, closed = zip([a, b], lists).map { r, list in r.closed(list, n) }, data = closed.map { $0.reduce(Data()) { $0 + $1.data } }
             func moof(_ size: Int) -> Data {
                 var at = size + 8, trafs = Data()
                 for (i, (r, list)) in zip([a, b], lists).enumerated() where !list.isEmpty {
@@ -548,7 +551,7 @@ struct Reel {
                     var flags: UInt32 = 0x100 | 0x400 | (isEven ? 0 : 0x200), place = Data()
                     if usesOffsets || isFirst { flags |= 1; place = be(UInt32(at)) } else if isOldStyle { flags |= 1; place = be(UInt32(0)) }
                     let rows = list.reduce(into: Data()) { $0 += be(UInt32($1.length)) + (isEven ? Data() : be(UInt32($1.data.count))) + be(r.flags($1)) }
-                    trafs += el("traf", el("tfhd", be([(usesOffsets ? 0x20000 : 0) | (isEven ? 0x10 : 0), r.id]), isEven ? be(UInt32(list[0].data.count)) : Data()), el("tfdt", be([0, UInt32(list[0].time)])), el("trun", be([flags, UInt32(list.count)]), place, rows))
+                    trafs += el("traf", el("tfhd", be([(usesOffsets ? 0x20000 : 0) | (isEven ? 0x10 : 0), r.id]), isEven ? be(UInt32(list[0].data.count)) : Data()), el("tfdt", be([0, UInt32(list[0].time)])), el("trun", be([flags, UInt32(list.count)]), place, rows), r.cover?.boxes(closed[i].map(\.about), r.isPicture, piece: n, at: 0) ?? Data())
                     at += data[i].count
                 }
                 return el("moof", el("mfhd", be([0, UInt32(n)])), trafs)
@@ -558,14 +561,17 @@ struct Reel {
         return file
     }
 
+    private func closed(_ list: [Moment], _ piece: Int) -> [(data: Data, about: Data)] { list.enumerated().map { cover?.close($1.data, isPicture: isPicture, piece: piece, $0) ?? ($1.data, Data()) } }
+
     var inPieces: Data {
         var file = head
         for (n, p) in pieces.enumerated() where !missing.contains(n) {
-            let list = Array(moments[p]), shifts = list.contains { $0.shift != 0 }
+            let list = Array(moments[p]), shifts = list.contains { $0.shift != 0 }, closed = closed(list, n)
             if isPadded { file += el("styp", Data("msdh".utf8)) + el("sidx", Data(count: 24)) + el("emsg", Data("hello".utf8)) }
             func moof(_ size: Int) -> Data {
                 var given: UInt32 = 0x01 | 0x200 | (shifts ? 0x800 : 0), rows = Data(), extra = Data(), usual = Data(), header: UInt32 = usesOldPlaces ? 0x01 : 0x20000
                 if usesOldPlaces { usual += be(UInt64(file.count)) }
+                if let cover, cover.hasTwo, cover.clear.contains(n) { header |= 0x02; usual += be(UInt32(2)) }
                 if isTerse {
                     // The same length for all, and only the first one can stand alone.
                     if !usualInHeader { header |= 0x28; usual += be([UInt32(list[0].length), flags(list.last!)]) }
@@ -574,9 +580,10 @@ struct Reel {
                 for m in list { rows += isTerse ? Data() : be(UInt32(m.length)); rows += be(nonsense?.size ?? UInt32(m.data.count)); rows += isTerse ? Data() : be(flags(m)); rows += shifts ? be(m.shift) : Data() }
                 let time = nonsense?.time ?? UInt64(start + list[0].time)
                 let tfdt = !hasTimes ? Data() : nonsense != nil || isLong || time > UInt32.max ? el("tfdt", be(UInt32(1 << 24)), be(time)) : el("tfdt", be([0, UInt32(time)]))
-                return el("moof", el("mfhd", be([0, UInt32(n)])), el("traf", el("tfhd", be([header, id]), usual), tfdt, el("trun", be([given, nonsense?.count ?? UInt32(list.count), UInt32(size + 8)]), extra, rows)))
+                let tables = el("tfhd", be([header, id]), usual) + tfdt + el("trun", be([given, nonsense?.count ?? UInt32(list.count), UInt32(size + 8)]), extra, rows)
+                return el("moof", el("mfhd", be([0, UInt32(n)])), el("traf", tables, cover?.boxes(closed.map(\.about), isPicture, piece: n, at: 32 + tables.count) ?? Data()))
             }
-            file += moof(moof(0).count) + el("mdat", list.reduce(Data()) { $0 + $1.data })
+            file += moof(moof(0).count) + el("mdat", closed.reduce(Data()) { $0 + $1.data })
         }
         return file
     }

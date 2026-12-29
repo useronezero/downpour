@@ -36,19 +36,20 @@ await new Promise(r => github.listen(0, '127.0.0.1', r));
 
 let n = 0;
 /** A fresh copy of the app with a home of its own. `fill` puts something there before the app starts, and returns more settings. */
-async function fresh(fill) {
+async function fresh(fill, env) {
   const d = path.join(dir, 'run' + n++); fs.mkdirSync(path.join(d, 'home'), { recursive: true });
   fs.cpSync(process.argv[2], path.join(d, 'Downpour.app'), { recursive: true, verbatimSymlinks: true });
   fs.writeFileSync(path.join(d, 'home/settings.json'), JSON.stringify({ folder: d, showMenuBarIcon: false, ...fill?.(path.join(d, 'home'), d) }));
-  return again({ app: path.join(d, 'Downpour.app') });
+  return again({ app: path.join(d, 'Downpour.app') }, env);
 }
-async function again({ app }) {
-  const d = path.dirname(app), home = path.join(d, 'home'), trace = path.join(d, 'trace.txt'); fs.rmSync(path.join(home, 'bridge.sock'), { force: true });
-  const p = spawn(path.join(app, 'Contents/MacOS/Downpour'), ['--background'], { env: { ...process.env, DOWNPOUR_HOME: home, DOWNPOUR_TRACE: trace, DOWNPOUR_GITHUB: `http://127.0.0.1:${github.address().port}`, DOWNPOUR_NO_TOOLS: '1', DOWNPOUR_FENCE_ALSO: '/bin' }, stdio: 'ignore' });
+async function again({ app }, env) {
+  const d = path.dirname(app), home = env?.DOWNPOUR_HOME ?? path.join(d, 'home'), trace = path.join(d, 'trace.txt'); fs.rmSync(path.join(home, 'bridge.sock'), { force: true });
+  const p = spawn(path.join(app, 'Contents/MacOS/Downpour'), ['--background'], { env: { ...process.env, DOWNPOUR_HOME: home, DOWNPOUR_TRACE: trace, DOWNPOUR_GITHUB: `http://127.0.0.1:${github.address().port}`, DOWNPOUR_NO_TOOLS: '1', DOWNPOUR_FENCE_ALSO: '/bin', ...env }, stdio: 'ignore' });
   const socket = path.join(home, 'bridge.sock'); await until('the app', () => fs.existsSync(socket));
   const kill = () => { try { execFileSync('pkill', ['-KILL', '-f', path.join(app, 'Contents/MacOS/Downpour')]); } catch {} }; process.on('exit', kill);
   const tell = m => new Promise((ok, no) => { const s = net.connect(socket, () => { s.write(JSON.stringify(m) + '\n'); setTimeout(() => { s.end(); ok(); }, 200); }); s.on('error', no); });
-  return { app, home, kill, tell, pid: p.pid, socket, said: what => until(what, () => fs.existsSync(trace) && fs.readFileSync(trace, 'utf8').split('\n').find(l => l.startsWith(what)), 25) };
+  const lines = () => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(Boolean) : [];
+  return { app, home, kill, tell, pid: p.pid, socket, lines, said: what => until(what, () => fs.existsSync(trace) && fs.readFileSync(trace, 'utf8').split('\n').find(l => l.startsWith(what)), 25) };
 }
 const mine = 'useronezero/downpour', now = versionOf(process.argv[2]);
 
@@ -60,6 +61,13 @@ const tests = {
     await until('the old one to quit', () => { try { process.kill(a.pid, 0); return false; } catch { return true; } });
     await until('the new one to start', () => { try { return +sh('pgrep', '-f', path.join(a.app, 'Contents/MacOS/Downpour')) !== a.pid; } catch { return false; } });
     sh('codesign', '--verify', '--strict', '--deep', a.app); check(!fs.existsSync(path.join(a.home, 'Update')), 'left its work behind'); await sleep(500); a.kill();
+  },
+  async 'updates itself although its data are on another disk'() {
+    const disk = process.env.DOWNPOUR_TEST_VOLUME; if (!disk) return;
+    releases[mine] = { version: 'v99.0.0', files: { 'Downpour.zip': later('far', '99.0.0') } }; const home = path.join(disk, 'home'); fs.mkdirSync(home, { recursive: true }); fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({ showMenuBarIcon: false }));
+    const a = await fresh(null, { DOWNPOUR_HOME: home });
+    try { await a.tell({ type: 'test-update' }); await until('the new version', () => { const l = a.lines().find(l => l.startsWith('update')); check(!l?.includes('failed'), l); return versionOf(a.app) === '99.0.0'; }, 20); await until('the old one to quit', () => { try { process.kill(a.pid, 0); return false; } catch { return true; } }); await sleep(1000); }
+    finally { a.kill(); await sleep(300); fs.rmSync(home, { recursive: true, force: true }); }
   },
   async 'refuses what was changed on the way'() {
     const good = later('swap', '99.0.0'), bad = Buffer.from(good); bad[bad.length >> 1] ^= 1; releases[mine] = { version: 'v99.0.0', files: { 'Downpour.zip': bad }, promised: { 'Downpour.zip': good } };
@@ -121,6 +129,110 @@ const tests = {
     check(fs.readFileSync(file).equals(film), 'not the same'); a.kill();
   },
 };
+/** A server whose files only end when somebody says so. */
+async function patient() {
+  let isOpen = false; const waiting = [], half = Buffer.alloc(200_000, 7);
+  const s = http.createServer((q, r) => { r.writeHead(200, { 'content-length': 2 * half.length }); r.write(half); isOpen ? r.end(half) : waiting.push(() => r.end(half)); });
+  await new Promise(ok => s.listen(0, '127.0.0.1', ok));
+  return { url: name => `http://127.0.0.1:${s.address().port}/${name}`, open() { isOpen = true; waiting.splice(0).forEach(f => f()); }, shut() { isOpen = false; }, close() { s.closeAllConnections(); s.close(); } };
+}
+const quietly = { askBeforeDownload: false, showProgressWindow: false, showCompleteWindow: false, playSound: false };
+/** Whether macOS has been told by this process not to fall asleep. */
+const heldAwake = pid => sh('pmset', '-g', 'assertions').split('\n').some(l => l.includes(`pid ${pid}(`) && l.includes('PreventUserIdleSystemSleep') && l.includes('Downloading'));
+Object.assign(tests, {
+  async 'keeps the Mac awake for as long as it takes'() {
+    const s = await patient(), env = { DOWNPOUR_PLUGGED_IN: 'yes' }, a = await fresh(() => ({ ...quietly, staysAwakeClosed: true }), env), helper = path.join(...a.app.split('/').slice(-3), 'Contents/MacOS/downpour-host') + ' --ignore-lid';
+    const runs = () => { try { return !!sh('pgrep', '-f', helper).trim(); } catch { return false; } };
+    try {
+      check(!heldAwake(a.pid) && !runs(), 'nothing to stay awake for yet');
+      await a.tell({ type: 'download', id: '1', url: s.url('long.zip') });
+      await until('the Mac to be kept awake', () => heldAwake(a.pid)); await until('the lid to be ignored', () => a.lines().includes('lid ignored') && runs());
+      // After a crash, everything has to be as before within seconds. The next start only goes on with what is in the list.
+      await until('the list', () => { try { return fs.readFileSync(path.join(a.home, 'downloads.json'), 'utf8').includes('long.zip'); } catch { return false; } });
+      process.kill(a.pid, 'SIGKILL'); await until('the lid to work again', () => a.lines().at(-1) === 'lid as usual' && !runs(), 8); check(!heldAwake(a.pid), 'still held awake');
+      // The same helper is not enough for a second start, and is replaced if somebody ends it.
+      const b = await again(a, env); await until('the second helper', () => a.lines().at(-1) === 'lid ignored' && runs()); check(heldAwake(b.pid), 'not awake after a restart');
+      sh('pkill', '-KILL', '-f', helper); await until('another helper', () => runs() && a.lines().filter(l => l === 'lid ignored').length === 3, 8);
+      // This one hangs when everything is done, and then somebody ends it. It could not put things back in order, so another one has to.
+      sh('pkill', '-STOP', '-f', helper);
+      s.open(); await until('the file', () => fs.existsSync(path.join(a.app, '../Compressed/long.zip')), 20);
+      await until('the Mac to be let go', () => !heldAwake(b.pid), 8); check(a.lines().at(-1) === 'lid ignored', a.lines().join());
+      sh('pkill', '-KILL', '-f', helper); await until('the lid to work once more', () => a.lines().at(-1) === 'lid as usual' && !runs(), 8); b.kill();
+      // Switched off, or on battery with the lid closed.
+      s.shut(); const c = await fresh(() => ({ ...quietly, staysAwake: false, staysAwakeClosed: true }), env), d = await fresh(() => ({ ...quietly, staysAwakeClosed: true }), { DOWNPOUR_PLUGGED_IN: 'no' });
+      for (const x of [c, d]) await x.tell({ type: 'download', id: '1', url: s.url('long.zip') });
+      await until('the second one', () => heldAwake(d.pid)); await sleep(1500); check(!heldAwake(c.pid), 'although it is switched off'); check(!c.lines().concat(d.lines()).includes('lid ignored'), 'ignores the lid'); c.kill(); d.kill();
+    } finally { a.kill(); s.close(); }
+  },
+  async 'puts the Mac to sleep in the end, but not while somebody is using it'() {
+    const s = await patient(), settings = () => ({ ...quietly, sleepsWhenDone: true }), count = (x, l) => x.lines().filter(m => m === l).length, asks = 'panel Downloads finished'; s.open();
+    try {
+      const a = await fresh(settings, { DOWNPOUR_UNUSED: 'yes', DOWNPOUR_COUNTDOWN: '4' }), b = await fresh(settings, { DOWNPOUR_UNUSED: 'no', DOWNPOUR_COUNTDOWN: '1' }), c = await fresh(() => quietly, { DOWNPOUR_UNUSED: 'yes', DOWNPOUR_COUNTDOWN: '1' });
+      await sleep(1500); check(!a.lines().length, 'without a download: ' + a.lines());
+      for (const x of [a, b, c]) await x.tell({ type: 'download', id: '1', url: s.url('quick.zip') });
+      await a.said(asks);
+      // Something new during the countdown: the Mac has to wait for that as well.
+      s.shut(); await a.tell({ type: 'download', id: '2', url: s.url('another.zip') }); await sleep(5000); check(!count(a, 'sleep'), 'fell asleep under a download');
+      s.open(); await until('it to go to sleep', () => count(a, 'sleep') === 1, 15); check(count(a, asks) === 2, a.lines().join());
+      await sleep(2500); check(count(a, 'sleep') === 1, 'more than once');
+      for (const x of [b, c]) check(fs.existsSync(path.join(x.app, '../Compressed/quick.zip')), 'has downloaded nothing');
+      check(!b.lines().length, 'although somebody is there: ' + b.lines()); check(!c.lines().length, 'without being asked to: ' + c.lines());
+      for (const x of [a, b, c]) x.kill();
+    } finally { s.close(); }
+  },
+  async 'an extension from before an update finishes first what it is doing'() {
+    const s = await patient(), a = await fresh(() => quietly, { DOWNPOUR_QUIET: '3' }), line = net.connect(a.socket), heard = [], bundled = JSON.parse(fs.readFileSync(path.join(a.app, 'Contents/Resources/Extension/manifest.json'))).version; let rest = '';
+    line.on('data', d => { rest += d; for (let i; (i = rest.indexOf('\n')) >= 0; rest = rest.slice(i + 1)) heard.push(JSON.parse(rest.slice(0, i))); });
+    const say = m => line.write(JSON.stringify(m) + '\n'), told = () => heard.filter(m => m.type === 'welcome' && m.extensionVersion).map(m => m.extensionVersion);
+    try {
+      // It starts over as soon as it hears of the new version. The click that it was asking about would come back as a second download.
+      say({ type: 'hello', browser: 'Chrome', version: '0.9.0' }); say({ type: 'download', id: '1', url: s.url('first.zip') });
+      await until('the answer', () => heard.some(m => m.type === 'answer')); check(heard[0].type === 'welcome' && heard[0].captureOn && !told().length, JSON.stringify(heard));
+      await sleep(2000); say({ type: 'settings', id: '2' }); await sleep(2000); check(!told().length, 'too early');
+      await until('the new version', () => told().length, 4); await sleep(3500); check(told().join() === bundled, told().join());
+      heard.length = 0; say({ type: 'hello', browser: 'Chrome', version: bundled }); await until('a welcome', () => told().join() === bundled);
+    } finally { line.destroy(); a.kill(); s.close(); }
+  },
+  async 'a browser with a copy that gets no updates is noticed'() {
+    const a = await fresh(() => quietly, { DOWNPOUR_QUIET: '1' }), folder = path.join(a.home, 'Downpour extension'), bundled = JSON.parse(fs.readFileSync(path.join(a.app, 'Contents/Resources/Extension/manifest.json'))).version, lines = [];
+    /** One browser. `ask` says who has been noticed. */
+    const browser = () => { const l = net.connect(a.socket), waiting = []; let rest = ''; lines.push(l); l.on('data', d => { rest += d; for (let i; (i = rest.indexOf('\n')) >= 0; rest = rest.slice(i + 1)) { const m = JSON.parse(rest.slice(0, i)); if (m.type === 'answer') waiting.shift()?.(m); } });
+      const say = m => l.write(JSON.stringify(m) + '\n'); return { say, ask: () => new Promise(r => { waiting.push(r); say({ type: 'test-browsers', id: '1' }); }) }; };
+    try {
+      const one = browser(), { id } = JSON.parse(fs.readFileSync(path.join(folder, 'folder.json'))); check(id.length > 20, 'no mark in the folder: ' + id);
+      one.say({ type: 'hello', browser: 'Chrome', version: bundled }); one.say({ type: 'folder', mark: id }); check(!(await one.ask()).strays.length, 'the right folder');
+      one.say({ type: 'folder', mark: '' }); check((await one.ask()).strays.join() === 'Chrome', 'a copy'); one.say({ type: 'folder', mark: id }); check(!(await one.ask()).strays.length, 'put right');
+      // Older ones don't say where they are. One that is still there after it has heard of the new version has begun anew in vain.
+      const old = browser(); old.say({ type: 'hello', browser: 'Brave', version: '1.0.0' }); await sleep(300); check(!(await one.ask()).strays.length, 'too early'); await until('it to be noticed', async () => (await one.ask()).strays.join() === 'Brave', 6);
+      lines[1].destroy(); await until('it to be gone', async () => !(await one.ask()).strays.length);
+    } finally { lines.forEach(l => l.destroy()); a.kill(); }
+  },
+  async 'only the last one gives the lid back'() {
+    const d = path.join(dir, 'lids'), trace = path.join(d, 'trace'); fs.mkdirSync(d); const lines = () => fs.readFileSync(trace, 'utf8').trim().split('\n').join();
+    const start = () => spawn(path.join(process.argv[2], 'Contents/MacOS/downpour-host'), ['--ignore-lid'], { env: { ...process.env, DOWNPOUR_HOME: d, DOWNPOUR_TRACE: trace }, stdio: ['pipe', 'ignore', 'ignore'] });
+    const end = p => new Promise(ok => { p.on('exit', ok); p.stdin.end(); }), [a, b] = [start(), start()];
+    await until('both', () => fs.existsSync(trace) && lines() === 'lid ignored,lid ignored'); await end(a); check(lines() === 'lid ignored,lid ignored', 'taken away from the other: ' + lines());
+    await end(b); check(lines().endsWith(',lid as usual'), lines());
+  },
+  async 'shuts the Mac down with its lid closed'() { await shutDown('closed'); },
+  async 'shuts the Mac down with its lid open'() { await shutDown('open'); },
+});
+async function shutDown(lid) {
+    const s = await patient(), id = crypto.randomUUID().toUpperCase(); s.open();
+    const a = await fresh((home, d) => {
+      fs.writeFileSync(path.join(home, 'downloads.json'), JSON.stringify([{ id, status: 'running', inQueue: true, queue: 'main', name: 'last.zip', folder: `file://${d}/`, part: `file://${d}/last.zip.downpour`, request: { url: s.url('last.zip') } }]));
+      return { ...quietly, staysAwake: true, staysAwakeClosed: true, queues: [{ id: 'main', name: 'Main queue', after: 'shutDown' }] };
+    }, { DOWNPOUR_PLUGGED_IN: 'yes', DOWNPOUR_COUNTDOWN: '3', DOWNPOUR_LID: lid });
+    const helper = path.join(...a.app.split('/').slice(-3), 'Contents/MacOS/downpour-host') + ' --ignore-lid', runs = () => { try { return !!sh('pgrep', '-f', helper).trim(); } catch { return false; } };
+    try {
+      await until('the end', () => a.lines().includes('shut down'), 25); check(a.lines().sort().join() === 'lid ignored,panel Downloads finished,shut down', a.lines().join());
+      check(heldAwake(a.pid), 'may fall asleep before it is off');
+      // Shutting down quits the app first. Were the lid to work again now, the Mac would go to sleep in the middle of it.
+      a.kill(); await sleep(3500); check(runs() && !a.lines().includes('lid as usual'), a.lines().join());
+      // macOS ends it just before the Mac is off. If the lid is open, it can't do any harm to leave everything in order.
+      sh('pkill', '-TERM', '-f', helper); await until('the helper to end', () => !runs(), 5); check(a.lines().includes('lid as usual') === (lid === 'open'), a.lines().join());
+    } finally { a.kill(); try { sh('pkill', '-KILL', '-f', helper); } catch {} s.close(); }
+}
 let failed = 0; const only = (process.argv[3] ?? '').toLowerCase(), part = /^(\d+)\/(\d+)$/.exec(only);
 for (const [name, f] of Object.entries(tests).filter(([n], i) => part ? i % +part[2] === part[1] - 1 : n.toLowerCase().includes(only))) { try { await f(); console.log(`  ok   ${name}`); } catch (e) { failed++; console.log(`  FAIL ${name}: ${e.message}`); } }
 github.closeAllConnections(); github.close(); fs.rmSync(dir, { recursive: true, force: true });

@@ -12,6 +12,7 @@ public final class DownloadCenter {
     public private(set) var history: [Double] = []
     /// Set once the data limit has been used up: when downloading goes on.
     public private(set) var dataLimitUntil: Date?
+    public private(set) var wakefulness = Wakefulness.asUsual
     public var settings: Settings { didSet { if settings != oldValue { settingsChanged(from: oldValue) } } }
 
     // The app hangs its windows, sounds and notifications on these.
@@ -21,24 +22,37 @@ public final class DownloadCenter {
     @ObservationIgnored public var onQueueDone: ((Queue) -> Void)?
     /// Everything is done, and the user wanted this to happen next: quit, sleep or shut down.
     @ObservationIgnored public var onAllDone: ((WhenDone) -> Void)?
+    /// Everything is done, and the user hasn't asked for anything in particular to happen next.
+    @ObservationIgnored public var onNothingLeft: (() -> Void)?
     @ObservationIgnored public var onOpen: ((URL) -> Void)?
     @ObservationIgnored public var onSettings: ((Settings) -> Void)?
     /// Looks up a saved login for a server.
     @ObservationIgnored public var credentials: ((Site) -> (user: String, password: String)?)?
+    /// Looks up the user's key for a link service.
+    @ObservationIgnored public var serviceKey: (@Sendable (ServiceID) -> String?)? { didSet { useServices() } }
+    /// Knows which link service can fetch what.
+    @ObservationIgnored public let desk: ServiceDesk
     /// How files are thrown away. The tests have a bin of their own.
     @ObservationIgnored var trash: @Sendable (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
 
     @ObservationIgnored private let home: URL
     @ObservationIgnored private let limiter = RateLimiter()
     @ObservationIgnored private var timer: Timer?
-    @ObservationIgnored private var activity: NSObjectProtocol?
+    @ObservationIgnored private var activity: (options: ProcessInfo.ActivityOptions, reason: String, token: NSObjectProtocol)?
+    @ObservationIgnored var power: () -> PowerSource = { .current }
+    /// Whether anybody can see a window. If not, only the menu bar and the Dock have to be kept up to date, once a second.
+    @ObservationIgnored public var isWatched = true
     @ObservationIgnored private var dirty = false
+    /// Something has arrived since the list was last saved.
+    @ObservationIgnored private var isMoving = false
     @ObservationIgnored private var ticks = 0
     /// The queues that "Pause all" stopped.
     @ObservationIgnored private var pausedQueues = Set<String>()
     /// How many finished files each queue is checking for changes.
     @ObservationIgnored private var checking: [String: Int] = [:]
     @ObservationIgnored private var farewell: WhenDone?
+    /// Something has come to its end since there was last nothing to do, and not because somebody stopped it.
+    @ObservationIgnored private var hasEnded = false
     /// Queues that have downloaded something since they were started.
     @ObservationIgnored private var busyQueues = Set<String>()
     @ObservationIgnored private var queuesToAdvance = Set<String>()
@@ -47,15 +61,20 @@ public final class DownloadCenter {
     @ObservationIgnored private var stopping: [UUID: (goesOn: Bool, next: [@MainActor () -> Void])] = [:]
     @ObservationIgnored private var data = DataUse()
     @ObservationIgnored var retryDelay: TimeInterval = 30
+    /// For how long the Mac waits for something that gets nowhere. TorBox only looks every three hours whose turn it is.
+    @ObservationIgnored var patience: TimeInterval = 4 * 3600
     @ObservationIgnored private var lastSave = Date.distantPast
     @ObservationIgnored private var lastScheduleCheck = Date()
+    /// For schedules. The tests don't wait until two at night.
+    @ObservationIgnored var clock: () -> Date = { Date() } { didSet { lastScheduleCheck = clock() } }
     /// Downloads waiting for the browser to hand over a new link to the same file.
     @ObservationIgnored private var awaitingLink: [UUID: Date] = [:]
 
     /// - Parameter startsWorking: false to only show what there is, until `startWorking` is called. Two copies of
     ///   the app must not work on the same files.
-    public init(home: URL? = nil, startsWorking: Bool = true) {
+    public init(home: URL? = nil, startsWorking: Bool = true, desk: ServiceDesk? = nil) {
         self.home = home ?? Self.defaultHome
+        self.desk = desk ?? ServiceDesk(home: self.home)
         _ = Self.moreOpenFiles
         try? FileManager.default.createDirectory(at: self.home.appendingPathComponent("State"), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let decoder = JSONDecoder()
@@ -137,7 +156,12 @@ public final class DownloadCenter {
         public var folder: URL?
         /// See `Record`.
         public var needsTitle: Bool
-        public init(request: RequestSpec, name: String? = nil, size: Int64? = nil, source: MediaSource? = nil, page: URL? = nil, folder: URL? = nil, needsTitle: Bool = false) {
+        /// Whether a link service may get it. Not if the browser already has the file itself at this address.
+        public var mayUseService = true
+        /// The contents of a .torrent file, for a link service.
+        public var torrent: Data?
+        public init(request: RequestSpec, name: String? = nil, size: Int64? = nil, source: MediaSource? = nil, page: URL? = nil, folder: URL? = nil, needsTitle: Bool = false, torrent: Data? = nil) {
+            self.torrent = torrent
             self.request = request; self.name = name; self.size = size; self.source = source; self.page = page; self.folder = folder; self.needsTitle = needsTitle
         }
     }
@@ -148,6 +172,8 @@ public final class DownloadCenter {
         var taken = parts
         let d = make(offer, &taken)
         d.isProvisional = provisional
+        // Whoever is being asked about a torrent can also say which of its files they want.
+        if provisional, case .service(var order) = d.record.source, order.isTorrent { order.asksForFiles = true; d.record.source = .service(order: order) }
         downloads.append(d)
         dirty = true
         return d
@@ -163,19 +189,39 @@ public final class DownloadCenter {
     }
 
     private func make(_ offer: Offer, _ taken: inout Set<String>) -> Download {
-        let name = offer.name.map(FileNaming.sanitize) ?? FileNaming.name(disposition: nil, url: offer.request.url, mime: nil)
+        let name = (offer.name ?? offer.request.url.magnetName).map(FileNaming.sanitize) ?? (offer.request.url.isMagnet ? "Torrent" : FileNaming.name(disposition: nil, url: offer.request.url, mime: nil))
         let category = settings.category(for: name)
         let folder = offer.folder ?? settings.folder(for: category)
         let id = UUID()
         var request = offer.request, source = offer.source
+        // First of all: a login in the address is for the server, and not for a service or the list.
         request.separateLogin()
+        if source == nil {
+            if offer.torrent != nil { source = .service(order: ServiceOrder(.torrentFile)) }
+            // Without a service, it says that this takes one.
+            else if request.url.isMagnet { source = .service(order: ServiceOrder(.magnet(request.url))) }
+            else if offer.mayUseService { source = desk.order(for: request.url).map { .service(order: $0) } }
+        }
         if case .site(var plan) = source { plan.start = plan.start.separated.url; source = .site(plan: plan) }
         var record = Record(id: id, request: request, source: source, page: offer.page?.separated.url, name: name, folder: folder, category: category.id, part: folder)
-        record.part = source != nil ? home.appendingPathComponent("Streams/\(id.uuidString)", isDirectory: true) : freePart(name, in: folder, taken)
+        record.part = source.map { work(id, for: $0, in: folder) } ?? freePart(name, in: folder, taken)
         taken.insert(record.part.path.lowercased())
+        if let torrent = offer.torrent { keep(torrent, in: record.part) }
         record.total = offer.size
         record.needsTitle = offer.needsTitle
         return Download(record)
+    }
+
+    /// Where something that isn't simply a file keeps its things until it is complete. What a service gets can be larger than the room on
+    /// the startup disk, so that is on the disk where it is meant to be.
+    private func work(_ id: UUID, for source: MediaSource, in folder: URL) -> URL {
+        if case .service = source, Self.volume(folder) != Self.volume(home) { return folder.appendingPathComponent(".\(id.uuidString).downpour", isDirectory: true) }
+        return home.appendingPathComponent("Streams/\(id.uuidString)", isDirectory: true)
+    }
+
+    private func keep(_ torrent: Data, in work: URL) {
+        try? FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        try? torrent.write(to: ServiceDownload.torrentFile(in: work), options: .atomic)
     }
 
     /// Where unfinished files are, ignoring case, as Mac disks do.
@@ -189,13 +235,22 @@ public final class DownloadCenter {
 
     /// Something already in the list that came from the same address.
     public func twin(of d: Download) -> Download? {
-        downloads.last { $0 !== d && !$0.isProvisional && $0.record.request.url == d.record.request.url && $0.record.source == d.record.source }
+        func kind(_ d: Download) -> MediaSource? { if case .service(let order) = d.record.source { .service(order: ServiceOrder(order.what)) } else { d.record.source } }
+        return downloads.last { $0 !== d && !$0.isProvisional && $0.record.request.url == d.record.request.url && kind($0) == kind(d) }
     }
 
     /// The user agreed to a provisional download, perhaps with changes.
-    /// - Parameter queue: the queue to wait in, for "Download later".
-    public func confirm(_ d: Download, name: String, folder: URL, later: Bool, queue: String = Queue.main) {
+    /// - Parameters:
+    ///   - queue: the queue to wait in, for "Download later".
+    ///   - files: which files of a torrent they want, by their paths. Nil for all of them.
+    public func confirm(_ d: Download, name: String, folder: URL, later: Bool, queue: String = Queue.main, files: [String]? = nil) {
         d.isProvisional = false
+        if case .service(var order) = d.record.source {
+            order.files = files
+            order.asksForFiles = false
+            d.record.source = .service(order: order)
+            (d.job as? ServiceDownload)?.decide(files)
+        }
         let sameVolume = Self.volume(folder) == Self.volume(d.record.folder)
         d.record.name = FileNaming.sanitize(name)
         d.record.needsTitle = false
@@ -211,6 +266,14 @@ public final class DownloadCenter {
                 try? FileManager.default.removeItem(at: state(d))
                 d.record.received = 0
                 d.record.part = freePart(d.record.name, in: folder)
+                if later { enqueue([d], to: queue) } else { begin(d) }
+            }
+        } else if !sameVolume, let source = d.record.source, case .service = source {
+            halt(d) { [self] in
+                let new = work(d.id, for: source, in: folder)
+                try? FileManager.default.createDirectory(at: new.deletingLastPathComponent(), withIntermediateDirectories: true)
+                // Little has arrived by now. If it can't be moved, it stays where it is.
+                if (try? FileManager.default.moveItem(at: d.record.part, to: new)) != nil { d.record.part = new }
                 if later { enqueue([d], to: queue) } else { begin(d) }
             }
         } else if later {
@@ -283,6 +346,8 @@ public final class DownloadCenter {
         options.connections = d.record.connections ?? settings.connections(for: d.record.request.url.host)
         options.proxy = settings.proxy
         options.ignoresDates = d.record.ignoresDates
+        // In a queue, the others would have to wait for it, and it gets another turn anyway.
+        options.patience = d.record.inQueue ? 180 : 3600
         let limiters = [limiter, d.limiter]
         do {
             try FileManager.default.createDirectory(at: d.record.part.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -296,6 +361,8 @@ public final class DownloadCenter {
             job = FTPDownload(spec: d.record.request, part: d.record.part, state: state(d), options: options, limiters: limiters)
         case nil:
             job = SegmentedDownload(spec: d.record.request, part: d.record.part, state: state(d), options: options, limiters: limiters)
+        case .service(let order):
+            job = ServiceDownload(spec: d.record.request, order: order, work: d.record.part, desk: desk, options: options, limiters: limiters)
         case .site(let plan):
             job = SiteCopy(spec: d.record.request, plan: plan, work: d.record.part, options: options, limiters: limiters)
         case .some(let source):
@@ -311,6 +378,8 @@ public final class DownloadCenter {
         d.job = job
         d.live = JobSnapshot()
         d.live.phase = .connecting
+        d.news = (0, nil, monotonicNow())
+        d.isStuck = false
         d.record.status = .running
         d.record.error = nil
         dirty = true
@@ -351,6 +420,10 @@ public final class DownloadCenter {
                     if d.record.folder == settings.folder(for: settings.category(id: d.record.category)) { d.record.folder = settings.folder(for: category) }
                     d.record.category = category.id
                 }
+            } else if case .service(let order) = d.record.source {
+                if let total = info.total { d.record.total = total }
+                // What the service calls it says more than the link does.
+                if let title = info.dispositionName, nameIsGuess(d) || d.record.name == d.suggested || order.isTorrent && d.isProvisional { rename(d, to: title, isGuess: true) }
             } else if d.record.needsTitle, let title = info.dispositionName { rename(d, to: ContentFinder.file(title, (d.record.name as NSString).pathExtension)) }
             onReady?(d, info)
         case .finished(let file):
@@ -361,12 +434,43 @@ public final class DownloadCenter {
     }
 
     private func nameIsGuess(_ d: Download) -> Bool {
-        d.record.name == FileNaming.name(disposition: nil, url: d.record.request.url, mime: nil)
+        d.record.name == FileNaming.name(disposition: nil, url: d.record.request.url, mime: nil) || d.record.request.url.isMagnet && d.record.name == (d.record.request.url.magnetName.map(FileNaming.sanitize) ?? "Torrent")
+    }
+
+    /// A .torrent file is of no use by itself. If the user has a link service, it goes there, and this download becomes that of
+    /// what the torrent holds.
+    private func isForService(_ d: Download, _ file: URL) -> Bool {
+        guard d.record.source == nil, settings.sendsTorrents, desk.isOpen, (d.record.name as NSString).pathExtension.lowercased() == "torrent" || d.mime?.lowercased().hasPrefix("application/x-bittorrent") == true,
+              let data = try? Data(contentsOf: file, options: .mappedIfSafe), data.count < 20 << 20, data.first == UInt8(ascii: "d") else { return false }
+        var order = ServiceOrder(.torrentFile)
+        order.asksForFiles = d.isProvisional
+        let source = MediaSource.service(order: order), work = work(d.id, for: source, in: d.record.folder)
+        keep(data, in: work)
+        try? FileManager.default.removeItem(at: file)
+        d.job = nil
+        d.record.source = source
+        d.record.part = work
+        d.record.name = (d.record.name as NSString).deletingPathExtension
+        d.suggested = d.record.name // until the service says what is in it
+        d.record.category = settings.category(for: d.record.name).id
+        d.record.version = nil
+        d.record.replaces = nil
+        d.record.received = 0
+        d.record.total = nil
+        d.record.activeSeconds = 0
+        d.record.status = .paused
+        d.live = JobSnapshot()
+        d.recent = (nil, 0)
+        dirty = true
+        begin(d)
+        return true
     }
 
     private func finished(_ d: Download, _ file: URL) {
-        d.live = d.job?.snapshot() ?? d.live
-        count(d.live, for: d)
+        let last = d.job?.snapshot() ?? d.live
+        count(last, for: d)
+        absorb(last, into: d)
+        if isForService(d, file) { return }
         d.job = nil
         d.record.status = .finished
         d.record.finished = Date()
@@ -382,11 +486,19 @@ public final class DownloadCenter {
             let actual = file.pathExtension
             if !(wanted == "m4a" && actual == "mp4"), wanted.lowercased() != actual { d.record.name = stem + "." + actual }
         }
+        if case .service(let order) = d.record.source, order.isTorrent, !isFolder(file) {
+            // One file goes by its own name and not by that of the torrent, unless the user has given it another.
+            let own = file.lastPathComponent, ending = (own as NSString).pathExtension
+            if nameIsGuess(d) || d.record.name == d.suggested { d.record.name = own }
+            else if !ending.isEmpty, (d.record.name as NSString).pathExtension.lowercased() != ending.lowercased() { d.record.name += "." + ending }
+            d.record.category = settings.category(for: d.record.name).id
+        }
         d.record.ready = file
         dirty = true
-        updateActivity()
         if !d.isProvisional { settle(d) }
         advance(d.record.queue)
+        // Only now: moving the file belongs to it.
+        updateActivity()
     }
 
     /// Names promised to files that are still on their way to their folder.
@@ -398,7 +510,7 @@ public final class DownloadCenter {
     private func settle(_ d: Download) {
         guard let file = d.record.ready, destinations[d.id] == nil else { return }
         let wanted = d.record.file, folder = d.record.folder, isFolder = isFolder(file)
-        let replaces = d.record.replaces?.path.lowercased() == wanted.path.lowercased(), staysCurrent = d.record.inQueue && settings.queue(d.record.queue).keepsUpToDate
+        let replaces = d.record.replaces?.path.lowercased() == wanted.path.lowercased(), staysCurrent = d.record.source == nil && d.record.inQueue && settings.queue(d.record.queue).keepsUpToDate // as in `lookForChanges`
         let taken = Set(destinations.values.map { $0.path.lowercased() })
         // Ignoring case, as Mac disks do.
         let free = FileNaming.unique(d.record.name, in: folder, isFolder: isFolder) { taken.contains($0.path.lowercased()) }
@@ -418,7 +530,11 @@ public final class DownloadCenter {
                 }
                 try Self.moveSafely(file, to: target, id: id)
                 Provenance.mark(target, source: source, page: page)
-                if let work { try? FileManager.default.removeItem(at: work) }
+                if let work {
+                    // Without the .torrent file, nobody could download it again.
+                    let torrent = ServiceDownload.torrentFile(in: work), hasOne = FileManager.default.fileExists(atPath: torrent.path)
+                    for u in hasOne ? (try? FileManager.default.contentsOfDirectory(at: work, includingPropertiesForKeys: nil)) ?? [] : [work] where u.lastPathComponent != torrent.lastPathComponent { try? FileManager.default.removeItem(at: u) }
+                }
             } catch { problem = error.localizedDescription }
             let saved = problem == nil ? SavedFile(target) : nil, size = problem == nil && isFolder ? Self.size(ofFolder: target) : nil
             DispatchQueue.main.async { [self] in MainActor.assumeIsolated {
@@ -433,9 +549,12 @@ public final class DownloadCenter {
                     // Nothing more to fetch, so don't keep the keys to the user's accounts around.
                     d.record.request.cookies = []
                     d.record.request.headers = [:]
+                    d.record.request.others = []
                     d.record.request.logins = []
+                    if case .service(var order) = d.record.source { order.password = nil; d.record.source = .service(order: order) }
                 }
                 dirty = true
+                hasEnded = true
                 onFinished?(d)
                 if let script = settings.script { Task.detached { await Tool.handOver(target, to: script) } }
                 let next = d.record.after
@@ -468,6 +587,7 @@ public final class DownloadCenter {
 
     private func failed(_ d: Download, _ reason: DownloadError) {
         var error = reason
+        d.writeDown()
         if let old = d.record.previousRequest {
             // The updated link was no good. Go back to the old one, so nothing has been lost.
             if d.record.received > 0 { d.record.request = old; d.record.source = d.record.previousSource ?? d.record.source }
@@ -489,6 +609,7 @@ public final class DownloadCenter {
             if let i = downloads.firstIndex(where: { $0 === d }) { downloads.append(downloads.remove(at: i)) }
         } else {
             d.record.status = .failed
+            if !d.isProvisional { hasEnded = true }
             onFailed?(d, error)
         }
         // Not right now: if every download in the queue fails at once, each would start the next from in here.
@@ -500,18 +621,26 @@ public final class DownloadCenter {
         DispatchQueue.main.async { [self] in MainActor.assumeIsolated { queuesToAdvance.remove(id); advance(id) } }
     }
 
+    /// The job has ended, so all that is known about it goes into the record.
     private func absorb(_ s: JobSnapshot, into d: Download) {
-        d.live = s
-        if s.received > 0 || s.phase == .downloading { d.record.received = s.received }
+        show(s, of: d)
+        d.writeDown()
         if let total = s.total { d.record.total = total }
-        if let r = s.resumable { d.record.resumable = r }
-        if let note = s.note { d.record.note = note }
+    }
+
+    private func show(_ s: JobSnapshot, of d: Download) {
+        d.live = s
+        if s.received > 0 || s.phase == .downloading { d.recent.received = s.received }
+        // How large a video will be is estimated anew with every piece of it.
+        if let total = s.total, total != d.record.total, s.totalIsExact || abs(Double(total - (d.record.total ?? 0))) > Double(total) * 0.05 { d.record.total = total }
+        if let r = s.resumable, r != d.record.resumable { d.record.resumable = r }
+        if let note = s.note, note != d.record.note { d.record.note = note }
     }
 
     public func pause(_ d: Download) {
         d.record.inQueue = false
         d.record.waitsForData = false
-        if d.status == .queued { d.record.status = .paused; dirty = true; return }
+        if d.status == .queued { if runningQueues.contains(d.record.queue) { hasEnded = false }; d.record.status = .paused; dirty = true; return }
         halt(d) {}
         advance(d.record.queue)
     }
@@ -536,7 +665,10 @@ public final class DownloadCenter {
             return
         }
         guard let job = d.job else { return next() }
+        if !d.isProvisional { hasEnded = false }
         d.job = nil
+        d.isStuck = false
+        d.writeDown()
         d.record.status = status
         dirty = true
         stopping[d.id] = (false, [next])
@@ -551,14 +683,18 @@ public final class DownloadCenter {
         absorb(last, into: d)
         updateActivity()
         next.forEach { $0() }
+        // It was done in the very moment in which it was stopped, and nobody has heard that. Its notes are gone, so going on would mean fetching all of it again.
+        if last.phase == .finished, d.job == nil, d.record.source == nil, d.status != .finished, downloads.contains(where: { $0 === d }), FileManager.default.fileExists(atPath: d.record.part.path) { return finished(d, d.record.part) }
         if goesOn, d.job == nil, d.status == .running { d.record.status = .paused; begin(d) }
     }
 
     /// Throws away what has been downloaded and starts again.
     public func startOver(_ d: Download) {
         halt(d) { [self] in
+            let torrent = try? Data(contentsOf: ServiceDownload.torrentFile(in: d.record.part))
             try? FileManager.default.removeItem(at: d.record.part)
             try? FileManager.default.removeItem(at: state(d))
+            if let torrent { keep(torrent, in: d.record.part) }
             d.record.received = 0
             d.record.ready = nil
             d.record.status = .paused
@@ -574,8 +710,9 @@ public final class DownloadCenter {
         for d in list {
             let wasFinished = d.status == .finished && d.record.ready == nil
             awaitingLink[d.id] = nil
+            if d.isProvisional { (d.job as? ServiceDownload)?.takeBack() }
             halt(d) { [self] in
-                if !wasFinished { try? FileManager.default.removeItem(at: d.record.part) }
+                if !wasFinished || d.record.source != nil { try? FileManager.default.removeItem(at: d.record.part) }
                 if let orphan = d.record.ready { try? FileManager.default.removeItem(at: orphan) }
                 try? FileManager.default.removeItem(at: state(d))
             }
@@ -602,8 +739,10 @@ public final class DownloadCenter {
         dirty = true
     }
 
-    public func rename(_ d: Download, to name: String) {
-        let clean = FileNaming.sanitize(name)
+    public func rename(_ d: Download, to name: String) { rename(d, to: name, isGuess: false) }
+    /// - Parameter isGuess: nobody has chosen it, so the folder can still follow from it.
+    private func rename(_ d: Download, to name: String, isGuess: Bool) {
+        let clean = FileNaming.sanitize(name), goesByType = isGuess && d.record.folder == settings.folder(for: settings.category(id: d.record.category))
         d.record.needsTitle = false
         guard clean != d.record.name else { return }
         if d.status == .finished {
@@ -612,6 +751,8 @@ public final class DownloadCenter {
             d.record.name = target.lastPathComponent
         } else { d.record.name = clean }
         d.record.category = settings.category(for: d.record.name).id
+        if goesByType { d.record.folder = settings.folder(for: settings.category(id: d.record.category)) }
+        if isGuess { d.suggested = clean }
         dirty = true
     }
 
@@ -638,6 +779,22 @@ public final class DownloadCenter {
     public func setAfter(_ action: WhenDone, for d: Download) { d.record.after = action; dirty = true }
     /// Lets it take the place of this file. Only that one: if the download ends up with another name, both stay.
     public func setReplaces(_ file: URL?, for d: Download) { d.record.replaces = file; dirty = true }
+
+    /// Supplies the password of a file on a file host, and tries again.
+    public func unlock(_ d: Download, password: String) {
+        guard case .service(var order) = d.record.source else { return }
+        order.password = password
+        d.record.source = .service(order: order)
+        begin(d)
+    }
+
+    /// Hands the link services to those who need them, whenever the user has changed something about them.
+    private func useServices() {
+        guard let serviceKey else { return }
+        desk.use(settings.services.filter(\.isOn).map { s in (s.id, { serviceKey(s.id) }) }, proxy: settings.proxy)
+    }
+    /// The key of a service that is in use is another one now.
+    public func servicesChanged() { useServices() }
 
     /// Goes on although the server gives the file a new date.
     public func continueAnyway(_ d: Download) { d.record.ignoresDates = true; begin(d) }
@@ -758,14 +915,15 @@ public final class DownloadCenter {
     }
 
     public func stopQueue(_ id: String = Queue.main) {
-        runningQueues.remove(id)
+        if runningQueues.remove(id) != nil { hasEnded = false }
         for d in downloads where d.isRunning && d.record.inQueue && d.record.queue == id { halt(d, leaving: .queued) {} }
     }
 
     private func advance(_ id: String) {
         guard runningQueues.contains(id), dataLimitUntil == nil else { return }
         let queue = settings.queue(id), now = Date()
-        var running = downloads.filter { $0.isRunning && $0.record.inQueue && $0.record.queue == id }.count
+        // The others don't have to wait for one that gets nowhere.
+        var running = downloads.filter { $0.isRunning && !$0.isStuck && $0.record.inQueue && $0.record.queue == id }.count
         var isWaiting = checking[id, default: 0] > 0
         for d in waiting(in: id) where d.job == nil && d.status == .queued {
             if let time = d.record.notBefore, time > now { isWaiting = true; continue }
@@ -830,12 +988,28 @@ public final class DownloadCenter {
         }
     }
 
+    /// Something new has begun before that could happen, so it has to wait once more.
+    /// - Parameter action: nil if the user hasn't asked for anything in particular.
+    public func postpone(_ action: WhenDone?) { if let action { farewell = farewell ?? action } else { hasEnded = true } }
+    /// What the user has asked for happens within a minute.
+    public var isLeaving = false { didSet { if isLeaving != oldValue { updateActivity() } } }
+
     /// Nobody wants their Mac to go to sleep under a download that has nothing to do with it.
     private func sayGoodbyeIfIdle() {
-        guard let action = farewell, runningQueues.isEmpty, destinations.isEmpty, downloads.allSatisfy({ $0.job == nil }) else { return }
-        farewell = nil
-        onAllDone?(action)
+        guard farewell != nil || hasEnded, runningQueues.isEmpty, destinations.isEmpty, !downloads.contains(where: isUnderWay) else { return }
+        if let action = farewell {
+            guard !isAwaited else { return }
+            farewell = nil
+            hasEnded = false
+            onAllDone?(action)
+        } else if !isExpecting, !downloads.contains(where: { $0.record.waitsForData }) {
+            hasEnded = false
+            onNothingLeft?()
+        }
     }
+
+    /// Whether something goes on by itself later. A queue only counts if the Mac stays awake for it, because it would be missed otherwise.
+    private var isAwaited: Bool { downloads.contains { $0.record.waitsForData } || isExpecting && settings.staysAwake && power().isPluggedIn }
 
     // MARK: - Data limit
 
@@ -850,9 +1024,10 @@ public final class DownloadCenter {
 
     /// Adds what arrived since the last look.
     private func count(_ s: JobSnapshot, for d: Download) {
-        guard settings.quota.isOn, s.received > d.record.received else { return }
+        let before = d.recent.received ?? d.record.received
+        guard settings.quota.isOn, s.received > before else { return }
         if data.ends(settings.quota) <= Date() { data = DataUse(began: Date()) }
-        data.used += s.received - d.record.received
+        data.used += s.received - before
     }
 
     private func checkDataLimit() {
@@ -894,12 +1069,12 @@ public final class DownloadCenter {
     }
 
     private func checkSchedules() {
-        let now = Date()
+        let now = clock()
         defer { lastScheduleCheck = now }
         for q in settings.queues {
             // After a long sleep, both can have been missed. The later one counts.
             let start = q.schedule.start(after: lastScheduleCheck, until: now), stop = q.schedule.stop(after: lastScheduleCheck, until: now)
-            if let stop, stop >= start ?? .distantPast { stopQueue(q.id) } else if start != nil { startQueue(q.id) }
+            if let stop, stop > start ?? .distantPast { stopQueue(q.id) } else if start != nil { startQueue(q.id) }
         }
     }
 
@@ -907,41 +1082,85 @@ public final class DownloadCenter {
 
     private func tick() {
         var sum = 0.0
+        let shows = isWatched || ticks % 4 == 0
         for d in downloads {
             guard let job = d.job else { continue }
             let s = job.snapshot()
-            if s != d.live, s.phase != .idle { count(s, for: d); absorb(s, into: d) }
-            if s.phase == .downloading { d.record.activeSeconds += 0.25 }
+            if shows || s.phase != d.phase, s != d.live, s.phase != .idle { count(s, for: d); show(s, of: d) }
+            if ticks % 4 == 0, d.live.speed > 0 { d.notePace() }
+            if s.phase == .downloading { d.recent.seconds += 0.25 }
             if !d.isProvisional { sum += s.speed }
-            dirty = true
+            isMoving = true
+            watch(d, s)
         }
-        if speed != sum { speed = sum }
+        if ticks % 4 == 0 || (speed > 0) != (sum > 0), speed != sum { speed = sum }
         ticks += 1
         if ticks % 4 == 0, sum > 0 || history.contains(where: { $0 > 0 }) { history = Array((history + [sum]).suffix(90)) }
         checkDataLimit()
         // Something may have been waiting for another try.
-        if ticks % 4 == 0 { runningQueues.forEach(advance) }
+        if ticks % 4 == 0 { runningQueues.forEach(advance); updateActivity() }
         sayGoodbyeIfIdle()
-        if Date().timeIntervalSince(lastScheduleCheck) > 5 { checkSchedules() }
-        if dirty, Date().timeIntervalSince(lastSave) > 2 { save() }
+        if clock().timeIntervalSince(lastScheduleCheck) > 5 { checkSchedules() }
+        // The engine keeps notes of its own about what has arrived. In the list, that can wait.
+        let since = Date().timeIntervalSince(lastSave)
+        if since > 2, dirty || downloads.contains(where: \.isUnsaved) || isMoving && since > 30 { save() }
     }
 
+    /// Notices when nothing has happened to a download for hours. It goes on, but the Mac doesn't have to stay on for that.
+    private func watch(_ d: Download, _ s: JobSnapshot) {
+        // Not every service says how far it is. If it says how fast, that will do.
+        if s.received != d.news.received || s.fraction != d.news.share || s.speedElsewhere != nil { d.news = (s.received, s.fraction, monotonicNow()) }
+        let isStuck = monotonicNow() - d.news.at > patience
+        guard isStuck != d.isStuck else { return }
+        d.isStuck = isStuck
+        // It is the same as if it couldn't be had: there is nothing left to do.
+        if isStuck, !d.isProvisional { hasEnded = true }
+    }
+
+    /// Whether something is downloading, will try again in a moment, or is on its way to its folder.
+    public var isBusy: Bool { dataLimitUntil == nil && !runningQueues.isEmpty || !destinations.isEmpty || downloads.contains(where: isUnderWay) }
+    /// Not while the user is being asked which files of a torrent they want. If nobody is there to say so, that never ends.
+    private func isUnderWay(_ d: Download) -> Bool { d.job != nil && !d.isStuck && !(d.isProvisional && d.live.isAsking) }
+
+    /// Whether downloads are waiting for a queue that starts by itself in the next hours. A Mac that is asleep by then would miss it.
+    public var isExpecting: Bool {
+        let soon = clock().addingTimeInterval(12 * 3600)
+        // What the data limit has stopped goes on by itself, too.
+        if let until = dataLimitUntil, until < soon, !runningQueues.isEmpty || downloads.contains(where: { $0.record.waitsForData }) { return true }
+        // Not after now: a run that has just become due begins with the next look at the schedules.
+        return settings.queues.contains { q in q.schedule.isOn && (q.schedule.next(after: lastScheduleCheck) ?? .distantFuture) < soon && downloads.contains { $0.status == .queued && $0.record.queue == q.id } }
+    }
+
+    /// Keeps the Mac awake if there is a reason to, and the app from being slowed down while nobody looks at it.
     private func updateActivity() {
-        let busy = downloads.contains { $0.job != nil }
-        if busy, activity == nil {
-            activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled], reason: "Downloading")
-        } else if !busy, let a = activity {
-            ProcessInfo.processInfo.endActivity(a)
-            activity = nil
+        // Without a moment in between: macOS begins to fall asleep in the very second in which nobody objects any more.
+        let isLeaving = isLeaving || farewell != nil && !isBusy && runningQueues.isEmpty && !isAwaited, isBusy = isBusy || isLeaving
+        var new = Wakefulness.asUsual
+        if settings.staysAwake, isBusy || isExpecting {
+            let power = power()
+            // Waiting for hours isn't worth a battery.
+            if isBusy || power.isPluggedIn { new = settings.wakefulness(on: power) }
         }
+        // A Mac that falls asleep during the last minute would never shut down.
+        if isLeaving, new == .asUsual { new = .untilDone }
+        if wakefulness != new { wakefulness = new }
+        let options: ProcessInfo.ActivityOptions? = new != .asUsual ? .userInitiated : isBusy ? .userInitiatedAllowingIdleSystemSleep : nil
+        // macOS shows this to people who want to know why their Mac doesn't go to sleep.
+        let reason = isBusy ? "Downloading" : "Waiting to download"
+        guard options != activity?.options || options != nil && reason != activity?.reason else { return }
+        let old = activity
+        activity = options.map { ($0, reason, ProcessInfo.processInfo.beginActivity(options: $0, reason: reason)) }
+        if let old { ProcessInfo.processInfo.endActivity(old.token) }
     }
 
     private func state(_ d: Download) -> URL { home.appendingPathComponent("State/\(d.id.uuidString).json") }
 
     public func save() {
         dirty = false
+        isMoving = false
+        downloads.forEach { $0.isUnsaved = false }
         lastSave = Date()
-        write(downloads.filter { !$0.isProvisional }.map(\.record), to: "downloads.json")
+        write(downloads.filter { !$0.isProvisional }.map(\.upToDate), to: "downloads.json")
         if settings.quota.isOn { write(data, to: "data-use.json") }
     }
 
@@ -956,6 +1175,7 @@ public final class DownloadCenter {
     private func settingsChanged(from old: Settings) {
         write(settings, to: "settings.json")
         ProxySettings.current = settings.proxy
+        if settings.services != old.services || settings.proxy != old.proxy { useServices() }
         let limit = settings.limitOn ? settings.limit : 0
         if limiter.limit != limit {
             limiter.limit = limit
@@ -964,6 +1184,7 @@ public final class DownloadCenter {
         if settings.connections != old.connections || settings.sites != old.sites {
             for d in downloads where d.record.connections == nil { d.job?.setConnections(settings.connections(for: d.record.request.url.host)) }
         }
+        if settings.staysAwake != old.staysAwake || settings.staysAwakeClosed != old.staysAwakeClosed { updateActivity() }
         if settings.queues != old.queues {
             // What was in a deleted queue moves to the main one.
             let known = Set(settings.queues.map(\.id))
@@ -986,7 +1207,11 @@ public final class DownloadCenter {
         let group = DispatchGroup()
         for d in downloads {
             guard let job = d.job else { continue }
-            if d.isProvisional { d.record.status = .paused }
+            if d.isProvisional {
+                d.record.status = .paused
+                // Without an answer until now, it is a no.
+                if let job = job as? ServiceDownload { group.enter(); job.takeBack { group.leave() } }
+            }
             group.enter()
             job.stop { DispatchQueue.main.async { MainActor.assumeIsolated { self.absorb(job.snapshot(), into: d); group.leave() } } }
         }

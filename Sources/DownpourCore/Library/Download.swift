@@ -121,14 +121,52 @@ public struct FileVersion: Codable, Equatable, Sendable {
 @MainActor @Observable
 public final class Download: Identifiable {
     public nonisolated let id: UUID
-    public internal(set) var record: Record
-    public internal(set) var live = JobSnapshot()
+    /// Every view that shows a name or a status depends on this, down to the menus of the main window. So it only changes when
+    /// there is something new in it, and not with every piece that arrives.
+    public internal(set) var record: Record { didSet { isUnsaved = true } }
+    /// What changes several times a second. Only for views that show nothing else.
+    public internal(set) var live = JobSnapshot() {
+        didSet {
+            if phase != live.phase { phase = live.phase }
+            if isElsewhere != live.isElsewhere { isElsewhere = live.isElsewhere }
+            if contents != live.contents { contents = live.contents }
+            if (live.speed > 0) != (pace.speed > 0) { notePace() }
+        }
+    }
+    /// The same as in `live`, for everything else.
+    public private(set) var phase = JobPhase.idle
+    public private(set) var isElsewhere = false
+    public private(set) var contents: [RemoteFile] = []
+    /// Brought up to date once a second. Nobody can read numbers that change faster than that.
+    private var pace: (speed: Double, eta: TimeInterval?) = (0, nil)
+    func notePace() { pace = (live.speed, live.eta) }
     /// What the server says it is.
     public internal(set) var mime: String?
     /// Started in the background while the user is still being asked about it.
     public internal(set) var isProvisional = false
     @ObservationIgnored var job: (any DownloadJob)?
     @ObservationIgnored let limiter = RateLimiter()
+    @ObservationIgnored var isUnsaved = false
+    /// The name that Downpour has come up with. As long as it still has that one, nobody has chosen another.
+    @ObservationIgnored var suggested: String?
+    /// What has arrived since the job began, and for how many seconds something did. Becomes part of the record when the job ends.
+    @ObservationIgnored var recent: (received: Int64?, seconds: Double) = (nil, 0)
+    /// What had arrived and how far a service was when there was last something new, and when that was. The clock stands still while the
+    /// Mac is asleep.
+    @ObservationIgnored var news: (received: Int64, share: Double?, at: Double) = (0, nil, 0)
+    /// Nothing has happened to it for hours, although it is running: nobody has the torrent any more, or there is no network.
+    @ObservationIgnored var isStuck = false
+    /// The record as it would be if the job ended now.
+    var upToDate: Record {
+        var r = record
+        if let received = recent.received { r.received = received }
+        r.activeSeconds += recent.seconds
+        return r
+    }
+    func writeDown() {
+        record = upToDate
+        recent = (nil, 0)
+    }
 
     init(_ record: Record) {
         id = record.id
@@ -138,11 +176,11 @@ public final class Download: Identifiable {
 
     public var status: Record.Status { record.status }
     public var isRunning: Bool { record.status == .running }
-    public var received: Int64 { isRunning && live.phase != .connecting ? max(live.received, 0) : record.received }
+    public var received: Int64 { isRunning && live.phase != .connecting ? max(live.received, 0) : recent.received ?? record.received }
     public var total: Int64? { record.status == .finished ? record.total : live.total ?? record.total }
-    public var speed: Double { isRunning ? live.speed : 0 }
-    public var eta: TimeInterval? { isRunning ? live.eta : nil }
-    public var resumable: Bool? { live.resumable ?? record.resumable }
+    public var speed: Double { isRunning ? pace.speed : 0 }
+    public var eta: TimeInterval? { isRunning ? pace.eta : nil }
+    public var resumable: Bool? { record.resumable }
     public var progress: Double? {
         if record.status == .finished { return 1 }
         if isRunning, let p = live.progress { return p }

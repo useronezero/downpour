@@ -11,16 +11,20 @@ const isPage = /^https?:/.test(tab?.url ?? '');
 // video engine some seconds. So that waits until it is asked for.
 $('page').hidden = !isPage;
 if (isPage) {
-  const line = chrome.runtime.connect({ name: 'offers' });
+  let line; // Chrome ends it when it stops the background, which it does after half a minute without the app
+  const ask = more => { if (!line) { line = chrome.runtime.connect({ name: 'offers' }); line.onMessage.addListener(show); line.onDisconnect.addListener(() => { line = null; }); } line.postMessage({ tabId: tab.id, ...more }); };
   $('found').addEventListener('click', e => { if (downpourList.isUnsteady($('found'))) e.stopImmediatePropagation(); }, true);
-  line.onMessage.addListener(found => {
-    $('title').textContent = $('title').title = found.title || tab.title;
+  const show = found => {
+    // Each video has its own name below. What the page is called would only be taken for that of the first one.
+    const isMany = found.count > 1;
+    $('title').textContent = $('title').title = isMany ? `${found.count} ${found.isMixed ? 'files' : 'videos'} on this page` : found.title || tab.title;
+    $('title').classList.toggle('many', isMany); $('title').hidden = !isMany && !!found.groups[0]?.who;
     downpourList.fill($('found'), found, async (ref, row) => { if (await send({ type: 'grab', ref })) close(); else row.firstChild.textContent = 'App not found'; },
-      () => line.postMessage({ tabId: tab.id, isChosen: true }));
-  });
+      () => ask({ isChosen: true }), (place, isGoing) => send({ type: 'point-at', ...place, isGoing }));
+  };
   $('title').textContent = tab.title;
   downpourList.fill($('found'), { groups: [], isLooking: true });
-  line.postMessage({ tabId: tab.id });
+  ask();
 }
 
 const s = await send({ type: 'status' });

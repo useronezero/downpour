@@ -66,6 +66,19 @@ public struct Schedule: Codable, Equatable, Hashable, Sendable {
         return days.contains(calendar.component(.weekday, from: began)) ? t : nil
     }
 
+    /// When the next run begins, if that is today or tomorrow.
+    func next(after now: Date, calendar: Calendar = .current) -> Date? {
+        guard isOn, let tomorrow = calendar.date(byAdding: .day, value: 1, to: now) else { return nil }
+        for day in [now, tomorrow] where days.contains(calendar.component(.weekday, from: day)) {
+            guard let first = Self.time(start, on: day, calendar) else { continue }
+            if first > now { return first }
+            guard let every, every > 0 else { continue }
+            let step = Double(every * 60), run = first.addingTimeInterval(((now.timeIntervalSince(first) / step).rounded(.down) + 1) * step)
+            if run < stop.flatMap({ $0 > start ? Self.time($0, on: day, calendar) : nil }) ?? calendar.startOfDay(for: tomorrow) { return run }
+        }
+        return nil
+    }
+
     private static func time(_ minutes: Int, on day: Date, _ calendar: Calendar) -> Date? {
         calendar.date(bySettingHour: minutes / 60, minute: minutes % 60, second: 0, of: day)
     }
@@ -140,10 +153,22 @@ public struct Settings: Codable, Equatable, Sendable {
     public var showMenuBarIcon = true
     public var showDropTarget = false
     public var resumeAtLaunch = true
+    /// Whether the Mac stays awake until everything has been downloaded.
+    public var staysAwake = true
+    /// Even with its lid closed, as long as it is plugged in.
+    public var staysAwakeClosed = false
+    /// Whether it is put to sleep after that, unless somebody is using it.
+    public var sleepsWhenDone = false
     public var watchClipboard = false
     public var checkForUpdates = true
     /// Whether yt-dlp may be renewed on its own.
     public var updatesEngine = true
+    /// The link services, in the order in which they are asked.
+    public var services = ServiceChoice.complete([])
+    /// Whether a .torrent file goes to one of them, instead of being saved.
+    public var sendsTorrents = true
+    /// Whether a click on a link to a file host goes to Downpour, if one of them can fetch it.
+    public var catchesHosts = true
     /// A program that gets the path of every finished file, such as a virus scanner.
     public var script: String?
 
@@ -172,11 +197,13 @@ public struct Settings: Codable, Equatable, Sendable {
         c.read(.sortByCategory, &sortByCategory); c.read(.categories, &categories); c.read(.askBeforeDownload, &askBeforeDownload)
         c.read(.showProgressWindow, &showProgressWindow); c.read(.showCompleteWindow, &showCompleteWindow); c.read(.playSound, &playSound)
         c.read(.showMenuBarIcon, &showMenuBarIcon); c.read(.showDropTarget, &showDropTarget); c.read(.resumeAtLaunch, &resumeAtLaunch); c.read(.watchClipboard, &watchClipboard)
-        c.read(.checkForUpdates, &checkForUpdates); c.read(.updatesEngine, &updatesEngine); c.read(.limitOn, &limitOn); c.read(.limit, &limit); c.read(.quota, &quota)
+        c.read(.staysAwake, &staysAwake); c.read(.staysAwakeClosed, &staysAwakeClosed); c.read(.sleepsWhenDone, &sleepsWhenDone)
+        c.read(.checkForUpdates, &checkForUpdates); c.read(.updatesEngine, &updatesEngine); c.read(.services, &services); c.read(.sendsTorrents, &sendsTorrents); c.read(.catchesHosts, &catchesHosts); c.read(.limitOn, &limitOn); c.read(.limit, &limit); c.read(.quota, &quota)
         c.read(.captureOn, &captureOn); c.read(.captureVideo, &captureVideo); c.read(.captureMinimum, &captureMinimum)
         c.read(.skipHosts, &skipHosts); c.read(.skipExtensions, &skipExtensions)
         script = try? c.decodeIfPresent(String.self, forKey: .script)
         proxy = try? c.decodeIfPresent(ProxySettings.self, forKey: .proxy)
+        services = ServiceChoice.complete(services)
         if categories.isEmpty { categories = Category.defaults }
         if !categories.contains(where: { $0.id == Category.other.id }) { categories.append(.other) }
         if !queues.contains(where: { $0.id == Queue.main }) { queues.insert(Queue(id: Queue.main, name: "Main queue"), at: 0) }

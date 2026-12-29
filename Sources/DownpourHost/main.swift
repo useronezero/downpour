@@ -7,6 +7,14 @@ import Foundation
 signal(SIGPIPE, SIG_IGN)
 
 let home = ProcessInfo.processInfo.environment["DOWNPOUR_HOME"] ?? NSHomeDirectory() + "/Library/Application Support/Downpour"
+
+// The app has a use for it as well.
+switch CommandLine.arguments.dropFirst().first {
+case Lid.ignore: Lid.hold()
+case Lid.countScreens: Lid.answerWithScreens()
+default: break
+}
+
 let socketPath = home + "/bridge.sock"
 
 func connectToApp() -> Int32? {

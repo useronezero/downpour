@@ -44,6 +44,26 @@ final class LinkTests: XCTestCase {
         XCTAssertEqual(MP4Header.find(in: (Data(count: 7) + good.dropLast(30)).dropFirst(7)), .header(.init(seconds: 5, width: 720, height: 1280)))
     }
 
+    /// A browser that is gone leaves its number to whatever is opened next. The answer it was waiting for must not end up in there.
+    func testAnswersToABrowserThatIsGoneGoNowhere() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("gone-\(getpid())"), gone = expectation(description: "gone")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        var client: SocketServer.Client? // only on the server's own queue, and here once that is done
+        let server = try XCTUnwrap(SocketServer(path: folder.appendingPathComponent("s").path, onMessage: { c, _ in client = c }, onClose: { _ in gone.fulfill() }))
+        defer { server.stop() }
+        let browser = try XCTUnwrap(SocketServer.connect(to: folder.appendingPathComponent("s").path))
+        XCTAssertEqual(write(browser, "{}\n", 3), 3)
+        close(browser)
+        wait(for: [gone], timeout: 10)
+        Thread.sleep(forTimeInterval: 0.2)
+        let files = (0..<30).map { folder.appendingPathComponent("\($0)") }, open = files.map { Darwin.open($0.path, O_RDWR | O_CREAT, 0o600) }
+        defer { open.forEach { close($0) } }
+        try XCTUnwrap(client).send(["type": "answer", "taken": true])
+        Thread.sleep(forTimeInterval: 0.2)
+        for f in files { XCTAssertEqual(try String(contentsOf: f, encoding: .utf8), "") }
+    }
+
     func testLongMessagesArriveQuickly() throws {
         let path = FileManager.default.temporaryDirectory.appendingPathComponent("link-\(getpid()).sock").path, both = expectation(description: "both messages")
         var got: [Int] = [] // only on the server's own queue

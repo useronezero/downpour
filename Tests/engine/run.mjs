@@ -8,11 +8,14 @@ import { serveFTP } from './ftp-server.mjs';
 import { slack } from '../slack.mjs';
 import { serve, Content } from './hostile-server.mjs';
 
-const cli = path.resolve(import.meta.dirname, '../../.build/debug/downpour-cli');
+const cli = path.resolve(import.meta.dirname, `../../.build/${process.env.BUILD ?? 'debug'}/downpour-cli`); // BUILD=release tests what people get
 const dir = fs.mkdtempSync(path.join(process.env.TEST_TMP ?? os.tmpdir(), 'engine-'));
 const MB = 1e6;
 
+const running = new Set();
 function run(name, args, { killAfterBytes } = {}) {
+  if (running.has(name)) throw new Error(`two tests at once write to “${name}”`);
+  running.add(name);
   return new Promise(resolve => {
     const out = path.join(dir, name);
     const p = spawn(cli, [...args, '-o', out]);
@@ -28,7 +31,7 @@ function run(name, args, { killAfterBytes } = {}) {
       }, 50);
     }
     const guard = setTimeout(() => p.kill('SIGKILL'), 40000 * slack);
-    p.on('close', () => { clearTimeout(guard); let r; try { r = JSON.parse(text); } catch { r = { result: 'killed', err }; } resolve({ ...r, out }); });
+    p.on('close', () => { clearTimeout(guard); running.delete(name); let r; try { r = JSON.parse(text); } catch { r = { result: 'killed', err }; } resolve({ ...r, out }); });
   });
 }
 const sha = f => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
@@ -81,6 +84,13 @@ const tests = {
     const s = await serve({ size: 20 * MB, once: 'page', perConn: 10 * MB, cutAt: 5 * MB }), r = await run('oncecut', [s.url + '/f.bin']);
     check(/linkExpired/.test(r.result) && r.received > 4 * MB, `${r.result}, ${r.received}`);
   },
+  async 'nobody can be reached for a while'() {
+    // Three tries are over after four seconds. Whoever has patience is still there when the router is.
+    const o = { size: 40 * MB, perConn: 1 * MB, away: { after: 1200, until: 9000 } }, [a, b] = [await serve(o), await serve(o)];
+    const [short, long] = await Promise.all([run('router1', [a.url + '/f.bin', '--attempts', '3', '--patience', '0']), run('router2', [b.url + '/f.bin', '--attempts', '3', '--patience', '60'])]);
+    check(short.result.startsWith('failed: network'), 'without patience: ' + short.result); same(long, b.sha()); check(b.stats.refused < 200 * slack, `hammered: ${b.stats.refused}`);
+    return `${long.seconds.toFixed(1)}s, ${b.stats.refused} requests in vain`;
+  },
   async 'a server that is busy for a while, and says so with a page'() {
     const s = await serve({ size: 40 * MB, perConn: 1 * MB, busy: { after: 1200, until: 4500 }, drop: { chance: 1, within: 1.5 * MB } }), r = await run('busy', [s.url + '/f.bin']);
     same(r, s.sha()); check(s.stats.refused > 0, 'it never said that'); return `${r.seconds.toFixed(1)}s, ${s.stats.refused} pages`;
@@ -112,6 +122,22 @@ const tests = {
     const s = await serve({ size: 12 * MB, perConn: 2 * MB, latency: 3000 }), r = await run('slowanswer', [s.url + '/f.bin']);
     same(r, s.sha()); check(s.stats.requests <= 16 * (r.seconds / 3 + 1), `hurried: ${s.stats.requests} requests in ${r.seconds} s`); // nobody asks again before there was an answer
     return `${r.seconds.toFixed(1)}s, ${s.stats.requests} requests`;
+  },
+  async 'everybody asks for its own share only'() {
+    const s = await serve({ size: 48 * MB, perConn: 2 * MB, latency: 60 }), r = await run('shares', [s.url + '/f.bin']);
+    same(r, s.sha()); const asked = s.stats.log.slice(1, 16).reduce((n, [a, b]) => n + b - a, 0) / 48 / MB; // the first one can't know yet
+    check(asked < 1.1, `the first sixteen requests ask for ${asked.toFixed(1)} times the file`);
+    return `${s.stats.requests} requests, ${((s.stats.sent - 48 * MB) / MB).toFixed(1)} MB too much`;
+  },
+  async 'all connections begin at once, however long an answer takes'() {
+    const s = await serve({ size: 32 * MB, perConn: 1 * MB, latency: 1000 }), r = await run('atonce', [s.url + '/f.bin']);
+    same(r, s.sha()); check(r.seconds < 4.6 * slack, `took ${r.seconds}`); // 1 s for the first answer, 1 s for the others, 2 s for the file. One round trip more if somebody has to do something else first.
+    return `${r.seconds.toFixed(1)}s`;
+  },
+  async 'server goes on after the end of what it was asked for'() {
+    const s = await serve({ size: 24 * MB, perConn: 2 * MB, goesOn: true }), r = await run('goeson', [s.url + '/f.bin', '-n', '8']);
+    same(r, s.sha()); check(s.stats.sent < 40 * MB && r.seconds < 5 * slack, `took ${r.seconds}, and ${(s.stats.sent / MB).toFixed(0)} MB instead of 24`);
+    return `${r.seconds.toFixed(1)}s, ${(s.stats.sent / MB).toFixed(0)} MB`;
   },
   async 'connections keep dropping'() {
     const s = await serve({ size: 40 * MB, perConn: 4 * MB, drop: { chance: 0.6, within: 2 * MB } });
@@ -146,6 +172,12 @@ const tests = {
     for (let i = 0; i < 6; i++) same(await run('small' + i, [s.url + '/f.bin']), s.sha());
     return `${s.stats.glitches} caught`;
   },
+  async 'one stream brings the whole file, damaged, before the others begin'() {
+    for (const kind of ['repeat', 'lose', 'lose', 'repeat', 'lose', 'repeat']) {
+      let n = 0; const s = await serve({ size: 5 * MB, latency: 20, glitch: { kind, get chance() { return n++ ? 0 : 1; } } }), r = await run('onestream', [s.url + '/f.bin']);
+      same(r, s.sha()); check(r.repairs > 0, 'nobody noticed');
+    }
+  },
   async 'two different files behind one address'() {
     // Same size, same headers, random content: only the joins can tell.
     const s = await serve({ size: 12 * MB, twins: true, perConn: 6 * MB });
@@ -171,6 +203,15 @@ const tests = {
     check(r.result.includes('linkExpired(403)'), r.result);
     return `kept ${(r.received / MB).toFixed(0)} MB for a fresh link`;
   },
+  async 'link dies for good, and the server takes its time to say so'() {
+    const s = await serve({ size: 60 * MB, perConn: 1 * MB, dieAfter: 1500, dieSlowly: 3000, cutAt: 1 * MB });
+    const r = await run('deadslowly', [s.url + '/f.bin', '--stall', '4']);
+    check(r.result.includes('linkExpired(403)'), r.result); // somebody always waits for an answer, and nobody may take that for a reason to go on for ever
+    const b = await serve({ size: 60 * MB, perConn: 1 * MB, dieAfter: 1500, dieSlowly: 3000, dieStatus: 503, cutAt: 1 * MB });
+    await run('deadbusy', [b.url + '/f.bin', '--stall', '4', '--attempts', '5']);
+    check(b.stats.requests - b.stats.log.length < 200, `hammered: ${b.stats.requests - b.stats.log.length} times in vain`);
+    return `${r.seconds.toFixed(1)}s, then ${b.stats.requests - b.stats.log.length} requests in vain`;
+  },
   async 'cookie from the browser'() {
     const s = await serve({ size: 3 * MB, cookie: 'session=a=b==' });
     same(await run('cookie', [s.url + '/f.bin', '--cookie', 'session=a=b==@127.0.0.1']), s.sha());
@@ -190,7 +231,7 @@ const tests = {
   },
   async 'server busy at first'() {
     const s = await serve({ size: 3 * MB, failFirst: 3 });
-    same(await run('busy', [s.url + '/f.bin']), s.sha());
+    same(await run('busyatfirst', [s.url + '/f.bin']), s.sha());
   },
   async '404'() {
     const s = await serve({ size: 1, status: 404 });
@@ -206,6 +247,10 @@ const tests = {
   async 'server chokes on Range header'() {
     const s = await serve({ size: 3 * MB, rejectRangeHeader: 400 });
     same(await run('norangehdr', [s.url + '/f.bin']), s.sha());
+  },
+  async 'server answers 416, whatever it is asked'() {
+    const s = await serve({ size: 1 * MB, status: 416 }), r = await run('416', [s.url + '/f.bin']);
+    check(r.result.includes('http(416)') && s.stats.requests <= 3, `${r.result} after ${s.stats.requests} requests`);
   },
   async 'gzip encoding forced on'() {
     const s = await serve({ size: 2 * MB, gzip: true });

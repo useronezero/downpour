@@ -1,7 +1,7 @@
 // Downloads each fixture stream and checks the result with ffprobe. Usage: node run.mjs <fixtures folder> [part of a name]
 import { slack } from '../slack.mjs';
 import { execFile } from 'node:child_process';
-import { createCipheriv, createDecipheriv } from 'node:crypto';
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -67,6 +67,13 @@ async function seeks(file) {
   for (const t of [3.11, 11.51, 20.31]) check(await hash(['-ss', t, '-i', file]) === await hash(['-i', file, '-vf', `trim=start=${t}`]), `another picture at ${t}s`);
 }
 const noTools = { DOWNPOUR_NO_TOOLS: '1' };
+/** All of a piece, encrypted by somebody else's code. */
+const lock = (method, key, iv, data) => { const c = createCipheriv({ 'AES-128': 'aes-128-cbc', 'AES-256': 'aes-256-cbc', 'AES-256-CTR': 'aes-256-ctr', 'AES-256-GCM': 'aes-256-gcm' }[method], key, iv), d = Buffer.concat([c.update(data), c.final()]); return method.endsWith('GCM') ? Buffer.concat([iv, d, c.getAuthTag()]) : d; };
+const numbered = n => { const iv = Buffer.alloc(16); iv.writeUInt32BE(n, 12); return iv; }, keyLine = (method, key, iv) => `#EXT-X-KEY:METHOD=${method},URI="${key}"${iv ? ',IV=0x' + iv.toString('hex') : ''}\n`;
+/** Puts a playlist into a folder of its own, with its pieces where they are. */
+const relist = (name, from, change) => { fs.mkdirSync(path.join(dir, name), { recursive: true }); fs.writeFileSync(path.join(dir, name, 'i.m3u8'), change(fs.readFileSync(path.join(root, from), 'utf8').replace(/^([^#\s].*)$/gm, `/${path.dirname(from)}/$1`).replace(/URI="/g, `URI="/${path.dirname(from)}/`))); return `/${name}/i.m3u8`; };
+/** The film that comes out has to be the same as without encryption, byte by byte. */
+const plain = {}, asPlain = async (file, list) => { const w = await (plain[list] ??= (async () => { const s = await serve(), o = out(list.replaceAll('/', '-') + '.mp4'), r = await cliRun([s.url + list, '--pick', 'Video', '-o', o], noTools); check(r.includes('"finished"'), r); return fs.readFileSync(o); })()); check(fs.readFileSync(out(file)).equals(w), file + ' is another film'); };
 
 const tests = {
   async 'lists qualities'() {
@@ -79,6 +86,32 @@ const tests = {
   async 'HLS, transport stream'() { const s = await serve({ latency: 60 }); const r = await cliRun([s.url + '/ts/master.m3u8', '--pick', '720p', '-o', out('ts.mp4')]); check(r.includes('"finished"'), r); return `${await good(out('ts.mp4'))}, ${s.stats.peak} at once`; },
   async 'HLS, lower quality'() { const s = await serve(); await cliRun([s.url + '/ts/master.m3u8', '--pick', '360p', '-o', out('ts3.mp4')]); return good(out('ts3.mp4'), { height: 360 }); },
   async 'HLS, AES-128'() { const s = await serve(); const r = await cliRun([s.url + '/enc/index.m3u8', '--pick', 'Video', '-o', out('enc.mp4')]); check(s.stats.hits['/enc/key.bin'] === 1, `key fetched ${s.stats.hits['/enc/key.bin']} times: ${r}`); return good(out('enc.mp4')); },
+  // The playlist says where the key is, or has it in it. None of this is DRM.
+  async 'HLS, every way to encrypt all of a piece'() {
+    const iv = randomBytes(16), names = ['AES-128', 'AES-256', 'AES-256-CTR', 'AES-256-GCM'].flatMap(m => m.endsWith('GCM') ? [[m, false]] : [[m, true], [m, false]]);
+    await Promise.all(names.map(async ([method, isSaid]) => {
+      const n = `${method}-${isSaid}`, key = randomBytes(method === 'AES-128' ? 16 : 32), list = relist(n, 'ts/720.m3u8', l => l.replace('#EXTINF', keyLine(method, isSaid ? 'key' : 'data:text/plain;base64,' + key.toString('base64'), isSaid && iv) + '#EXTINF')); fs.writeFileSync(path.join(dir, n, 'key'), key);
+      const s = await serve({ instead: (f, d) => f.endsWith('.ts') && lock(method, key, isSaid ? iv : method.endsWith('GCM') ? randomBytes(16) : numbered(+/720-(\d+)/.exec(f)[1]), d) }), r = await cliRun([s.url + list, '--pick', 'Video', '-o', out(n + '.mp4')], noTools); check(r.includes('"finished"'), n + r); await asPlain(n + '.mp4', '/ts/720.m3u8'); }));
+    await good(out('AES-256-true.mp4')); return names.length + ' of them';
+  },
+  async 'HLS, from clear to encrypted and back, with other keys'() {
+    const a = randomBytes(16), b = randomBytes(32), iv = randomBytes(16), at = { 3: keyLine('AES-128', 'a', iv), 6: keyLine('AES-256', 'data:text/plain;base64,' + b.toString('base64')), 9: '#EXT-X-KEY:METHOD=NONE\n' }; let n = 0; const list = relist('turns', 'ts/720.m3u8', l => l.replace(/#EXTINF/g, x => (at[n++] ?? '') + x)); fs.writeFileSync(path.join(dir, 'turns/a'), a);
+    const s = await serve({ instead: (f, d) => { const i = +/720-(\d+)\.ts/.exec(f)?.[1]; return i >= 3 && i < 6 ? lock('AES-128', a, iv, d) : i >= 6 && i < 9 ? lock('AES-256', b, numbered(i), d) : null; } }), r = await cliRun([s.url + list, '--pick', 'Video', '-o', out('turns.mp4')], noTools); check(r.includes('"finished"'), r); return asPlain('turns.mp4', '/ts/720.m3u8');
+  },
+  async 'HLS, a front that is encrypted, or only said to be'() {
+    await Promise.all([true, false].map(async isTrue => { const key = randomBytes(16), iv = randomBytes(16), n = 'front-' + isTrue, list = relist(n, 'fmp4/v.m3u8', l => l.replace('#EXT-X-MAP', keyLine('AES-128', 'key', iv) + '#EXT-X-MAP')); fs.writeFileSync(path.join(dir, n, 'key'), key);
+      const s = await serve({ instead: (f, d) => (f.endsWith('.m4s') || isTrue && f.endsWith('.mp4')) && lock('AES-128', key, iv, d) }), r = await cliRun([s.url + list, '--pick', 'Video', '-o', out(n + '.mp4')], noTools); check(r.includes('"finished"'), r); await asPlain(n + '.mp4', '/fmp4/v.m3u8'); }));
+  },
+  async 'HLS, only pictures and sound are encrypted'() {
+    // By ffmpeg, which can do it in MP4. A piece with a bad table is left out in the end, which takes a minute.
+    const key = randomBytes(16), d = path.join(dir, 'inside'); fs.mkdirSync(d); fs.writeFileSync(d + '/key', key);
+    for (const k of ['v', 'a']) { await sh('ffmpeg', ['-v', 'error', '-i', path.join(root, 'src720.mp4'), '-map', '0:' + k, '-c', 'copy', '-f', 'hls', '-hls_time', '2', '-hls_playlist_type', 'vod', '-hls_segment_type', 'fmp4', '-hls_segment_options', `encryption_scheme=cenc-aes-ctr:encryption_key=${key.toString('hex')}:encryption_kid=${'ab'.repeat(16)}`, '-hls_fmp4_init_filename', k + '-init.mp4', '-hls_segment_filename', `${d}/${k}%03d.m4s`, `${d}/${k}.m3u8`]); fs.writeFileSync(`${d}/${k}.m3u8`, fs.readFileSync(`${d}/${k}.m3u8`, 'utf8').replace('#EXT-X-MAP', keyLine('SAMPLE-AES-CTR', 'key') + '#EXT-X-MAP')); }
+    fs.copyFileSync(path.join(root, 'fmp4/master.m3u8'), d + '/master.m3u8'); const s = await serve(), bad = await serve({ instead: (f, d) => { if (f !== 'v005.m4s') return; const b = Buffer.from(d); b.writeUInt16BE(0xFFFF, b.indexOf('senc') + 20); return b; } });
+    const [r, w, x] = await Promise.all([[s.url + '/inside/master.m3u8', '720p', 'inside.mp4'], [s.url + '/fmp4/master.m3u8', '720p', 'outside.mp4'], [bad.url + '/inside/v.m3u8', 'Video', 'bad.mp4']].map(([l, q, o]) => cliRun([l, '--pick', q, '-o', out(o)], noTools, 100000))); check(r.includes('"finished"') && w.includes('"finished"'), r + w); check(fs.readFileSync(out('inside.mp4')).equals(fs.readFileSync(out('outside.mp4'))), 'another film'); check(x.includes('"finished"') && x.includes('isn’t on the server'), x); await good(out('bad.mp4'), { frames: 660, audio: false }); return good(out('inside.mp4'));
+  },
+  async 'something else than a key'() {
+    await Promise.all([['page', Buffer.from('<!doctype html><p>Please log in'), 'linkExpired(403)'], ['long', randomBytes(24), 'protected'], ['none', Buffer.alloc(0), 'linkExpired(403)']].map(async ([n, body, why]) => { const s = await serve({ instead: f => f === 'key.bin' && body }); const r = await cliRun([s.url + '/enc/index.m3u8', '--pick', 'Video', '-o', out(n + '.mp4')], noTools); check(r.includes('failed: ' + why) && !Object.keys(s.stats.hits).some(k => k.endsWith('.ts')), n + r); }));
+  },
   async 'HLS, separate sound'() { const s = await serve(); const r = await cliRun([s.url + '/fmp4/master.m3u8', '--pick', '720p', '-o', out('sep.mp4')]); check(r.includes('"finished"'), r); return good(out('sep.mp4')); },
   async 'HLS, sound only'() { const s = await serve(); await cliRun([s.url + '/fmp4/master.m3u8', '--pick', 'Audio only', '-o', out('a.m4a')]); return good(out('a.m4a'), { video: false }); },
   async 'DASH'() { const s = await serve(); const r = await cliRun([s.url + '/dash/manifest.mpd', '--pick', '720p', '-o', out('dash.mp4')]); check(r.includes('"finished"'), r); return good(out('dash.mp4')); },
@@ -174,6 +207,8 @@ const tests = {
   async 'refuses DRM and live'() {
     const s = await serve();
     const d = await cliRun([s.url + '/fmp4/drm.m3u8', '--inspect']); check(d.includes('DRM'), d);
+    // That the rest has a key that everybody gets doesn't change that.
+    let n = 0; const half = await cliRun([s.url + relist('half', 'fmp4/drm.m3u8', l => l.replace(/#EXTINF/g, x => (n++ === 3 ? keyLine('AES-128', 'key') : '') + x)), '--inspect']); check(half.includes('DRM'), half);
     const l = await cliRun([s.url + '/fmp4/live.m3u8', '--inspect']); check(l.includes('live'), l);
   },
   async 'stop and resume'() {

@@ -30,7 +30,7 @@ if [ "${ENGINE:-yes}" != no ]; then
   [ "$IDENTITY" = - ] || scripts/sign-engine.sh "$RES/Engine/yt-dlp.zip" "$IDENTITY"
 fi
 
-# Firefox takes its extension as one file. Mozilla has to sign it for regular Firefox (see docs/firefox.md);
+# Firefox takes its extension as one file. Mozilla has to sign it for regular Firefox (see docs/publishing.md);
 # a signed one is used if it is there.
 SIGNED="Extension-Firefox/signed/downpour.xpi"
 if [ -f "$SIGNED" ]; then

@@ -101,7 +101,7 @@ public struct DASHManifest {
                     bandwidth: (Int(r.value("bandwidth") ?? "") ?? 0).clamped(to: 0...10_000_000_000), width: inherited("width").flatMap(Int.init),
                     height: inherited("height").flatMap(Int.init), frameRate: inherited("frameRate").flatMap(Self.fraction),
                     language: set.value("lang"),
-                    isProtected: !set.all("ContentProtection").isEmpty || !r.all("ContentProtection").isEmpty, parts: [])
+                    isProtected: [period.parent as? XMLElement, period, set, r].contains { $0?.all("ContentProtection").isEmpty == false }, parts: [])
                 let baseURL = Self.base(r, setBase)
                 let levels = [period, set, r]
                 if levels.contains(where: { !$0.all("SegmentTemplate").isEmpty }) {

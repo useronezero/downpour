@@ -33,7 +33,7 @@ struct LinkItem: Identifiable {
     let id = UUID()
     var offer: DownloadCenter.Offer
     var text: String?
-    var name: String { offer.name ?? offer.request.url.lastPathComponent.removingPercentEncoding ?? "" }
+    var name: String { offer.name ?? (offer.request.url.isMagnet ? Links.Copied(url: offer.request.url).name : offer.request.url.lastPathComponent.removingPercentEncoding ?? "") }
 }
 
 struct LinksView: View {
@@ -53,7 +53,8 @@ struct LinksView: View {
         self.links = links.enumerated().sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }.map(\.element)
         let counts = Dictionary(grouping: links) { center.settings.category(for: $0.name).id }
         types = center.settings.categories.compactMap { c in counts[c.id].map { (c.id, c.name, $0.count) } }
-        let files = links.filter { center.settings.category(for: $0.name).id != Category.other.id }
+        // A torrent is worth something whatever it is called, and so is a video or what a link service can fetch.
+        let files = links.filter { l in center.settings.category(for: l.name).id != Category.other.id || l.offer.source != nil || center.desk.order(for: l.offer.request.url) != nil }
         _chosen = State(initialValue: Set((files.isEmpty ? links : files).map(\.id)))
     }
 
@@ -81,7 +82,7 @@ struct LinksView: View {
                 }
                 .width(20)
                 TableColumn("Name") { l in
-                    HStack(spacing: 8) { Image(nsImage: IconCache.icon(for: l.name)).resizable().frame(width: 16, height: 16); Text(l.name.isEmpty ? l.offer.request.url.host ?? "" : l.name).lineLimit(1).truncationMode(.middle) }
+                    HStack(spacing: 8) { Image(nsImage: IconCache.icon(for: l.name, at: l.offer.request.url)).resizable().frame(width: 16, height: 16); Text(l.name.isEmpty ? l.offer.request.url.host ?? "" : l.name).lineLimit(1).truncationMode(.middle) }
                 }
                 .width(min: 160, ideal: 240)
                 TableColumn("Link text") { Text($0.text ?? "").lineLimit(1).foregroundStyle(.secondary) }.width(min: 80, ideal: 150)
@@ -97,26 +98,24 @@ struct LinksView: View {
             .padding(12)
         }
         .frame(minWidth: 620, minHeight: 360)
+        .tint(Palette.water)
     }
 }
 
 struct CountdownView: View {
     let message: String
-    let done: (Bool) -> Void
-    @State private var left = 60
-    private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+    let countdown: Countdown
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("\(message) \(left) seconds.").fixedSize(horizontal: false, vertical: true)
+            Text("\(message) \(countdown.left) \(countdown.left == 1 ? "second" : "seconds").").monospacedDigit().fixedSize(horizontal: false, vertical: true)
             HStack {
                 Spacer()
-                Button("Cancel", role: .cancel) { done(false) }.keyboardShortcut(.cancelAction)
-                Button("Do it now") { done(true) }
+                Button("Cancel", role: .cancel) { countdown.answer(false) }.keyboardShortcut(.cancelAction)
+                Button("Do it now") { countdown.answer(true) }
             }
         }
         .padding(20)
         .frame(width: 400)
-        .onReceive(timer) { _ in left -= 1; if left == 0 { done(true) } }
     }
 }

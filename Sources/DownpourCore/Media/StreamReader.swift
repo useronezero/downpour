@@ -229,7 +229,7 @@ final class StreamReader {
         guard end >= 8, t.count >= end + 4, t[5] & 1 == 1 else { return }
         tables[number] = []
         // A damaged table would send everything in the wrong direction. But a server that always gets the checksum wrong is only odd.
-        let isIntact = t[..<(end + 4)].reduce(UInt32.max) { sum, b in (0..<8).reduce(sum ^ UInt32(b) << 24) { s, _ in s >> 31 == 1 ? s << 1 ^ 0x04C1_1DB7 : s << 1 } } == 0
+        let isIntact = Self.checksum(t[..<(end + 4)]) == 0
         guard isIntact || (number == 0 ? map == nil : known.isEmpty) else { return }
         if number == 0, t[0] == 0 {
             map = stride(from: 8, to: end - 3, by: 4).first { t[$0] | t[$0 + 1] != 0 }.map { Int(t[$0 + 2] & 31) << 8 | Int(t[$0 + 3]) }
@@ -238,6 +238,9 @@ final class StreamReader {
             try follow(known)
         }
     }
+
+    /// Zero for a whole table, which has it at the end.
+    static func checksum(_ t: ArraySlice<UInt8>) -> UInt32 { t.reduce(UInt32.max) { sum, b in (0..<8).reduce(sum ^ UInt32(b) << 24) { s, _ in s >> 31 == 1 ? s << 1 ^ 0x04C1_1DB7 : s << 1 } } }
 
     private func follow(_ t: [UInt8]) throws {
         var now: [Int: Stream] = [:], pictures = 0, sounds = 0, i = 12 + (Int(t[10] & 15) << 8 | Int(t[11]))
@@ -402,19 +405,23 @@ final class StreamReader {
         l.sets = []
     }
 
+    /// Where the data would look like the mark between two units, there is a 3 that doesn't belong to it.
+    static func contents(of unit: ArraySlice<UInt8>) -> [UInt8] {
+        var bytes: [UInt8] = [], zeros = 0
+        for b in unit {
+            if zeros > 1, b == 3 { zeros = 0; continue }
+            bytes.append(b)
+            zeros = b == 0 ? zeros + 1 : 0
+        }
+        return bytes
+    }
+
     /// Reads numbers that are only as long as they need to be, the way H.264 packs them.
     private struct Bits {
-        private var bytes: [UInt8] = [], at = 0
+        private let bytes: [UInt8]
+        private var at = 0
 
-        /// Where the data would look like the mark between two units, there is a 3 that doesn't belong to it.
-        init(_ unit: [UInt8]) {
-            var zeros = 0
-            for b in unit.dropFirst() {
-                if zeros > 1, b == 3 { zeros = 0; continue }
-                bytes.append(b)
-                zeros = b == 0 ? zeros + 1 : 0
-            }
-        }
+        init(_ unit: [UInt8]) { bytes = StreamReader.contents(of: unit.dropFirst()) }
 
         /// After the end, there are only zeros.
         mutating func bits(_ n: Int) -> Int {
@@ -481,7 +488,7 @@ final class StreamReader {
     // MARK: - Sound
 
     /// A moment of sound, with a head that says how long it is and how it is encoded.
-    fileprivate struct Frame { var length: Int, head = 0, samples: Int, rate: Int, channels: Int, mark: [UInt8], isMore = false }
+    struct Frame { var length: Int, head = 0, samples: Int, rate: Int, channels: Int, mark: [UInt8], isMore = false }
 
     private func readSound() throws {
         guard let s = streams[0] else { at = size; return }
@@ -564,10 +571,10 @@ final class StreamReader {
         return tag[i..<i + 8].reduce(Int64(0)) { $0 << 8 | Int64($1) } & 0x1_FFFF_FFFF
     }
 
-    private static func format(of b: UnsafeRawBufferPointer, _ i: Int) -> Format? { b.count - i < 10 ? nil : [.aac, .mpeg, .ac3].first { frame(b, i, $0) != nil } }
+    static func format(of b: UnsafeRawBufferPointer, _ i: Int) -> Format? { b.count - i < 10 ? nil : [.aac, .mpeg, .ac3].first { frame(b, i, $0) != nil } }
 
     /// Nil if there is none at `i`. It needs ten bytes.
-    fileprivate static func frame(_ b: UnsafeRawBufferPointer, _ i: Int, _ format: Format) -> Frame? {
+    static func frame(_ b: UnsafeRawBufferPointer, _ i: Int, _ format: Format) -> Frame? {
         guard i + 10 <= b.count else { return nil }
         let b = UnsafeRawBufferPointer(rebasing: b[i...])
         switch format {

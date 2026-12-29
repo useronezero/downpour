@@ -131,7 +131,7 @@ final class WebMTests: XCTestCase {
         XCTAssertEqual(film.seconds, 8, accuracy: 0.001)
     }
 
-    func testOtherFormats() throws {
+    func testOtherFormats() async throws {
         var picture = Maker.picture(), sound = Maker.sound()
         picture.type = "matroska"
         XCTAssertEqual(try joined(picture.file, sound.file).url.lastPathComponent, "output.mkv")
@@ -139,6 +139,10 @@ final class WebMTests: XCTestCase {
         XCTAssertThrowsError(try joined(sound.file, sound.file)) { XCTAssertTrue("\($0)".contains("don’t fit together")) }
         sound.about = el(0x6D80, el(0x6240, el(0x5033, uint(1)) + el(0x5035, el(0x47E1, uint(5)))))
         XCTAssertThrowsError(try joined(picture.file, sound.file)) { XCTAssertEqual($0 as? DownloadError, .protected) }
+        // A complete file stays as it is, but not this one.
+        let url = folder.appendingPathComponent("whole.webm")
+        try sound.file.write(to: url)
+        do { let made = try await Muxer.mux([.init(url: url, container: "webm", isVideo: false)], in: folder); XCTFail("made \(made.lastPathComponent)") } catch { XCTAssertEqual(error as? DownloadError, .protected) }
         sound = Maker.sound(); sound.moments = []
         XCTAssertThrowsError(try joined(picture.file, sound.file), "sound without any sound in it")
     }
@@ -206,6 +210,14 @@ final class WebMTests: XCTestCase {
         XCTAssertEqual(try joined(head + open + tiny, sound).film.moments.count, 50_005)
         XCTAssertLessThan(Date().timeIntervalSince(began), 20)
         XCTAssertLessThan(peak - before, 150 << 20)
+    }
+
+    /// Descriptions in descriptions in descriptions. Each of them is a step down, and a hundred thousand steps would end the whole app.
+    func testBoxesInBoxes() async throws {
+        let n = 100_000, deep = (0..<n).reduce(into: Data()) { $0 += [0xAE] + withUnsafeBytes(of: UInt32(0x1000_0000 | 5 * (n - 1 - $1)).bigEndian) { Data($0) } }, url = folder.appendingPathComponent("deep.webm")
+        try (el(0x1A45DFA3, el(0x4282, Data("webm".utf8))) + el(0x18538067, el(0x1654AE6B, deep))).write(to: url)
+        XCTAssertFalse(WebMJoiner.isComplete(url))
+        XCTAssertThrowsError(try WebMJoiner.join([url], in: folder))
     }
 
     /// Large files must not end up in memory.

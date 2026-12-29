@@ -4,10 +4,10 @@ import SwiftUI
 
 struct SettingsPane: View {
     enum Tab: CaseIterable, Hashable {
-        case general, speed, folders, browser, queues, network
-        var title: String { switch self { case .general: "General"; case .speed: "Speed"; case .folders: "Folders"; case .browser: "Browser"; case .queues: "Queues"; case .network: "Network" } }
-        var symbol: String { switch self { case .general: "gearshape"; case .speed: "speedometer"; case .folders: "folder"; case .browser: "globe"; case .queues: "list.bullet.rectangle"; case .network: "network" } }
-        fileprivate var height: CGFloat { switch self { case .general: 600; case .speed: 480; case .folders: 560; case .browser: 590; case .queues: 540; case .network: 330 } }
+        case general, speed, folders, links, browser, queues, network
+        var title: String { switch self { case .general: "General"; case .speed: "Speed"; case .folders: "Folders"; case .links: "Links"; case .browser: "Browser"; case .queues: "Queues"; case .network: "Network" } }
+        var symbol: String { switch self { case .general: "gearshape"; case .speed: "speedometer"; case .folders: "folder"; case .links: "link"; case .browser: "globe"; case .queues: "list.bullet.rectangle"; case .network: "network" } }
+        fileprivate var height: CGFloat { switch self { case .general: 600; case .speed: 480; case .folders: 560; case .links: 600; case .browser: 590; case .queues: 540; case .network: 330 } }
     }
     @Bindable var center: DownloadCenter
     let windows: WindowManager
@@ -15,7 +15,7 @@ struct SettingsPane: View {
 
     var body: some View {
         Group {
-            switch tab { case .general: general; case .speed: speed; case .folders: folders; case .browser: browser; case .queues: QueueSettings(center: center); case .network: network }
+            switch tab { case .general: general; case .speed: speed; case .folders: folders; case .links: LinksSettings(center: center, windows: windows); case .browser: browser; case .queues: QueueSettings(center: center); case .network: network }
         }
         .formStyle(.grouped)
         .tint(Palette.water)
@@ -27,6 +27,23 @@ struct SettingsPane: View {
             Section("When a download starts") {
                 Toggle("Ask where to save it", isOn: $center.settings.askBeforeDownload)
                 Toggle("Show its progress window", isOn: $center.settings.showProgressWindow)
+            }
+            Section("Sleep") {
+                Toggle(isOn: $center.settings.staysAwake) {
+                    Text("Keep this Mac awake until everything is done")
+                    Text("The screen can still turn off. On battery, this ends when 10% is left. What hasn’t got anywhere for 4 hours doesn’t count.")
+                }
+                if LidHelper.hasLid {
+                    Toggle(isOn: $center.settings.staysAwakeClosed) {
+                        Text("Even with the lid closed")
+                        Text(windows.lid.isRefused ? "This version of macOS doesn’t allow it." : "Only while it is plugged in.")
+                    }
+                    .disabled(!center.settings.staysAwake || windows.lid.isRefused)
+                }
+                Toggle(isOn: $center.settings.sleepsWhenDone) {
+                    Text("Then put it to sleep")
+                    Text("Once nobody has used it for 5 minutes, and no other app needs it.")
+                }
             }
             Section("When a download finishes") {
                 Toggle("Show it, ready to open", isOn: $center.settings.showCompleteWindow)
@@ -45,7 +62,6 @@ struct SettingsPane: View {
                 Toggle("Open at login", isOn: Binding { SMAppService.mainApp.status == .enabled } set: { on in
                     if on { try? SMAppService.mainApp.register() } else { try? SMAppService.mainApp.unregister() }
                 })
-                Toggle("Offer to download links to files when I copy them", isOn: $center.settings.watchClipboard)
                 Toggle("Show a small window to drop links on", isOn: $center.settings.showDropTarget)
                 Toggle("Tell me about new versions of Downpour", isOn: $center.settings.checkForUpdates)
             }
@@ -153,7 +169,7 @@ struct SettingsPane: View {
                 LabeledContent("Files smaller than") {
                     HStack {
                         TextField("", value: Binding { center.settings.captureMinimum / 1000 } set: { center.settings.captureMinimum = max(0, $0) * 1000 }, format: .number).labelsHidden().frame(width: 70).multilineTextAlignment(.trailing)
-                        Text("KB")
+                        Text("kB")
                     }
                 }
                 TextField("File types", text: list($center.settings.skipExtensions), prompt: Text("None"))
@@ -181,7 +197,7 @@ struct SettingsPane: View {
                 Picker("Connect through", selection: Binding { center.settings.proxy?.kind } set: { kind in
                     center.settings.proxy = kind.map { ProxySettings(kind: $0, host: center.settings.proxy?.host ?? "", port: center.settings.proxy?.port ?? 8080) }
                 }) {
-                    Text("This Mac's settings").tag(ProxySettings.Kind?.none)
+                    Text("This Mac’s settings").tag(ProxySettings.Kind?.none)
                     Text("HTTP proxy").tag(ProxySettings.Kind?.some(.http))
                     Text("SOCKS proxy").tag(ProxySettings.Kind?.some(.socks))
                 }
@@ -229,7 +245,7 @@ private struct LoginsSection: View {
                     HStack { Text(l.user).foregroundStyle(.secondary); Button("Remove") { Logins.remove(l.site); logins = Logins.all() } }
                 }
             }
-        } header: { Text("Saved logins") } footer: { Text("Downpour asks for a password when a site needs one, and keeps it in your keychain.").modifier(Footnote()) }
+        } header: { Text("Saved logins") } footer: { Text("Downpour asks for a password when a site needs one, and keeps it in your keychain if you like.").modifier(Footnote()) }
     }
 }
 

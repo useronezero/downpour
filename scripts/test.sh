@@ -18,7 +18,7 @@ together() {
   for i in "${!pids[@]}"; do if wait "${pids[$i]}"; then echo "ok    ${names[$i]}"; else failed+=("$i"); fi; done
   for i in ${failed[@]+"${failed[@]}"}; do
     problems "$i" > "$T/first.txt"
-    if bash -c "${commands[$i]}" > "$T/$((i + 1)).txt" 2>&1; then echo "ok    ${names[$i]}, on its own. Before that:"; cat "$T/first.txt"; else status=1; echo "FAIL  ${names[$i]}"; problems "$i"; fi
+    if AT_ONCE=1 bash -c "${commands[$i]}" > "$T/$((i + 1)).txt" 2>&1; then echo "ok    ${names[$i]}, on its own. Before that:"; cat "$T/first.txt"; else status=1; echo "FAIL  ${names[$i]}"; problems "$i"; fi
   done
 }
 problems() { grep -E "FAIL|error:|not ok|✖|Error:" "$T/$(($1 + 1)).txt" | head -8; }

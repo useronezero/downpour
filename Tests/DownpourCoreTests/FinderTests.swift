@@ -1561,6 +1561,18 @@ final class FinderTests: XCTestCase {
         XCTAssertTrue(isInside("https://a.example.com/x", "https://b.example.com/", [.init(name: "a", value: "1", domain: ".example.com", hostOnly: false)]))
     }
 
+    /// The engine asks YouTube as a stranger first. What Downpour itself asks before that mustn't give the user away.
+    func testYouTubeSeesAStranger() {
+        let mine = [BrowserCookie(name: "SID", value: "me", domain: ".youtube.com", hostOnly: false), .init(name: "PREF", value: "me", domain: "www.youtube.com"), .init(name: "pass", value: "1", domain: "files.example.com")]
+        for page in ["https://www.youtube.com/watch?v=dQw4w9WgXcQ", "https://www.youtube.com/"].compactMap(URL.init(string:)) { for comesLater in [false, true] {
+            let s = ContentSearch(page: page, title: nil, leads: [], visitor: RequestSpec(url: page, cookies: comesLater ? [] : mine), proxy: nil, renew: nil, border: Border(around: page), reader: { _, _, _ in [:] })
+            if comesLater { s.add([], mine) }
+            XCTAssertEqual(s.spec(for: Tip(url: page, way: .link, page: page)).cookies, [])
+            XCTAssertEqual(s.spec(for: Tip(url: URL(string: "https://files.example.com/a.zip")!, way: .link, page: page)).cookies.map(\.name), ["pass"], "everybody else gets theirs")
+            XCTAssertEqual(s.visitor(isForeign: false).cookies, mine, "what the engine can fall back on")
+        } }
+    }
+
     /// Streams and the engine's finds are downloaded with cookies as well.
     func testNewCookiesForWhatIsInTheList() async throws {
         let cdn = try PageServer(["/v.m3u8": text(Self.inner, "application/vnd.apple.mpegurl")]), site = try PageServer(["/": html("<title>Lesson</title><video src='http://localhost:\(cdn.base.port!)/v.m3u8'></video>")]), page = site.base.appendingPathComponent("/")

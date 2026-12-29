@@ -84,13 +84,13 @@ enum MP4Joiner {
         for t in tracks where isMixed ? t.isInPieces : !t.hasClock { t.begin = isMixed ? 0 : tracks[0].begin }
     }
 
-    /// Whether it is an ordinary file already, with one table for everything.
+    /// Whether it is an ordinary file already, with one table for everything. One that is encrypted has to be looked at.
     static func isComplete(_ url: URL) -> Bool {
         guard let file = try? JoinInput(url) else { return false }
         var at = 0, hasTable = false
         while let b = try? file.box(at, file.count) {
             if b.type == "moof" || b.isCut { return false }
-            if b.type == "moov" { hasTable = true }
+            if b.type == "moov" { hasTable = true; if file.descriptions(in: b).contains(where: \.isLocked) { return false } }
             at = b.contents.upperBound
         }
         return hasTable && at == file.count
@@ -154,14 +154,11 @@ enum MP4Joiner {
         guard let file = try? JoinInput(url) else { return }
         var at = 0
         while let b = try? file.box(at, file.count) {
-            for trak in b.type == "moov" ? (try? file.boxes(b.contents)) ?? [] : [] where trak.type == "trak" {
-                guard let mdia = try? file.find("mdia", in: trak), let minf = try? file.find("minf", in: mdia), let stbl = try? file.find("stbl", in: minf), let stsd = try? file.find("stsd", in: stbl) else { continue }
-                for d in (try? file.boxes(stsd.contents.dropFirst(8))) ?? [] {
-                    guard d.contents.count < 1 << 20, let kind = try? file.data(d.whole), renamed(kind) != nil, let output = try? FileHandle(forWritingTo: url) else { continue }
-                    try? output.seek(toOffset: UInt64(d.start + 4))
-                    try? output.write(contentsOf: Data("hvc1".utf8))
-                    try? output.close()
-                }
+            for d in b.type == "moov" ? file.descriptions(in: b) : [] {
+                guard d.contents.count < 1 << 20, let kind = try? file.data(d.whole), renamed(kind) != nil, let output = try? FileHandle(forWritingTo: url) else { continue }
+                try? output.seek(toOffset: UInt64(d.start + 4))
+                try? output.write(contentsOf: Data("hvc1".utf8))
+                try? output.close()
             }
             at = b.contents.upperBound
         }
@@ -445,10 +442,7 @@ enum MP4Joiner {
         /// There can be another one later on, when a video that comes in pieces was interrupted by an advert.
         private func readHeader(_ moov: Box) throws {
             let parts = try file.boxes(moov.contents)
-            usual = [:]
-            for t in try parts.first(where: { $0.type == "mvex" }).map({ try file.boxes($0.contents) }) ?? [] where t.type == "trex" {
-                usual[try file.number(t, 4)] = try [8, 12, 16, 20].map { try file.number(t, $0) }
-            }
+            usual = try file.usual(parts)
             for trak in parts where trak.type == "trak" {
                 guard let mdia = try file.find("mdia", in: trak), let hdlr = try file.find("hdlr", in: mdia), try file.number(hdlr, 8) == (isPicture ? 0x7669_6465 : 0x736F_756E), // "vide", "soun"
                       let tkhd = try file.find("tkhd", in: trak), let mdhd = try file.find("mdhd", in: mdia), let minf = try file.find("minf", in: mdia), let stbl = try file.find("stbl", in: minf), let stsd = try file.find("stsd", in: stbl) else { continue }
@@ -457,7 +451,7 @@ enum MP4Joiner {
                 known = []
                 let look = try file.data(tkhd, tkhd.contents.count - 44, 44)
                 for d in try file.boxes(stsd.contents.dropFirst(8)) {
-                    guard d.type != "encv", d.type != "enca" else { throw DownloadError.protected }
+                    guard !d.isLocked else { throw DownloadError.protected }
                     guard d.contents.count < 1 << 20, kinds.count < 200 else { throw DownloadError.damaged }
                     let said = try file.data(d.whole), kind = MP4Joiner.renamed(said) ?? said, n = kinds.firstIndex(of: kind) ?? kinds.count
                     if n == kinds.count {
@@ -497,13 +491,7 @@ enum MP4Joiner {
             func table(_ type: String, columns: Int = 1, width: Int = 4) throws -> [UInt64]? { try file.find(type, in: stbl).map { try file.table($0, 4, columns: columns, width: width) } }
             let same = try file.number(stsz, 4), sizes = same > 0 ? [] : try file.table(stsz, 8), lengths = try table("stts", columns: 2) ?? [], shifts = try table("ctts", columns: 2) ?? [], keys = try table("stss")
             let runs = try table("stsc", columns: 3) ?? []
-            // These tables tell things once for several samples: which row it is, and how many of its samples are done.
             var n = 0, run = 0, length = (row: 0, done: 0), shift = (row: 0, done: 0), key = 0
-            func value(_ table: [UInt64], _ place: inout (row: Int, done: Int)) -> UInt64 {
-                while place.row + 1 < table.count, place.done >= table[place.row] { place = (place.row + 2, 0) }
-                place.done += 1
-                return place.row + 1 < table.count ? table[place.row + 1] : 0
-            }
             for (chunk, position) in (try table("stco") ?? table("co64", width: 8) ?? []).enumerated() {
                 while run + 3 < runs.count, runs[run + 3] <= UInt64(chunk + 1) { run += 3 }
                 guard run + 2 < runs.count else { throw DownloadError.damaged }
@@ -519,19 +507,32 @@ enum MP4Joiner {
             }
         }
 
-        /// The tables in front of a piece, one for each track, and the samples in it.
         private func readPiece(_ moof: Box) throws {
             isInPieces = true
+            try Self.read(moof, of: file, usual) { owner, kind, _, parts in
+                guard owner == id, scale > 0 else { return nil }
+                if let tfdt = parts.first(where: { $0.type == "tfdt" }) { start(convert(Int64(clamping: try file.number(tfdt, 4, file.isLong(tfdt) ? 8 : 4)), from: ticks, to: scale)) }
+                // It can't be the first to be decoded, or it depends on others.
+                return { [self] at, size, length, flags, shift in try add(at, size, for: Int64(length), shift: shift, kind: kind, isKey: flags & (isPicture ? 0x101_0000 : 0x1_0000) == 0) }
+            }
+        }
+
+        /// The tables in front of a piece, one for each track, and the samples in it.
+        /// - Parameters:
+        ///   - usual: for each track, what goes for samples that say nothing.
+        ///   - begin: gets the number of a track, the number of its description, the place from which it counts, and its tables. What
+        ///     it returns gets each sample: where it is, its size, its length, its flags, and how much later it is shown.
+        static func read(_ moof: Box, of file: JoinInput, _ usual: [UInt64: [UInt64]], _ begin: (UInt64, UInt64, Int, [Box]) throws -> ((Int, UInt64, UInt64, UInt64, UInt64) throws -> Void)?) throws {
             // Where the data of the last table ends. If the next one doesn't say where its own is, it begins there.
             var end = moof.start
             for traf in try file.boxes(moof.contents) where traf.type == "traf" {
                 let parts = try file.boxes(traf.contents)
                 guard let tfhd = parts.first(where: { $0.type == "tfhd" }) else { continue }
-                let owner = try file.number(tfhd, 4), isOurs = owner == id && scale > 0, usual = usual[owner] ?? [1, 0, 0, 0], given = try file.number(tfhd, 0)
+                let owner = try file.number(tfhd, 4), usual = usual[owner] ?? [1, 0, 0, 0], given = try file.number(tfhd, 0)
                 /// Tables only have the numbers that are announced at the front.
                 func reader(_ b: Box, _ given: UInt64, _ at: Int) -> (UInt64, Int) throws -> UInt64? {
                     var at = at
-                    return { [file] flag, width in
+                    return { flag, width in
                         guard given & flag != 0 else { return nil }
                         defer { at += width }
                         return try file.number(b, at, width)
@@ -539,18 +540,16 @@ enum MP4Joiner {
                 }
                 let take = reader(tfhd, given, 8)
                 let base = try take(0x01, 8).map { Int(clamping: $0) } ?? (given & 0x2_0000 != 0 ? moof.start : end), kind = try take(0x02, 4) ?? usual[0], length = try take(0x08, 4) ?? usual[1], size = try take(0x10, 4) ?? usual[2], flags = try take(0x20, 4) ?? usual[3]
-                if isOurs, let tfdt = parts.first(where: { $0.type == "tfdt" }) { start(convert(Int64(clamping: try file.number(tfdt, 4, file.isLong(tfdt) ? 8 : 4)), from: ticks, to: scale)) }
+                let use = try begin(owner, kind, base, parts)
                 var at = base
                 for trun in parts where trun.type == "trun" {
                     let given = try file.number(trun, 0), take = reader(trun, given, 8), count = try file.number(trun, 4)
                     if let offset = try take(0x01, 4) { at = base.addingReportingOverflow(Int(Int32(bitPattern: UInt32(offset)))).partialValue }
                     var first = try take(0x04, 4)
-                    if !isOurs, given & 0x200 == 0 { at = at.addingReportingOverflow(Int(count).multipliedReportingOverflow(by: Int(size)).partialValue).partialValue; continue }
+                    if use == nil, given & 0x200 == 0 { at = at.addingReportingOverflow(Int(count).multipliedReportingOverflow(by: Int(size)).partialValue).partialValue; continue }
                     for _ in 0..<count {
                         let length = try take(0x100, 4) ?? length, size = try take(0x200, 4) ?? size, flags = try take(0x400, 4) ?? first ?? flags, shift = try take(0x800, 4) ?? 0
-                        // It can't be the first to be decoded, or it depends on others.
-                        let isKey = flags & (isPicture ? 0x101_0000 : 0x1_0000) == 0
-                        if isOurs { try add(at, size, for: Int64(length), shift: shift, kind: kind, isKey: isKey) }
+                        try use?(at, size, length, flags, shift)
                         first = nil
                         at = at.addingReportingOverflow(Int(size)).partialValue
                     }
@@ -650,6 +649,215 @@ enum MP4Joiner {
     static func box(_ type: String, _ contents: Data...) -> Data { be(UInt32(8 + contents.reduce(0) { $0 + $1.count })) + Data(type.utf8) + contents.reduce(Data(), +) }
 }
 
+// MARK: - Encryption
+
+/// In MP4, the samples can be encrypted while the boxes around them aren't. How that is done is told at the front of the
+/// video and in the tables of each piece (ISO/IEC 23001-7, "Common Encryption"). Everything is opened where it lies.
+/// Afterwards, nothing says any more that there was something to open. What still does was left alone, and isn't joined.
+extension MP4Joiner {
+    /// What the front says about the pieces that follow.
+    struct Opening {
+        /// For each description of a track, how its samples are encrypted. Nil if they aren't.
+        fileprivate var kinds: [UInt64: [Cover?]] = [:]
+        /// Samples can belong to a group for which something else goes.
+        fileprivate var groups: [UInt64: [Cover]] = [:]
+        fileprivate var usual: [UInt64: [UInt64]] = [:]
+    }
+
+    /// One way in which samples are encrypted.
+    fileprivate struct Cover {
+        /// Whether the blocks are numbered ("cenc") or a chain ("cbcs").
+        let isNumbered: Bool, isPicture: Bool
+        /// The beginning of a video can be clear.
+        let isOn: Bool
+        /// In a picture, so many blocks are encrypted, and then so many aren't. Zero if all of them are.
+        let closed: Int, open: Int
+        /// What the first block is mixed with. Each sample can have its own, of this size. Otherwise all have the same.
+        let own: Int
+        var iv: [UInt8] = []
+
+        /// - Parameter at: where the file tells it. That looks the same for a track and for a group.
+        init(_ file: JoinInput, _ at: Int, isNumbered: Bool, isPicture: Bool) throws {
+            let said = try [UInt8](file.data(at..<at + 4))
+            (self.isNumbered, self.isPicture, isOn, own) = (isNumbered, isPicture, said[2] == 1, Int(said[3]))
+            // Sound is always encrypted as a whole.
+            (closed, open) = isPicture && !isNumbered ? (Int(said[1] >> 4), Int(said[1] & 15)) : (0, 0)
+            // Between these is the name of the key. The playlist has only one.
+            if isOn, own == 0 { iv = try [UInt8](file.data(at + 21..<at + 21 + Int(file.byte(at + 20)))) }
+            guard said[2] < 2, [0, 8, 16].contains(own), [0, 8, 16].contains(iv.count) else { throw DownloadError.protected }
+        }
+    }
+
+    /// - Parameters:
+    ///   - url: the front of a video, a piece of it, or both.
+    ///   - cipher: nil if the playlist has no key for it. Then nothing in there may be encrypted.
+    ///   - opening: what the front has said, if that isn't in the file.
+    static func open(_ url: URL, with cipher: PieceCipher?, after opening: Opening = Opening()) throws -> Opening {
+        let file = try JoinInput(url), out = try PartFile(url: url, size: nil, startOver: false)
+        // Tables can name the same bytes again and again, or any number of samples without a size.
+        var opening = opening, at = 0, left = 2 * file.count, room = Track.most
+        while let b = try file.box(at, file.count) {
+            try Task.checkCancellation()
+            guard !b.isCut, b.type == "mdat" || b.whole.count < 64 << 20 else { throw DownloadError.damaged }
+            if b.type == "moov" { opening = try readFront(b, of: file, to: out) }
+            if b.type == "moof", !opening.kinds.isEmpty {
+                try FileTrack.read(b, of: file, opening.usual) { owner, kind, base, parts in
+                    guard let kinds = opening.kinds[owner] else { return nil }
+                    guard kind >= 1, kind <= kinds.count else { throw DownloadError.damaged }
+                    guard let usual = kinds[Int(kind) - 1] else { return nil }
+                    let ours = try groups(in: parts, of: file, like: usual), others = opening.groups[owner] ?? []
+                    let members = try parts.first(where: { try $0.type == "sbgp" && file.number($0, 4) == seig }).map { try file.table($0, file.number($0, 0, 1) == 1 ? 12 : 8, columns: 2) } ?? []
+                    var notes = try Notes(parts, base, file), member = (row: 0, done: 0)
+                    return { at, size, _, _, _ in
+                        let group = value(members, &member), list = group > 0x1_0000 ? ours : others, n = Int(group & 0xFFFF) - 1
+                        guard group == 0 || list.indices.contains(n) else { throw DownloadError.damaged }
+                        let cover = group == 0 ? usual : list[n], (iv, parts) = try notes.next(cover.own)
+                        (left, room) = (left - Int(size), room - 1)
+                        guard room >= 0 else { throw DownloadError.unsupported("This video is too long to be joined.") }
+                        guard size < 64 << 20, left >= 0, at >= 0, at <= file.count - Int(size) else { throw DownloadError.damaged }
+                        guard cover.isOn, size > 0 else { return }
+                        guard let cipher else { throw DownloadError.protected }
+                        // The file knows best. What the playlist says is for files that don't.
+                        let first = !iv.isEmpty ? iv : !cover.iv.isEmpty ? cover.iv : cover.own == 0 && !cover.isNumbered ? cipher.iv : []
+                        guard !first.isEmpty else { throw DownloadError.damaged }
+                        var sample = try out.read(at..<at + Int(size))
+                        try open(&sample, cover, first + [UInt8](repeating: 0, count: 16 - first.count), parts, with: cipher)
+                        try out.replace(at: at, with: sample)
+                    }
+                }
+                try clear(b.contents, of: file, in: out)
+            }
+            at = b.contents.upperBound
+        }
+        return opening
+    }
+
+    /// - Parameter parts: so much is clear, and then so much is encrypted. Without any, all of it is.
+    private static func open(_ d: inout [UInt8], _ cover: Cover, _ iv: [UInt8], _ parts: [(clear: Int, closed: Int)], with cipher: PieceCipher) throws {
+        var at = 0, all: [Range<Int>] = []
+        for p in parts.isEmpty ? [(0, d.count)] : parts {
+            let start = at + p.clear, end = start + p.closed, whole = start + p.closed / 16 * 16
+            guard end <= d.count else { throw DownloadError.damaged }
+            at = end
+            if cover.isNumbered { all.append(start..<end); continue }
+            // Every part has a chain of its own. What doesn't fill it up at the end stays as it was.
+            let long = 16 * cover.closed
+            try cipher.openChain(&d, long == 0 ? [start..<whole] : stride(from: start, through: end - long, by: long + 16 * cover.open).map { $0..<$0 + long }, from: iv)
+        }
+        if cover.isNumbered { try cipher.openNumbered(&d, all, from: iv) }
+    }
+
+    /// What a piece says about each of its samples: what its first block is mixed with, and which parts of it are encrypted.
+    private struct Notes {
+        let file: JoinInput
+        private var at = 0, end = 0, hasParts = false
+        /// If they aren't in a box of their own, a table tells how long each of them is. They can all be the same.
+        private var sizes: (table: Box, at: Int, all: Int)?, n = 0
+
+        init(_ parts: [Box], _ base: Int, _ file: JoinInput) throws {
+            func find(_ type: String) -> Box? { parts.first { $0.type == type } }
+            self.file = file
+            if let senc = find("senc") { (at, end, hasParts) = (senc.contents.lowerBound + 8, senc.contents.upperBound, try file.number(senc, 0) & 2 != 0) } else if let saiz = find("saiz"), let saio = find("saio") {
+                // Two more numbers can come first.
+                let a = try file.number(saiz, 0) & 1 == 1 ? 12 : 4, b = try file.number(saio, 0) & 1 == 1 ? 12 : 4
+                guard try file.number(saio, b) == 1 else { throw DownloadError.unsupported("Downpour can’t join a video of this kind.") }
+                (at, end) = (base.addingReportingOverflow(Int(clamping: try file.number(saio, b + 4, file.isLong(saio) ? 8 : 4))).partialValue, file.count)
+                sizes = (saiz, a + 5, Int(try file.number(saiz, a, 1)))
+                guard (0..<end).contains(at) else { throw DownloadError.damaged }
+            }
+        }
+
+        private mutating func number(_ size: Int) throws -> Int {
+            guard at <= end - size else { throw DownloadError.damaged }
+            defer { at += size }
+            return Int(try file.number(at, size))
+        }
+
+        /// - Parameter own: how long the first of these is, if it isn't the same for all.
+        mutating func next(_ own: Int) throws -> (iv: [UInt8], parts: [(clear: Int, closed: Int)]) {
+            var stop: Int?
+            if let sizes {
+                let size = sizes.all > 0 ? sizes.all : Int(try file.number(sizes.table, sizes.at + n, 1))
+                (n, stop, hasParts) = (n + 1, at + size, size > own)
+            }
+            guard end > 0, stop != at else { return ([], []) }
+            let iv = try (0..<own).map { _ in UInt8(try number(1)) }, parts = hasParts ? try (0..<(try number(2))).map { _ in (clear: try number(2), closed: try number(4)) } : []
+            guard stop ?? at == at else { throw DownloadError.damaged }
+            return (iv, parts)
+        }
+    }
+
+    /// "seig", the groups that have to do with encryption.
+    private static let seig: UInt64 = 0x7365_6967
+
+    private static func groups(in parts: [Box], of file: JoinInput, like c: Cover) throws -> [Cover] {
+        guard let sgpd = try parts.first(where: { try $0.type == "sgpd" && file.number($0, 4) == seig }) else { return [] }
+        // How long they are can be told once for all of them. The newest version has another number behind that.
+        let version = try file.number(sgpd, 0, 1), size = Int(try file.number(sgpd, 8)), count = try file.number(sgpd, version > 1 ? 16 : 12)
+        guard version > 0, count < 10_000 else { throw DownloadError.damaged }
+        var at = sgpd.contents.lowerBound + (version > 1 ? 20 : 16)
+        return try (0..<count).map { _ in
+            let head = size == 0 ? 4 : 0, size = size == 0 ? Int(try file.number(at, 4)) : size
+            defer { at += head + size }
+            return try Cover(file, at + head, isNumbered: c.isNumbered, isPicture: c.isPicture)
+        }
+    }
+
+    /// Finds out how each track is encrypted, and gives its descriptions the names back that they had before.
+    private static func readFront(_ moov: Box, of file: JoinInput, to out: PartFile) throws -> Opening {
+        let parts = try file.boxes(moov.contents)
+        var opening = Opening(usual: try file.usual(parts))
+        for trak in parts where trak.type == "trak" {
+            guard let tkhd = try file.find("tkhd", in: trak), let mdia = try file.find("mdia", in: trak), let minf = try file.find("minf", in: mdia), let stbl = try file.find("stbl", in: minf), let stsd = try file.find("stsd", in: stbl) else { continue }
+            let id = try file.number(tkhd, file.isLong(tkhd) ? 20 : 12)
+            var table = try file.data(stsd, 0, 8), kinds: [Cover?] = []
+            for d in try file.boxes(stsd.contents.dropFirst(8)) {
+                guard d.type == "encv" || d.type == "enca" else { table += try file.data(d.whole); kinds.append(nil); continue }
+                let isPicture = d.type == "encv", inside = try file.boxes(d.contents.dropFirst(isPicture ? 78 : 28))
+                guard let sinf = inside.first(where: { $0.type == "sinf" }), let frma = try file.find("frma", in: sinf), let schm = try file.find("schm", in: sinf), let schi = try file.find("schi", in: sinf), let tenc = try file.find("tenc", in: schi),
+                      let isNumbered = try [0x6365_6E63: true, 0x6362_6373: false][file.number(schm, 4)] else { throw DownloadError.protected } // "cenc", "cbcs"
+                kinds.append(try Cover(file, tenc.contents.lowerBound + 4, isNumbered: isNumbered, isPicture: isPicture))
+                table += be(UInt32(8 + d.contents.count - sinf.whole.count))
+                for part in [frma.contents.prefix(4), d.contents.lowerBound..<sinf.start, sinf.contents.upperBound..<d.contents.upperBound] { table += try file.data(part) }
+            }
+            guard let cover = kinds.compactMap({ $0 }).first else { continue }
+            // These would be samples that no piece says anything about.
+            if let stsz = try file.find("stsz", in: stbl), try file.number(stsz, 8) > 0 { throw DownloadError.protected }
+            (opening.kinds[id], opening.groups[id]) = (kinds, try groups(in: file.boxes(stbl.contents), of: file, like: cover))
+            // It is shorter now. An empty box fills the gap.
+            let gap = stsd.whole.count - 8 - table.count
+            try out.replace(at: stsd.start, with: [UInt8](box("stsd", table) + box("free", Data(count: gap - 8))))
+        }
+        if !opening.kinds.isEmpty { try clear(moov.contents, of: file, in: out) }
+        return opening
+    }
+
+    /// Empties all boxes that have to do with encryption.
+    /// - Parameter depth: so many can be inside each other. In a file that is made to cause trouble, there could be a million.
+    private static func clear(_ range: Range<Int>, of file: JoinInput, in out: PartFile, depth: Int = 4) throws {
+        for b in try file.boxes(range) {
+            switch b.type {
+            case "trak", "mdia", "minf", "stbl", "traf":
+                guard depth > 0 else { throw DownloadError.damaged }
+                try clear(b.contents, of: file, in: out, depth: depth - 1)
+            case "sbgp", "sgpd": if try file.number(b, 4) == seig { fallthrough }
+            case "senc", "saiz", "saio", "pssh":
+                try out.replace(at: b.start + 4, with: [UInt8]("free".utf8))
+                try out.replace(at: b.contents.lowerBound, with: [UInt8](repeating: 0, count: b.contents.count))
+            default: break
+            }
+        }
+    }
+}
+
+/// Some tables tell things once for several samples. This goes from one sample to the next.
+/// - Parameter place: which row it is, and how many of its samples are done.
+private func value(_ table: [UInt64], _ place: inout (row: Int, done: Int)) -> UInt64 {
+    while place.row + 1 < table.count, place.done >= table[place.row] { place = (place.row + 2, 0) }
+    place.done += 1
+    return place.row + 1 < table.count ? table[place.row + 1] : 0
+}
+
 private struct Box {
     var type: String
     var start: Int
@@ -657,6 +865,8 @@ private struct Box {
     /// The file ends before it does.
     var isCut = false
     var whole: Range<Int> { start..<contents.upperBound }
+    /// Describes samples that are encrypted. The last two are from files that Apple once sold.
+    var isLocked: Bool { ["encv", "enca", "drmi", "drms"].contains(type) }
     /// Damaged data hardly ever has a name that somebody could have thought of. Only the last piece's data can be cut short.
     var isLikely: Bool { type.utf8.count == 4 && type.utf8.allSatisfy { (97...122).contains($0) || (65...90).contains($0) || (48...57).contains($0) || $0 == 32 } && (!isCut || type == "mdat") }
 }
@@ -684,6 +894,19 @@ private extension JoinInput {
     }
 
     func find(_ type: String, in b: Box) throws -> Box? { try boxes(b.contents).first { $0.type == type } }
+
+    /// How the samples of all tracks are encoded.
+    func descriptions(in moov: Box) -> [Box] {
+        ((try? boxes(moov.contents)) ?? []).filter { $0.type == "trak" }.flatMap { trak -> [Box] in
+            guard let mdia = try? find("mdia", in: trak), let minf = try? find("minf", in: mdia), let stbl = try? find("stbl", in: minf), let stsd = try? find("stsd", in: stbl) else { return [] }
+            return (try? boxes(stsd.contents.dropFirst(8))) ?? []
+        }
+    }
+
+    /// For each track, what goes for the samples in pieces that say nothing. This is told at the front.
+    func usual(_ moov: [Box]) throws -> [UInt64: [UInt64]] {
+        try (moov.first { $0.type == "mvex" }.map { try boxes($0.contents) } ?? []).filter { $0.type == "trex" }.reduce(into: [:]) { usual, t in usual[try number(t, 4)] = try [8, 12, 16, 20].map { try number(t, $0) } }
+    }
 
     /// A number `at` bytes into the box.
     func number(_ b: Box, _ at: Int, _ size: Int = 4) throws -> UInt64 {

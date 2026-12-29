@@ -1,3 +1,4 @@
+import IOKit.pwr_mgt
 import Network
 import XCTest
 @testable import DownpourCore
@@ -9,6 +10,10 @@ final class MiniServer: @unchecked Sendable {
     var status = 200
     /// From here on, it says nothing more.
     var silentFrom = Int.max
+    /// What has to be in the address, and how many have asked without it.
+    var needs = "", strangers = 0
+    /// How many it turns down before it knows what they want, and how many have asked for all of it.
+    var early = 0, greedy = 0
     private let listener: NWListener
     private let queue = DispatchQueue(label: "server")
     var url: URL { URL(string: "http://127.0.0.1:\(listener.port!.rawValue)/file.zip")! }
@@ -19,7 +24,10 @@ final class MiniServer: @unchecked Sendable {
         listener = try NWListener(using: .tcp, on: .any)
         let ready = DispatchSemaphore(value: 0)
         listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
-        listener.newConnectionHandler = { [weak self] c in c.start(queue: self!.queue); self?.read(c, Data()) }
+        listener.newConnectionHandler = { [weak self] c in
+            guard let self else { return c.cancel() } // somebody still dials when the test is over
+            c.start(queue: queue); read(c, Data())
+        }
         listener.start(queue: queue)
         ready.wait()
     }
@@ -34,10 +42,15 @@ final class MiniServer: @unchecked Sendable {
             var a = 0, b = self.body.count - 1
             if let r = head.range(of: #"bytes=\d+-\d*"#, options: .regularExpression) {
                 let p = head[r].dropFirst(6).split(separator: "-", omittingEmptySubsequences: false)
-                a = Int(p[0])!; b = Int(p[1]) ?? b
+                a = Int(p[0])!; b = min(b, Int(p[1]) ?? b)
             }
-            if self.status != 200 {
-                c.send(content: Data("HTTP/1.1 \(self.status) X\r\nContent-Length: 0\r\n\r\n".utf8), completion: .contentProcessed { _ in self.read(c, Data()) })
+            let isStranger = !self.needs.isEmpty && !head.contains(self.needs)
+            if isStranger { self.strangers += 1 }
+            if !head.contains("bytes=") { self.greedy += 1 }
+            let isEarly = self.early > 0
+            if isEarly { self.early -= 1 }
+            if self.status != 200 || isStranger || isEarly {
+                c.send(content: Data("HTTP/1.1 \(isStranger ? 403 : isEarly ? 400 : self.status) X\r\nContent-Length: 0\r\n\r\n".utf8), completion: .contentProcessed { _ in self.read(c, Data()) })
                 return
             }
             let header = "HTTP/1.1 206 OK\r\nContent-Length: \(b - a + 1)\r\nContent-Range: bytes \(a)-\(b)/\(self.body.count)\r\nETag: \"1\"\r\n\r\n"
@@ -104,6 +117,20 @@ final class CenterTests: XCTestCase {
         while !done() {
             guard Date() < end else { return XCTFail("timed out waiting for \(what)") }
             try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
+    /// Somebody clicks on “Pause” in the very moment in which the last byte arrives.
+    func testPausedInTheMomentInWhichItIsDone() async throws {
+        let server = try MiniServer(size: 300_000), c = center()
+        for goesOn in [false, true] {
+            let d = c.add(.init(request: RequestSpec(url: server.url)))
+            c.begin(d)
+            while let job = d.job, job.snapshot().phase != .finished { usleep(500) } // this is the main thread, so nobody can have heard of it
+            c.pause(d)
+            if goesOn { c.begin(d) }
+            try await wait(10, "the end") { d.status == .finished && d.record.ready == nil }
+            XCTAssertEqual(try Data(contentsOf: d.record.file), server.body)
         }
     }
 
@@ -413,12 +440,29 @@ final class CenterTests: XCTestCase {
         let c = center()
         c.settings.quota.isOn = true
         c.settings.quota.bytes = 2_000_000
+        c.settings.quota.hours = 6
+        var power = PowerSource(isPluggedIn: false, charge: 80), goodbye: WhenDone?, ends = 0
+        c.power = { power }
+        c.onAllDone = { goodbye = $0 }
+        c.onNothingLeft = { ends += 1 }
         let mine = c.add(.init(request: RequestSpec(url: server.url))), queued = c.add(.init(request: RequestSpec(url: server.url)))
         c.begin(mine)
+        // This one is done long before the limit, and what comes after it has to wait for the others.
+        let quick = try MiniServer(size: 100_000), first = c.add(.init(request: RequestSpec(url: quick.url)))
+        c.setAfter(.shutDown, for: first)
+        c.begin(first)
         c.enqueue([queued])
         c.startQueue()
         try await wait(30) { c.dataLimitUntil != nil }
         try await wait { c.active.isEmpty }
+        XCTAssertEqual(first.status, .finished)
+        // Waiting for hours isn't worth a battery, but it goes on by itself.
+        try await wait(5) { c.wakefulness == .asUsual && !isHeldAwake }
+        power.isPluggedIn = true
+        try await wait(5) { c.wakefulness == .untilDone && isHeldAwake }
+        c.settings.quota.hours = 24
+        try await wait(5) { c.wakefulness == .asUsual }
+        XCTAssertTrue(goodbye == nil && ends == 0)
         XCTAssertTrue(mine.status == .paused && mine.record.waitsForData)
         XCTAssertTrue(queued.status == .queued)
         XCTAssertGreaterThanOrEqual(c.dataUsed, 2_000_000)
@@ -436,6 +480,58 @@ final class CenterTests: XCTestCase {
         c.settings.quota.bytes = 1_000_000_000
         XCTAssertNil(c.dataLimitUntil)
         try await wait(30) { mine.status == .finished && queued.status == .finished }
+        try await wait(5) { goodbye == .shutDown }
+        XCTAssertEqual(ends, 0)
+    }
+
+    /// Shutting down in between would mean that what goes on by itself later doesn't.
+    func testShuttingDownWaitsForWhatGoesOnByItself() async throws {
+        let server = try MiniServer(size: 3_000_000), quick = try MiniServer(size: 100_000)
+        server.speed = 100_000
+        let c = center()
+        var isPluggedIn = true, goodbye: WhenDone?
+        c.power = { PowerSource(isPluggedIn: isPluggedIn, charge: 80) }
+        c.onAllDone = { goodbye = $0 }
+        // The data limit stops the second one, which isn't in a queue.
+        c.settings.quota.isOn = true
+        c.settings.quota.bytes = 1_000_000
+        c.settings.quota.hours = 6
+        let first = c.add(.init(request: RequestSpec(url: quick.url))), long = c.add(.init(request: RequestSpec(url: server.url)))
+        c.setAfter(.shutDown, for: first)
+        c.begin(long)
+        c.begin(first)
+        try await wait { c.dataLimitUntil != nil && c.active.isEmpty && first.status == .finished }
+        try await wait(5) { c.wakefulness == .untilDone }
+        try await Task.sleep(for: .milliseconds(1500))
+        XCTAssertNil(goodbye, "one is waiting for the data limit")
+        // On battery, the Mac may fall asleep before that.
+        isPluggedIn = false
+        try await wait(5) { c.wakefulness == .asUsual }
+        XCTAssertNil(goodbye)
+        isPluggedIn = true
+        server.speed = 0
+        c.liftDataLimit()
+        try await wait(20) { goodbye == .shutDown }
+        XCTAssertEqual(long.status, .finished)
+
+        // Something is waiting for a queue that starts in an hour, and the Mac stays awake for that.
+        goodbye = nil
+        c.settings.quota.isOn = false
+        let soon = Calendar.current.dateComponents([.hour, .minute], from: Date().addingTimeInterval(3600))
+        c.settings.queues[0].schedule.stop = nil
+        c.settings.queues[0].schedule.start = soon.hour! * 60 + soon.minute!
+        c.settings.queues[0].schedule.isOn = true
+        let later = c.add(.init(request: RequestSpec(url: server.url))), last = c.add(.init(request: RequestSpec(url: quick.url)))
+        c.enqueue([later])
+        c.setAfter(.shutDown, for: last)
+        c.begin(last)
+        try await wait { last.status == .finished }
+        try await Task.sleep(for: .milliseconds(1500))
+        XCTAssertNil(goodbye, "a queue starts in an hour")
+        XCTAssertEqual(c.wakefulness, .untilDone)
+        // On battery it doesn't, so there is nothing to wait for.
+        isPluggedIn = false
+        try await wait(5) { goodbye == .shutDown }
     }
 
     func testKeepingFilesUpToDate() async throws {
@@ -487,6 +583,206 @@ final class CenterTests: XCTestCase {
         server.speed = 0
         try await wait { goodbye == .sleep }
         XCTAssertEqual(long.status, .finished)
+    }
+
+    /// Whether macOS knows that this process doesn't want the Mac to fall asleep.
+    private var isHeldAwake: Bool {
+        var list: Unmanaged<CFDictionary>?
+        guard IOPMCopyAssertionsByProcess(&list) == kIOReturnSuccess, let apps = list?.takeRetainedValue() as? [Int: [[String: Any]]] else { return false }
+        return apps[Int(getpid())]?.contains { $0[kIOPMAssertionTypeKey] as? String == kIOPMAssertPreventUserIdleSystemSleep && ["Downloading", "Waiting to download"].contains($0[kIOPMAssertionNameKey] as? String) } ?? false
+    }
+
+    func testTheMacStaysAwakeUntilEverythingIsDone() async throws {
+        let server = try MiniServer(size: 5_000_000)
+        server.speed = 20_000
+        let c = center()
+        var power = PowerSource(isPluggedIn: true, charge: 80)
+        c.power = { power }
+        XCTAssertFalse(isHeldAwake)
+        let d = c.add(.init(request: RequestSpec(url: server.url)))
+        c.begin(d)
+        XCTAssertEqual(c.wakefulness, .untilDone)
+        try await wait(5, "the Mac to be kept awake") { isHeldAwake }
+
+        // On and off while it is running.
+        c.settings.staysAwake = false
+        XCTAssertEqual(c.wakefulness, .asUsual)
+        try await wait(5, "the Mac to be let go") { !isHeldAwake }
+        c.settings.staysAwake = true
+        c.settings.staysAwakeClosed = true
+        XCTAssertEqual(c.wakefulness, .evenClosed)
+        try await wait(5) { isHeldAwake }
+
+        // Unplugged, the lid does what it always does. The last bit of the battery is for the user.
+        power.isPluggedIn = false
+        try await wait(5) { c.wakefulness == .untilDone }
+        power.charge = 10
+        try await wait(5) { c.wakefulness == .asUsual }
+        try await wait(5) { !isHeldAwake }
+        XCTAssertTrue(d.isRunning, "that is no reason to stop downloading")
+        power.isPluggedIn = true
+        try await wait(5) { c.wakefulness == .evenClosed }
+        power.isHot = true
+        try await wait(5) { c.wakefulness == .untilDone }
+
+        c.pause(d)
+        try await wait(5) { c.wakefulness == .asUsual && !isHeldAwake }
+        c.begin(d)
+        try await wait(5) { isHeldAwake }
+        server.speed = 0
+        try await wait { d.status == .finished }
+        try await wait(5) { c.wakefulness == .asUsual && !isHeldAwake }
+    }
+
+    func testTheMacStaysAwakeBetweenTriesAndForASchedule() async throws {
+        let server = try MiniServer(size: 200_000)
+        let c = center()
+        var power = PowerSource(isPluggedIn: false, charge: 80), ends = 0
+        c.power = { power }
+        c.onNothingLeft = { ends += 1 }
+        c.retryDelay = 3
+        // Nothing listens there.
+        let d = c.add(.init(request: RequestSpec(url: URL(string: "http://127.0.0.1:9/file.zip")!)))
+        c.enqueue([d])
+        c.startQueue()
+        try await wait(30, "the first try to fail") { d.record.tries == 1 }
+        try await Task.sleep(for: .milliseconds(1200))
+        XCTAssertEqual(d.status, .queued)
+        XCTAssertEqual(c.wakefulness, .untilDone, "it is about to try again")
+        d.record.request.url = server.url
+        try await wait(30) { ends == 1 }
+        try await wait(5) { c.wakefulness == .asUsual }
+
+        // Something is waiting for a queue that starts in an hour. There is no point in sleeping before that.
+        let later = c.add(.init(request: RequestSpec(url: server.url)))
+        let soon = Calendar.current.dateComponents([.hour, .minute], from: Date().addingTimeInterval(3600))
+        c.settings.queues[0].schedule.stop = nil
+        c.settings.queues[0].schedule.start = soon.hour! * 60 + soon.minute!
+        c.settings.queues[0].schedule.isOn = true
+        c.enqueue([later])
+        try await Task.sleep(for: .milliseconds(1200))
+        XCTAssertEqual(c.wakefulness, .asUsual, "not on battery")
+        power.isPluggedIn = true
+        try await wait(5) { c.wakefulness == .untilDone }
+        let now = c.add(.init(request: RequestSpec(url: server.url)))
+        c.begin(now)
+        try await wait { now.status == .finished }
+        try await Task.sleep(for: .milliseconds(700))
+        XCTAssertEqual(ends, 1, "there is still something to do")
+        c.remove([later], deleteFiles: false)
+        try await wait(5) { ends == 2 }
+        try await wait(5) { c.wakefulness == .asUsual }
+    }
+
+    /// macOS begins to fall asleep in the very second in which nobody objects any more, and then a queue at night never starts.
+    func testNoMomentWithoutAnybodyAwake() async throws {
+        let server = try MiniServer(size: 400_000)
+        server.speed = 20_000
+        let c = center()
+        c.power = { PowerSource(isPluggedIn: true, charge: 80) }
+        // It is four seconds before a full minute, and that is when the queue starts.
+        let start = Date(timeIntervalSince1970: (Date().timeIntervalSince1970 / 60).rounded(.up) * 60), shift = start.timeIntervalSinceNow - 4
+        c.clock = { Date().addingTimeInterval(shift) }
+        let time = Calendar.current.dateComponents([.hour, .minute], from: start)
+        c.settings.queues[0].schedule.start = time.hour! * 60 + time.minute!
+        // At the same time, the last run is over. This one counts.
+        c.settings.queues[0].schedule.stop = c.settings.queues[0].schedule.start
+        c.settings.queues[0].schedule.isOn = true
+        c.settings.queues[0].after = .shutDown
+        var goodbye: WhenDone?
+        // As the app does it.
+        c.onAllDone = { goodbye = $0; c.isLeaving = true }
+        let d = c.add(.init(request: RequestSpec(url: server.url)))
+        c.enqueue([d])
+        try await wait(5) { c.wakefulness == .untilDone && isHeldAwake }
+        let end = Date().addingTimeInterval(40)
+        while goodbye == nil, Date() < end {
+            XCTAssertTrue(isHeldAwake && c.wakefulness == .untilDone, "\(d.status), \(start.timeIntervalSince(c.clock())) s before the start")
+            try await Task.sleep(for: .milliseconds(3))
+        }
+        XCTAssertEqual(goodbye, .shutDown)
+        XCTAssertEqual(d.status, .finished)
+        for _ in 0..<100 { XCTAssertTrue(isHeldAwake); try await Task.sleep(for: .milliseconds(5)) }
+        // Even if it could have fallen asleep before.
+        c.settings.staysAwake = false
+        XCTAssertEqual(c.wakefulness, .untilDone)
+        c.isLeaving = false
+        XCTAssertEqual(c.wakefulness, .asUsual)
+        try await wait(5) { !isHeldAwake }
+    }
+
+    func testTheEndIsOnlyTheEnd() async throws {
+        let server = try MiniServer(size: 1_000_000), quick = try MiniServer(size: 100_000)
+        server.speed = 40_000
+        let c = center()
+        var ends = 0, goodbyes: [WhenDone] = []
+        c.onNothingLeft = { ends += 1 }
+        c.onAllDone = { goodbyes.append($0) }
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertEqual(ends, 0, "nothing has been downloaded")
+
+        // One of two is ready. Then the user stops the other one, which isn't the end of it.
+        let long = c.add(.init(request: RequestSpec(url: server.url))), short = c.add(.init(request: RequestSpec(url: quick.url)))
+        c.begin(long)
+        c.begin(short)
+        try await wait { short.status == .finished }
+        try await Task.sleep(for: .milliseconds(600))
+        c.pause(long)
+        try await Task.sleep(for: .milliseconds(800))
+        XCTAssertEqual(ends, 0)
+        server.speed = 0
+        c.begin(long)
+        try await wait { long.status == .finished }
+        try await wait(5) { ends == 1 }
+
+        // What the user has asked for comes first. If something new has begun in the meantime, it waits for that.
+        let last = c.add(.init(request: RequestSpec(url: quick.url)))
+        c.setAfter(.shutDown, for: last)
+        c.begin(last)
+        try await wait { goodbyes == [.shutDown] }
+        server.speed = 200_000
+        let another = c.add(.init(request: RequestSpec(url: server.url)))
+        c.begin(another)
+        c.postpone(.shutDown)
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertEqual(goodbyes, [.shutDown])
+        server.speed = 0
+        try await wait { goodbyes == [.shutDown, .shutDown] }
+        XCTAssertEqual(another.status, .finished)
+        XCTAssertEqual(ends, 1)
+
+        // One that nobody has agreed to doesn't count. One that can't be had does: there is nothing left to do.
+        let asked = c.add(.init(request: RequestSpec(url: quick.url)), provisional: true)
+        c.begin(asked)
+        try await wait { asked.status == .finished }
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertEqual(ends, 1)
+
+        // The last one is done while the user is being asked about another, and says no.
+        server.speed = 40_000
+        let question = c.add(.init(request: RequestSpec(url: server.url)), provisional: true), final = c.add(.init(request: RequestSpec(url: quick.url)))
+        c.begin(question)
+        c.begin(final)
+        try await wait { final.status == .finished }
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertEqual(ends, 1)
+        c.remove([question], deleteFiles: false)
+        try await wait(5) { ends == 2 }
+
+        // The queue is stopped while the only one left is waiting for another try.
+        c.retryDelay = 30
+        let good = c.add(.init(request: RequestSpec(url: quick.url))), bad = c.add(.init(request: RequestSpec(url: URL(string: "http://127.0.0.1:9/file.zip")!)))
+        c.enqueue([good, bad])
+        c.startQueue()
+        try await wait(30) { good.status == .finished && bad.record.tries == 1 }
+        c.stopQueue()
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertEqual(ends, 2)
+        quick.status = 404
+        let gone = c.add(.init(request: RequestSpec(url: quick.url)))
+        c.begin(gone)
+        try await wait { gone.status == .failed }
+        try await wait(5) { ends == 3 }
     }
 
     func testReplacingAndFindingTwins() async throws {

@@ -17,3 +17,9 @@ struct Main {
         app.run()
     }
 }
+
+extension UserDefaults {
+    /// Where Downpour keeps small things, such as the order of the list. A test has a home of its own, and leaves those of the user alone.
+    static let own = isTest ? UserDefaults(suiteName: ProcessInfo.processInfo.environment["DOWNPOUR_HOME"]! + "/preferences") ?? .standard : .standard
+    static let isTest = ProcessInfo.processInfo.environment["DOWNPOUR_HOME"]?.hasPrefix("/") == true
+}

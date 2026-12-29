@@ -30,6 +30,7 @@ public struct HLSPlaylist {
     public struct Key: Hashable {
         public var url: URL
         public var iv: Data?
+        var method: PieceCipher.Method
     }
 
     public struct Map: Hashable {
@@ -53,7 +54,7 @@ public struct HLSPlaylist {
     public var audio: [Rendition] = []
     public var segments: [Segment] = []
     public var isLive = false
-    /// Encrypted with a real DRM system, not the standard's own AES-128.
+    /// Some of it is encrypted, and only a DRM system has the key. The standard's own ways have one that everybody gets.
     public var isProtected = false
 
     public var isMaster: Bool { !variants.isEmpty }
@@ -71,11 +72,14 @@ public struct HLSPlaylist {
         var pendingRange: (length: Int64, offset: Int64?)?
         var rangeEnd: [URL: Int64] = [:]
         var sequence = 0
-        var key: Key?
-        var keyLineBefore = false
+        // Lines without a piece between them offer the same key to different systems. One we can use is enough. Together, they take
+        // the place of those before. `session` has the same for lines that only announce keys.
+        var key: Key?, isLocked = false, isNew = true, session = Set<Bool>()
         var map: Map?
         var ended = false
         var isVOD = false
+
+        func settle() { isProtected = isProtected || isLocked && key == nil; isNew = true }
 
         for line in lines {
             if !line.hasPrefix("#") {
@@ -94,11 +98,11 @@ public struct HLSPlaylist {
                 }
                 // Two seconds each would be more than four days.
                 guard segments.count < 200_000 else { throw DownloadError.unsupported("This playlist is too long.") }
+                settle()
                 segments.append(Segment(url: url, duration: duration, range: range, key: key, map: map, sequence: sequence))
                 sequence += 1
                 duration = 0
                 pendingRange = nil
-                keyLineBefore = false
                 continue
             }
             let colon = line.firstIndex(of: ":")
@@ -126,21 +130,15 @@ public struct HLSPlaylist {
             case "#EXT-X-MEDIA-SEQUENCE":
                 sequence = (Int(value) ?? 0).clamped(to: 0...(1 << 60))
             case "#EXT-X-KEY", "#EXT-X-SESSION-KEY":
-                let a = Self.attributes(value)
-                let method = a["METHOD"] ?? "NONE"
-                let format = a["KEYFORMAT"] ?? "identity"
-                if method == "NONE" { key = nil; break }
-                if method == "AES-128", format == "identity", let url = a["URI"].flatMap(resolve) {
-                    if tag == "#EXT-X-KEY" { key = Key(url: url, iv: a["IV"].flatMap(Self.hex)); isProtected = false; keyLineBefore = true }
-                } else if !keyLineBefore {
-                    // Several key lines can offer the same segment to different systems. One we can use is enough.
-                    isProtected = true
-                }
+                let a = Self.attributes(value), isNone = a["METHOD"] ?? "NONE" == "NONE", found = Self.key(a, resolve)
+                if tag != "#EXT-X-KEY" { if !isNone { session.insert(found != nil) }; break }
+                if isNew || isNone { (key, isLocked, isNew) = (nil, false, false) }
+                if !isNone { (key, isLocked) = (found ?? key, true) }
             case "#EXT-X-MAP":
                 let a = Self.attributes(value)
                 guard let url = a["URI"].flatMap(resolve) else { break }
                 let r = a["BYTERANGE"].flatMap(Self.byteRange)
-                map = Map(url: url, range: r.flatMap { DownpourCore.byteRange($0.offset ?? 0, $0.length) }, key: key?.iv == nil ? nil : key)
+                map = Map(url: url, range: r.flatMap { DownpourCore.byteRange($0.offset ?? 0, $0.length) }, key: key.flatMap { $0.method.isInside ? nil : $0 })
             case "#EXT-X-PLAYLIST-TYPE":
                 isVOD = value == "VOD"
             case "#EXT-X-ENDLIST":
@@ -148,8 +146,17 @@ public struct HLSPlaylist {
             default: break
             }
         }
+        settle()
+        if session == [false] { isProtected = true }
         isLive = !segments.isEmpty && !ended && !isVOD
         if segments.isEmpty && variants.isEmpty { throw DownloadError.unsupported("This playlist is empty.") }
+    }
+
+    /// Nil unless it is a key that everybody gets, for one of the ways that belong to HLS itself. DRM systems have formats and
+    /// addresses of their own.
+    private static func key(_ a: [String: String], _ resolve: (String) -> URL?) -> Key? {
+        guard let method = a["METHOD"].flatMap(PieceCipher.Method.init), a["KEYFORMAT"] ?? "identity" == "identity", let url = a["URI"].flatMap(resolve), ["http", "https", "data"].contains(url.scheme?.lowercased()) else { return nil }
+        return Key(url: url, iv: a["IV"].flatMap(hex), method: method)
     }
 
     private static func byteRange(_ s: String) -> (length: Int64, offset: Int64?)? {

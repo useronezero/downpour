@@ -56,9 +56,13 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     private var refusals = 0
     private var lastRefusal = 0.0
     private var attempts = 0
+    /// Since when nobody has got anything new, although they keep asking.
+    private var inVainSince: Double?
     private var startOvers = 0
-    /// How long the server took for its last answers.
+    /// How long the server took for its last answers to new connections.
     private var answerTimes: [Double] = []
+    /// The same for connections that were already open, which saves them the handshakes.
+    private var quickAnswerTimes: [Double] = []
     /// Since when only web pages have come in place of the file.
     private var politeSince: Double?
     private var everAnswered = false
@@ -66,12 +70,18 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     /// The last bytes of the file are fetched separately, to check the range that has no neighbour.
     private var askedForTail = false
     private var tailTries = 0
+    private var tailAt = 0.0
+    private static let mostTailTries = 5
     private var completeSince: Double?
     private var mismatches = 0
+    /// How many ranges have ended without anything to compare them with.
+    private var reopened = 0
     /// The parts wouldn't fit together, so the file is being fetched in one go.
     private var inOneGo = false
     private var phase = JobPhase.idle
     private var meter = SpeedMeter()
+    /// What was there a moment ago, and when that was new.
+    private var receivedBefore: Int64 = 0, lastNews = monotonicNow()
     private var timer: DispatchSourceTimer?
     private var watcher: UUID?
     private var lastSave = 0.0
@@ -137,16 +147,16 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             options.connections = max(1, count)
             cap = options.connections
             let extra = connections.filter(\.isBusy).dropFirst(allowed)
-            extra.forEach { $0.cancel(.reconfigured) }
+            extra.forEach { stop($0, .reconfigured) }
             fill()
         }
     }
 
     public func limitChanged() {
         queue.async { [self] in
-            // Requests already in flight were sized for the old limit.
-            guard ranges == .yes else { return }
-            connections.filter(\.isBusy).forEach { $0.cancel(.reconfigured) }
+            // Requests already in flight were sized for the old limit. One for the whole file just waits no longer.
+            guard ranges == .yes else { return connections.forEach { $0.goOn() } }
+            connections.filter(\.isBusy).forEach { stop($0, .reconfigured) }
         }
     }
 
@@ -154,8 +164,10 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         queue.async { [self] in
             guard running else { return }
             attempts = 0
+            inVainSince = nil
             nextTry = nil
             replaceConnections()
+            if lock.withLock({ tail == nil }) { askedForTail = false; tailTries = 0 }
             if ranges == .no { startOver() }
             fill()
         }
@@ -174,11 +186,24 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         replaceConnections()
     }
 
+    /// Stops what a connection is doing. One that waits for the speed limit has no request under way, so nobody would ever say that it has
+    /// ended, and its range would stay with it for ever.
+    private func stop(_ c: Connection, _ why: StopReason) {
+        if c.isSleeping { lock.withLock { map?.release(c.index) } }
+        c.cancel(why)
+    }
+
     /// Late callbacks from connections dropped here are ignored, because they no longer own a range.
     private func replaceConnections() {
         let old = connections
         connections = []
-        lock.withLock { old.forEach { map?.release($0.index) } }
+        lock.withLock {
+            for c in old {
+                // Done, but its connection had no time to say so.
+                if let mine = map?.segment(ownedBy: c.index), mine.isDone { map?.reopen(mine.start..<mine.end, last: Self.overlap) }
+                map?.release(c.index)
+            }
+        }
         old.forEach { $0.close() }
     }
 
@@ -243,21 +268,27 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     }
 
     /// How many are at work. Those who have been waiting for too long don't keep others from it.
-    private var occupied: Int { connections.count { $0.isBusy && !$0.isTail } - lock.withLock { overdue().count } }
+    private var occupied: Int { connections.count { $0.isBusy && (!$0.isTail || ranges == .yes) } - lock.withLock { overdue().count } }
 
     private func fill() {
         guard running else { return }
-        if let nextTry, monotonicNow() < nextTry { return }
-        nextTry = nil
-        askForTail()
-        while occupied < allowed {
-            guard let c = freeConnection(), assign(c) else { return }
+        if let nextTry {
+            if monotonicNow() < nextTry { return }
+            inVainSince = nil
         }
+        nextTry = nil
+        if ranges == .unknown { askForTail() }
+        // First everybody gets a range, and only then they ask for it. Whoever asks right away asks for more than what is left for
+        // it once the others have their share, and then has to hang up in the middle.
+        var chosen: [Connection] = []
+        while occupied + chosen.count < allowed, let c = freeConnection(besides: chosen), claim(c) { chosen.append(c) }
+        chosen.forEach(ask)
+        if occupied < allowed { askForTail() }
     }
 
-    private func freeConnection(evenIfFull: Bool = false) -> Connection? {
+    private func freeConnection(evenIfFull: Bool = false, besides chosen: [Connection] = []) -> Connection? {
         let now = monotonicNow()
-        let idle = connections.filter { !$0.isBusy && $0.retryAt <= now }
+        let idle = connections.filter { c in !c.isBusy && c.retryAt <= now && !chosen.contains { $0 === c } }
         if let best = idle.first(where: { $0.failures == 0 }) ?? idle.first { return best }
         guard evenIfFull || connections.count < options.connections else { return nil }
         let c = Connection(index: nextIndex, job: self, configuration: .download(jar: jar, proxy: options.proxy, perHost: 1))
@@ -266,20 +297,65 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         return c
     }
 
+    /// Whether it is possible to ask for the end of the file, and worth it.
+    private var canCheckEnd: Bool { ranges != .no && options.connections > 1 && lock.withLock { map?.total ?? 0 } >= 64 << 10 }
+
     /// Fetches the end of the file. Besides checking the last range, the answer shows whether a server
     /// that sent the whole file when asked for "everything from 0" can do ranges after all.
-    private func askForTail() {
-        guard validated, !askedForTail, ranges != .no, options.connections > 1, let total = lock.withLock({ map?.total }), total >= 64 << 10,
-              let c = freeConnection(evenIfFull: true) else { return }
+    /// For checking alone it isn't urgent. It goes to whoever has nothing to do, or is the first to be done with its range. If it
+    /// came first, one connection would begin its range a round trip after the others, and everybody would wait for it in the end.
+    /// - Parameter free: a connection that has just become free.
+    /// - Returns: whether it has been asked for just now.
+    @discardableResult
+    private func askForTail(with free: Connection? = nil) -> Bool {
+        guard validated, !askedForTail, monotonicNow() >= tailAt, canCheckEnd, let total = lock.withLock({ map?.total }),
+              let c = free ?? freeConnection(evenIfFull: true) else { return false }
         askedForTail = true
         tailTries += 1
         c.patience = 1
+        lock.withLock { map?.release(c.index) }
         c.open(request(from: total - Self.overlap, to: total), from: total - Self.overlap, to: total, isTail: true)
+        return true
     }
 
     /// Gives a connection something to fetch. Returns false if there is nothing useful left.
     private func assign(_ c: Connection) -> Bool {
+        guard claim(c) else { return false }
+        ask(c)
+        return true
+    }
+
+    /// Finds a range for a connection. Returns false if there is nothing useful left.
+    private func claim(_ c: Connection) -> Bool {
         var evicted: Int?, isLate = false
+        let found: Bool = lock.withLock {
+            guard map != nil else { return true } // the first request asks for everything
+            if let mine = map!.segment(ownedBy: c.index), !mine.isDone { return true }
+            map!.release(c.index)
+            let speeds = Dictionary(uniqueKeysWithValues: connections.map { ($0.index, $0.knownSpeed) }), late = c.failures == 0 || receiving == 0 ? overdue() : [:]
+            // Who was turned away lately only gets what another one is waiting for if nobody does better.
+            guard let claim = map!.claim(by: c.index, minSplit: options.minSplit, overdue: Set(late.keys), delay: delay(of: c), worth: worth, speedOf: { speeds[$0] ?? nil }) else { return false }
+            // If this one has to wait as well, the server may just be slow. So everybody after it gets more time.
+            c.patience = claim.evicted.flatMap { late[$0] }.map { $0 * 2 } ?? 1
+            isLate = claim.evicted.map { late[$0] != nil } ?? false
+            evicted = claim.evicted
+            return true
+        }
+        if let evicted { connections.first { $0.index == evicted }?.cancel(isLate ? .overdue : .evicted) }
+        return found
+    }
+
+    /// How long it will probably take until a connection gets something. A new one has to shake hands, and is slow at first.
+    private func delay(of c: Connection) -> Double {
+        func usual(_ times: [Double]) -> Double { times.isEmpty ? 0 : times.sorted()[times.count / 2] }
+        return !c.isOpen ? usual(answerTimes) * 2 : quickAnswerTimes.isEmpty ? usual(answerTimes) / 2 : usual(quickAnswerTimes)
+    }
+
+    /// How many seconds of somebody's work there must be left to share it. A server that is near answers soon, so less is enough.
+    private var worth: Double { quickAnswerTimes.isEmpty ? 1 : min(1, max(0.5, 4 * quickAnswerTimes.sorted()[quickAnswerTimes.count / 2])) }
+
+    /// Asks the server for the range that this connection has got.
+    private func ask(_ c: Connection) {
         var from: Int64 = 0
         var to: Int64?
         // Under a speed limit, ask for about a second's worth at a time. Otherwise the server would
@@ -288,33 +364,18 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         let piece = sendRangeHeader ? min(second, options.largestRequest ?? .max) : .max, overlap = min(Self.overlap, piece / 32)
 
         let found: Bool = lock.withLock {
-            guard map != nil else { // first request: ask for everything
+            guard let map else { // first request: ask for everything
                 if piece < .max { to = piece }
                 return true
             }
-            func take(_ s: SegmentMap.Segment) {
-                // Start a little early and end a little late, to check the joins on both sides.
-                from = s.written - min(overlap, s.written - s.start)
-                to = min(map!.total, s.end + overlap)
-                if piece < .max { to = min(to!, from + piece) }
-            }
-            if let mine = map!.segment(ownedBy: c.index), !mine.isDone { take(mine); return true }
-            map!.release(c.index)
-            let speeds = Dictionary(uniqueKeysWithValues: connections.map { ($0.index, $0.knownSpeed) }), late = c.failures == 0 || receiving == 0 ? overdue() : [:]
-            // Who was turned away lately only gets what another one is waiting for if nobody does better.
-            guard let claim = map!.claim(by: c.index, minSplit: options.minSplit, overdue: Set(late.keys), speedOf: { speeds[$0] ?? nil }) else { return false }
-            // If this one has to wait as well, the server may just be slow. So everybody after it gets more time.
-            c.patience = claim.evicted.flatMap { late[$0] }.map { $0 * 2 } ?? 1
-            isLate = claim.evicted.map { late[$0] != nil } ?? false
-            take(claim.segment)
-            evicted = claim.evicted
+            guard let s = map.segment(ownedBy: c.index) else { return false } // a faster one has it now
+            // Start a little early and end a little late, to check the joins on both sides.
+            from = s.written - min(overlap, s.written - s.start)
+            to = min(map.total, s.end + overlap)
+            if piece < .max { to = min(to!, from + piece) }
             return true
         }
-        guard found else { return false }
-        if let evicted { connections.first { $0.index == evicted }?.cancel(isLate ? .overdue : .evicted) }
-
-        c.open(request(from: from, to: to), from: from, to: to, isTail: false)
-        return true
+        if found { c.open(request(from: from, to: to), from: from, to: to, isTail: false) }
     }
 
     /// Connections that have been silent for longer than this server usually needs, with the patience that they were given.
@@ -345,7 +406,9 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             let whole = lock.withLock { map?.total }
             let r = ContentRange(http.value(forHTTPHeaderField: "Content-Range"))
             let ok = http.statusCode == 206 && r?.start == c.from && (r?.total == nil || r?.total == whole)
-            if ranges == .unknown { ranges = ok ? .yes : .no }
+            let isBusy = [408, 425, 429].contains(http.statusCode) || http.statusCode >= 500
+            if ranges == .unknown, ok || !isBusy { ranges = ok ? .yes : .no }
+            if !ok, !isBusy { c.failure = .cannotResume }
             return ok
         }
 
@@ -356,17 +419,17 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             if lock.withLock({ map == nil }) {
                 if ContentRange(http.value(forHTTPHeaderField: "Content-Range"))?.total == 0 {
                     c.failure = establish(ResourceInfo(http), size: 0)
-                } else {
+                } else if sendRangeHeader {
                     sendRangeHeader = false // some servers cannot handle the header at all
                     c.reason = .reconfigured
-                }
+                } else { c.failure = .http(416) }
             } else { c.failure = .fileChanged }
         case 401:
             c.failure = .authRequired(Site(http.url)?.text)
         case 407:
             c.failure = .unsupported("Your proxy server wants a user name and password. You can enter them in this Mac’s network settings.")
         case 400, 405, 501:
-            if !validated, sendRangeHeader, saved == nil {
+            if !validated, sendRangeHeader, saved == nil, !options.knowsRanges {
                 sendRangeHeader = false
                 c.reason = .reconfigured
             } else { c.failure = .http(http.statusCode) }
@@ -470,6 +533,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         validated = true
         phase = .downloading
         onEvent?(.ready(candidate))
+        queue.async { self.fill() } // the others can join as soon as this answer has been dealt with
         return nil
     }
 
@@ -489,9 +553,11 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         c.failures = 0
         c.patience = 1
         c.noteAnswer()
-        answerTimes = answerTimes.suffix(19) + [monotonicNow() - c.openedAt]
+        let took = monotonicNow() - c.openedAt
+        if c.wasOpen { quickAnswerTimes = quickAnswerTimes.suffix(19) + [took] } else { answerTimes = answerTimes.suffix(19) + [took] }
         politeSince = nil
         phase = .downloading
+        if receiving + 1 > proven { refusals = 0 } // it does allow more by now
         proven = max(proven, receiving + 1)
         cap = max(cap, proven)
     }
@@ -535,7 +601,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             count += wanted
             // There is more to come, and nobody else has any of it yet. So don't stop here.
             guard let end = map!.segment(ownedBy: c.index)?.end, c.to ?? .max > end + Self.overlap, let more = map!.extend(c.index) else { break }
-            if let evicted = more.evicted { queue.async { self.connections.first { $0.index == evicted }?.cancel(.evicted) } }
+            if let evicted = more.evicted { queue.async { self.evict(evicted) } }
         }
 
         guard let now = map!.segment(ownedBy: c.index), now.isDone else {
@@ -551,8 +617,9 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         }
         let satisfied = c.seam.count >= expected
         lock.unlock()
-        // The request may reach far beyond a range that was divided after it was sent.
-        if satisfied, start + Int64(data.count) < (c.to ?? .max) { c.cancel(.rangeDone) }
+        // The request may reach far beyond a range that was divided after it was sent. And some servers go on after the end of what they were asked
+        // for, up to that of the file.
+        if satisfied, start + Int64(data.count) != c.to { c.cancel(.rangeDone) }
         if count > 0 { hold(c, for: count) }
     }
 
@@ -564,6 +631,12 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             queue.async { self.fatal(DownloadError(error)) }
             return false
         }
+    }
+
+    /// Stops a connection that has lost its range. By now it may have got something else to do, and that must not be stopped.
+    private func evict(_ index: Int) {
+        guard let c = connections.first(where: { $0.index == index }), !c.isTail, lock.withLock({ map?.segment(ownedBy: index) == nil }) else { return }
+        c.cancel(.evicted)
     }
 
     private func hold(_ c: Connection, for bytes: Int) {
@@ -578,6 +651,13 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         lock.withLock {
             defer { c.seam = Data() }
             guard let mine = map?.segment(ownedBy: c.index), mine.isDone else { return }
+            // If it broke off right at the end of its range, there is nothing to compare. Then its last bytes are fetched once more, and
+            // whoever does that compares what comes before them. Not without end, though: a server may always break off there.
+            if mine.end < map!.total, c.seam.count < min(64, Int(map!.total - mine.end)), reopened < 50 {
+                reopened += 1
+                map!.reopen(mine.start..<mine.end, last: Self.overlap)
+                return
+            }
             if !c.seam.isEmpty { seams.append(Seam(at: mine.end, bytes: c.seam, suspect: mine.start..<mine.end)) }
             if mine.end == map!.total { seams.append(Seam(at: map!.total - Self.overlap, bytes: Data(), suspect: mine.start..<mine.end)) }
         }
@@ -605,6 +685,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
                 map?.discard(s.suspect)
                 forget(s.suspect)
             }
+            saveAtOnce()
         }
     }
 
@@ -622,7 +703,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         mismatches += 1
         lock.withLock { repairCount += 1 }
         completeSince = nil
-        if !inOneGo, mismatches <= 24 { return true }
+        // Without the end of the file, nothing could check what comes in one go. So that has to be there first, if it can be had at all.
+        if !inOneGo, mismatches <= 24 || mismatches <= 48 && lock.withLock({ tail == nil }) { return true }
         if inOneGo, mismatches > 8 { fatal(.damaged); return false }
         if !inOneGo { mismatches = 0; inOneGo = true }
         startOver(keepingTail: true)
@@ -638,24 +720,30 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         // connection reports in a moment, and that brings us back here.
         guard running, lock.withLock({ map.map { m in m.isComplete && m.segments.allSatisfy { $0.owner == nil } } ?? false }) else { return }
         let now = monotonicNow()
-        if completeSince == nil { completeSince = now }
+        if completeSince == nil { completeSince = now; tailAt = 0 }
+        askForTail() // if nobody has had the time for it so far
         // Only the end of the file can still be open. Not every server answers that question, so don't
         // wait for ever.
-        let waiting = lock.withLock { seams.contains { !$0.isChecked } } && connections.contains { $0.isTail && $0.isBusy } && now - completeSince! < 4
+        let isComing = connections.contains { $0.isTail && $0.isBusy } || !askedForTail && canCheckEnd
+        let waiting = lock.withLock { seams.contains { !$0.isChecked } } && isComing && now - completeSince! < 4
         if !waiting { finish() }
     }
 
     fileprivate func ended(_ c: Connection, error: Error?) {
         guard connections.contains(where: { $0 === c }) else { return }
         let (failure, reason) = c.takeOutcome()
+        c.isOpen = error == nil // whoever hangs up in the middle of an answer has to dial again
         guard running else { return }
 
         if c.isTail {
             c.isTail = false
-            if reason == .overdue { askedForTail = false; return fill() }
-            if ranges == .unknown { ranges = .no }
             let bytes = c.takeCollected()
             if bytes.count == Int(Self.overlap) { lock.withLock { tail = bytes } }
+            // Stopped, broken off, or a server that is busy: that is no answer. And without one, nobody would notice that the end of
+            // the file has arrived damaged.
+            // So it is asked again, after longer and longer pauses as long as there is something else to do.
+            else if failure == nil { askedForTail = false; tailAt = monotonicNow() + (reason != nil ? 0 : completeSince != nil ? 0.4 : min(8, 0.5 * pow(2, Double(min(tailTries, 5) - 1)))) }
+            else if ranges == .unknown { ranges = .no }
             if lock.withLock({ map?.isComplete ?? false }) { finishIfSound() }
             return fill()
         }
@@ -665,6 +753,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
                 if let mine = map?.segment(ownedBy: c.index), mine.written > mine.start { forget(mine.start..<mine.written) }
                 map?.rewind(c.index)
             }
+            saveAtOnce()
             return next(c)
         }
         noteSeams(of: c)
@@ -685,13 +774,14 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         // Stopped on purpose, or reached the end of what it was asked to fetch.
         let gotSomething = c.bytes > c.bytesAtOpen
         if failure == nil, reason != nil && reason != .stalled || error == nil && (gotSomething || mine == nil || mine!.isDone) {
-            if gotSomething { attempts = 0; refusals = 0 }
+            if gotSomething { attempts = 0; inVainSince = nil }
             c.failures = 0
             return next(c)
         }
 
         lock.withLock { map?.release(c.index) }
-        let why = failure ?? error.map(DownloadError.init) ?? .network("The connection was closed early.")
+        // If it was silent for too long, the error only says that we have hung up.
+        let why = failure ?? (reason == .stalled ? .network("The server didn't answer.") : error.map(DownloadError.init) ?? .network("The connection was closed early."))
         failed(c, why, beforeAnswer: !c.answered, gotSomething: gotSomething)
     }
 
@@ -701,6 +791,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             lock.withLock { map?.release(c.index) }
             return
         }
+        if askForTail(with: c) { return }
         let wait = c.throttledUntil - monotonicNow()
         if wait > 0.005 {
             c.isSleeping = true
@@ -719,7 +810,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     private func failed(_ c: Connection, _ error: DownloadError, beforeAnswer: Bool, gotSomething: Bool) {
         let now = monotonicNow()
         c.failures += 1
-        if gotSomething { attempts = 0; refusals = 0 }
+        if gotSomething { attempts = 0; inVainSince = nil }
 
         // Without range support a broken connection means starting again from nothing.
         if validated, ranges == .no {
@@ -731,8 +822,13 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             return
         }
 
+        // Others are getting through, or may still do. But with a server that takes its time to say no, somebody is always waiting for an answer,
+        // and all of them would go on like that for ever. So that only counts for a while.
+        inVainSince = inVainSince ?? now
+        let isInVain = now - inVainSince! > options.stallTimeout && !connections.contains { $0.isSleeping }
+
         // Others are getting through, so the file is fine and this server just has a limit.
-        if receiving > 0 {
+        if receiving > 0, !isInVain {
             // An error page, a reset, or silence: all are ways of saying "too many connections".
             // Below a level that worked before, it more likely hasn't noticed yet that the previous
             // request is over, so just ask again. Unless it keeps saying no.
@@ -743,11 +839,13 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
                 cap = max(1, proven)
                 growAt = now + max(c.retryAfter ?? 0, min(60, 6 * pow(2, Double(min(refusals, 6)) - 1)))
             }
+            // It has brought a good deal and then broke off. That is no way of saying no, so there is nothing to wait for.
+            if gotSomething, c.bytes - c.bytesAtOpen >= options.minSplit { c.failures = 0; return fill() }
             c.retryAt = now + min(8, 0.2 * pow(2, Double(min(c.failures, 8) - 1)))
             return
         }
-        // Some are still waiting for an answer. Theirs may be better.
-        if connections.contains(where: { $0 !== c && $0.isBusy }) {
+        // Some are still waiting for an answer. Theirs may be better. Or everybody is having a break already.
+        if connections.contains(where: { $0 !== c && $0.isBusy }), !isInVain || nextTry != nil {
             c.retryAt = now + 1
             return
         }
@@ -763,6 +861,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
            error.isPermanent || attempts >= 2 {
             skipRedirectShortcut = true
             attempts = 0
+            inVainSince = nil
             nextTry = nil
             return fill()
         }
@@ -774,7 +873,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         }
 
         // Don't make someone wait minutes to learn that a server doesn't exist.
-        guard attempts < (everAnswered || saved != nil ? options.maxAttempts : 4) else { return fatal(error) }
+        let isKnown = everAnswered || saved != nil, isUnreached = if case .network = error { now - lastNews < options.patience } else { false }
+        guard attempts < (isKnown ? options.maxAttempts : 4) || isKnown && isUnreached else { return fatal(error) }
         // Come back at the level that worked, or lower if the server is turning everything away.
         cap = max(1, min(proven, options.connections))
         if case .http = error { cap = max(1, cap / 2); proven = cap }
@@ -786,6 +886,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         guard running else { return }
         if online {
             attempts = 0
+            inVainSince = nil
             nextTry = nil
             if phase == .offline { phase = .connecting }
             fill()
@@ -809,18 +910,20 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             if quiet > patience { c.cancel(.stalled) }
         }
         // Nobody should have to wait for the end of the file, which is only fetched to check it. So somebody else asks again.
-        if ranges == .yes, tailTries < 3 { for index in lock.withLock({ overdue(isTail: true) }).keys { connections.first { $0.index == index }?.cancel(.overdue) } }
-        meter.sample(lock.withLock { map?.received ?? streamed }, at: now)
+        if ranges == .yes, tailTries < Self.mostTailTries { for index in lock.withLock({ overdue(isTail: true) }).keys { connections.first { $0.index == index }?.cancel(.overdue) } }
+        let received = lock.withLock { map?.received ?? streamed }
+        if received != receivedBefore { receivedBefore = received; lastNews = now; inVainSince = nil }
+        meter.sample(received, at: now)
 
         // After a refusal, test now and then whether the server will allow one more.
         if cap < options.connections, now > growAt, receiving >= cap {
             cap += 1
-            growAt = now + 8
+            growAt = now + 2 // if it says no to this one, it's left in peace for a good deal longer
         }
         if now - lastSave > 2 { save(wait: false) }
         if lock.withLock({ map?.isComplete ?? false }) {
-            // Don't let one slow connection hold up the end just for the few bytes used for checking.
-            for c in connections where c.isBusy && !c.isTail && now - lock.withLock({ c.lastActivity }) > 1.5 { c.cancel(.rangeDone) }
+            // Don't let one slow connection hold up the end just for the few bytes used for checking, or one that waits for the speed limit.
+            for c in connections where c.isBusy && !c.isTail && (c.isSleeping || now - lock.withLock({ c.lastActivity }) > 1.5) { stop(c, .rangeDone) }
             finishIfSound()
         } else { checkSeams() }
         guard running else { return }
@@ -834,6 +937,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         s.speed = phase == .downloading ? meter.rate : 0
         s.resumable = validated || saved != nil ? (ranges == .no ? false : ranges == .yes || saved != nil ? true : nil) : nil
         s.connections = connections.map { $0.info }
+        s.allowed = refusals > 0 && cap < options.connections ? cap : nil
         lock.withLock {
             s.received = map?.received ?? streamed
             s.total = map?.total ?? info?.total
@@ -856,6 +960,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
               state.map.received > 0
         else { return }
         saved = state
+        // What was left out is only in the address that this one has been given.
+        if options.isSecret { saved?.finalURL = spec.url }
         lock.withLock { map = state.map }
         if state.map.isComplete { queue.async { self.finish() } }
     }
@@ -875,15 +981,28 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         try? FileManager.default.removeItem(at: stateURL)
     }
 
+    /// Something that was thought to be there isn't. The note on the disk must say so before anything new is written in its place: after a
+    /// crash it would be believed, and a place that has been repaired already would make the rest look good as well.
+    private func saveAtOnce() {
+        lastSavedBytes = -1
+        save(wait: true)
+    }
+
     private func save(wait: Bool) {
         lastSave = monotonicNow()
-        let (current, target) = lock.withLock { (map, file) }
+        let (current, target) = lock.withLock { () -> (SegmentMap?, PartFile?) in
+            // Joins that nobody has compared yet would be forgotten. So those ranges are noted down as not quite finished.
+            var current = map
+            for s in map?.segments ?? [] where s.isDone && s.owner != nil { current?.reopen(s.start..<s.end, last: Self.overlap) }
+            for s in seams where !s.isChecked { current?.reopen(s.suspect, last: Self.overlap) }
+            return (current, file)
+        }
         guard let current, let info, ranges != .no, current.received != lastSavedBytes else {
             if wait { saver.sync {} } // the last one may still be on its way
             return
         }
         lastSavedBytes = current.received
-        let state = SavedState(map: current, etag: info.etag, lastModified: info.lastModified, finalURL: info.finalURL)
+        let state = SavedState(map: current, etag: info.etag, lastModified: info.lastModified, finalURL: options.isSecret ? info.finalURL.withoutQuery : info.finalURL)
         let work = { [stateURL] in
             // The bytes must reach the disk before the note that says they did.
             target?.barrier()
@@ -923,6 +1042,9 @@ private final class Connection: NSObject, URLSessionDataDelegate, @unchecked Sen
     /// How many times longer than usual it may be silent.
     var patience = 1.0
     private(set) var openedAt = 0.0
+    /// Whether the connection to the server probably still stands, and whether it did before the last request.
+    var isOpen = false
+    private(set) var wasOpen = false
     private var firstAnsweredAt = 0.0
 
     // Touched from both sides, so guarded by its own lock.
@@ -958,12 +1080,13 @@ private final class Connection: NSObject, URLSessionDataDelegate, @unchecked Sen
 
     /// Nil until there has been enough time to judge. Waiting for an answer says nothing about that.
     var knownSpeed: Double? {
-        guard firstAnsweredAt > 0, monotonicNow() - firstAnsweredAt > 1.5 else { return nil }
+        guard firstAnsweredAt > 0, monotonicNow() - firstAnsweredAt > 1 else { return nil }
         return meter.rate
     }
 
     func noteAnswer() {
-        if firstAnsweredAt == 0 { firstAnsweredAt = monotonicNow() }
+        // How fast an earlier connection was says nothing about a new one, which may take another way through the net.
+        if !wasOpen { firstAnsweredAt = monotonicNow(); meter.reset() }
         meter.pause()
     }
 
@@ -979,6 +1102,7 @@ private final class Connection: NSObject, URLSessionDataDelegate, @unchecked Sen
         failure = nil
         retryAfter = nil
         openedAt = monotonicNow()
+        wasOpen = isOpen
         lastActivity = openedAt
         bytesAtOpen = bytes
         while interrupt.wait(timeout: .now()) == .success {}
@@ -1014,6 +1138,9 @@ private final class Connection: NSObject, URLSessionDataDelegate, @unchecked Sen
         job?.touch(self, ahead: seconds)
         _ = interrupt.wait(timeout: .now() + seconds)
     }
+
+    /// Ends a pause that the speed limit has asked for.
+    func goOn() { interrupt.signal() }
 
     func takeCollected() -> Data { own.withLock { defer { collected = nil }; return collected ?? Data() } }
 

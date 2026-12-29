@@ -97,6 +97,58 @@ final class ParsingTests: XCTestCase {
         XCTAssertTrue(try isProtected(#"#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://x",KEYFORMAT="com.apple.streamingkeydelivery""#))
         XCTAssertTrue(try isProtected(#"#EXT-X-KEY:METHOD=AES-128,URI="data:x",KEYFORMAT="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed""#))
         XCTAssertFalse(try isProtected(#"#EXT-X-KEY:METHOD=AES-128,URI="k""#))
+        let ours = ["AES-128", "AES-256", "AES-256-CTR", "AES-256-GCM", "SAMPLE-AES", "SAMPLE-AES-CTR"], fairPlay = #"#EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://x",KEYFORMAT="com.apple.streamingkeydelivery""#, none = "#EXT-X-KEY:METHOD=NONE", piece = "\n#EXTINF:1,\nb.ts\n"
+        for method in ours {
+            for format in ["", ",KEYFORMAT=\"identity\"", ",KEYFORMAT=\"identity\",KEYFORMATVERSIONS=\"1\",IV=0x01"] { for address in ["k", "https://x/k", "data:text/plain;base64,AAECAwQFBgcICQoLDA0ODw=="] {
+                let line = "#EXT-X-KEY:METHOD=\(method),URI=\"\(address)\"\(format)"
+                XCTAssertFalse(try isProtected(line), line)
+                // The same piece for several systems, in any order. Then the one that everybody can use has the same key.
+                XCTAssertFalse(try isProtected(fairPlay + "\n" + line), line); XCTAssertFalse(try isProtected(line + "\n" + fairPlay), line)
+                // Other pieces are only for the system: those before, or those after it.
+                XCTAssertTrue(try isProtected(fairPlay + piece + line), line); XCTAssertTrue(try isProtected(line + piece + fairPlay), line)
+                XCTAssertTrue(try isProtected(fairPlay + piece + none + piece + line), line)
+            } }
+            for system in ["com.apple.streamingkeydelivery", "urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed", "com.widevine", "com.microsoft.playready", "org.w3.clearkey", "com.huawei.wiseplay", "Identity", ""] { XCTAssertTrue(try isProtected("#EXT-X-KEY:METHOD=\(method),URI=\"k\",KEYFORMAT=\"\(system)\""), system) }
+            for address in ["skd://x", "SKD://x", "file:///etc/passwd", "ftp://x/k", "urn:x"] { XCTAssertTrue(try isProtected("#EXT-X-KEY:METHOD=\(method),URI=\"\(address)\""), address) }
+            XCTAssertTrue(try isProtected("#EXT-X-KEY:METHOD=\(method)"), "no address")
+        }
+        for method in ["SAMPLE-AES-CENC", "AES-192", "aes-128", "", "ISO-23001-7"] { XCTAssertTrue(try isProtected("#EXT-X-KEY:METHOD=\(method),URI=\"k\""), method) }
+        XCTAssertTrue(try isProtected(none + piece + fairPlay)); XCTAssertFalse(try isProtected(none))
+        // An overview can announce the keys. If there is one that everybody can use, the playlists behind it decide.
+        func announces(_ keys: String...) throws -> Bool { try HLSPlaylist("#EXTM3U\n\(keys.joined(separator: "\n"))\n#EXT-X-STREAM-INF:BANDWIDTH=1\na.m3u8".replacingOccurrences(of: "X-KEY", with: "X-SESSION-KEY"), base: base).isProtected }
+        XCTAssertTrue(try announces(fairPlay)); XCTAssertFalse(try announces(#"#EXT-X-KEY:METHOD=SAMPLE-AES,URI="k""#)); XCTAssertFalse(try announces(fairPlay, #"#EXT-X-KEY:METHOD=SAMPLE-AES,URI="k""#)); XCTAssertFalse(try announces())
+    }
+
+    func testKeysChangeInTheMiddle() throws {
+        let p = try HLSPlaylist("""
+        #EXTM3U
+        #EXT-X-MEDIA-SEQUENCE:7
+        #EXT-X-MAP:URI="clear.mp4"
+        #EXTINF:1,
+        1.mp4
+        #EXT-X-KEY:METHOD=SAMPLE-AES,URI="skd://x",KEYFORMAT="com.apple.streamingkeydelivery"
+        #EXT-X-KEY:METHOD=SAMPLE-AES,URI="a",IV=0x0A
+        #EXT-X-MAP:URI="closed.mp4"
+        #EXTINF:1,
+        2.mp4
+        #EXTINF:1,
+        3.mp4
+        #EXT-X-KEY:METHOD=AES-256,URI="data:text/plain,x"
+        #EXT-X-MAP:URI="other.mp4"
+        #EXTINF:1,
+        4.mp4
+        #EXT-X-KEY:METHOD=NONE
+        #EXTINF:1,
+        5.mp4
+        #EXT-X-ENDLIST
+        """, base: URL(string: "https://x.com/v/i.m3u8")!)
+        XCTAssertFalse(p.isProtected)
+        XCTAssertEqual(p.segments.map { $0.key?.method }, [nil, .samples, .samples, .aes256, nil])
+        XCTAssertEqual(p.segments.map { $0.key?.url.absoluteString }, [nil, "https://x.com/v/a", "https://x.com/v/a", "data:text/plain,x", nil])
+        XCTAssertEqual(p.segments.map { $0.key?.iv?.last }, [nil, 10, 10, nil, nil])
+        XCTAssertEqual(p.segments.map { $0.map?.url.lastPathComponent }, ["clear.mp4", "closed.mp4", "closed.mp4", "other.mp4", "other.mp4"])
+        // What is only encrypted inside has a front that anybody can read.
+        XCTAssertEqual(p.segments.map { $0.map?.key?.method }, [nil, nil, nil, .aes256, .aes256])
     }
 
     func testManifestTemplates() throws {
@@ -116,6 +168,20 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(MediaInspector.label(height: 800, width: 1920, fps: 23.9), "1080p")
         XCTAssertEqual(MediaInspector.label(height: 1920, width: 1080, fps: 60), "1080p60")
         XCTAssertEqual(MediaInspector.label(height: 2160, width: 3840, fps: nil), "4K")
+    }
+
+    /// What a DRM system protects is left out, wherever the manifest says so.
+    func testProtectedManifests() async throws {
+        let base = URL(string: "https://x.com/a.mpd")!, lock = "<ContentProtection schemeIdUri='urn:mpeg:dash:mp4protection:2011' value='cenc'/>", system = "<cp:ContentProtection xmlns:cp='urn:mpeg:dash:schema:mpd:2011' schemeIdUri='urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed'/>"
+        func menu(_ top: String = "", _ period: String = "", _ set: String = "", _ one: String = "", sound: String = "") async throws -> [String] {
+            let xml = "<MPD mediaPresentationDuration='PT60S'>\(top)<Period>\(period)<AdaptationSet mimeType='video/mp4'>\(set)<Representation id='v' bandwidth='9' height='720'>\(one)<BaseURL>v.mp4</BaseURL></Representation></AdaptationSet><AdaptationSet mimeType='audio/mp4'>\(sound)<Representation id='a' bandwidth='1'><BaseURL>a.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>"
+            return try await MediaInspector.stream(RequestSpec(url: base), proxy: nil, border: nil, known: (Data(xml.utf8), base)).offer.choices.map(\.label)
+        }
+        let clear = try await menu(), picture = try await menu("", "", lock), one = try await menu("", "", "", system), sound = try await menu(sound: lock)
+        XCTAssertEqual(clear, ["720p", "Audio only"]); XCTAssertEqual(picture, ["Audio only"]); XCTAssertEqual(one, ["Audio only"]); XCTAssertEqual(sound, ["720p, no sound"])
+        for (top, period, set, sound) in [(lock, "", "", ""), ("", system, "", ""), ("", "", lock, system)] {
+            do { let made = try await menu(top, period, set, sound: sound); XCTFail("\(made)") } catch { XCTAssertEqual(error as? DownloadError, .protected) }
+        }
     }
 
     func testVideosInSeveralPeriods() throws {
@@ -307,6 +373,7 @@ final class ParsingTests: XCTestCase {
         let s = try JSONDecoder().decode(Settings.self, from: Data(#"{"connections":8,"askBeforeDownload":"nonsense","unknown":1}"#.utf8))
         XCTAssertEqual(s.connections, 8)
         XCTAssertTrue(s.askBeforeDownload)
+        XCTAssertTrue(s.staysAwake && !s.staysAwakeClosed && !s.sleepsWhenDone)
         XCTAssertEqual(s.category(for: "x.MKV").id, "video")
         XCTAssertEqual(s.category(for: "noext").id, "other")
     }
@@ -328,16 +395,31 @@ final class ParsingTests: XCTestCase {
         s.days = [2] // Mondays
         XCTAssertFalse(starts(at(3, 1, 59), at(3, 2)))
 
+        func next(_ now: Date) -> Date? { s.next(after: now, calendar: calendar) }
+        XCTAssertEqual(next(at(2, 1)), at(2, 2))
+        XCTAssertEqual(next(at(1, 23)), at(2, 2), "tomorrow")
+        XCTAssertNil(next(at(2, 2)), "not before next Monday")
+
         // From Monday evening until Tuesday morning.
         s.start = 23 * 60; s.stop = 6 * 60
         XCTAssertTrue(starts(at(2, 22, 59), at(2, 23)))
         XCTAssertTrue(stops(at(3, 5, 59), at(3, 6)))
         XCTAssertFalse(stops(at(2, 5, 59), at(2, 6)), "that run would have begun on Sunday")
 
+        // Around the clock.
+        s.start = 7 * 60; s.stop = 7 * 60
+        XCTAssertTrue(starts(at(2, 6, 59), at(2, 7)))
+        s.stop = 6 * 60
+
         // Every two hours between 8 and 14.
         s.start = 8 * 60; s.stop = 14 * 60; s.every = 120
         let runs = (0..<24 * 60).filter { starts(at(2, 0).addingTimeInterval(Double($0 - 1) * 60), at(2, 0).addingTimeInterval(Double($0) * 60)) }
         XCTAssertEqual(runs, [480, 600, 720])
+        XCTAssertEqual([7, 8, 9, 11].map { next(at(2, $0)) }, [at(2, 8), at(2, 10), at(2, 10), at(2, 12)])
+        XCTAssertNil(next(at(2, 12)), "the next one would begin when it is over")
+        s.stop = nil
+        XCTAssertEqual(next(at(2, 21, 30)), at(2, 22))
+        XCTAssertNil(next(at(2, 22)), "Tuesday")
 
         // Asleep the whole time: the run is over, so it must not begin at nine.
         s.every = nil; s.start = 120; s.stop = 420

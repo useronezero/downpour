@@ -6,6 +6,8 @@ export const defaults = {
   quietHosts: [], // no button on videos there
   unsent: [], // what the user has switched while the app was closed
   skipExtensions: ['htm', 'html', 'mhtml'],
+  // What the user's link services can fetch, see the app's settings.
+  serviceHosts: [], takesTorrents: false,
 };
 
 /** The settings after a change, which is written the way the app hears of it: { captureOn }, { captureVideo }, { skipHost } or { unskipHost }. */
@@ -177,6 +179,17 @@ export function mayMention({ url, type, method, statusCode, header }) {
   return /json|xml|html/.test(mime) || !NEITHER.has(ext) || ext === 'json';
 }
 
+/**
+ * Whether an answer could be the key of an encrypted stream: 16 or 32 bytes. Some servers only give it to those who ask as the
+ * page does, with a token of its own.
+ */
+export function mayBeKey({ url, type, method, statusCode, header }) {
+  if (type !== 'xmlhttprequest' || method !== 'GET' || statusCode !== 200 || url.length > 4096) return false;
+  const { pathname, search } = new URL(url), size = header('content-length');
+  if (/^(image|font|audio|video)\/|css|javascript|html/.test(mimeOf(header))) return false;
+  return size === '16' || size === '32' || !size && /(^|[^a-z])(keys?|enc|aes|crypt|decrypt|license)([^a-z]|$)/i.test(pathname + search);
+}
+
 // ---------------------------------------------------------------- What a tab has loaded
 
 /** A word of its own, as in "02 Falling rain.mp3" or "FallingRain.mp3", but not in "aB3xRain.mp4". Other scripts than the Latin one are always words. */
@@ -302,7 +315,7 @@ export function newestFirst(finds) {
 }
 
 /** How long an offer lasts. The app may know exactly, and the list says so in whole seconds. */
-const lengthOf = o => o.lasts ?? Math.max(0, ...o.choices.map(c => seconds(c.detail)));
+export const lengthOf = o => o.lasts ?? Math.max(0, ...(o.choices ?? []).map(c => seconds(c.detail)));
 
 /**
  * Those of the offers that a player shows: what it names itself, and what lasts as long. Pages load the next video ahead,
@@ -344,6 +357,71 @@ export function merge({ streams = [], files = [], page, pageFirst, playing = {} 
   }
   const own = playedBy(playing, shown, pageFirst && page?.choices.length ? page : undefined) ?? [];
   return [...own, ...shown.filter(o => !own.includes(o))];
+}
+
+// ---------------------------------------------------------------- Which video is which
+
+/**
+ * What a page may mention of a video next to its player: its address, with and without what comes after the "?", and the
+ * numbers in it.
+ */
+export function marksOf(url) {
+  try {
+    const { host, pathname, search } = new URL(url), whole = host + pathname;
+    return [...new Set([...search ? [whole + search] : [], whole, ...kinOf(url).numbers.filter(n => !/^\d+x\d+$/.test(n))])].filter(m => m.length > 5 && m.length < 1000);
+  } catch { return []; }
+}
+
+/**
+ * Finds out which player shows what. A page can have many, and an address says nothing to anybody. But a player gives away
+ * where it gets its video from, mentions it, has it to itself in a frame, or began when that was loaded and lasts as long.
+ * @param {object[]} offers see `merge`
+ * @param {object[]} players what each says about itself: { source, duration, age: how long ago it began, frame, marks: those of `marksOf` that are next to it }
+ * @param {number} now on the clock of the finds
+ * @returns {Map} offer → player
+ */
+export function matchUp(offers, players, now) {
+  const found = new Map(), marks = offers.map(o => marksOf(o.url)), isTwin = (a, b) => a === b || lengthOf(a) > 0 && Math.abs(lengthOf(a) - lengthOf(b)) <= 1;
+  // What several videos have in common, or several players mention, tells none of them apart. Nor does a player that mentions several
+  // videos: pages write down all that they have around the one player, or link to the next one there.
+  const only = new Map(); for (const p of players) for (const m of new Set(p.marks)) only.set(m, only.has(m) ? null : p);
+  const named = offers.map((o, i) => new Set(marks[i].filter(m => only.get(m) && offers.every((other, j) => isTwin(o, other) || !marks[j].includes(m))).map(m => only.get(m))));
+  const telling = named.map((all, i) => new Set([...all].filter(p => !named.some((others, j) => others.has(p) && !isTwin(offers[i], offers[j])))));
+  const fits = (o, p) => lengthOf(o) > 0 && p.duration > 0 && Math.abs(lengthOf(o) - p.duration) <= (o.lasts ? .5 : 1) + p.duration / 200;
+  const isOther = (o, p) => lengthOf(o) > 0 && p.duration > 0 && !fits(o, p), isAlone = p => players.filter(q => q.frame === p.frame).length === 1;
+  const taken = new Set(), worth = (o, p, i) => {
+    const frame = o.item?.frame, off = o.item?.time && p.age !== undefined ? Math.abs(now - o.item.time - p.age) : Infinity;
+    if (frame && frame !== p.frame) return 0;
+    if (p.source && (p.source === o.url || o.choices?.some(c => c.url === p.source && o.item?.kind === 'file'))) return 100;
+    if (isOther(o, p)) return 0;
+    if (telling[i].has(p)) return p.source && !fits(o, p) ? 10 : 80;
+    if (p.source) return 0;
+    if (frame && isAlone(p)) return 60;
+    if (fits(o, p)) return off < 3000 ? 50 - off / 1000 : 0;
+    return off < 1500 && offers.filter(x => x.item?.time && Math.abs(x.item.time - o.item.time) < 3000 && !isTwin(o, x)).length === 0 ? 20 - off / 1000 : 0;
+  };
+  const pairs = offers.flatMap((o, i) => players.map(p => ({ o, p, worth: worth(o, p, i) }))).filter(x => x.worth > 0).sort((a, b) => b.worth - a.worth);
+  for (const { o, p, worth } of pairs) if (!found.has(o) && (worth >= 80 || !taken.has(p))) { found.set(o, p); taken.add(p); }
+  // One that is gone, and had begun before a video was asked for, had nothing to do with that. It can be from what was another page then.
+  const isTooOld = (p, o) => p.isGone && o.item?.time && p.age - (now - o.item.time) > 3000;
+  // Of those that are left, one can be the only one that lasts as long as a player that nobody has claimed.
+  for (let isNew = true; isNew;) {
+    isNew = false;
+    const offersLeft = offers.filter(o => !found.has(o)), playersLeft = players.filter(p => !taken.has(p) && !p.source);
+    for (const o of offersLeft) {
+      const its = playersLeft.filter(p => fits(o, p) && !isTooOld(p, o) && !(o.item?.frame && o.item.frame !== p.frame));
+      if (its.length !== 1 || offersLeft.some(x => x !== o && !found.has(x) && fits(x, its[0])) || taken.has(its[0])) continue;
+      found.set(o, its[0]); taken.add(its[0]); isNew = true;
+    }
+  }
+  return found;
+}
+
+/** 87 → "1:27" */
+export function clock(seconds) {
+  if (!(seconds >= 1 && seconds < 360000)) return undefined;
+  const s = Math.round(seconds), two = n => String(n).padStart(2, '0');
+  return s >= 3600 ? `${Math.floor(s / 3600)}:${two(Math.floor(s / 60) % 60)}:${two(s % 60)}` : `${Math.floor(s / 60)}:${two(s % 60)}`;
 }
 
 /** A file's own name, unless that says nothing. */

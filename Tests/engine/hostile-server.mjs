@@ -42,6 +42,8 @@ export function serve(o) {
     stats.headers.push(req.headers);
     const url = new URL(req.url, `http://${req.headers.host}`);
     const range = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range ?? '');
+    // As if the router were starting again: nobody gets through to it.
+    if (o.away && Date.now() - born > o.away.after && Date.now() - born < o.away.until) { stats.refused++; return req.socket.destroy(); }
     if (o.latency) await new Promise(r => setTimeout(r, o.latency));
 
     // Redirect chain, optionally ending in a signed address that expires.
@@ -55,7 +57,7 @@ export function serve(o) {
     }
     const signed = url.searchParams.get('signed');
     if (o.linkLife && signed && Date.now() - +signed > o.linkLife) { res.writeHead(403); return res.end('expired'); }
-    if (o.dieAfter && Date.now() - born > o.dieAfter) { res.writeHead(o.dieStatus ?? 403); return res.end('gone'); }
+    if (o.dieAfter && Date.now() - born > o.dieAfter) { if (o.dieSlowly) await new Promise(r => setTimeout(r, Math.random() * o.dieSlowly)); res.writeHead(o.dieStatus ?? 403); return res.end('gone'); }
 
     if (o.cookie && !(req.headers.cookie ?? '').split('; ').includes(o.cookie)) {
       res.writeHead(403, { 'content-type': 'text/html' });
@@ -104,7 +106,7 @@ export function serve(o) {
     const ignore = o.noRange || (o.lazyRange && range && range[1] === '0' && !range[2]);
     if (range && !ignore) {
       start = +range[1];
-      end = range[2] ? Math.min(file.size, +range[2] + 1) : file.size;
+      end = range[2] && !o.goesOn ? Math.min(file.size, +range[2] + 1) : file.size;
       if (start >= file.size) { res.writeHead(416, { 'content-range': `bytes */${file.size}` }); return res.end(); }
       status = 206;
       const shown = o.wrongPart && Math.random() < o.wrongPart ? start + 4096 : start;
@@ -153,6 +155,7 @@ export function serve(o) {
   });
   server.on('connection', () => stats.sockets++);
   server.keepAliveTimeout = 30000;
+  if (o.away) setTimeout(() => server.closeAllConnections(), o.away.after).unref();
   return new Promise(resolve => server.listen(o.port ?? 0, '127.0.0.1', () => {
     const port = server.address().port;
     resolve({ port, url: `http://127.0.0.1:${port}`, stats, sha: () => new Content(o.size ?? 0, o.seed ?? 1).sha(), close: () => { server.closeAllConnections(); server.close(); } });

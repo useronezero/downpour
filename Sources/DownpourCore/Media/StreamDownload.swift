@@ -108,7 +108,7 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
     /// engine would.
     private func look(isFresh: Bool = false) async throws -> StreamPlan {
         let choice = work.appendingPathComponent("choice"), isNew = !FileManager.default.fileExists(atPath: work.path)
-        var source = source, tries = 0
+        var source = source, tries = 0; let began = monotonicNow()
         // The source can leave open which quality it is, and the site can have other files by now. Then the first choice counts.
         if case .tool(let page, _, _, let ext) = source, let words = (try? String(contentsOf: choice, encoding: .utf8))?.split(separator: "\n"), words.count == 2 {
             source = .tool(page: page, format: String(words[0]), quality: String(words[1]), ext: ext)
@@ -125,7 +125,8 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
                 try Task.checkCancellation()
                 let e = DownloadError(error), isOnline = Reachability.shared.isOnline
                 if isOnline { tries += 1 }
-                guard !isOnline || !e.isPermanent && tries < (isNew ? 4 : options.maxAttempts) else { throw e }
+                let isUnreached = if case .network = e { monotonicNow() - began < options.patience } else { false }
+                guard !isOnline || !e.isPermanent && (tries < (isNew ? 4 : options.maxAttempts) || !isNew && isUnreached) else { throw e }
                 lock.withLock { phase = isOnline ? .retrying : .offline }
                 repeat { try await Task.sleep(for: .seconds(min(30, 0.5 * pow(2, Double(max(0, tries - 1)))))) } while !Reachability.shared.isOnline
             }
@@ -154,7 +155,7 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
             let group = whole.filter { !isThere($0) }, made: [URL]
             if group.isEmpty { continue }
             if tracks[group[0]].parts == nil { made = [try await fetchFile(tracks[group[0]], n)] } else {
-                let job = PieceDownload(group.map { tracks[$0] }, work: work, connections: lock.withLock { connections }, proxy: options.proxy, limiters: limiters)
+                let job = PieceDownload(group.map { tracks[$0] }, work: work, connections: lock.withLock { connections }, proxy: options.proxy, limiters: limiters, patience: options.patience)
                 lock.withLock { current = (n, job) }
                 made = try await job.run { [self] in
                     let s = job.snapshot()
@@ -208,7 +209,16 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
         announce()
         if case .zip(let entries) = source { return try unpack(entries, files, plan) }
         lock.withLock { phase = .processing("Joining video") }
-        return try await Muxer.mux(zip(files, plan.tracks).map { .init(url: $0, container: $1.container, isVideo: $1.isVideo) }, in: work, soundOnly: plan.isSoundOnly) { [self] text in lock.withLock { note = [note, text].compactMap { $0 }.joined(separator: " ") } }
+        let film = try await Muxer.mux(zip(files, plan.tracks).map { .init(url: $0, container: $1.container, isVideo: $1.isVideo) }, in: work, soundOnly: plan.isSoundOnly) { [self] text in lock.withLock { note = [note, text].compactMap { $0 }.joined(separator: " ") } }
+        // Where only the pictures and the sound were encrypted, everything around them looks right, whatever the key was.
+        var closed: [(at: Double, lasts: Double)] = []
+        for track in plan.tracks { _ = track.parts?.reduce(0.0) { if $1.key?.method.isInside == true { closed.append(($0, $1.duration)) }; return $0 + $1.duration } }
+        if !closed.isEmpty, await !Muxer.isReadable(film, at: zip([0, closed.count / 2, closed.count - 1], [0, 0.5, 0.75]).map { closed[$0].at + closed[$0].lasts * $1 }) {
+            // Whoever tries again, perhaps with another key, begins anew.
+            (files + [film]).forEach { try? FileManager.default.removeItem(at: $0) }
+            throw DownloadError.wrongKey
+        }
+        return film
     }
 
     /// One file comes out as it is, several in a folder.

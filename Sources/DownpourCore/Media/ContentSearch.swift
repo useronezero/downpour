@@ -57,10 +57,11 @@ final class ContentSearch: @unchecked Sendable {
         let jar = URLSessionConfiguration.ephemeral.httpCookieStorage
         let session: URLSession
         init(_ visitor: RequestSpec, _ proxy: ProxySettings?, _ border: Border) {
-            visitor.fill(jar)
             // As many connections as there can be requests, so that none of them runs out of time while it waits for one.
             session = URLSession(configuration: .download(jar: jar, proxy: proxy, perHost: 16), delegate: Guide(visitor, border), delegateQueue: nil)
+            add(visitor)
         }
+        func add(_ visitor: RequestSpec) { EngineRoom.strangerToYouTube(visitor).fill(jar) }
     }
     /// For what the page itself names, and for what others do. The second one has nothing that belongs to the page's website.
     private let inside: Desk, outside: Desk
@@ -177,8 +178,8 @@ final class ContentSearch: @unchecked Sendable {
             return new
         }
         let fresh = RequestSpec(url: page, cookies: new)
-        fresh.fill(inside.jar)
-        Self.stranger(fresh, at: page).fill(outside.jar)
+        inside.add(fresh)
+        outside.add(Self.stranger(fresh, at: page))
         lock.withLock {
             if !new.isEmpty, hasBegun { put(.renew(new), .sorting) }
             guard !leads.isEmpty else { return }

@@ -9,20 +9,43 @@ private final class FloatingPanel: NSPanel {
     override func cancelOperation(_ sender: Any?) { performClose(sender) }
 }
 
+/// Whether a window can be seen, for what moves in it. macOS leaves out only the very last step of drawing when a window is
+/// covered, minimised or hidden.
+@MainActor @Observable
+final class Sight { fileprivate(set) var isSeen = true }
+
+private struct Watched<Content: View>: View {
+    let sight: Sight
+    let content: Content
+    var body: some View { content.environment(\.isSeen, sight.isSeen) }
+}
+
+extension EnvironmentValues { @Entry var isSeen = true }
+
 /// Opens, reuses and closes every window.
 @MainActor
 final class WindowManager: NSObject, NSWindowDelegate {
     let center: DownloadCenter
     weak var browser: BrowserLink?
+    let lid = LidHelper()
     private(set) var open: [String: NSWindow] = [:]
     private var onClose: [String: () -> Void] = [:]
     private var cards: [UUID: CardState] = [:]
+    private(set) var countdown: Countdown?
     private var finders: [String: FinderModel] = [:]
+    private(set) lazy var services = ServicesModel(center: center)
+    private var sights: [String: Sight] = [:]
+    /// The one below the icon in the menu bar.
+    var isPanelOpen = false { didSet { lookAround() } }
 
     let engine: VideoEngine
     let updater: Updater
 
-    init(center: DownloadCenter, engine: VideoEngine, updater: Updater) { self.center = center; self.engine = engine; self.updater = updater }
+    init(center: DownloadCenter, engine: VideoEngine, updater: Updater) {
+        self.center = center; self.engine = engine; self.updater = updater
+        super.init()
+        lookAround()
+    }
 
     // MARK: Full windows
 
@@ -49,6 +72,8 @@ final class WindowManager: NSObject, NSWindowDelegate {
             w.center()
         }
         (open["settings"]?.contentViewController as? NSTabViewController)?.selectedTabViewItemIndex = SettingsPane.Tab.allCases.firstIndex(of: tab) ?? 0
+        // A window that asks something floats above all others, also above this one, which it may have led to.
+        for case let p as FloatingPanel in open.values where p.isFloatingPanel { p.isFloatingPanel = false; p.level = .normal }
         if Trace.isOn { return Trace.note("window Settings") }
         if !Snapshots.isRunning { NSApp.activate() }
         open["settings"]?.makeKeyAndOrderFront(nil)
@@ -68,6 +93,34 @@ final class WindowManager: NSObject, NSWindowDelegate {
 
     func showAdd() {
         panel("add", title: "Add links") { AddLinksView { urls in self.close("add"); self.add(urls) } }
+    }
+
+    /// Links that were just copied, or found in a piece of a page.
+    func add(_ links: [Links.Copied]) {
+        if links.count == 1 { showNew(for: .init(request: RequestSpec(url: links[0].url))) }
+        else if links.count > 1 { showLinks(links.map { LinkItem(offer: $0.offer, text: $0.text) }, title: "Copied links") }
+    }
+
+    /// Asks in a corner of the screen, without getting in the way of whatever the user is doing.
+    func showCopied(_ links: [Links.Copied]) {
+        close("copied")
+        let host = NSHostingController(rootView: CopiedCard(links: links, center: center, windows: self) { [unowned self] in close("copied") })
+        host.sizingOptions = [.preferredContentSize]
+        let p = NSPanel(contentViewController: host)
+        p.styleMask = [.borderless, .nonactivatingPanel]
+        p.isFloatingPanel = true
+        p.level = .floating
+        p.hidesOnDeactivate = false
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle, .transient]
+        adopt(p, "copied", "Copied links")
+        if Trace.isOn { return Trace.note("card \(links.map(\.url.absoluteString).joined(separator: " "))") }
+        p.layoutIfNeeded()
+        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+        if let area = screen?.visibleFrame { p.setFrameOrigin(NSPoint(x: area.maxX - p.frame.width - 14, y: area.maxY - p.frame.height - 14)) }
+        p.orderFrontRegardless()
     }
 
     /// One link is asked about like any other download. Several are chosen from a list.
@@ -110,9 +163,9 @@ final class WindowManager: NSObject, NSWindowDelegate {
 
     /// The question has been answered: the same window now shows progress.
     /// - Parameter picking: only these files out of a ZIP.
-    func accept(_ d: Download, name: String, folder: URL, later: Bool, queue: String = Queue.main, picking: [ZipIndex.Entry]? = nil) {
+    func accept(_ d: Download, name: String, folder: URL, later: Bool, queue: String = Queue.main, picking: [ZipIndex.Entry]? = nil, files: [String]? = nil) {
         if let picking { center.confirm(d, picking: picking, folder: folder, later: later, queue: queue) }
-        else { center.confirm(d, name: name, folder: folder, later: later, queue: queue) }
+        else { center.confirm(d, name: name, folder: folder, later: later, queue: queue, files: files) }
         guard !later, center.settings.showProgressWindow || d.status == .finished, let w = open["card-\(d.id)"] as? NSPanel else { return closeCard(d) }
         w.title = d.record.name
         w.isFloatingPanel = false
@@ -150,25 +203,27 @@ final class WindowManager: NSObject, NSWindowDelegate {
         if open["card-\(d.id)"] == nil, !d.record.inQueue, !d.isProvisional, !isInFinder(d), center.settings.showProgressWindow { showProgress(d) }
     }
 
-    func allDone(_ action: WhenDone) {
-        let verb: String
-        switch action {
-        case .quit: verb = "quit"
-        case .sleep: verb = "put this Mac to sleep"
-        case .shutDown: verb = "shut this Mac down"
-        case .nothing, .open: return
+    /// Says what is about to happen, so there is time to object.
+    /// - Parameter answered: whether to do it, once the time is over or somebody has clicked something.
+    func countDown(to action: WhenDone, answered: @escaping (Bool) -> Void) {
+        stopCountdown()
+        let new = Countdown { [unowned self] go in
+            countdown = nil
+            close("power")
+            answered(go)
         }
-        panel("power", title: "Downloads finished") {
-            CountdownView(message: "Everything has been downloaded. Downpour will \(verb) in") { go in
-                self.close("power")
-                guard go else { return }
-                switch action {
-                case .sleep: Power.sleep()
-                case .shutDown: Power.shutDown()
-                default: Power.quit()
-                }
-            }
-        }
+        countdown = new
+        let what = switch action { case .sleep: "put this Mac to sleep"; case .shutDown: "shut this Mac down"; default: "quit" }
+        panel("power", title: "Downloads finished") { CountdownView(message: "Nothing is downloading any more. Downpour will \(what) in", countdown: new) }
+        // Closing the window means no.
+        onClose["power"] = { new.answer(false) }
+    }
+
+    /// Nobody has objected, but the time for it is gone.
+    func stopCountdown() {
+        countdown?.stop()
+        countdown = nil
+        close("power")
     }
 
     // MARK: Websites and lists
@@ -188,7 +243,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
     }
 
     /// The same for a page that the user still has to name. If they have just copied an address, it is probably that.
-    func showFinder() { show(newFinder(), "find-\(UUID())", address: Links.copied ?? "") }
+    func showFinder() { show(newFinder(), "find-\(UUID())", address: Clipboard.address(center) ?? "") }
 
     private func newFinder() -> FinderModel { FinderModel(center: center, engine: engine) { [unowned self] in showProgress($0) } }
     func isOpen(_ model: FinderModel) -> Bool { finders.values.contains { $0 === model } }
@@ -282,7 +337,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         adopt(p, "drop", "Drop target")
         if !p.setFrameUsingName("drop target"), let area = NSScreen.main?.visibleFrame { p.setFrameOrigin(NSPoint(x: area.maxX - 100, y: area.midY)) }
-        p.setFrameAutosaveName("drop target")
+        if !UserDefaults.isTest { p.setFrameAutosaveName("drop target") }
         if !Trace.isOn { p.orderFrontRegardless() }
     }
 
@@ -290,7 +345,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
 
     private func window<V: View>(_ key: String, title: String, size: NSSize? = nil, resizable: Bool = true, @ViewBuilder _ content: () -> V) {
         if open[key] == nil {
-            let host = NSHostingController(rootView: content())
+            let host = NSHostingController(rootView: watched(key, content()))
             host.sceneBridgingOptions = [.toolbars]
             if size == nil { host.sizingOptions = [.preferredContentSize] }
             let w = NSWindow(contentViewController: host)
@@ -302,7 +357,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
                 w.toolbarStyle = .unified
                 w.minSize = NSSize(width: 640, height: 400)
                 w.center()
-                w.setFrameAutosaveName("main")
+                if !UserDefaults.isTest { w.setFrameAutosaveName("main") }
             } else { w.center() }
             adopt(w, key, title)
         }
@@ -313,7 +368,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
 
     private func panel<V: View>(_ key: String, title: String, floating: Bool = true, takesKeyboard: Bool = true, @ViewBuilder _ content: () -> V) {
         if open[key] == nil {
-            let host = NSHostingController(rootView: content())
+            let host = NSHostingController(rootView: watched(key, content()))
             host.sizingOptions = [.preferredContentSize]
             let p = FloatingPanel(contentViewController: host)
             p.styleMask = [.titled, .closable, .nonactivatingPanel]
@@ -357,11 +412,30 @@ final class WindowManager: NSObject, NSWindowDelegate {
         w.setFrameOrigin(NSPoint(x: area.midX - w.frame.width / 2 + step, y: area.midY - w.frame.height / 2 + area.height * 0.08 - step))
     }
 
+    private func watched<V: View>(_ key: String, _ content: V) -> Watched<V> {
+        let sight = Sight()
+        sights[key] = sight
+        return Watched(sight: sight, content: content)
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) { lookAround() }
+
+    /// Finds out what of all this can be seen.
+    private func lookAround() {
+        for (key, w) in open {
+            let isSeen = w.occlusionState.contains(.visible)
+            if let sight = sights[key], sight.isSeen != isSeen { sight.isSeen = isSeen }
+        }
+        center.isWatched = isPanelOpen || Snapshots.isRunning || open.values.contains { $0.occlusionState.contains(.visible) }
+    }
+
     func close(_ key: String) { open[key]?.close() }
 
     func windowWillClose(_ notification: Notification) {
         guard let w = notification.object as? NSWindow, let key = w.identifier?.rawValue, open[key] === w else { return }
         open[key] = nil
+        sights[key] = nil
+        lookAround()
         onClose.removeValue(forKey: key)?()
         // Let the click that closed it finish before taking its view apart.
         DispatchQueue.main.async { w.contentViewController = nil }

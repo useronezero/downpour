@@ -44,8 +44,18 @@ public struct JobSnapshot: Equatable, Sendable {
     public var resumable: Bool?
     public var spans: [Stretch] = []
     public var connections: [ConnectionInfo] = []
+    /// Set when the server has turned away some of the connections that the user wanted: how many it puts up with, as far as we know.
+    public var allowed: Int?
     /// What the user should know about the result, in a sentence.
     public var note: String?
+    /// A link service is still busy with it. The progress is that of the service, and nothing arrives here yet.
+    public var isElsewhere = false
+    /// How fast it gets it, if it says so.
+    public var speedElsewhere: Double?
+    /// The files that a link service has for it, to choose from.
+    public var contents: [RemoteFile] = []
+    /// The user has still to choose among them, and nothing happens before that.
+    public var isAsking = false
 
     public init() {}
 
@@ -142,6 +152,9 @@ public struct EngineOptions: Sendable {
     public var minSplit: Int64 = 256 << 10
     /// How many times to retry in a row without receiving a single byte.
     public var maxAttempts = 12
+    /// For how long to go on after the last byte, in seconds, if nobody can be reached. That may only be the router, which is starting
+    /// again. A server that says no isn't asked for that long.
+    public var patience: Double = 180
     /// Seconds without data before a connection is replaced.
     public var stallTimeout: Double = 10
     /// Seconds to wait for the first answer. Some servers build the file on demand.
@@ -151,6 +164,10 @@ public struct EngineOptions: Sendable {
     public var ignoresDates = false
     /// The most to ask for at a time. Some servers are slow for those who want more.
     public var largestRequest: Int64?
+    /// The address has something in it that is worth more than the file. What is written down about an unfinished download leaves that out.
+    public var isSecret = false
+    /// The server is known to give out parts of a file. So if it turns down a request, that isn't what it doesn't understand.
+    public var knowsRanges = false
 
     public init() {}
 }

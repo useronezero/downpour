@@ -34,7 +34,7 @@ final class SegmentMapTests: XCTestCase {
                 if Int.random(in: 0..<200, using: &random) == 0 { speedsKnown = true }
 
                 if map.segment(ownedBy: me) == nil {
-                    if let claim = map.claim(by: me, minSplit: 4096, overdue: Int.random(in: 0..<20, using: &random) == 0 ? [Int.random(in: 0..<8, using: &random)] : [], speedOf: { speedsKnown ? speeds[$0] : nil }) {
+                    if let claim = map.claim(by: me, minSplit: 4096, overdue: Int.random(in: 0..<20, using: &random) == 0 ? [Int.random(in: 0..<8, using: &random)] : [], delay: Double.random(in: 0...2, using: &random), speedOf: { speedsKnown ? speeds[$0] : nil }) {
                         XCTAssertEqual(claim.segment.owner, me)
                         if let e = claim.evicted { XCTAssertNil(map.segment(ownedBy: e)) }
                     }
@@ -50,6 +50,12 @@ final class SegmentMapTests: XCTestCase {
                     output.replaceSubrange(Int(a)..<Int(b), with: repeatElement(0, count: Int(b - a)))
                     map.discard(a..<b)
                     XCTAssertFalse(map.holds(a..<b)); assertSound(map)
+                } else if Int.random(in: 0..<150, using: &random) == 0, let done = map.segments.filter({ $0.isDone && $0.owner == nil }).randomElement(using: &random) {
+                    // Not compared before a pause: its last bytes are fetched again.
+                    let a = Int64.random(in: done.start..<done.end, using: &random), b = Int64.random(in: a + 1...done.end, using: &random), count = Int64.random(in: 1...9000, using: &random)
+                    let before = map.received
+                    map.reopen(a..<b, last: count)
+                    XCTAssertEqual(before - map.received, min(count, b - a)); XCTAssertFalse(map.holds(b - 1..<b)); assertSound(map)
                 } else if let at = map.segment(ownedBy: me)?.written, let n = map.reserve(at, count: Int.random(in: 1...14_000, using: &random), for: me) {
                     output.replaceSubrange(Int(at)..<Int(at) + n, with: source[Int(at)..<Int(at) + n])
                     // Another connection may take part of the tail between these two steps.

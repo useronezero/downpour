@@ -21,7 +21,7 @@ struct MainView: View {
     @State private var shelf: Shelf? = .all
     @State private var selection = Set<UUID>()
     @State private var search = ""
-    @AppStorage("order") private var order = Order.newest
+    @AppStorage("order", store: .own) private var order = Order.newest
     @State private var removing: [Download] = []
     @State private var isTargeted = false
 
@@ -92,21 +92,25 @@ struct MainView: View {
     }
 
     private func entry(_ title: String, _ symbol: String, _ s: Shelf) -> some View {
-        Label(title, systemImage: symbol).badge(center.visible.count { s.holds($0) }).tag(s)
+        Label { Text(title) } icon: {
+            // macOS gives these their colour only on the screen, so in a picture they would be black.
+            if Snapshots.isRunning { Image(systemName: symbol).foregroundStyle(Color.primary) } else { Image(systemName: symbol) }
+        }
+        .badge(center.visible.count { s.holds($0) }).tag(s)
     }
 
     @ViewBuilder private var connection: some View {
         if let browser = windows.browser {
             Button { windows.showBrowserSetup() } label: {
                 HStack(spacing: 8) {
-                    Circle().fill(browser.names.isEmpty ? Palette.lightning : Palette.water).frame(width: 7, height: 7)
-                    Text(browser.names.isEmpty ? "Connect a browser" : browser.names.formatted()).lineLimit(1)
+                    Circle().fill(browser.names.isEmpty || !browser.needNewAddOn.isEmpty || !browser.strayNames.isEmpty ? Palette.lightning : Palette.water).frame(width: 7, height: 7)
+                    Text(browser.names.isEmpty ? "Connect a browser" : !browser.needNewAddOn.isEmpty ? "New add-on for Firefox" : browser.strayNames.first.map { "New extension for \($0)" } ?? browser.names.formatted()).lineLimit(1)
                     Spacer(minLength: 0)
                 }
                 .font(.callout).foregroundStyle(.secondary).padding(.horizontal, 18).padding(.vertical, 12).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(browser.names.isEmpty ? "Add the extension, so downloads come here by themselves" : "Downloads from here are taken over")
+            .help(browser.names.isEmpty ? "Add the extension, so downloads come here by themselves" : !browser.needNewAddOn.isEmpty ? "\(browser.needNewAddOn.sorted().formatted()) still has the one from another version of Downpour" : browser.strayNames.isEmpty ? "Downloads from here are taken over" : "\(browser.strayNames.formatted()) uses a copy of the extension that gets no updates")
         }
     }
 
@@ -125,7 +129,7 @@ struct MainView: View {
             switch order {
             case .newest: list.sorted { date($0) > date($1) }
             case .name: list.sorted { $0.record.name.localizedStandardCompare($1.record.name) == .orderedAscending }
-            case .size: list.sorted { ($0.total ?? 0) > ($1.total ?? 0) }
+            case .size: list.sorted { ($0.record.total ?? 0) > ($1.record.total ?? 0) }
             }
         }
         var result: [Bunch] = []
@@ -223,8 +227,7 @@ struct MainView: View {
             }
             Divider()
             Button("Copy link") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(list.map(\.record.request.url.absoluteString).joined(separator: "\n"), forType: .string)
+                Clipboard.put(list.map(\.record.request.url.absoluteString).joined(separator: "\n"))
             }
             Button("Export links…") { windows.export(list.map(\.record)) }
             if let page = one?.record.page { Button("Open web page") { NSWorkspace.shared.open(page) } }
@@ -266,13 +269,16 @@ struct Reservoir: View {
     var body: some View {
         ZStack {
             SpeedCurve(history: center.history)
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(Words.speed(center.speed)).font(.numerals(40)).contentTransition(Snapshots.isRunning ? .identity : .numericText()).animation(.default, value: Int(center.speed / 100_000))
-                    Text(summary).foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .top) {
+                    Text(Words.speed(center.speed)).font(.numerals(40))
+                    Spacer()
+                    VStack(alignment: .trailing, spacing: 4) {
+                        LimitMenu(center: center)
+                        SleepMenu(center: center)
+                    }
                 }
-                Spacer()
-                LimitMenu(center: center)
+                Text(summary).foregroundStyle(.secondary).lineLimit(1)
             }
             .padding(.horizontal, 18).padding(.vertical, 10)
             .frame(maxHeight: .infinity, alignment: .top)
@@ -343,13 +349,9 @@ struct DownloadRow: View {
                 HStack(alignment: .firstTextBaseline) {
                     Text(d.record.name).font(.body.weight(.medium)).lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 12)
-                    if d.status != .finished, let p = Words.percent(d.progress) { Text(p).font(.numerals(17)).foregroundStyle(d.tint).contentTransition(Snapshots.isRunning ? .identity : .numericText()) }
+                    if d.status != .finished { Share(d: d) }
                 }
-                if d.isRunning, !d.live.spans.isEmpty {
-                    Gauge(spans: d.live.spans, speed: 0, isActive: false, tint: d.tint, radius: 4).frame(height: 18)
-                } else if d.status != .finished, d.status != .queued {
-                    Bar(progress: d.progress, tint: d.tint)
-                }
+                if d.isRunning { Level(d: d) } else if d.status != .finished, d.status != .queued { Bar(progress: d.progress, tint: d.tint) }
                 details
             }
             HStack(spacing: 2) { buttons }.frame(width: 92, alignment: .trailing)
@@ -369,13 +371,36 @@ struct DownloadRow: View {
                 Text(Words.size(d.total))
                 Text(d.host).lineLimit(1)
                 if let note = d.record.note { Text(note).lineLimit(1).help(note) }
-            } else {
-                Text(d.total.map { "\(Words.size(d.received)) of \(Words.size($0))" } ?? (d.received > 0 ? Words.size(d.received) : d.host))
-                if d.speed > 0 { Text(Words.speed(d.speed)) } else if d.isRunning || d.record.waitsForData || d.record.tries > 0 { Text(Words.status(d)).foregroundStyle(d.tint) }
-                if let left = Words.time(d.eta), d.speed > 0 { Text("\(left) left") }
-            }
+            } else { Progress(d: d) }
         }
         .font(.callout).monospacedDigit().foregroundStyle(.secondary)
+    }
+
+    // What changes all the time. As views of their own, so that the rest of the row isn't made again with them.
+
+    private struct Share: View {
+        let d: Download
+        var body: some View {
+            if let p = Words.percent(d.progress) { Text(p).font(.numerals(17)).foregroundStyle(d.tint) }
+        }
+    }
+
+    private struct Level: View {
+        let d: Download
+        var body: some View {
+            if d.live.spans.isEmpty || d.isElsewhere { Bar(progress: d.progress, tint: d.tint) }
+            else { Gauge(spans: d.live.spans, speed: 0, isActive: false, tint: d.tint, radius: 4).frame(height: 18) }
+        }
+    }
+
+    private struct Progress: View {
+        let d: Download
+        var body: some View {
+            Text(d.isElsewhere && d.isRunning ? d.total.map { "About \(Words.size($0))" } ?? d.host : d.total.map { "\(Words.size(d.received)) of \(Words.size($0))" } ?? (d.received > 0 ? Words.size(d.received) : d.host))
+            if d.speed > 0 { Text(Words.speed(d.speed)) } else if d.isRunning || d.record.waitsForData || d.record.tries > 0 { StatusText(d: d).foregroundStyle(d.tint).lineLimit(1).help(Words.status(d)) }
+            if let left = Words.time(d.eta), d.speed > 0 { Text("\(left) left") }
+            if d.isRunning, let speed = d.live.speedElsewhere { Text(Words.speed(speed)) }
+        }
     }
 
     @ViewBuilder private var buttons: some View {
@@ -395,6 +420,14 @@ struct DownloadRow: View {
     }
 
     private func icon(_ symbol: String, _ title: String, _ action: @escaping () -> Void) -> some View { IconButton(symbol: symbol, title: title, action: action) }
+}
+
+/// What a download is doing. The time until its next try goes by without anything happening to it, so this looks at the clock.
+struct StatusText: View {
+    let d: Download
+    var body: some View {
+        if d.status == .queued, d.record.notBefore != nil { TimelineView(.periodic(from: .now, by: 1)) { _ in Text(Words.status(d)) } } else { Text(Words.status(d)) }
+    }
 }
 
 /// Lets a finished file be dragged to wherever it is needed.
@@ -456,6 +489,26 @@ struct LimitMenu: View {
         .fixedSize()
         .menuStyle(.borderlessButton)
         .foregroundStyle(center.settings.limitOn ? Palette.lightning : .secondary)
+    }
+}
+
+/// Whether the Mac stays awake for the downloads, and what it does after the last one.
+struct SleepMenu: View {
+    @Bindable var center: DownloadCenter
+
+    var body: some View {
+        let s = center.settings, isAwake = center.wakefulness != .asUsual
+        Menu {
+            Toggle("Keep this Mac awake until everything is done", isOn: $center.settings.staysAwake)
+            if LidHelper.hasLid { Toggle("Even with the lid closed, while it is plugged in", isOn: $center.settings.staysAwakeClosed).disabled(!s.staysAwake) }
+            Toggle("Then put it to sleep", isOn: $center.settings.sleepsWhenDone)
+        } label: {
+            Label(s.sleepsWhenDone ? "Sleeps when done" : isAwake ? "Stays awake" : "May fall asleep", systemImage: s.sleepsWhenDone ? "moon.zzz.fill" : isAwake ? "cup.and.saucer.fill" : "moon.fill")
+        }
+        .fixedSize()
+        .menuStyle(.borderlessButton)
+        .foregroundStyle(.secondary)
+        .help(isAwake ? "This Mac doesn’t go to sleep before everything is done" : "This Mac may go to sleep before everything is done")
     }
 }
 

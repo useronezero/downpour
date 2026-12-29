@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 const seconds = +(process.argv[2] ?? 30), workers = +(process.argv[3] ?? 4), MB = 1048576;
-const cli = path.resolve(import.meta.dirname, '../../.build/debug/downpour-cli');
+const cli = path.resolve(import.meta.dirname, `../../.build/${process.env.BUILD ?? 'debug'}/downpour-cli`); // BUILD=release tests what people get
 const dir = fs.mkdtempSync(path.join(process.env.TEST_TMP ?? os.tmpdir(), 'stress-'));
 const block = crypto.randomBytes(MB);
 /** Every 4 KB carries its own number, so any mistake says exactly which bytes ended up where. */

@@ -1,7 +1,7 @@
 // "Find downloadable content", from the browser's message to files on disk. Speaks to the app as the browser's helper
 // does. Usage: node find.mjs <Downpour.app, a debug build> [part of a test's name]
 // The search itself is replaced by one that finds exactly what the browser has come across. FINDER=real uses the real one.
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { sleep, until } from '../e2e/browser.mjs';
 
-const dir = fs.mkdtempSync(path.join(process.env.TEST_TMP ?? os.tmpdir(), 'find-')), home = path.join(dir, 'home'), ours = path.join(dir, 'Downloads'), trace = path.join(dir, 'trace.txt');
+const dir = fs.mkdtempSync(path.join(process.env.TEST_TMP ?? os.tmpdir(), 'find-')), home = path.join(dir, 'home'), ours = path.join(dir, 'Downloads'), trace = path.join(dir, 'trace.txt'), board = 'downpour-test-' + process.pid;
 const check = (ok, why) => { if (!ok) throw new Error(why); }, same = (a, b, what) => check(JSON.stringify(a) === JSON.stringify(b), `${what}: ${JSON.stringify(a)}, not ${JSON.stringify(b)}`);
 
 // ------------------------------------------------------------ A website
@@ -32,7 +32,7 @@ const port = site.address().port, base = `http://127.0.0.1:${port}`, elsewhere =
 // ------------------------------------------------------------ The app
 fs.mkdirSync(home); fs.mkdirSync(ours);
 fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({ folder: ours, sortByCategory: true, showProgressWindow: false, showCompleteWindow: false, playSound: false, showMenuBarIcon: false, checkForUpdates: false }));
-const app = spawn(path.join(path.resolve(process.argv[2]), 'Contents/MacOS/Downpour'), ['--background'], { env: { ...process.env, DOWNPOUR_HOME: home, DOWNPOUR_TRACE: trace, DOWNPOUR_FINDER: process.env.FINDER === 'real' ? '' : 'leads' }, stdio: 'ignore' });
+const app = spawn(path.join(path.resolve(process.argv[2]), 'Contents/MacOS/Downpour'), ['--background'], { env: { ...process.env, DOWNPOUR_HOME: home, DOWNPOUR_TRACE: trace, DOWNPOUR_PASTEBOARD: board, DOWNPOUR_FINDER: process.env.FINDER === 'real' ? '' : 'leads' }, stdio: 'ignore' });
 process.on('exit', () => app.kill('SIGKILL'));
 const socket = path.join(home, 'bridge.sock'); await until('the app', () => fs.existsSync(socket), 30);
 const line = net.connect(socket), waiting = new Map(); let rest = '', next = 1;
@@ -108,6 +108,11 @@ const tests = {
     await find('e1', 'e', [link('x.zip')], { done: false }); await until('the window', async () => (await press('e')).names?.length === 1);
     same((await press('e', 'stop')).isLooking, false, 'still looking'); await find('e1', 'e', [link('y.zip')], { done: false }); await sleep(500); same((await press('e')).names, ['x.zip'], 'went on after being stopped');
     await press('e', 'look again'); same([...(await shows('e', 2)).names].sort(), ['x.zip', 'y.zip'], 'names');
+  },
+  async 'looks at what was copied only if it may, and never at a secret'() {
+    const copy = (text, ...marks) => execFileSync('osascript', ['-l', 'JavaScript', '-e', `ObjC.import('AppKit'); const b = $.NSPasteboard.pasteboardWithName(${JSON.stringify(board)}); b.clearContents; b.setStringForType(${JSON.stringify(text)}, $.NSPasteboardTypeString); ${marks.map(m => `b.setStringForType('', ${JSON.stringify(m)});`).join(' ')}`]);
+    const address = async watches => (await ask({ type: 'test-copied', watches })).address, url = 'https://example.org/rain';
+    copy(url); same([await address(false), await address(true)], [null, url], 'the address in a new window'); copy(url, 'org.nspasteboard.ConcealedType'); same(await address(true), null, 'the address from a password manager');
   },
   async 'the same page once more uses the same window'() {
     await find('f1', 'f', [link('x.zip')]); await shows('f', 1); const had = (await press('f')).windows;

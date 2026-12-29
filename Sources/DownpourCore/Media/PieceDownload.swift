@@ -1,4 +1,3 @@
-import CommonCrypto
 import CryptoKit
 import Foundation
 
@@ -25,7 +24,9 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     private let limiters: [RateLimiter]
     private let proxy: ProxySettings?
     private let keys: KeyCache
-    private let began = monotonicNow()
+    /// The tracks of which some pieces are only encrypted inside. In those, every piece is looked at.
+    private let isInside: [Bool]
+    private let began = monotonicNow(), patience: Double
 
     private let lock = NSLock()
     // Guarded by `lock`.
@@ -46,11 +47,18 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     /// How many connections the server puts up with, as far as we know. The first one has to work before others join.
     private var allowed = 1, proven = 1, growAt = 0.0
     private var isOffline = false
+    /// How many have come away with nothing since something last came, how often everybody has had a break since then, and how long this one lasts.
+    private var inVain = 0, breaks = 0, breakUntil = 0.0
+    /// What the openings say about the encryption of the pieces that follow. Those that are on the disk don't say it any more.
+    private var openings: [Place: MP4Joiner.Opening] = [:]
 
-    /// - Parameter tracks: all for the same visitor.
-    init(_ tracks: [StreamPlan.Track], work: URL, connections: Int, proxy: ProxySettings?, limiters: [RateLimiter]) {
-        self.tracks = tracks; self.work = work; self.connections = connections; self.proxy = proxy; self.limiters = limiters
+    /// - Parameters:
+    ///   - tracks: all for the same visitor.
+    ///   - patience: see `EngineOptions`.
+    init(_ tracks: [StreamPlan.Track], work: URL, connections: Int, proxy: ProxySettings?, limiters: [RateLimiter], patience: Double = 180) {
+        self.tracks = tracks; self.work = work; self.connections = connections; self.proxy = proxy; self.limiters = limiters; self.patience = patience
         parts = tracks.map { $0.parts ?? [] }
+        isInside = parts.map { $0.contains { $0.key?.method.isInside == true } }
         keys = KeyCache(Fetcher(tracks[0].request, proxy: proxy))
     }
 
@@ -58,7 +66,7 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     var lost: (Int, of: Int) { lock.withLock { let all = pieces.joined(); return (all.count { $0 == .missing }, all.count) } }
 
     func setConnections(_ count: Int) { lock.withLock { connections = count } }
-    func limitChanged() {}
+    func limitChanged() { lock.withLock { workers }.forEach { $0.goOn() } }
     func reconnect() { lock.withLock { workers }.forEach { $0.abort() } }
 
     /// - Parameter onReady: called once it is clear that what is there already can be used.
@@ -281,6 +289,7 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     private func hear() {
         if alive == nil { allowed = Self.most }
         alive = monotonicNow()
+        inVain = 0; breaks = 0; breakUntil = 0
     }
 
     /// Waits until there is something to do. Nil once everything is there.
@@ -293,7 +302,7 @@ final class PieceDownload: PartJob, @unchecked Sendable {
                 guard left > 0 else { return (nil, true) }
                 // Everybody waits after what they got, so with many a low speed limit would come too late.
                 let few = limiters.map(\.limit).filter { $0 > 0 }.min().map { max(1, Int($0 / (48 << 10))) } ?? .max
-                guard isOnline, worker.index < min(connections, allowed, few) else { return (nil, false) }
+                guard isOnline, now >= breakUntil, worker.index < min(connections, allowed, few) else { return (nil, false) }
                 for t in pieces.indices {
                     for i in added[t]..<pieces[t].count where pieces[t][i] == .waiting {
                         let place = Place(track: t, index: i)
@@ -323,6 +332,12 @@ final class PieceDownload: PartJob, @unchecked Sendable {
         if came { t.spoiled += 1 }
         t.again = now + min(10, 0.25 * pow(2, Double(t.tries)))
         trouble[place] = t
+        // There is always another piece to ask for. So when nobody gets anything any more, all of them have a break, and a longer one every time.
+        // Otherwise a server that is busy, or has had enough, would be asked for one after the other as fast as it can say no.
+        if now >= breakUntil {
+            inVain += 1
+            if inVain >= max(4, min(connections, allowed)) { inVain = 0; breakUntil = now + min(30, 0.5 * pow(2, Double(breaks))); breaks += 1 }
+        }
         // Others are getting through, so it isn't the address, and the server just has a limit.
         let othersWork = alive.map { now - $0 < 3 } ?? false
         switch e {
@@ -338,7 +353,8 @@ final class PieceDownload: PartJob, @unchecked Sendable {
         default: throw e
         }
         // As long as the regular engine would keep trying. Nobody wants to wait minutes for a server that doesn't exist.
-        if e.isPermanent || t.tries > 3 && now - (alive ?? began) > (received > 0 ? 180 : 10) { throw e }
+        let most = if case .network = e { patience } else { 180.0 }
+        if e.isPermanent || t.tries > 3 && now - (alive ?? began) > (received > 0 ? most : 10) { throw e }
         return false
     }
 
@@ -367,9 +383,15 @@ final class PieceDownload: PartJob, @unchecked Sendable {
         }
         let scratch = target.appendingPathExtension("tmp")
         defer { try? fm.removeItem(at: scratch) }
-        // The key comes first. Without it, the piece would be fetched for nothing.
-        var key: Data?
-        if let k = part.key { key = try await keys.key(k.url) }
+        // The key comes first. Without it, the piece would be fetched for nothing. The same goes for what the opening says about it,
+        // which has usually just come. After a restart, it is fetched once more.
+        var cipher: PieceCipher?, opening = MP4Joiner.Opening()
+        if let k = part.key { cipher = PieceCipher(k, key: try await keys.key(k)) }
+        if isInside[place.track], !part.isHead, let i = parts[place.track][..<place.index].lastIndex(where: \.isHead) {
+            let head = Place(track: place.track, index: i)
+            if lock.withLock({ openings[head] }) == nil { _ = try await again(head, using: worker) }
+            opening = lock.withLock { openings[head] } ?? opening
+        }
         let request = tracks[0].request.urlRequest(to: part.url, range: part.range.map { "bytes=\($0.lowerBound)-\($0.upperBound - 1)" })
         try await worker.fetch(request, to: scratch, range: part.range, most: Self.largest / Int64(min(32, parts[place.track].count)), onBytes: onBytes)
         let raw = try Data(contentsOf: scratch, options: .mappedIfSafe)
@@ -378,20 +400,25 @@ final class PieceDownload: PartJob, @unchecked Sendable {
             if raw.isEmpty { throw DownloadError.http(404) }
             if PieceCheck.isMessage(raw), tracks[place.track].container != "vtt" { throw DownloadError.http(403) }
         }
-        var flaws = Set<PieceCheck.Flaw>(), plain: Data?
+        var flaws = Set<PieceCheck.Flaw>()
         if PieceCheck.isRepeated(raw) { flaws.insert(.repeated) }
-        if let key, let iv = part.key?.iv {
-            let (data, isWhole) = try decrypt(raw, key: key, iv: iv)
-            plain = data
-            if !isWhole { flaws.insert(.unpadded) }
-        }
-        // In an archive, there can be anything.
-        if tracks[place.track].entries.isEmpty, PieceCheck.isUneven(plain ?? raw) { flaws.insert(.uneven) }
-        if !flaws.isEmpty { try makeSure(of: place, flaws, raw) }
-        if let plain { try plain.write(to: target, options: .atomic) } else {
-            try? fm.removeItem(at: target)
-            try fm.moveItem(at: scratch, to: target)
-        }
+        do {
+            // The playlist can say that the opening is encrypted like the rest when it isn't.
+            let isOpen = part.isHead && (Muxer.container(of: scratch) == "mp4" || raw[0] == 0x47 && raw.count % 188 == 0)
+            if let cipher, !cipher.method.isInside, !isOpen, try !cipher.openAll(scratch) { flaws.insert(.unpadded) }
+            let plain = try Data(contentsOf: scratch, options: .mappedIfSafe)
+            if flaws.contains(.unpadded) || cipher?.method == .numbered, Muxer.container(of: scratch) == nil, ContentFinder.contents(plain) == nil { flaws.insert(.strange) }
+            // In an archive, there can be anything.
+            if tracks[place.track].entries.isEmpty, PieceCheck.isUneven(plain) { flaws.insert(.uneven) }
+            if !flaws.isEmpty { try makeSure(of: place, flaws, plain) }
+            if isInside[place.track] {
+                let inner = cipher.flatMap { $0.method.isInside ? $0 : nil }
+                if Muxer.container(of: scratch) == "mp4" { opening = try MP4Joiner.open(scratch, with: inner, after: opening) } else if !part.isHead { try inner?.openStream(scratch) }
+                if part.isHead { lock.withLock { openings[place] = opening } }
+            }
+        } catch DownloadError.damaged { throw DownloadError.network(DownloadError.damaged.message) }
+        try? fm.removeItem(at: target)
+        try fm.moveItem(at: scratch, to: target)
         return Self.size(target) ?? 0
     }
 
@@ -404,24 +431,10 @@ final class PieceDownload: PartJob, @unchecked Sendable {
                 trouble[place, default: Trouble()].print = print
                 throw DownloadError.network(DownloadError.damaged.message)
             }
+            // One of many is as good as lost. But without the first, there is no film.
+            if flaws.contains(.strange) { throw canDoWithout(place) ? DownloadError.http(404) : DownloadError.wrongKey }
             habits.formUnion(flaws.subtracting([.repeated]))
         }
-    }
-
-    /// The standard's own encryption, whose key is served next to the video.
-    /// - Returns: also whether it ends as it should. It is filled up with bytes that all say how many they are.
-    private func decrypt(_ input: Data, key: Data, iv: Data) throws -> (Data, isWhole: Bool) {
-        guard key.count == kCCKeySizeAES128, iv.count == kCCBlockSizeAES128 else { throw DownloadError.protected }
-        var output = Data(count: input.count + kCCBlockSizeAES128), size = 0
-        let capacity = output.count
-        let status = output.withUnsafeMutableBytes { o in input.withUnsafeBytes { i in key.withUnsafeBytes { k in iv.withUnsafeBytes { v in
-            CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES), 0, k.baseAddress, key.count, v.baseAddress,
-                    i.baseAddress, input.count / 16 * 16, o.baseAddress, capacity, &size)
-        } } } }
-        guard status == kCCSuccess else { throw DownloadError.unsupported("Couldn't decrypt part of the video.") }
-        output = output.prefix(size)
-        let n = output.last ?? 0, isWhole = input.count % 16 == 0 && (1...16).contains(n) && output.suffix(Int(n)).allSatisfy { $0 == n }
-        return (isWhole ? output.dropLast(Int(n)) : output, isWhole)
     }
 
     // MARK: - Progress
@@ -504,6 +517,8 @@ private final class Worker: SessionGuard, URLSessionDataDelegate, @unchecked Sen
 
     func close() { session.invalidateAndCancel(); interrupt.signal() }
     func abort() { lock.withLock { task }?.cancel(); interrupt.signal() }
+    /// Ends a pause that the speed limit has asked for.
+    func goOn() { interrupt.signal() }
 
     /// - Parameter range: what was asked for, if that isn't all of it.
     func fetch(_ request: URLRequest, to file: URL, range: Range<Int64>?, most: Int64, onBytes: @escaping (Int) -> Void) async throws {
@@ -589,8 +604,14 @@ private actor KeyCache {
     private var keys: [URL: SharedWork<Data>] = [:]
     init(_ fetcher: Fetcher) { self.fetcher = fetcher }
 
-    func key(_ url: URL) async throws -> Data {
-        let work = keys[url] ?? SharedWork { [fetcher] in try await fetcher.get(url).0 }
+    func key(_ k: StreamPlan.Key) async throws -> Data {
+        let url = k.url, work = keys[url] ?? SharedWork { [fetcher] in
+            // The playlist can have it in it.
+            let isHere = url.scheme?.lowercased() == "data", key = isHere ? (try? Data(contentsOf: url)) ?? Data() : try await fetcher.get(url).0
+            // Some sites send a page when they want to see a login, and call it a success. Anything else is for a system of its own.
+            guard key.count == k.method.keySize else { throw !isHere && (key.isEmpty || PieceCheck.isMessage(key)) ? DownloadError.http(403) : DownloadError.protected }
+            return key
+        }
         keys[url] = work
         // One that didn't come is asked for again with the next piece.
         do { return try await work.value() } catch { if keys[url] === work { keys[url] = nil }; throw error }

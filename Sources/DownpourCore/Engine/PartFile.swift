@@ -22,14 +22,13 @@ final class PartFile {
             // Reserve the space now, so a full disk is reported at the start and not at 98%.
             var store = fstore_t(fst_flags: UInt32(F_ALLOCATEALL), fst_posmode: F_PEOFPOSMODE,
                                  fst_offset: 0, fst_length: max(0, size - info.st_size), fst_bytesalloc: 0)
+            // Whenever this fails, `deinit` closes the file. Closing it here as well could hit another one that has got its number.
             if fcntl(fd, F_PREALLOCATE, &store) != 0, errno == ENOSPC {
-                close(fd)
                 unlink(url.path)
                 throw DownloadError.diskFull(needed: size)
             }
             guard ftruncate(fd, size) == 0 else {
                 let reason = String(cString: strerror(errno))
-                close(fd)
                 throw DownloadError.cannotWrite(reason)
             }
         }
@@ -86,6 +85,21 @@ final class PartFile {
         var stored = [UInt8](repeating: 0, count: bytes.count)
         guard pread(fd, &stored, stored.count, offset) == stored.count else { return false }
         return bytes.elementsEqual(stored)
+    }
+
+    /// What is there, to be changed and put back.
+    func read(_ range: Range<Int>) throws -> [UInt8] {
+        let bytes = [UInt8](unsafeUninitializedCapacity: range.count) { $1 = max(0, pread(fd, $0.baseAddress, range.count, off_t(range.lowerBound))) }
+        guard bytes.count == range.count else { throw DownloadError.damaged }
+        return bytes
+    }
+
+    func replace(at offset: Int, with bytes: [UInt8]) throws {
+        try bytes.withUnsafeBytes { b in
+            guard let start = b.baseAddress else { return }
+            // Without a pool of its own, what is written would stay in memory for a while.
+            try autoreleasepool { try write(Data(bytesNoCopy: .init(mutating: start), count: b.count, deallocator: .none), count: b.count, at: Int64(offset)) }
+        }
     }
 
     func truncate(to size: Int64) { ftruncate(fd, size) }
