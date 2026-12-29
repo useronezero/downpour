@@ -148,6 +148,16 @@ public struct SegmentMap: Equatable {
         return Claim(segment: segments[i], evicted: next.owner)
     }
 
+    /// Makes one range out of neighbours that nobody has. Where only one connection is left to fetch them all, it then needs a single request.
+    public mutating func joinFree() {
+        for i in segments.indices.dropLast().reversed() {
+            let next = segments[i + 1]
+            guard segments[i].owner == nil, !segments[i].isDone, next.owner == nil, !next.isDone, next.reserved == next.start else { continue }
+            segments[i].end = next.end
+            segments.remove(at: i + 1)
+        }
+    }
+
     /// Gives up whatever this connection was working on. Its progress is kept.
     public mutating func release(_ owner: Int) {
         for i in segments.indices where segments[i].owner == owner {

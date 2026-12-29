@@ -75,8 +75,8 @@ final class LidHelper {
             line = nil
             return
         }
-        // With another screen, macOS leaves the Mac on by itself, and must not be disturbed in that.
-        if line == nil, !NSScreen.screens.contains(where: \.isExternal) { line = start() }
+        // With another screen, macOS leaves the Mac on by itself, and must not be disturbed in that. The tests also run on Macs that have only such a one.
+        if line == nil, Trace.isOn || !NSScreen.screens.contains(where: \.isExternal) { line = start() }
     }
 
     /// That quits the app, but the lid must not put the Mac to sleep in the middle of it.

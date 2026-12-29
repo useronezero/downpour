@@ -56,6 +56,12 @@ final class SegmentMapTests: XCTestCase {
                     let before = map.received
                     map.reopen(a..<b, last: count)
                     XCTAssertEqual(before - map.received, min(count, b - a)); XCTAssertFalse(map.holds(b - 1..<b)); assertSound(map)
+                } else if Int.random(in: 0..<60, using: &random) == 0 {
+                    // Only one is left, and gets as much as possible at once.
+                    let before = map.received
+                    map.joinFree()
+                    XCTAssertEqual(map.received, before); assertSound(map)
+                    for (a, b) in zip(map.segments, map.segments.dropFirst()) where a.owner == nil && b.owner == nil && !a.isDone && !b.isDone { XCTAssertGreaterThan(b.written, b.start) }
                 } else if let at = map.segment(ownedBy: me)?.written, let n = map.reserve(at, count: Int.random(in: 1...14_000, using: &random), for: me) {
                     output.replaceSubrange(Int(at)..<Int(at) + n, with: source[Int(at)..<Int(at) + n])
                     // Another connection may take part of the tail between these two steps.

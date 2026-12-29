@@ -400,6 +400,8 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
             o.knowsRanges = (address.connections ?? 1) > 1
             o.connections = min(o.connections, max(1, address.connections ?? .max))
             o.ignoresDates = true
+            // The service has other servers. So rather than wait for one for an hour, it is asked for another address.
+            o.patience = 180
             let job = SegmentedDownload(spec: request, part: part(target), state: state(target), options: o, limiters: limiters), before = SegmentedDownload.received(state(target))
             lock.withLock { active[n] = job; most[n] = max(1, address.connections ?? .max) }
             defer { lock.withLock { if let s = active.removeValue(forKey: n)?.snapshot() { parts[n].received = s.received } } }

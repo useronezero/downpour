@@ -42,6 +42,12 @@ export function serve(o) {
     stats.headers.push(req.headers);
     const url = new URL(req.url, `http://${req.headers.host}`);
     const range = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range ?? '');
+    // Only one at a time, and whoever asks for more, or asks again too soon, makes everybody wait.
+    if (o.grudge) {
+      const now = Date.now(), isAnnoyed = now - (stats.annoyed ?? 0) < o.grudge;
+      if (stats.busy || isAnnoyed) { stats.refused++; stats.annoyed = now; res.writeHead(503, { 'content-type': 'application/xml' }); return res.end('<Error><Code>SlowDown</Code></Error>'); }
+      stats.busy = true; res.on('close', () => { stats.busy = false; });
+    }
     // As if the router were starting again: nobody gets through to it.
     if (o.away && Date.now() - born > o.away.after && Date.now() - born < o.away.until) { stats.refused++; return req.socket.destroy(); }
     if (o.latency) await new Promise(r => setTimeout(r, o.latency));
@@ -143,6 +149,7 @@ export function serve(o) {
     const pump = () => {
       while (!done && pos < end) {
         if (pos - start >= budget) { stats.dropped++; finish(); return req.socket.destroy(); }
+        if (o.cut && pos >= o.cut[0]) { o.cut = o.cut.slice(1); stats.dropped++; finish(); return req.socket.destroy(); }
         const n = Math.min(slice, end - pos);
         const ok = res.write(file.slice(pos, pos + n));
         pos += n; stats.sent += n;

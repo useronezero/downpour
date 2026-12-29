@@ -56,6 +56,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     private var refusals = 0
     private var lastRefusal = 0.0
     private var attempts = 0
+    /// The server has turned everybody away, but has delivered before.
+    private var isBusy = false
     /// Since when nobody has got anything new, although they keep asking.
     private var inVainSince: Double?
     private var startOvers = 0
@@ -328,10 +330,13 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     /// Finds a range for a connection. Returns false if there is nothing useful left.
     private func claim(_ c: Connection) -> Bool {
         var evicted: Int?, isLate = false
+        let isAlone = allowed == 1
         let found: Bool = lock.withLock {
             guard map != nil else { return true } // the first request asks for everything
-            if let mine = map!.segment(ownedBy: c.index), !mine.isDone { return true }
+            // A server that puts up with one connection only often counts the requests as well. So this one gets all that comes behind its range.
+            if !isAlone, let mine = map!.segment(ownedBy: c.index), !mine.isDone { return true }
             map!.release(c.index)
+            if isAlone { map!.joinFree() }
             let speeds = Dictionary(uniqueKeysWithValues: connections.map { ($0.index, $0.knownSpeed) }), late = c.failures == 0 || receiving == 0 ? overdue() : [:]
             // Who was turned away lately only gets what another one is waiting for if nobody does better.
             guard let claim = map!.claim(by: c.index, minSplit: options.minSplit, overdue: Set(late.keys), delay: delay(of: c), worth: worth, speedOf: { speeds[$0] ?? nil }) else { return false }
@@ -837,7 +842,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
                 if now - lastRefusal > 1 { refusals += 1 } // sixteen at once are one refusal
                 lastRefusal = now
                 cap = max(1, proven)
-                growAt = now + max(c.retryAfter ?? 0, min(60, 6 * pow(2, Double(min(refusals, 6)) - 1)))
+                growAt = now + max(c.retryAfter ?? 0, min(600, 6 * pow(2, Double(min(refusals, 8)) - 1)))
             }
             // It has brought a good deal and then broke off. That is no way of saying no, so there is nothing to wait for.
             if gotSomething, c.bytes - c.bytesAtOpen >= options.minSplit { c.failures = 0; return fill() }
@@ -873,13 +878,16 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         }
 
         // Don't make someone wait minutes to learn that a server doesn't exist.
-        let isKnown = everAnswered || saved != nil, isUnreached = if case .network = error { now - lastNews < options.patience } else { false }
-        guard attempts < (isKnown ? options.maxAttempts : 4) || isKnown && isUnreached else { return fatal(error) }
+        // A server that is busy, or has been asked too often, will have time again, and has shown that it has the file.
+        isBusy = if case .http(let code) = error { [429, 500, 502, 503, 504, 509].contains(code) && lock.withLock { (map?.received ?? 0) > 0 } } else { false }
+        let isKnown = everAnswered || saved != nil, passes = if case .network = error { true } else { isBusy }
+        guard attempts < (isKnown ? options.maxAttempts : 4) || isKnown && passes && now - lastNews < options.patience else { return fatal(error) }
         // Come back at the level that worked, or lower if the server is turning everything away.
         cap = max(1, min(proven, options.connections))
         if case .http = error { cap = max(1, cap / 2); proven = cap }
         phase = .retrying
-        nextTry = now + max(c.retryAfter ?? 0, min(30, 0.5 * pow(2, Double(min(attempts, 8) - 1))))
+        // Some only forgive when nobody has asked for minutes, and every question counts.
+        nextTry = now + max(c.retryAfter ?? 0, min(isBusy ? max(30, options.patience / 12) : 30, 0.5 * pow(2, Double(min(attempts, 11) - 1))))
     }
 
     private func networkChanged(_ online: Bool) {
@@ -938,6 +946,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         s.resumable = validated || saved != nil ? (ranges == .no ? false : ranges == .yes || saved != nil ? true : nil) : nil
         s.connections = connections.map { $0.info }
         s.allowed = refusals > 0 && cap < options.connections ? cap : nil
+        s.isBusy = isBusy && phase == .retrying
         lock.withLock {
             s.received = map?.received ?? streamed
             s.total = map?.total ?? info?.total

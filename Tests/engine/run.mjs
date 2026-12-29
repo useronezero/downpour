@@ -84,6 +84,11 @@ const tests = {
     const s = await serve({ size: 20 * MB, once: 'page', perConn: 10 * MB, cutAt: 5 * MB }), r = await run('oncecut', [s.url + '/f.bin']);
     check(/linkExpired/.test(r.result) && r.received > 4 * MB, `${r.result}, ${r.received}`);
   },
+  async 'a server that bears a grudge'() {
+    // It allows one connection, and after each request too many nobody gets anything for a while. The one that there is breaks off twice.
+    const s = await serve({ size: 18 * MB, perConn: 3 * MB, grudge: 2500, cut: [6 * MB, 12 * MB] }), r = await run('grudge', [s.url + '/f.bin', '--attempts', '3', '--patience', '90']);
+    same(r, s.sha()); check(s.stats.requests < 60 * slack, `asked ${s.stats.requests} times`); return `${r.seconds.toFixed(1)}s, ${s.stats.refused} of ${s.stats.requests} requests in vain`;
+  },
   async 'nobody can be reached for a while'() {
     // Three tries are over after four seconds. Whoever has patience is still there when the router is.
     const o = { size: 40 * MB, perConn: 1 * MB, away: { after: 1200, until: 9000 } }, [a, b] = [await serve(o), await serve(o)];

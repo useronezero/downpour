@@ -199,7 +199,7 @@ Object.assign(tests, {
     const browser = () => { const l = net.connect(a.socket), waiting = []; let rest = ''; lines.push(l); l.on('data', d => { rest += d; for (let i; (i = rest.indexOf('\n')) >= 0; rest = rest.slice(i + 1)) { const m = JSON.parse(rest.slice(0, i)); if (m.type === 'answer') waiting.shift()?.(m); } });
       const say = m => l.write(JSON.stringify(m) + '\n'); return { say, ask: () => new Promise(r => { waiting.push(r); say({ type: 'test-browsers', id: '1' }); }) }; };
     try {
-      const one = browser(), { id } = JSON.parse(fs.readFileSync(path.join(folder, 'folder.json'))); check(id.length > 20, 'no mark in the folder: ' + id);
+      const mark = await until('the mark in the folder', () => { try { return JSON.parse(fs.readFileSync(path.join(folder, 'folder.json'))).id; } catch { return null; } }), one = browser(), id = mark; check(id.length > 20, 'no mark in the folder: ' + id);
       one.say({ type: 'hello', browser: 'Chrome', version: bundled }); one.say({ type: 'folder', mark: id }); check(!(await one.ask()).strays.length, 'the right folder');
       one.say({ type: 'folder', mark: '' }); check((await one.ask()).strays.join() === 'Chrome', 'a copy'); one.say({ type: 'folder', mark: id }); check(!(await one.ask()).strays.length, 'put right');
       // Older ones don't say where they are. One that is still there after it has heard of the new version has begun anew in vain.

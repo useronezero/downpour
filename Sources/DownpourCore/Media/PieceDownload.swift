@@ -353,7 +353,7 @@ final class PieceDownload: PartJob, @unchecked Sendable {
         default: throw e
         }
         // As long as the regular engine would keep trying. Nobody wants to wait minutes for a server that doesn't exist.
-        let most = if case .network = e { patience } else { 180.0 }
+        let most = switch e { case .network, .http(429), .http(503): patience; default: 180.0 }
         if e.isPermanent || t.tries > 3 && now - (alive ?? began) > (received > 0 ? most : 10) { throw e }
         return false
     }

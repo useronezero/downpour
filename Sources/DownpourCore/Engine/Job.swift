@@ -46,6 +46,8 @@ public struct JobSnapshot: Equatable, Sendable {
     public var connections: [ConnectionInfo] = []
     /// Set when the server has turned away some of the connections that the user wanted: how many it puts up with, as far as we know.
     public var allowed: Int?
+    /// The server turns everybody away for now. It is asked again after longer and longer pauses.
+    public var isBusy = false
     /// What the user should know about the result, in a sentence.
     public var note: String?
     /// A link service is still busy with it. The progress is that of the service, and nothing arrives here yet.
