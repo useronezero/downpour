@@ -48,6 +48,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
     private var finders: [String: FinderModel] = [:]
     /// What is in the window for adding links, while it is open.
     private(set) var adding: AddModel?
+    private(set) var setup: SetupModel?
     private(set) lazy var services = ServicesModel(center: center)
     /// What the main window shows. Each time it opens, it starts with everything.
     private(set) lazy var main = MainState(center: center, windows: self)
@@ -105,8 +106,12 @@ final class WindowManager: NSObject, NSWindowDelegate {
     func showBrowserSetup() {
         guard let browser else { return }
         browser.problems = Browsers.register() // there may be a new browser since the app was opened
+        let model = setup ?? SetupModel(link: browser, center: center)
+        model.look()
+        setup = model
         // It says so for the first time while its window is still being made.
-        panel("browser", title: "Connect a browser", inCorner: true) { BrowserSetupView(link: browser, keepInView: { on in DispatchQueue.main.async { self.keepSetupInView(on) } }) { self.close("browser") } }
+        panel("browser", title: "Connect a browser", inCorner: true) { BrowserSetupView(model: model, keepInView: { on in DispatchQueue.main.async { self.keepSetupInView(on) } }, openSettings: { self.showSettings(.browser) }) { self.close("browser") } }
+        onClose["browser"] = { [unowned self] in setup?.end(); setup = nil }
     }
 
     /// The steps are done in the browser, with this window next to it. So until that is connected, it stays above everything, wherever
@@ -460,6 +465,24 @@ final class WindowManager: NSObject, NSWindowDelegate {
         return ["isOpen": true, "isAbove": w.level == .floating, "isEverywhere": w.collectionBehavior.contains(.canJoinAllSpaces), "left": w.frame.minX - area.minX, "right": area.maxX - w.frame.maxX, "bottom": w.frame.minY - area.minY, "width": w.frame.width, "height": w.frame.height]
     }
 
+    /// For the tests: does something in the window for connecting a browser, and says what it shows.
+    func trySetup(_ action: String?, _ name: String?) -> [String: Any] {
+        if action == "open" { showBrowserSetup() }
+        guard let setup else { return ["isOpen": false] }
+        switch action {
+        case "choose": if let b = setup.installed.first(where: { $0.name == name }) { setup.choose(b) }
+        case "page": setup.openPage()
+        case "drop": setup.dropped(isTaken: true)
+        case "try": setup.tryIt()
+        case "switch on": setup.switchOn()
+        case "finish": setup.finish()
+        case "close": close("browser")
+        default: break
+        }
+        return ["isOpen": true, "browser": setup.browser?.name ?? "", "stage": "\(setup.stage)", "address": setup.address?.absoluteString ?? "", "isLost": setup.isLost, "isTried": setup.isTried,
+                "next": setup.next?.name ?? "", "done": setup.installed.filter(setup.hasCheck).map(\.name), "all": setup.installed.map(\.name)]
+    }
+
     /// For the tests: does something in the window for adding links, and says what it shows.
     func tryAdd(_ action: String?, _ text: String?) -> [String: Any] {
         switch action {
@@ -630,7 +653,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
         let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
         guard let area = screen?.visibleFrame else { return w.center() }
         w.layoutIfNeeded()
-        if inCorner { return w.setFrameOrigin(NSPoint(x: area.maxX - w.frame.width - 20, y: area.minY + 20)) }
+        if inCorner { foot = (area.minY + 20, w.frame.height); return w.setFrameOrigin(NSPoint(x: area.maxX - w.frame.width - 20, y: area.minY + 20)) }
         let others = open.values.filter { $0 is FloatingPanel && $0 !== w && $0 !== open["browser"] && $0.isVisible }.count
         let step = CGFloat(others % 8) * 24
         w.setFrameOrigin(NSPoint(x: area.midX - w.frame.width / 2 + step, y: area.midY - w.frame.height / 2 + area.height * 0.08 - step))
@@ -644,10 +667,20 @@ final class WindowManager: NSObject, NSWindowDelegate {
 
     func windowDidChangeOcclusionState(_ notification: Notification) { lookAround() }
 
-    /// Windows grow downwards, and in its corner there is no room for that.
+    /// By themselves, windows keep their upper edge when they become larger or smaller. The one with the steps is in a lower corner and keeps the
+    /// other, so there is room for it, and the next button is where the last one was.
+    private var foot: (bottom: CGFloat, height: CGFloat)?, isPlacing = false
     func windowDidResize(_ notification: Notification) {
-        guard let w = notification.object as? NSWindow, w === open["browser"], let area = w.screen?.visibleFrame, w.frame.minY < area.minY else { return }
-        w.setFrameOrigin(NSPoint(x: w.frame.minX, y: area.minY + 20))
+        guard let w = notification.object as? NSWindow, w === open["browser"], let area = w.screen?.visibleFrame, let bottom = foot?.bottom else { return }
+        foot?.height = w.frame.height
+        isPlacing = true
+        // If it gets too high for its place, it only leaves that for as long.
+        w.setFrameOrigin(NSPoint(x: w.frame.minX, y: max(area.minY, min(bottom, area.maxY - w.frame.height))))
+        isPlacing = false
+    }
+    /// Somebody has moved it. When it changes its size, this is called as well.
+    func windowDidMove(_ notification: Notification) {
+        if let w = notification.object as? NSWindow, w === open["browser"], !isPlacing, w.frame.height == foot?.height { foot?.bottom = w.frame.minY }
     }
 
     /// Whoever has gone back to copy a link finds it there.

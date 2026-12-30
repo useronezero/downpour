@@ -14,6 +14,8 @@ Downpour and its browser extension collect nothing. There are no accounts, no st
 
 **Copied links.** When you open the window for adding a link, Downpour looks whether there is one on the clipboard, so that you don't have to paste it. It also looks whenever you copy something, to offer what can be downloaded, as long as that is on under **Settings > Links**. For new users it is on from the start. If you had Downpour before, it stays as you have it. Either way it looks for links to files, videos and torrents, shows them to you, and forgets everything else at once. No website hears of a link before you say that you want to download it. What a password manager marks as secret, it doesn't read. And if macOS doesn't allow it to look by itself, it doesn't try, and you paste your links instead.
 
+**Trying out a browser.** When you have connected a browser and click **Try it**, the page that opens comes from Downpour itself, and not from the internet. It has a button and a picture, and nothing about you. Only programs on your Mac can reach it, its address is another one every time, and it is gone a minute after you close the window for connecting browsers, or after half an hour.
+
 **Link services.** If you enter the key of a service such as Real-Debrid, links to the file hosts that it knows go to that service, as well as magnet links and .torrent files. If a file has a password, it gets that too, but nothing else: not the page a link was on, and no cookies. It sees what you download through it, under your account there, and torrents stay in your list there when the download is done. Without a key, none of these services is ever asked anything.
 
 **Your YouTube account.** Downpour looks at YouTube as a stranger. Only when YouTube says that a video needs a login does it use the one from your browser.
@@ -31,5 +33,5 @@ As with any website, those servers can see your IP address.
 **Removing everything.** Delete the app, the extension in your browser, and the folder `~/Library/Application Support/Downpour`. What is left then:
 - Passwords you had remembered and keys of link services. Remove them in Downpour's settings before you delete it, or search for "Downpour" in Keychain Access.
 - Unfinished files in the folders you download to. Their names end in `.downpour`, and on other disks some of them are hidden.
-- Window positions and the like (`~/Library/Preferences/io.github.useronezero.downpour.plist`), and a note for each browser saying where the app was (`io.github.useronezero.downpour.json`, in its `NativeMessagingHosts` folder).
+- Window positions, the names of the browsers you have connected, and the like (`~/Library/Preferences/io.github.useronezero.downpour.plist`), and a note for each browser saying where the app was (`io.github.useronezero.downpour.json`, in its `NativeMessagingHosts` folder).
 - A list that macOS itself keeps of when files were downloaded, as it does for browsers (`~/Library/Preferences/com.apple.LaunchServices.QuarantineEventsV2`).

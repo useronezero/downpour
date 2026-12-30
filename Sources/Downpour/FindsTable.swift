@@ -62,7 +62,7 @@ struct FindsTable: NSViewRepresentable {
             guard new != lines || wanted != filter else { return }
             let isOther = wanted != filter, old = lines, was = old.map(\.first), now = new.map(\.first), before = Set(was), after = Set(now)
             // The line that must not move: the one under the pointer, or else the first in view. If it goes, the next one.
-            let view = visibleRect, pointer = window.map { convert($0.mouseLocationOutsideOfEventStream, from: nil) }, isPointing = pointer.map(view.contains) == true
+            let view = visibleRect, pointer = window.map { convert($0.mouseLocationOutsideOfEventStream, from: nil) }, isPointing = pointer.map { view.contains($0) && row(at: $0) >= 0 } == true
             let start = isPointing ? row(at: pointer!) : rows(in: view).location
             let fixed = old.indices.contains(start) && !isOther ? (start..<old.count).lazy.compactMap { n in now.firstIndex(of: was[n]).map { (old: n, new: $0) } }.first : nil
             let isAbove = fixed.map { !was[..<$0.old].elementsEqual(now[..<$0.new]) } == true

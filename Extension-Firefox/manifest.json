@@ -2,7 +2,7 @@
   "manifest_version": 2,
   "name": "Downpour",
   "description": "Sends downloads and videos to the Downpour app on this Mac.",
-  "version": "1.3.1",
+  "version": "1.4.0",
   "browser_specific_settings": { "gecko": { "id": "downpour@useronezero.github.io", "strict_min_version": "140.0", "data_collection_permissions": { "required": ["authenticationInfo", "browsingActivity", "websiteContent"] } } },
   "permissions": ["contextMenus", "cookies", "downloads", "nativeMessaging", "scripting", "storage", "tabs", "webRequest", "webRequestBlocking", "http://*/*", "https://*/*"],
   "background": { "page": "background.html" },

@@ -53,7 +53,8 @@ enum Browsers {
         var list = chromium.compactMap { b in workspace.urlForApplication(withBundleIdentifier: b.id).map { Browser(name: b.name, id: b.id, family: .chromium, data: [b.data], app: $0) } }
         // New ones appear all the time, and most of them are Chrome underneath.
         for app in workspace.urlsForApplications(toOpen: URL(string: "https://example.com")!) {
-            guard let bundle = Bundle(url: app), let id = bundle.bundleIdentifier, !list.contains(where: { $0.id == id }) else { continue }
+            // One of Chrome's is only for programs that test websites.
+            guard let bundle = Bundle(url: app), let id = bundle.bundleIdentifier, id != "com.google.chrome.for.testing", !list.contains(where: { $0.id == id }) else { continue }
             let name = app.deletingPathExtension().lastPathComponent
             if isFirefox(app) {
                 // Regular Firefox only accepts extensions that Mozilla has signed.
@@ -199,6 +200,15 @@ final class BrowserLink {
     var names: [String] { Set(clients.values).sorted() }
     /// Whether there has been any, on whatever day. That none is there now only means that it is closed.
     private(set) var everConnected: Bool
+    /// All that Downpour has heard from on any day, and that had the right extension then.
+    private(set) var known = Set(UserDefaults.own.stringArray(forKey: "knownBrowsers") ?? [])
+    private func know(_ name: String, _ isRight: Bool) {
+        guard known.contains(name) != isRight else { return }
+        if isRight { known.insert(name) } else { known.remove(name) }
+        UserDefaults.own.set(known.sorted(), forKey: "knownBrowsers")
+    }
+    /// Whether one of these names is that of the browser. The helper takes the name of the app, and the extension what the browser calls itself.
+    func hears(_ b: Browsers.Browser, among names: some Collection<String>) -> Bool { names.contains(b.name) || names.contains(b.app.deletingPathExtension().lastPathComponent) }
     /// Browsers that macOS keeps Downpour away from.
     var problems = Set<String>()
     /// Firefox keeps a copy of its own of the add-on, which only the user can replace. In these it is from another version of the app.
@@ -282,7 +292,7 @@ final class BrowserLink {
             client.send(self.settingsMessage("welcome"))
             // One from the right folder begins anew at once, and has another connection then. One from elsewhere has tried that in vain.
             DispatchQueue.main.asyncAfter(deadline: .now() + min(10, Self.quietTime)) { [weak self] in MainActor.assumeIsolated {
-                if let self, let name = self.clients[client], !self.needNewAddOn.contains(name) { self.strays[client] = name }
+                if let self, let name = self.clients[client], !self.needNewAddOn.contains(name) { self.strays[client] = name; self.know(name, false) }
             } }
         } }
     }
@@ -305,8 +315,9 @@ final class BrowserLink {
             let isOther = m["version"] as? String != Browsers.bundledVersion, name = clients[client]!
             outdated[client] = isOther ? Date() : nil
             if isOther, Browsers.installed.contains(where: { $0.family == .firefox && $0.name == name }) { needNewAddOn.insert(name) } else { needNewAddOn.remove(name) }
+            know(name, !needNewAddOn.contains(name))
             client.send(settingsMessage("welcome", saysVersion: !isOther))
-        case "folder": if let mark = Browsers.mark, let name = clients[client] { strays[client] = m["mark"] as? String == mark ? nil : name }
+        case "folder": if let mark = Browsers.mark, let name = clients[client] { let isRight = m["mark"] as? String == mark; strays[client] = isRight ? nil : name; know(name, isRight) }
         case "show": windows.showMain()
         case "download": return takeOver(m, client)
         case "add":
@@ -331,6 +342,7 @@ final class BrowserLink {
         case "test-finder": return client.send(["type": "answer", "id": m["id"] ?? NSNull()].merging(windows.tryFinder(on: m["page"] as? String, m["do"] as? String)) { $1 })
         case "test-browsers": return client.send(["type": "answer", "id": m["id"] ?? NSNull(), "names": names, "strays": strayNames, "mark": Browsers.mark ?? "", "toDo": toDo?.what ?? NSNull()])
         case "test-window": return client.send(["type": "answer", "id": m["id"] ?? NSNull()].merging(windows.describe(m["window"] as? String ?? "")) { $1 })
+        case "test-setup": return client.send(["type": "answer", "id": m["id"] ?? NSNull()].merging(windows.trySetup(m["do"] as? String, m["name"] as? String)) { $1 })
         case "test-copied":
             center.settings.watchClipboard = m["watches"] as? Bool ?? false
             return client.send(["type": "answer", "id": m["id"] ?? NSNull(), "address": Clipboard.address(center) ?? NSNull()])
@@ -420,6 +432,7 @@ final class BrowserLink {
         }
         questions[d.id] = nil
         q.client.send(["type": "answer", "id": q.id, "taken": true])
+        windows.setup?.took(q.url)
         if !q.isFreshLink { present(d) }
     }
 

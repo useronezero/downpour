@@ -10,6 +10,8 @@ enum Palette {
     static let rain = dynamic(0x6D93A1, 0x8FB4C1)
     static let lightning = dynamic(0xB87400, 0xF2B632)
     static let clay = dynamic(0xB93D2C, 0xF17A66)
+    /// What a window looks like in a drawing, on `sky`.
+    static let paper = dynamic(0xFFFFFF, 0x2A3942)
 
     // Words need more contrast than a bar or a number as large as a thumb. Where the background is light, theirs are a little darker.
     static let waterText = dynamic(0x0B6F87, 0x43B9D3)

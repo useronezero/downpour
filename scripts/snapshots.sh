@@ -5,14 +5,17 @@
 # real keys and clicks: "list" for the main window, "keys" for that with results, "cardkeys" for that of a single download, "hands" for adding links]
 set -euo pipefail
 cd "$(dirname "$0")/.."; mkdir -p "$1"; OUT="$(cd "$1" && pwd)"; T="$(mktemp -d)"
-trap 'set +e; kill $SERVER 2>/dev/null; rm -rf "$T"' EXIT; SERVER=
+trap 'set +e; kill $(jobs -p) 2>/dev/null; rm -rf "$T"' EXIT
 ENGINE=no scripts/build-app.sh debug "$T" 2>&1 | grep -E "error|Built"
-for A in light dark; do
-  node scripts/demo-server.mjs 8799 & SERVER=$!; sleep 0.4
+take() { # light or dark, and a port of its own
+  local A=$1 PORT=$2
+  node scripts/demo-server.mjs "$PORT" & local SERVER=$!; sleep 0.4
   # Without an engine of its own, the app would fetch one from GitHub, which are 50 MB each time.
   mkdir -p "$T/$A"; echo "{\"folder\":\"$T/$A/Downloads\",\"showMenuBarIcon\":false,\"updatesEngine\":false}" > "$T/$A/settings.json"
-  DOWNPOUR_APPEARANCE=$A DOWNPOUR_ONLY="${2:-}" DOWNPOUR_PASTEBOARD="downpour-pictures-$$" DOWNPOUR_HOME="$T/$A" DOWNPOUR_SNAPSHOTS="$OUT" DOWNPOUR_DEMO=http://127.0.0.1:8799 "$T/Downpour.app/Contents/MacOS/Downpour" 2>/dev/null
-  kill $SERVER; wait $SERVER 2>/dev/null || true; rm -rf "$T/$A"
-  if [[ "${2:-}" = *keys || "${2:-}" = list || "${2:-}" = hands ]]; then exit; fi
-done
+  DOWNPOUR_APPEARANCE=$A DOWNPOUR_ONLY="$PART" DOWNPOUR_PASTEBOARD="downpour-pictures-$$-$A" DOWNPOUR_HOME="$T/$A" DOWNPOUR_SNAPSHOTS="$OUT" DOWNPOUR_DEMO=http://127.0.0.1:$PORT "$T/Downpour.app/Contents/MacOS/Downpour" 2>/dev/null
+  kill $SERVER; wait $SERVER 2>/dev/null || true; rm -rf "${T:?}/$A"
+}
+PART="${2:-}"; take light 8799 & LIGHT=$!
+if [[ "$PART" != *keys && "$PART" != list && "$PART" != hands ]]; then take dark 8798; fi
+wait $LIGHT
 ls "$OUT"

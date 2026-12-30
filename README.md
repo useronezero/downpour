@@ -24,20 +24,20 @@ After that, Downpour tells you when there is a new version, and installs it when
 
 ## Connect your browser
 
-<img src="docs/connect.png" width="380" align="right" alt="Downpour's window for connecting a browser: open the extensions page, turn on Developer mode, drag the folder onto the page">
+<img src="docs/connect.png" width="380" align="right" alt="Downpour's window for connecting a browser, with a picture of the page in Chrome: 1. Turn on Developer mode, at the top right. 2. Drag this folder onto the page">
 
-Downpour shows you this window when you open it for the first time, and keeps it in view until the browser is connected. Later it is under **Downpour > Connect a browser**.
+Downpour leads you through this when you open it for the first time: with a picture of what your browser shows, a page for trying it out, and then the same for your next browser. The window stays in view until you are done. Later it is under **Downpour > Connect a browser**.
 
 **Chrome, Edge, Brave, Arc, Vivaldi, Opera and others built on Chrome**
-1. Open the page for extensions: `chrome://extensions`, `edge://extensions` or `brave://extensions`.
-2. Turn on **Developer mode**. The switch is at the top right, in Edge on the left. Leave it on, because without it the browser turns the extension off again.
-3. Drag the folder **Downpour extension** from Downpour's window onto that page. Or, without dragging: click **Copy its location** in that window and **Load unpacked** on the page, press Shift-Command-G, paste, and press Return twice. Take the folder itself and not a copy, because Downpour keeps it up to date. If a browser has a copy, Downpour tells you.
-4. Downpour says that it is connected. Do the same in every browser you use.
+1. Open the page for extensions. Downpour has a button for that. The address is `chrome://extensions`, `edge://extensions` or `brave://extensions`.
+2. Turn on **Developer mode**. The switch is at the top right. In Edge it is at the bottom left, and behind **☰** if the window is narrow. Leave it on, because without it the browser turns the extension off again.
+3. Drag the folder **Downpour extension** from Downpour's window onto that page, in Edge onto its upper part. If a list of files opens instead, Developer mode is still off. Or, without dragging: click **Can't drag it?** and **Copy its location** in Downpour's window, and **Load unpacked** on the page, press Shift-Command-G, paste, and press Return twice. Take the folder itself and not a copy, because Downpour keeps it up to date. If a browser has a copy, Downpour tells you.
+4. Downpour says that it is connected. Click **Try it** to see it work. Do the same in every browser you use.
 5. In most of them, the Downpour icon is behind the puzzle piece next to the address bar at first. Click that, and then the pin next to Downpour (in Edge, the eye), to always see it.
 
 **Firefox Developer Edition and Nightly**, version 140 or newer
 1. Open `about:config`, search for `xpinstall.signatures.required`, and set it to `false`.
-2. Drag **Downpour for Firefox** from Downpour's window onto a Firefox window, and click **Add**. Or, without dragging: click **Copy its location**, open `about:addons`, choose **Install Add-on From File** behind the gear, press Shift-Command-G, paste, press Return twice, and click **Add**.
+2. Drag **Downpour for Firefox** from Downpour's window onto a Firefox window, and click **Add**. Or, without dragging: click **Can't drag it?** and **Copy its location**, open `about:addons`, choose **Install Add-on From File** behind the gear, press Shift-Command-G, paste, press Return twice, and click **Add**.
 
 **Firefox:** not yet. It only accepts extensions that Mozilla has signed.
 

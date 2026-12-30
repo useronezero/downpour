@@ -144,7 +144,7 @@ async function withKeys(part, last) {
   try {
     await until('the server', () => new Promise(ok => { const s = net.connect(port, '127.0.0.1', () => { s.destroy(); ok(true); }); s.on('error', () => ok(false)); }));
     p = spawn(path.join(process.argv[2], 'Contents/MacOS/Downpour'), [], { env: { ...process.env, DOWNPOUR_HOME: home, DOWNPOUR_SNAPSHOTS: d, DOWNPOUR_ONLY: part, DOWNPOUR_DEMO: `http://127.0.0.1:${port}`, DOWNPOUR_PASTEBOARD: `downpour-test-${process.pid}`, DOWNPOUR_NO_TOOLS: '1', ...(disk ? { DOWNPOUR_SMALL_DISK: disk } : {}) }, stdio: ['ignore', 'pipe', 'ignore'] });
-    p.stdout.on('data', b => { said += b; }); await until('the end of it', () => p.exitCode !== null, 120);
+    p.stdout.on('data', b => { said += b; }); await until('the end of it', () => p.exitCode !== null || p.signalCode, 120); check(!p.signalCode, `crashed (${p.signalCode}) after: ${said.trim().split('\n').at(-1)}`);
     const lines = said.trim().split('\n'), bad = lines.filter(l => l.startsWith('FAIL')); check(!bad.length && lines.some(l => l.includes(last)), bad.join('; ') || 'stopped after: ' + lines.at(-1));
   } finally { p?.kill('SIGKILL'); server.kill(); if (disk) for (const f of ['ballast', 'Compressed']) fs.rmSync(path.join(disk, f), { recursive: true, force: true }); }
 }
@@ -372,6 +372,64 @@ Object.assign(tests, {
       a.kill(); b.kill(); const c = await fresh(() => quietly, {}, []); let d = c; const steps = () => c.lines().filter(l => l.includes('Connect a browser')).length;
       try { for (let n = 1; n <= 5; n++) { await until(`start ${n}`, () => c.lines().filter(l => l === 'window Downpour').length === n); await sleep(400); check(steps() === Math.min(n, 3), `${steps()} times after ${n} starts`); d.kill(); if (n < 5) d = await again(c, {}, []); } } finally { c.kill(); d.kill(); }
     } finally { a.kill(); b?.kill(); }
+  },
+  async 'the steps go on with each browser, whatever that has been through'() {
+    const a = await fresh(() => quietly, {}, []), guide = (what, name) => a.ask({ type: 'test-setup', do: what, name }), at = (stage, browser) => until(`${browser} to be at “${stage}”`, async () => { const g = await guide(); return g.stage === stage && g.browser === browser && g; });
+    /** A browser that is open until somebody closes it. */
+    const browser = name => { const s = net.connect(a.socket), say = m => s.write(JSON.stringify(m) + '\n'); s.on('data', () => {}).on('error', () => {}); return { hello: mark => { say({ type: 'hello', browser: name, version: now }); if (mark !== undefined) say({ type: 'folder', mark }); }, download: url => say({ type: 'download', id: 'x', url }), close: () => s.destroy() }; };
+    const known = () => a.ask({ type: 'test-browsers' }), closed = () => until('all to be closed', async () => !(await known()).names.length);
+    try {
+      const { all } = await until('the steps', async () => { const g = await guide(); return g.isOpen && g; }), others = all.filter(n => !/Firefox/.test(n)); if (!others.includes('Chrome')) return 'no Chrome on this Mac';
+      const { mark } = await known(); await guide('choose', 'Chrome'); await guide('page');
+      // This one has a copy that gets no updates. That it is taken out of the browser doesn't mean that the right one is there.
+      const old = browser('Chrome'); old.hello('of a copy'); await until('the copy to be noticed', async () => (await known()).strays.length); await sleep(300); await at('steps', 'Chrome');
+      old.close(); await closed(); await sleep(500); let g = await guide(); check(g.stage === 'steps' && !g.done.length, JSON.stringify(g));
+      const chrome = browser('Chrome'); chrome.hello(mark); g = await at('connected', 'Chrome'); check(g.done.join() === 'Chrome' && g.next === (all.find(n => n !== 'Chrome') ?? ''), JSON.stringify(g));
+      // Whoever clicks twice still gets only one page.
+      guide('try'); await guide('try'); const { address } = await at('trying', 'Chrome'); await guide('try'); check((await guide()).address === address, 'another page'); await guide('finish'); await at('finished', 'Chrome');
+      // Somebody has opened the page in another browser than the one that was chosen here. The window goes along.
+      if (others.length > 1) {
+        const other = others.find(n => n !== 'Chrome'), third = all.find(n => n !== 'Chrome' && n !== other); if (third) await guide('choose', third); const b = browser(other); b.hello(mark); g = await at(third ? 'connected' : 'finished', third ? other : 'Chrome'); check(g.done.includes(other), JSON.stringify(g));
+        // Each has a page of its own, so a click counts for the right one, wherever the window is by then.
+        await guide('choose', other); await guide('try'); const second = await at('trying', other); check(second.address !== address, 'the same page'); check(!second.isTried, 'nothing has come yet'); await guide('choose', 'Chrome'); await guide('try'); await at('trying', 'Chrome'); await guide('choose', other);
+        chrome.download(address + 'Downpour%20wallpaper.png'); await until('it to count', async () => (await guide()).isTried); check((await guide()).stage === 'trying', 'counts for the wrong one'); await guide('choose', 'Chrome'); await at('finished', 'Chrome'); b.close();
+      }
+      // Closed for the day. The next time, the window still knows them, and is at one that is new to it.
+      chrome.close(); await closed(); check((await guide()).done.includes('Chrome'), 'forgets it'); await guide('close'); check(!(await guide()).isOpen, 'still there');
+      g = await guide('open'); check(g.done.includes('Chrome') && (g.browser !== 'Chrome' || all.length === 1), JSON.stringify(g));
+    } finally { a.kill(); }
+  },
+  async 'whoever comes back to that page after hours gets a new one'() {
+    const a = await fresh(() => quietly, { DOWNPOUR_TRY_OUT: '2' }, []), guide = (what, name) => a.ask({ type: 'test-setup', do: what, name }), isThere = url => new Promise(ok => http.get(url, r => { r.resume(); ok(r.statusCode === 200); }).on('error', () => ok(false)));
+    try {
+      const { all } = await until('the steps', async () => { const g = await guide(); return g.isOpen && g; }); if (!all.includes('Chrome')) return 'no Chrome on this Mac';
+      await guide('choose', 'Chrome'); await a.tell({ type: 'hello', browser: 'Chrome', version: now }); const page = async () => { await guide('try'); return until('the page', async () => { const { stage, address } = await guide(); return stage === 'trying' && address; }); };
+      const first = await page(); check(await isThere(first), 'no page'); await until('it to be gone', async () => !await isThere(first) && !(await guide()).address); const second = await page(); check(second !== first && await isThere(second), `${first}, ${second}`); check(!(await guide()).isTried, 'nothing has come');
+    } finally { a.kill(); }
+  },
+  async 'the page for trying out a browser is only for this Mac, and soon gone'() {
+    const a = await fresh(() => quietly, {}, []), guide = (what, name) => a.ask({ type: 'test-setup', do: what, name }), at = stage => until(`the window to be at “${stage}”`, async () => { const g = await guide(); return g.stage === stage && g; });
+    try {
+      const { all } = await until('the steps', async () => { const g = await guide(); return g.isOpen && g; }); if (!all.includes('Chrome')) return 'no Chrome on this Mac';
+      check((await guide('choose', 'Chrome')).stage === 'start', 'does not begin at the start'); await a.tell({ type: 'hello', browser: 'Chrome', version: now }); await at('connected'); await guide('try');
+      const { address } = await at('trying'), { port, pathname, hostname } = new URL(address), mine = `127.0.0.1:${port}`;
+      const get = (p, { host = mine, method = 'GET', headers } = {}) => new Promise((ok, no) => { http.request({ host: '127.0.0.1', port, path: p, method, headers: { host, ...headers } }, r => { const all = []; r.on('data', d => all.push(d)); r.on('end', () => ok({ code: r.statusCode, h: r.headers, body: Buffer.concat(all) })); }).on('error', no).end(); });
+      const page = await get(pathname), text = page.body.toString(), file = pathname + /href="([^"]+)"/.exec(text)[1], isPicture = b => b.subarray(1, 4).toString() === 'PNG';
+      check(hostname === '127.0.0.1' && /^\/[0-9a-f-]{36}\/$/.test(pathname), address); check(page.code === 200 && /^text\/html/.test(page.h['content-type']) && /default-src 'none'/.test(page.h['content-security-policy']) && !/<script|https?:/.test(text), text);
+      check(isPicture((await get(pathname + 'preview.png')).body), 'no preview'); const whole = await get(file); check(whole.code === 200 && isPicture(whole.body) && whole.body.length === +whole.h['content-length'] && /attachment/.test(whole.h['content-disposition']), JSON.stringify(whole.h));
+      const part = async range => { const r = await get(file, { headers: { range } }); return [r.code, r.h['content-range'], r.body]; }, size = whole.body.length;
+      for (const [range, from, to] of [['bytes=100-199', 100, 200], [`bytes=${size - 5}-`, size - 5, size], ['bytes=-7', size - 7, size], [`bytes=${size - 3}-${size + 9}`, size - 3, size], ['bytes=5-9223372036854775807', 5, size]]) { const [code, says, body] = await part(range); check(code === 206 && says === `bytes ${from}-${to - 1}/${size}` && body.equals(whole.body.subarray(from, to)), `${range}: ${code} ${says}`); }
+      for (const range of [`bytes=${size}-`, 'bytes=9-5', 'bytes=-0', 'bytes=a-b', 'bytes=1-2,4-5', `bytes=0-${'9'.repeat(30)}`]) check((await part(range))[0] === 416, range);
+      const head = await get(file, { method: 'HEAD' }); check(head.code === 200 && +head.h['content-length'] === size && !head.body.length, 'HEAD');
+      // Another page can neither guess the address, nor come under a name of its own that leads to this Mac.
+      for (const [p, more] of [['/'], [pathname.slice(0, -1)], [pathname.slice(0, -3) + 'xx/'], [pathname + '../'], [pathname + 'x'], ['/favicon.ico'], [pathname, { host: `evil.example:${port}` }], [pathname, { host: `localhost:${port}` }], [file, { host: '127.0.0.1' }], [pathname, { method: 'POST' }]]) { const r = await get(p, more); check(r.code === 404 && !r.body.length, `${p} ${JSON.stringify(more)}: ${r.code}`); }
+      const reach = host => new Promise(ok => { const s = net.connect({ port, host, timeout: 2000 }, () => { s.destroy(); ok(true); }); s.on('error', () => ok(false)); s.on('timeout', () => { s.destroy(); ok(false); }); });
+      for (const { address: other } of Object.values(os.networkInterfaces()).flat().filter(i => !i.internal && i.family === 'IPv4')) check(!await reach(other), 'open to other computers'); check(!await reach('::1'), 'open elsewhere');
+      // Nonsense, and somebody who says nothing, don't keep others from it.
+      const odd = [Buffer.from('\r\n\r\n'), crypto.randomBytes(5000), Buffer.alloc(100_000, 65), Buffer.from('GET'), Buffer.from('GET / HTTP/1.1\r\nrange:\r\n\r\n')].map(b => net.connect(port, '127.0.0.1').on('error', () => {}).on('connect', function () { this.write(b); })); await sleep(300); check((await get(pathname)).code === 200, 'out of order'); odd.forEach(s => s.destroy());
+      // The browser has it, and the extension says nothing. Once the window is closed, a download has a moment to get done.
+      await at('kept'); await guide('close'); check((await get(file)).body.length === size, 'gone too soon'); await until('it to be gone', async () => !await reach('127.0.0.1')); check(a.lines().filter(l => l.startsWith('panel')).length === 1, `${a.lines()}`);
+    } finally { a.kill(); }
   },
   async 'a browser is known as soon as the app is back'() {
     let a = await fresh(() => quietly); const host = path.join(a.home, 'downpour-host'), all = []; await until('the helper', () => { fs.accessSync(host, fs.constants.X_OK); return true; });

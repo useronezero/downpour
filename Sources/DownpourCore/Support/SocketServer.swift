@@ -1,7 +1,7 @@
 import Foundation
 
 /// How browsers reach the app: one line of JSON per message over a socket file that only this user can
-/// open. Nothing listens on the network, so no web page can talk to it.
+/// open. It isn't on the network, so no web page can talk to it.
 public final class SocketServer: @unchecked Sendable {
     public final class Client: Hashable, @unchecked Sendable {
         fileprivate let fd: Int32

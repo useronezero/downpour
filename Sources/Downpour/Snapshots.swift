@@ -370,22 +370,30 @@ enum Snapshots {
     private static func setup(_ app: AppDelegate, _ end: String, _ shoot: (String, String) -> Void) async {
         let w = app.windows, chrome = (id: "com.google.Chrome", name: "Google Chrome"), fox = Browsers.installed.first { $0.family == .firefox }
         func wait(_ s: Double = 0.8) async { try? await Task.sleep(for: .seconds(s)) }
-        func steps(_ usual: (id: String, name: String), _ name: String) async {
-            w.close("browser"); Browsers.usual = usual; await wait(0.2)
-            w.showBrowserSetup(); await wait(); shoot("browser", "browser-\(name)-\(end)")
-        }
+        func look(_ name: String) async { await wait(); shoot("browser", "browser-\(name)-\(end)") }
+        func open(_ usual: (id: String, name: String)) async -> SetupModel? { w.close("browser"); Browsers.usual = usual; await wait(0.2); w.showBrowserSetup(); return w.setup }
         await wait(); shoot("main", "main-first-\(end)")
-        await steps((id: "com.apple.Safari", name: "Safari"), "safari")
-        if let fox { await steps((id: fox.id, name: fox.name), "firefox") }
-        await steps(chrome, "steps")
-        await firstPress(w)
-        let line = browserIsConnected(app); await wait(); shoot("browser", "browser-done-\(end)"); shoot("main", "main-ready-\(end)")
+        _ = await open((id: "com.apple.Safari", name: "Safari")); await look("safari")
+        guard let guide = await open(chrome) else { return print("FAIL no window") }
+        for b in guide.installed where b.id == "com.google.Chrome" || b.id == "com.microsoft.edgemac" || b.id == fox?.id {
+            guide.pretend(.start, in: b); await look("start-\(b.name)")
+            guide.pretend(.steps, in: b); await look("steps-\(b.name)")
+            guide.pretend(.steps, in: b, isLost: true); await look("lost-\(b.name)")
+        }
+        guard let b = guide.installed.first(where: { $0.id == chrome.id }) else { return print("FAIL no Chrome") }
+        guide.pretend(.steps, in: b); await wait(); await firstPress(w)
+        await twice(guide, b, w)
+        for (stage, name) in [(SetupModel.Stage.connected, "connected"), (.trying, "trying"), (.kept, "kept"), (.finished, "finished")] { guide.pretend(stage, isDone: true); await look(name) }
+        app.center.settings.captureOn = false; guide.pretend(.kept, isDone: true); await look("kept-off"); app.center.settings.captureOn = true
+        app.center.settings.skipExtensions.append("png"); guide.pretend(.kept, isDone: true); await look("kept-left-out"); app.center.settings.skipExtensions.removeLast()
+        _ = await open(chrome); let line = browserIsConnected(app); await look("done"); shoot("main", "main-ready-\(end)")
         w.showSettings(.browser); await wait(); shoot("settings", "settings-connected-\(end)")
         if let line { close(line) }
         await wait(); shoot("settings", "settings-closed-\(end)")
+        w.close("browser"); await wait(0.2); w.showBrowserSetup(); w.setup.map { $0.choose(b) }; await look("asleep")
         guard let fox else { return }
         browserIsConnected(app, fox.name); await wait(); shoot("main", "main-new-add-on-\(end)")
-        await steps(chrome, "new-add-on")
+        _ = await open(chrome); await look("new-add-on")
     }
 
     /// The browser is in use while somebody presses on the window with the steps. AppKit asks what is under the pointer whether that
@@ -402,6 +410,28 @@ enum Snapshots {
             await check("and leaves the keyboard where it is", hit?.needsPanelToBecomeKey == false, hit as Any)
         }
         await check("what is dragged is the folder itself", handle.file == Browsers.extensionFolder, handle.file as Any)
+    }
+
+    /// Many people click twice on everything. What takes the place of a button isn't what they mean.
+    private static func twice(_ guide: SetupModel, _ b: Browsers.Browser, _ w: WindowManager) async {
+        guard let window = w.open["browser"] else { return print("FAIL no window") }
+        func click(_ x: CGFloat, count: Int = 2) async {
+            for n in 1...count {
+                for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] { NSApp.postEvent(NSEvent.mouseEvent(with: type, location: NSPoint(x: x, y: 38), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: n, pressure: 1)!, atStart: false) }
+                try? await Task.sleep(for: .seconds(0.15))
+            }
+            try? await Task.sleep(for: .seconds(1))
+        }
+        // The buttons are in the last line, at both ends of it.
+        let right = window.frame.width - 50, left: CGFloat = 46
+        for x in [right, right - 100] {
+            guide.pretend(.start, in: b); try? await Task.sleep(for: .seconds(1)); let before = guide.opened; await click(x)
+            await check("two clicks open one page, and close nothing", guide.stage == .steps && guide.opened == before + 1 && w.open["browser"] != nil, "\(guide.stage), \(guide.opened - before) pages")
+        }
+        let before = guide.opened; await click(right, count: 1); await check("a single one afterwards does what it says", guide.opened == before + 1, "\(guide.opened - before) pages")
+        guide.pretend(.connected, isDone: true); try? await Task.sleep(for: .seconds(1)); await click(right); await check("two clicks on Try it don't skip it", guide.stage == .trying, guide.stage)
+        await click(left, count: 1); await check("Skip is on the left", guide.stage == .finished, guide.stage)
+        guide.pretend(.start, in: b); try? await Task.sleep(for: .seconds(1))
     }
 
     private static func finder(_ app: AppDelegate, _ base: String, _ end: String, _ shoot: (String, String) -> Void) async {
@@ -717,7 +747,7 @@ enum Snapshots {
             await wait(0.02)
             // The first line in view should stay in its place, or if the pointer is on one, that one. If it goes, the next.
             let rows = table.rows(in: table.visibleRect), old = (rows.location..<rows.location + rows.length).map { (model.lines[$0], FindsTable.Table.top(of: $0, in: model.lines) - table.visibleRect.minY) }, kind = model.kind, offset = scroll.contentView.bounds.minY
-            let pointer = table.convert(window.mouseLocationOutsideOfEventStream, from: nil), from = table.visibleRect.contains(pointer) ? table.row(at: pointer) - rows.location : 0
+            let pointer = table.convert(window.mouseLocationOutsideOfEventStream, from: nil), from = table.visibleRect.contains(pointer) ? max(0, table.row(at: pointer) - rows.location) : 0 // at the edge it is on none
             search.add(news); model.update()
             await wait(0.25) // as often as the app looks for news
             if !isRight() || abs(table.rect(ofRow: model.lines.count - 1).maxY - FindsTable.Table.top(of: model.lines.count, in: model.lines)) > 0.01 { problems += 1 }
