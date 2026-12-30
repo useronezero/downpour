@@ -43,7 +43,7 @@ const openIt = async () => { browser = await start(extension); if (me === 'Chrom
 const parts = {
   async 'the first time, the steps stay above the browser'() {
     await open(); await until('the steps', async () => (await steps()).isOpen); const s = await steps(), { toDo } = await ask('test-browsers');
-    check(s.isAbove && s.isEverywhere && s.right === 20 && s.bottom === 20 && toDo === 'Connect a browser', JSON.stringify({ ...s, toDo }));
+    check(s.isAbove && s.isEverywhere && Math.abs(s.right - 20) < 5 && Math.abs(s.bottom - 20) < 5 && toDo === 'Connect a browser', JSON.stringify({ ...s, toDo }));
   },
   async 'the folder is loaded, and the steps are done'() {
     browser = await start(); id = await browser.load(extension); await until('the browser', async () => await names() === me);

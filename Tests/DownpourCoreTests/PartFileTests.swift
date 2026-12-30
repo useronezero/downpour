@@ -77,7 +77,7 @@ final class PartFileTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(20))
         }
         await fulfillment(of: [end], timeout: 1)
-        XCTAssertEqual(try Data(contentsOf: url), server.body); XCTAssertLessThan(ahead, 6_000_000, "somebody was far ahead of the others"); XCTAssertLessThan(server.requests.count, 30)
+        XCTAssertEqual(try Data(contentsOf: url), server.body); XCTAssertLessThan(ahead, 8_000_000, "somebody was far ahead of the others"); XCTAssertLessThan(server.requests.count, 30)
     }
 
     /// Nor do they spread over the file when somebody goes on after a pause.

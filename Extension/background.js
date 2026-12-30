@@ -777,14 +777,15 @@ async function wakeUp(tab, page) {
   try {
     await hush(tab.id);
     watchUser(tab.id);
-    const top = (await framesOf(tab)).get(0);
-    if (!top || isOver()) return;
+    // The tab can show the next page already, although the browser hasn't said so yet. Nobody wants that one to scroll by itself.
+    const isAnother = top => !!page.birth && !!top?.birth && top.birth !== page.birth, top = (await framesOf(tab)).get(0);
+    if (!top || isAnother(top) || isOver()) return;
     await Promise.race([over, run(tab, top.target, wake, 12)]);
     if (isOver()) return;
     // Frames further down only load once the page has been there.
     watchUser(tab.id);
     const frames = await framesOf(tab);
-    if (!isOver()) await Promise.race([over, Promise.all([...frames].filter(([id]) => id).map(([, { target }]) => run(tab, target, wake, 12)))]);
+    if (!isOver() && !isAnother(frames.get(0))) await Promise.race([over, Promise.all([...frames].filter(([id]) => id).map(([, { target }]) => run(tab, target, wake, 12)))]);
   } finally {
     // For another five seconds, players that start late are stopped again.
     if (isOver()) unhush(tab.id); else if (hushed.has(tab.id)) hushed.set(tab.id, setTimeout(unhush, 5500, tab.id));

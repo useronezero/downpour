@@ -431,6 +431,16 @@ test('a search goes on when only the address changes, but not when the user or a
   assert.deepEqual(await second(async (b, born) => { born(9); await moves(b); }), [], 'the user has gone back');
 });
 
+test('the next page doesn’t scroll by itself, even if the browser hasn’t said yet that it is there', async () => {
+  let looks = 0, woken = 0; const b = await start({ runs: async ({ func }) => {
+    if (func.name === 'wake') { woken++; return []; }
+    const result = func.name === 'dig' ? { items: [], frames: [] } : func.name === 'digPlayers' ? [] : /\[/.test(func) ? [page, looks++ ? 9 : 5] : 9; return [{ frameId: 0, documentId: 'a', result }];
+  } });
+  await b.load({ url: page, type: 'main_frame' }); b.fire('menu', { menuItemId: 'find' }, { id: 1, url: page, title: 'A film' });
+  for (let n = 0; n < 60 && b.told.filter(m => m.type === 'find').length < 2; n++) await sleep(10);
+  assert.deepEqual([woken, b.told.filter(m => m.type === 'find').map(m => m.done)], [0, [false, true]]);
+});
+
 test('lets a tab be heard again that an update has left silent', async () => {
   const by = (id, extensionId) => ({ id, url: page, mutedInfo: { muted: true, extensionId } }), b = await start({ tabs: [by(1, 'downpour'), by(2, 'another'), by(3)] }); await sleep(10);
   assert.deepEqual(b.calls, [['update', 1, { muted: false }]]);

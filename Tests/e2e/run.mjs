@@ -338,6 +338,8 @@ async function choose(p, selector, text = '') {
   if (selector === '.find') for (let n = 0; n < 5; n++) { await sleep(300); const s = await look(p); if (!s?.menu || !/Find downloadable/.test(s.menu)) return; await press(p, ...await find()); }
 }
 const boxOf = (p, id) => p.evaluate(`(() => { const b = document.getElementById('${id}').getBoundingClientRect(); return { left: b.left, right: b.right, top: b.top, bottom: b.bottom }; })()`);
+/** Points at something until the button is there. A single movement can get lost on a busy Mac, and no hand is that still. */
+const point = (p, box, what) => { let n = 0; return until(what, async () => { if (n++ % 8 === 0) await p.move(box.left + 50 + n / 8 % 3, box.top + 60); const s = await look(p); return s && isOn(s.at, box) && s; }); };
 const isOn = (at, box) => at.left >= box.left && at.right <= box.right && at.top >= box.top && at.bottom <= box.bottom;
 const shot = async (p, name) => { if (process.env.SHOTS) await p.screenshot(path.join(process.env.SHOTS, name + '.png')); };
 const sheet = f => JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_type,height:format=duration', '-of', 'json', f]));
@@ -475,7 +477,7 @@ const tests = {
   },
   async 'pointing at a video that hasn’t started, and all of its versions'() {
     const p = await front(base + '/versions'), [v, w] = [await boxOf(p, 'v'), await boxOf(p, 'w')]; await sleep(1200); check(!await look(p), 'a button on a video that isn’t ready');
-    await p.move(w.left + 50, w.top + 60); await see(p, 'the button on an empty one', s => isOn(s.at, w)); await p.move(v.left + 50, v.top + 60); await see(p, 'the button', s => isOn(s.at, v)); await choose(p, '.main');
+    await point(p, w, 'the button on an empty one'); await point(p, v, 'the button'); await choose(p, '.main');
     const s = await see(p, 'the menu', s => s.rows.length > 1 && !/Looking/.test(s.menu)); check(s.rows.join('|') === '720p MP4|360p MP4', s.rows.join('|'));
     await choose(p, '.row', '360p'); const small = fs.readFileSync(path.join(fixtures, 'src360.mp4')); await landed(ours, 'src360.mp4', { sha: () => sha(small) }); await p.close();
   },

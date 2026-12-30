@@ -13,21 +13,21 @@ Tests/media/make-fixtures.sh "$T/video" || exit 1
 ENGINE=no scripts/build-app.sh debug "$T" 2>&1 | grep Built || exit 1
 status=0
 # Starts the given suites together, waits for all of them, and shows what went wrong. With so much going on, some things take
-# longer than any test wants to wait. So what fails gets a second try on its own, which doesn't help what is really broken.
+# longer than any test wants to wait. So what fails gets a second try on its own, which doesn't help what is really broken. In long suites,
+# that is for those tests only that have failed (before.txt).
 together() {
   local names=() commands=() pids=() failed=() i
   while [ $# -gt 0 ]; do names+=("$1"); commands+=("$2"); bash -c "$2" > "$T/${#names[@]}.txt" 2>&1 & pids+=($!); shift 2; done
   for i in "${!pids[@]}"; do if wait "${pids[$i]}"; then echo "ok    ${names[$i]}"; else failed+=("$i"); fi; done
   for i in ${failed[@]+"${failed[@]}"}; do
-    problems "$i" > "$T/first.txt"
+    problems "$i" > "$T/first.txt"; cp "$T/$((i + 1)).txt" "$T/before.txt"
     if AT_ONCE=1 bash -c "${commands[$i]}" > "$T/$((i + 1)).txt" 2>&1; then echo "ok    ${names[$i]}, on its own. Before that:"; cat "$T/first.txt"; else status=1; echo "FAIL  ${names[$i]}"; problems "$i"; fi
   done
 }
 problems() { grep -E "FAIL|error:|not ok|✖|Error:" "$T/$(($1 + 1)).txt" | head -8; }
 export T
-# There are hundreds, which take GitHub ten minutes. So only those that have failed get their second try.
 units() {
-  local again=; [ -n "$AT_ONCE" ] && again=$(grep -oE '\[DownpourCoreTests\.[A-Za-z0-9]+ [A-Za-z0-9]+\]' "$T/first.txt" | tr -d '[]' | tr ' ' / | sort -u | paste -sd, -)
+  local again=; [ -n "$AT_ONCE" ] && ! grep -qE "unexpected signal|Fatal error" "$T/before.txt" && again=$(grep -oE 'error: -\[DownpourCoreTests\.[A-Za-z0-9]+ [A-Za-z0-9]+\]' "$T/before.txt" | sed 's/.*\[//; s/\]//' | tr ' ' / | sort -u | paste -sd, -)
   if [ -n "$again" ]; then xcrun xctest -XCTest "$again" .build/debug/DownpourCoreTests.xctest; else swift test --skip-build --parallel; fi
 }
 export -f units
