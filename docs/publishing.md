@@ -48,7 +48,7 @@ The form asks for these:
 | `cookies` | Files behind a login need the cookies of the site they are on |
 | `scripting` | To list the links on a page, or everything on it that can be downloaded, when the user asks for that |
 | `contextMenus` | "Download with Downpour" |
-| `storage` | To remember the settings |
+| `storage` | To remember the settings, and which sites give a file only to whoever asks first |
 
 ## Firefox
 

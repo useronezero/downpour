@@ -7,7 +7,11 @@ struct SettingsPane: View {
         case general, speed, folders, links, browser, queues, network
         var title: String { switch self { case .general: "General"; case .speed: "Speed"; case .folders: "Folders"; case .links: "Links"; case .browser: "Browser"; case .queues: "Queues"; case .network: "Network" } }
         var symbol: String { switch self { case .general: "gearshape"; case .speed: "speedometer"; case .folders: "folder"; case .links: "link"; case .browser: "globe"; case .queues: "list.bullet.rectangle"; case .network: "network" } }
-        fileprivate var height: CGFloat { switch self { case .general: 600; case .speed: 480; case .folders: 560; case .links: 600; case .browser: 590; case .queues: 540; case .network: 330 } }
+        /// This window can't be made smaller by hand, so it may never be taller than the screen. What doesn't fit can be scrolled to.
+        @MainActor func height(on screen: CGFloat = NSScreen.main?.visibleFrame.height ?? .infinity) -> CGFloat {
+            let wish: CGFloat = switch self { case .general: 600; case .speed: 480; case .folders: 560; case .links: 600; case .browser: 590; case .queues: 540; case .network: 330 }
+            return min(wish, screen - 100) // above it are the title and the tabs
+        }
     }
     @Bindable var center: DownloadCenter
     let windows: WindowManager
@@ -19,7 +23,7 @@ struct SettingsPane: View {
         }
         .formStyle(.grouped)
         .tint(Palette.water)
-        .frame(width: 560, height: tab.height)
+        .frame(width: 560, height: tab.height())
     }
 
     private var general: some View {
@@ -31,7 +35,7 @@ struct SettingsPane: View {
             Section("Sleep") {
                 Toggle(isOn: $center.settings.staysAwake) {
                     Text("Keep this Mac awake until everything is done")
-                    Text("The screen can still turn off. On battery, this ends when 10% is left. What hasn’t got anywhere for 4 hours doesn’t count.")
+                    Text("The screen can still turn off. On battery, this ends when 10% is left. Downloads that have been stuck for 4 hours don’t count.")
                 }
                 if LidHelper.hasLid {
                     Toggle(isOn: $center.settings.staysAwakeClosed) {
@@ -104,7 +108,7 @@ struct SettingsPane: View {
                 Toggle("Limit total speed", isOn: $center.settings.limitOn)
                 LabeledContent("Limit") {
                     HStack {
-                        TextField("", value: Binding { Double(center.settings.limit) / 1_000_000 } set: { center.settings.limit = max(10_000, Int64($0 * 1_000_000)) }, format: .number.precision(.fractionLength(0...2)))
+                        TextField("Limit in megabytes per second", value: Binding { Double(center.settings.limit) / 1_000_000 } set: { center.settings.limit = max(10_000, Int64($0 * 1_000_000)) }, format: .number.precision(.fractionLength(0...2)))
                             .labelsHidden().frame(width: 70).multilineTextAlignment(.trailing)
                         Text("MB/s")
                     }
@@ -115,10 +119,10 @@ struct SettingsPane: View {
                 Toggle("Limit how much is downloaded", isOn: $center.settings.quota.isOn)
                 LabeledContent("At most") {
                     HStack {
-                        TextField("", value: Binding { Double(center.settings.quota.bytes) / 1_000_000_000 } set: { center.settings.quota.bytes = max(1_000_000, Int64($0 * 1_000_000_000)) }, format: .number.precision(.fractionLength(0...3)))
+                        TextField("Data limit in gigabytes", value: Binding { Double(center.settings.quota.bytes) / 1_000_000_000 } set: { center.settings.quota.bytes = max(1_000_000, Int64($0 * 1_000_000_000)) }, format: .number.precision(.fractionLength(0...3)))
                             .labelsHidden().frame(width: 60).multilineTextAlignment(.trailing)
                         Text("GB every")
-                        TextField("", value: Binding { center.settings.quota.hours } set: { center.settings.quota.hours = max(1, $0) }, format: .number).labelsHidden().frame(width: 40).multilineTextAlignment(.trailing)
+                        TextField("Hours", value: Binding { center.settings.quota.hours } set: { center.settings.quota.hours = max(1, $0) }, format: .number).labelsHidden().frame(width: 40).multilineTextAlignment(.trailing)
                         Text("hours")
                     }
                 }
@@ -140,12 +144,12 @@ struct SettingsPane: View {
                     Section {
                         if !Category.defaults.contains(where: { $0.id == c.id }) {
                             LabeledContent("Name") {
-                                HStack { TextField("", text: $c.name).labelsHidden(); Button("Remove") { center.settings.categories.removeAll { $0.id == c.id } } }
+                                HStack { TextField("Name of the type", text: $c.name).labelsHidden(); Button("Remove") { center.settings.categories.removeAll { $0.id == c.id } } }
                             }
                         }
                         FolderRow(title: "Folder", path: Binding { c.folder ?? center.settings.folder(for: c).path } set: { c.folder = $0 }, reset: c.folder == nil ? nil : { c.folder = nil })
                         LabeledContent("File types") {
-                            TextField("", text: Binding { c.extensions.joined(separator: " ") } set: { c.extensions = $0.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init) }, axis: .vertical).labelsHidden()
+                            TextField("File types", text: Binding { c.extensions.joined(separator: " ") } set: { c.extensions = $0.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init) }, axis: .vertical).labelsHidden()
                         }
                     } header: { Text(c.name) }
                 }
@@ -159,7 +163,7 @@ struct SettingsPane: View {
     private var browser: some View {
         Form {
             Section {
-                LabeledContent(windows.browser?.names.isEmpty == false ? "Connected to \(windows.browser!.names.formatted())" : "No browser connected") { Button("Connect a browser…") { windows.showBrowserSetup() } }
+                LabeledContent(windows.browser?.names.isEmpty == false ? "Connected to \(windows.browser!.names.formatted())" : windows.browser?.everConnected == true ? "Connects by itself when your browser is open" : "No browser connected") { Button("Connect a browser…") { windows.showBrowserSetup() } }
                 Toggle("Take over downloads from the browser", isOn: $center.settings.captureOn)
                 Toggle("Show a download button on videos", isOn: $center.settings.captureVideo)
             } footer: {
@@ -168,7 +172,7 @@ struct SettingsPane: View {
             Section("Leave to the browser") {
                 LabeledContent("Files smaller than") {
                     HStack {
-                        TextField("", value: Binding { center.settings.captureMinimum / 1000 } set: { center.settings.captureMinimum = max(0, $0) * 1000 }, format: .number).labelsHidden().frame(width: 70).multilineTextAlignment(.trailing)
+                        TextField("Smallest size in kilobytes", value: Binding { center.settings.captureMinimum / 1000 } set: { center.settings.captureMinimum = max(0, $0) * 1000 }, format: .number).labelsHidden().frame(width: 70).multilineTextAlignment(.trailing)
                         Text("kB")
                     }
                 }
@@ -219,7 +223,8 @@ private struct FolderRow: View {
     var body: some View {
         LabeledContent(title) {
             HStack {
-                Text((path as NSString).abbreviatingWithTildeInPath).lineLimit(1).truncationMode(.head).foregroundStyle(.secondary)
+                let folder = URL(fileURLWithPath: (path as NSString).expandingTildeInPath)
+                Text(Words.folder(folder)).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary).help(Words.path(folder)).accessibilityLabel(Words.spoken(folder: folder))
                 if let reset { Button("Reset", action: reset) }
                 Button("Choose…") {
                     let p = NSOpenPanel()

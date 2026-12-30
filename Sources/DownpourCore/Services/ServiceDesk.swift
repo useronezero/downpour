@@ -182,6 +182,7 @@ public final class ServiceDesk: @unchecked Sendable {
     /// A service is of use there, but most who follow a link want to look at the page. So a click opens it, and only a link that somebody
     /// brings to Downpour goes to a service.
     private static let shown: Set<String> = ["scribd.com", "nexusmods.com", "deviantart.com", "mangadex.org"]
+    static func isForReading(_ link: URL) -> Bool { names(of: link.host ?? "").contains(where: shown.contains) }
 
     /// "www.a.b.example.com" → itself, "a.b.example.com", "b.example.com", "example.com"
     private static func names(of host: String) -> [String] {

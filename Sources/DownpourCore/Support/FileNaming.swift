@@ -10,6 +10,8 @@ public struct ResourceInfo: Equatable, Sendable {
     public var dispositionName: String?
     public var etag: String?
     public var lastModified: String?
+    /// The server only gives the file to somebody of this name, and a page to browsers. Whoever asks again has to say the same.
+    public var askedAs: String?
 
     public var suggestedName: String { FileNaming.name(disposition: dispositionName, url: finalURL, mime: mime) }
 }
@@ -106,13 +108,17 @@ public enum FileNaming {
 
     /// Adds an extension when there isn't one, or when a script name like "download.php" hides the real type.
     static func withExtension(_ name: String, mime: String?) -> String {
-        let ext = (name as NSString).pathExtension.lowercased()
-        let scripts: Set<String> = ["php", "asp", "aspx", "jsp", "cgi", "ashx", "do", "action"]
-        let looksReal = !ext.isEmpty && ext.count <= 10 && ext.allSatisfy { $0.isLetter || $0.isNumber } && !ext.allSatisfy(\.isNumber)
-        if looksReal && !scripts.contains(ext) { return name }
+        let ext = (name as NSString).pathExtension
+        if looksReal(ext) { return name }
         guard let mime = mime?.split(separator: ";").first.map({ $0.trimmingCharacters(in: .whitespaces).lowercased() }),
               let wanted = preferredExtension(mime) else { return name }
-        return (scripts.contains(ext) ? (name as NSString).deletingPathExtension : name) + "." + wanted
+        return (scripts.contains(ext.lowercased()) ? (name as NSString).deletingPathExtension : name) + "." + wanted
+    }
+
+    private static let scripts: Set<String> = ["php", "asp", "aspx", "jsp", "cgi", "ashx", "do", "action"]
+    /// Whether the end of a name can say what the file is. A year doesn't, and neither does the script that sends it.
+    private static func looksReal(_ ext: String) -> Bool {
+        !ext.isEmpty && ext.count <= 10 && ext.allSatisfy { $0.isLetter || $0.isNumber } && !ext.allSatisfy(\.isNumber) && !scripts.contains(ext.lowercased())
     }
 
     static func preferredExtension(_ mime: String) -> String? {
@@ -127,6 +133,32 @@ public enum FileNaming {
         if let ext = known[mime] { return ext }
         if mime == "application/octet-stream" || mime == "binary/octet-stream" || mime == "application/force-download" { return nil }
         return UTType(mimeType: mime)?.preferredFilenameExtension
+    }
+
+    // MARK: A name that somebody has typed
+
+    /// What a name ends with, if that says what the file is: "zip", or "tar.gz" and "7z.001" where two belong together.
+    private static func ending(of name: String) -> String? {
+        let last = (name as NSString).pathExtension, before = ((name as NSString).deletingPathExtension as NSString).pathExtension
+        // A large archive that comes in pieces.
+        if last.count == 3, last.allSatisfy(\.isNumber), looksReal(before) { return "\(before).\(last)" }
+        return !looksReal(last) ? nil : before.lowercased() == "tar" ? "\(before).\(last)" : last
+    }
+
+    /// The part of a name that people want to change, which is all but its ending.
+    public static func stem(of name: String) -> String { String(name.dropLast(ending(of: name).map { $0.count + 1 } ?? 0)) }
+
+    /// What a file is called once somebody has typed another name for it. Nobody has to know that the ending says what it is, so "Lisbon with Eva"
+    /// becomes "Lisbon with Eva.zip", and "Tax form 12.2025" becomes "Tax form 12.2025.pdf". Whoever types the ending of another type wants that.
+    /// - Parameter types: what counts as one, apart from those that macOS knows.
+    public static func renaming(_ name: String, to typed: String, types: [Category] = Category.defaults) -> String {
+        // Slashes are punctuation, not folders.
+        let new = typed.replacingOccurrences(of: "/", with: "-").trimmingCharacters(in: .whitespacesAndNewlines), ending = ending(of: name)
+        // They have taken everything away but the ending.
+        if new.allSatisfy({ ". ".contains($0) }) || new == "." + (ending ?? "") { return name }
+        let own = (new as NSString).pathExtension.lowercased(), isType = !own.isEmpty && (UTType(filenameExtension: own)?.isDeclared == true || types.contains { $0.extensions.contains(own) })
+        guard let ending, !isType, !new.lowercased().hasSuffix("." + ending.lowercased()) else { return new }
+        return new + (new.hasSuffix(".") ? "" : ".") + ending
     }
 
     /// Makes a name safe to use as a single path component.

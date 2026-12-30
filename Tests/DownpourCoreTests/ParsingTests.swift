@@ -43,6 +43,27 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(name("https://x.com/app-1.2.3", "application/octet-stream"), "app-1.2.3")
     }
 
+    /// Nobody has to know that the end of a name says what kind of file it is.
+    func testNamesThatPeopleType() {
+        func name(_ typed: String, for old: String = "export_2025-11(3).zip") -> String { FileNaming.renaming(old, to: typed) }
+        for (typed, expected) in [("Lisbon with Eva", "Lisbon with Eva.zip"), ("Dr. Smith", "Dr. Smith.zip"), ("Tax form 12.2025", "Tax form 12.2025.zip"), ("Trip v2.final", "Trip v2.final.zip"), ("Trip 12/2025", "Trip 12-2025.zip"),
+                                  ("Trip.", "Trip.zip"), ("Trip.ZIP", "Trip.ZIP"), ("Trip.zip", "Trip.zip"), (" Trip ", "Trip.zip"),
+                                  // Another type is what somebody wants, whether macOS knows it or only the lists of types.
+                                  ("notes.txt", "notes.txt"), ("Trip.vsix", "Trip.vsix"),
+                                  // Only the ending is left, or not even that.
+                                  ("", "export_2025-11(3).zip"), (".zip", "export_2025-11(3).zip"), (" . ", "export_2025-11(3).zip")] { XCTAssertEqual(name(typed), expected, typed) }
+        XCTAssertEqual(name("Trip", for: "photos.tar.gz"), "Trip.tar.gz")
+        XCTAssertEqual(name("Trip.tar.gz", for: "photos.tar.gz"), "Trip.tar.gz")
+        XCTAssertEqual(name("Trip", for: "photos.7z.001"), "Trip.7z.001")
+        // A type that nobody knows here is still worth keeping.
+        XCTAssertEqual(name("A small model", for: "tiny-1b.gguf"), "A small model.gguf")
+        // These have none.
+        for old in ["README", "report 12.2025", "download.php", "app-1.2.3"] { XCTAssertEqual(name("Trip", for: old), "Trip", old) }
+        XCTAssertEqual(name("", for: "README"), "README")
+
+        for (name, stem) in [("One window.dmg", "One window"), ("photos.tar.gz", "photos"), ("a.7z.001", "a"), ("report 12.2025", "report 12.2025"), ("README", "README"), (".zip", ".zip")] { XCTAssertEqual(FileNaming.stem(of: name), stem) }
+    }
+
     func testUniqueNames() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -246,6 +267,9 @@ final class ParsingTests: XCTestCase {
         XCTAssertNotNil(try offer(#"{"title":"Live","is_live":true,"formats":[{"vcodec":"avc1","height":720}]}"#).problem)
         XCTAssertEqual(full.choices.map(\.source), [.tool(page: page, format: "w+a", quality: "p1080", ext: "mp4"), .tool(page: page, format: "v+a", quality: "p720", ext: "mp4"), .tool(page: page, format: "a", quality: "audio", ext: "m4a")])
         XCTAssertNotNil(try offer(#"{"formats":[]}"#).problem)
+        // A photo on Wikimedia is described like a video. That is no DRM.
+        XCTAssertEqual(try offer(#"{"formats":[{"format_id":"source","ext":"jpg","url":"https://x/a.jpg","vcodec":null,"acodec":null}]}"#).problem, "No downloadable video was found on this page.")
+        XCTAssertEqual(try offer(#"{"formats":[{"format_id":"1","ext":"mp4","url":"https://x/a.mpd","has_drm":true}]}"#).problem, DownloadError.protected.message)
         // The browser compares these with what it has seen itself.
         let behind = try offer(#"{"formats":[{"format_id":"0","ext":"mp4","url":"https://x/720.m3u8","manifest_url":"https://x/all.m3u8"},{"format_id":"1","ext":"mp4","url":"https://x/a.mp4"}]}"#).addresses
         XCTAssertEqual(behind.map(Set.init), ["https://x/720.m3u8", "https://x/all.m3u8", "https://x/a.mp4"])
@@ -344,6 +368,13 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(mpd.bestAudio(for: mpd.video[0])?.id, "s1")
         for bad in ["{}", "{\"video\":[]}", "{\"video\":[{\"id\":1}]}", "{\"video\":7}", "{"] { XCTAssertThrowsError(try DASHManifest(Data(bad.utf8), base: URL(string: "https://x.com/")!)) }
         XCTAssertEqual(EngineRoom.explain("ERROR: [vimeo] 1: Got HTTP Error 403 when using impersonate target \"chrome-152:windows-10\". If you").text, "This site only lets browsers in. Play the video in your browser, and click Download there.")
+        XCTAssertEqual(EngineRoom.explain("ERROR: [vimeo] 76979871: The web client only works when logged-in. Use --cookies, --cookies-from-browser, --username and --password, --netrc-cmd, or --netrc (vimeo) to provide account credentials. See  https://x").text, "This site only lets browsers in. Play the video in your browser, and click Download there.")
+    }
+
+    /// If a page comes in place of a file, the link has been used up. Shops have links that lead to nothing but a question.
+    func testLinksToPages() {
+        for page in ["https://x.com", "https://x.com/", "https://x.com/?", "https://x.com/about.html?a=1", "https://x.com/a/b.XHTML"] { XCTAssertTrue(URL(string: page)!.isPageItself, page) }
+        for file in ["https://x.com/?download_file=12&key=a", "https://x.com?wpdmdl=7", "https://x.com/get", "https://x.com/a.zip", "https://x.com/html/a"] { XCTAssertFalse(URL(string: file)!.isPageItself, file) }
     }
 
     func testPiecesThatLookWrong() {
@@ -376,6 +407,14 @@ final class ParsingTests: XCTestCase {
         XCTAssertTrue(s.staysAwake && !s.staysAwakeClosed && !s.sleepsWhenDone)
         XCTAssertEqual(s.category(for: "x.MKV").id, "video")
         XCTAssertEqual(s.category(for: "noext").id, "other")
+    }
+
+    /// People's types are saved with their symbols, so a better one has to find its way into what they have.
+    func testAnOldSymbolIsReplaced() throws {
+        func symbols(_ json: String) throws -> [String] { try JSONDecoder().decode(Settings.self, from: Data(json.utf8)).categories.map(\.symbol) }
+        XCTAssertEqual(try symbols(#"{"categories":[{"id":"programs","name":"Apps","symbol":"app.badge","extensions":["dmg"]},{"id":"mine","name":"Mine","symbol":"app.badge","extensions":["x"]}]}"#), ["macwindow", "app.badge", "doc"], "only that of the programs")
+        XCTAssertEqual(try symbols(#"{"categories":[{"id":"programs","name":"Programs","symbol":"star","extensions":["dmg"]}]}"#), ["star", "doc"])
+        XCTAssertFalse(Category.defaults.contains { $0.symbol == "app.badge" })
     }
 
     func testSchedules() {

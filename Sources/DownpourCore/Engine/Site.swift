@@ -48,6 +48,9 @@ extension URL {
         return parts?.url ?? URL(string: "about:blank")!
     }
 
+    /// Whoever wants this wants the page, and not a file that it leads to. The front page has no questions: shops give out files as "/?download_file=12".
+    var isPageItself: Bool { path.count < 2 && query?.isEmpty != false || ["htm", "html", "xhtml", "shtml"].contains(pathExtension.lowercased()) }
+
     /// The same address without "name:password@", and what was there.
     public var separated: (url: URL, user: String?, password: String?) {
         guard user != nil || password != nil, var parts = URLComponents(url: self, resolvingAgainstBaseURL: true) else { return (self, nil, nil) }

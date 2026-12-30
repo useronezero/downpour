@@ -321,8 +321,8 @@ actor EngineRoom {
             text = String(text[text.index(i, offsetBy: 2)...])
         }
         if text.contains("Unsupported URL") { return Problem(text: "No downloadable video was found on this page.", isUnknownPage: true) }
-        // Vimeo, for one, checks whether it is talking to a browser. The extension sees what the browser gets.
-        if text.contains("impersonat") || text.contains("TLS fingerprint") || text.localizedCaseInsensitiveContains("cloudflare") { return Problem(text: "This site only lets browsers in. Play the video in your browser, and click Download there.") }
+        // Vimeo, for one, checks whether it is talking to a browser. yt-dlp says that it takes a login, but in the browser everybody can watch. The extension sees what the browser gets.
+        if text.contains("impersonat") || text.contains("TLS fingerprint") || text.contains("web client only works when logged-in") || text.localizedCaseInsensitiveContains("cloudflare") { return Problem(text: "This site only lets browsers in. Play the video in your browser, and click Download there.") }
         let isTemporary = ["TransportError", "HTTP Error 5", "HTTP Error 429", "timed out", "Connection reset", "Connection refused", "Connection aborted", "getaddrinfo", "Failed to resolve", "nodename nor servname", "Network is unreachable", "IncompleteRead", "SSLError", "UNEXPECTED_EOF"].contains(where: line.prefix(4000).contains)
         if text.localizedCaseInsensitiveContains("drm") { return Problem(text: DownloadError.protected.message) }
         // Its advice is for people who use it in Terminal.

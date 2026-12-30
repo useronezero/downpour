@@ -129,7 +129,8 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
     }
 
     private func end(_ last: JobPhase) {
-        if last != .finished { save() }
+        // A disk that takes nothing any more may not have what it got just before that either.
+        if case .failed(.cannotWrite) = last {} else if last != .finished { save() }
         let (waiting, size): ([() -> Void], Int64) = lock.withLock {
             let size = map?.total ?? streamed
             if last == .finished { file?.truncate(to: size); file?.barrier() }
@@ -155,9 +156,8 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
             if look.code == 0 || error(for: look).isPermanent { break }
             Thread.sleep(forTimeInterval: 0.5 * pow(2, Double(attempt)))
         }
-        let saved = (try? Data(contentsOf: state)).flatMap { try? JSONDecoder().decode(SegmentedDownload.SavedState.self, from: $0) }
-        let onDisk = (try? FileManager.default.attributesOfItem(atPath: part.path)[.size] as? Int64) ?? -1
-        let continues = saved.map { $0.map.received > 0 && onDisk == $0.map.total } ?? false
+        var saved = (try? Data(contentsOf: state)).flatMap { try? JSONDecoder().decode(SegmentedDownload.SavedState.self, from: $0) }
+        let continues = saved?.keepOnly(whatIsIn: part) == true
         if look.code == FTP_NO_SUCH_FILE, continues { return .failure(.linkExpired(404)) }
         if look.code == FTP_NO_SUCH_FILE {
             // It may only mean that the server doesn't answer such questions. Ask for the file itself.
@@ -177,7 +177,11 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
                 lock.withLock { map = size.map { SegmentMap(total: $0) }; file = opened }
             }
         } catch { return .failure(DownloadError(error)) }
-        lock.withLock { modified = date; phase = .downloading }
+        lock.withLock {
+            if let file, map != nil { SegmentedDownload.keepTogether(&map!, in: file, options) }
+            modified = date
+            phase = .downloading
+        }
         onEvent?(.ready(ResourceInfo(finalURL: spec.url, total: size, mime: nil, dispositionName: nil, etag: nil, lastModified: date)))
         return .success(())
     }
@@ -185,8 +189,7 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
     private func save() {
         let (current, target, date) = lock.withLock { lastSave = monotonicNow(); return (canResume ? map : nil, file, modified) }
         guard let current, current.received > 0 else { return }
-        target?.barrier()
-        if let data = try? JSONEncoder().encode(SegmentedDownload.SavedState(map: current, etag: nil, lastModified: date, finalURL: spec.url)) { try? data.write(to: state, options: .atomic) }
+        if target?.barrier() != false, let data = try? JSONEncoder().encode(SegmentedDownload.SavedState(map: current, etag: nil, lastModified: date, finalURL: spec.url)) { try? data.write(to: state, options: .atomic) }
     }
 
     // MARK: - One connection

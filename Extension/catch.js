@@ -5,12 +5,16 @@
   if (window.__downpourCatches) return;
   window.__downpourCatches = true;
   const chrome = typeof globalThis.browser?.runtime?.connect === 'function' ? globalThis.browser : globalThis.chrome;
-  const { isFile, isHosted, isWithin } = downpourFiles;
+  const { isFile, isForFirst, isHosted, isWithin } = downpourFiles;
   const send = message => { try { return chrome.runtime.sendMessage(message).catch(() => null); } catch { return Promise.resolve(null); } };
 
-  let settings; // nothing is caught before they are known
-  chrome.storage.local.get('settings').then(s => { settings = s.settings ?? {}; }, () => {});
-  chrome.storage.onChanged.addListener((changes, area) => { if (area === 'local' && changes.settings) settings = changes.settings.newValue ?? {}; });
+  let settings, firsts; // nothing is caught before they are known
+  chrome.storage.local.get(['settings', 'firsts']).then(s => { settings = s.settings ?? {}; firsts = s.firsts; }, () => {});
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'local') return;
+    if (changes.settings) settings = changes.settings.newValue ?? {};
+    if (changes.firsts) firsts = changes.firsts.newValue;
+  });
 
   // ------------------------------------------------------------ Clicks, and what scripts do after one
 
@@ -56,7 +60,7 @@
     if (!left || isClick && !clicked.isPlain || isWithin(location.hostname, settings?.skipHosts)) return false;
     // At a file host itself, a click leads from one of its pages to the next. Coming from elsewhere, it is about the file.
     const isAtHost = isWithin(location.hostname.replace(/^www\./, ''), settings?.serviceHosts);
-    if (!isFile(url, settings, name, link ? [link.textContent.slice(0, 300), link.title, link.ariaLabel].join('\n') : '') && !(link && !isAtHost && isHosted(url, settings))) return false;
+    if (!isFile(url, settings, name, link ? [link.textContent.slice(0, 300), link.title, link.ariaLabel].join('\n') : '') && !(link && !isAtHost && isHosted(url, settings)) && !isForFirst(url, settings, firsts)) return false;
     left = 0;
     hand(url, name, link, isClick);
     return true;
@@ -65,7 +69,7 @@
   async function hand(url, name, link, isClick) {
     asked.set(url, Infinity);
     const mine = visit, at = isClick ? clicked : { x: innerWidth, y: innerHeight - 80 }, isQuiet = !!link && (link.referrerPolicy === 'no-referrer' || link.relList.contains('noreferrer')), isFar = !!link && !/^magnet:/i.test(url) && isElsewhere(link);
-    let note; const wait = setTimeout(() => { if (mine === visit) note = show(url, at); }, 400);
+    let note; const wait = setTimeout(() => { if (mine === visit) note = show(waitingFor(url), at); }, 400);
     // As in the browser, a page can't choose a name for what is on another site.
     const message = { type: 'catch', url, name: name && new URL(url).origin !== location.origin ? '' : name, isQuiet, isFar, isClick, isHosted: isHosted(url, settings) };
     const isDone = await Promise.race([send(message), new Promise(r => setTimeout(r, 25000))]);
@@ -93,26 +97,38 @@
     document.querySelectorAll('downpour-note').forEach(n => n.remove());
   });
 
+  // What the browser has kept, although Downpour is there for it. Otherwise it looks as if nobody had noticed.
+  if (window === top) chrome.runtime.onMessage.addListener(m => {
+    if (m.type !== 'stays' || typeof m.host !== 'string') return;
+    document.querySelectorAll('downpour-note').forEach(n => n.remove());
+    const note = show(m.isForFirst ? `Your browser is downloading this one, because ${short(m.host)} gives it out only once. Next time, Downpour asks first.` : `Your browser is downloading this one. Downpour couldn’t get it from ${short(m.host)}.`, null);
+    setTimeout(() => note.remove(), 9000);
+  });
+
   // ------------------------------------------------------------ A word while the server thinks
 
   const css = `
     :host { all: initial !important; position: fixed !important; z-index: 2147483647 !important; top: 0 !important; left: 0 !important; pointer-events: none !important; }
     p { position: absolute; margin: 0; height: 32px; padding: 0 14px; border-radius: 16px; color: #fff; background: rgba(18, 34, 44, .94); font: 600 13px/32px system-ui, -apple-system, sans-serif; white-space: nowrap;
         box-shadow: 0 0 0 1px rgba(255, 255, 255, .16), 0 4px 14px rgba(0, 0, 0, .35); animation: come .18s; }
+    p.long { box-sizing: border-box; width: max-content; height: auto; max-width: min(360px, 100vw - 32px); padding: 11px 16px; font-weight: 500; line-height: 18px; white-space: normal; text-wrap: pretty; }
     @keyframes come { from { opacity: 0; } }
     @media (prefers-reduced-motion: reduce) { p { animation: none; } }
     @media print { :host { display: none !important; } }`;
 
-  function show(url, { x, y }) {
-    const { make } = downpourList, host = new URL(url).hostname.replace(/^www\./, '');
-    const text = make('p', { role: 'status' }, host ? `Downpour is waiting for ${host.length > 40 ? '…' + host.slice(-40) : host}` : 'Opening Downpour');
+  const short = host => { const name = host.replace(/^www\./, ''); return name.length > 40 ? '…' + name.slice(-40) : name; };
+  const waitingFor = url => { const { hostname } = new URL(url); return hostname ? `Downpour is waiting for ${short(hostname)}` : 'Opening Downpour'; };
+
+  /** @param at where the pointer is. Without one, it is a longer text, and goes into the corner where browsers don't show their downloads. */
+  function show(words, at) {
+    const { make } = downpourList, text = make('p', { role: 'status', className: at ? '' : 'long' }, words);
     const note = document.createElement('downpour-note');
     const root = note.attachShadow({ mode: 'closed' });
     try { const sheet = new CSSStyleSheet(); sheet.replaceSync(css); root.adoptedStyleSheets = [sheet]; } catch { root.append(make('style', {}, css)); }
     root.append(text);
     document.documentElement.append(note);
-    const { width } = text.getBoundingClientRect();
-    text.style.transform = `translate(${Math.round(Math.max(8, Math.min(x + 12, innerWidth - width - 8)))}px, ${Math.round(Math.max(8, Math.min(y + 18, innerHeight - 40)))}px)`;
+    const { width, height } = text.getBoundingClientRect(), { x, y } = at ?? { x: innerWidth, y: innerHeight }, edge = at ? 8 : 16;
+    text.style.transform = `translate(${Math.round(Math.max(edge, Math.min(x + 12, innerWidth - width - edge)))}px, ${Math.round(Math.max(edge, Math.min(y + 18, innerHeight - height - edge)))}px)`;
     return note;
   }
 })();

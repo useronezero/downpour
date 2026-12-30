@@ -1,4 +1,5 @@
 // Downloads random files with random settings and compares every byte. Usage: node stress.mjs <seconds> [workers]
+// OWN=no does it without the engine's own connections.
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -18,7 +19,8 @@ function make(a, b) {
   return out;
 }
 const pick = (...l) => l[Math.floor(Math.random() * l.length)];
-let runs = 0, bytes = 0, bad = 0, splits = 0, repairs = 0;
+const way = process.env.OWN === 'no' ? ['-OwnConnections', 'NO'] : [];
+let runs = 0, bytes = 0, bad = 0, splits = 0, repairs = 0, wires = 0;
 
 async function one(id) {
   const size = Math.floor(pick(...(process.env.BIG ? [3e8, 9e8, 1.2e9] : [3e5, 5e6, 6e7, 3e8, 9e8])) * (0.5 + Math.random())), n = pick(2, 4, 8, 16, 32), slow = n >= 8 ? pick(0, 0, 0, 0.3) : 0, drop = pick(0, 0, 0.2);
@@ -33,9 +35,9 @@ async function one(id) {
   });
   await new Promise(r => server.listen(0, '127.0.0.1', r));
   const f = path.join(dir, `w${id}`);
-  const text = await new Promise(r => { const p = spawn(cli, [`http://127.0.0.1:${server.address().port}/f`, '-o', f, '-n', String(n), '--stall', '4']); let t = ''; p.stdout.on('data', d => t += d); p.on('close', () => r(t)); });
+  const text = await new Promise(r => { const p = spawn(cli, [`http://127.0.0.1:${server.address().port}/f`, '-o', f, '-n', String(n), '--stall', '4', ...way]); let t = ''; p.stdout.on('data', d => t += d); p.on('close', () => r(t)); });
   server.closeAllConnections(); server.close();
-  runs++; bytes += size; splits += log.length; repairs += +(/"repairs":(\d+)/.exec(text)?.[1] ?? 0);
+  runs++; bytes += size; splits += log.length; repairs += +(/"repairs":(\d+)/.exec(text)?.[1] ?? 0); wires += +(/"wires":(\d+)/.exec(text)?.[1] ?? 0);
   const problems = [];
   if (!/"finished"/.test(text)) problems.push(text.trim() || 'crashed');
   else {
@@ -55,5 +57,5 @@ async function one(id) {
 const end = Date.now() + seconds * 1000;
 await Promise.all(Array.from({ length: workers }, async (_, id) => { while (Date.now() < end) await one(id); }));
 fs.rmSync(dir, { recursive: true, force: true });
-console.log(`${runs} downloads, ${(bytes / 1e9).toFixed(0)} GB, ${splits} requests, ${repairs} damaged streams repaired, ${bad} bad`);
+console.log(`${runs} downloads, ${(bytes / 1e9).toFixed(0)} GB, ${splits} requests (${wires} over our own connections), ${repairs} damaged streams repaired, ${bad} bad`);
 process.exit(bad ? 1 : 0);

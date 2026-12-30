@@ -149,6 +149,8 @@ public final class Download: Identifiable {
     @ObservationIgnored var isUnsaved = false
     /// The name that Downpour has come up with. As long as it still has that one, nobody has chosen another.
     @ObservationIgnored var suggested: String?
+    /// What somebody has typed instead, as long as the server hasn't said what kind of file it is.
+    @ObservationIgnored var typed: String?
     /// What has arrived since the job began, and for how many seconds something did. Becomes part of the record when the job ends.
     @ObservationIgnored var recent: (received: Int64?, seconds: Double) = (nil, 0)
     /// What had arrived and how far a service was when there was last something new, and when that was. The clock stands still while the
@@ -181,6 +183,17 @@ public final class Download: Identifiable {
     public var speed: Double { isRunning ? pace.speed : 0 }
     public var eta: TimeInterval? { isRunning ? pace.eta : nil }
     public var resumable: Bool? { record.resumable }
+    /// The server only sends it from the beginning. So whatever stops it now, all that has arrived is lost.
+    public var isAllOrNothing: Bool { isRunning && record.resumable == false }
+    /// How much room it still needs, if that was more than there is. Zero if nobody knows.
+    public var lacksRoom: Int64? {
+        guard status == .failed, case .diskFull(let needed)? = record.error else { return nil }
+        // What failed can be a small piece somewhere on the way.
+        let need = max(needed, (record.total ?? 0) - record.received)
+        return need < 1_000_000 ? 0 : need
+    }
+    /// Whether it grows in the folder where it will be. Videos and a few others are put together on the startup disk before that, so another folder doesn't help them.
+    public var growsInItsFolder: Bool { switch record.source { case nil, .service: true; default: false } }
     public var progress: Double? {
         if record.status == .finished { return 1 }
         if isRunning, let p = live.progress { return p }

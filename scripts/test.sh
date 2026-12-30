@@ -3,9 +3,11 @@
 # run in every browser that is installed, with throwaway profiles. BROWSERS=no leaves them out.
 cd "$(dirname "$0")/.."; T="$(mktemp -d)"; export TEST_TMP="$T"
 # A second, small disk, for moving files between disks and filling one up.
-DISK="$T/disk"; mkdir "$DISK"
+DISK="$T/disk"; mkdir "$DISK" "$T/apfs"
 hdiutil create -quiet -size 60m -fs HFS+ -volname "Downpour tests" "$T/disk.dmg" 2>/dev/null && hdiutil attach -quiet "$T/disk.dmg" -nobrowse -mountpoint "$DISK" 2>/dev/null && export DOWNPOUR_TEST_VOLUME="$DISK"
-trap 'hdiutil detach -quiet -force "$DISK" 2>/dev/null; chmod -R -N "$T" 2>/dev/null; chmod -R u+rwx "$T" 2>/dev/null; rm -rf "$T"' EXIT
+# And one of the kind that Macs have inside, which can leave gaps in files.
+hdiutil create -quiet -size 60m -fs APFS -volname "Downpour tests" "$T/apfs.dmg" 2>/dev/null && hdiutil attach -quiet "$T/apfs.dmg" -nobrowse -mountpoint "$T/apfs" 2>/dev/null
+trap 'set +e; hdiutil detach -quiet -force "$DISK" 2>/dev/null; hdiutil detach -quiet -force "$T/apfs" 2>/dev/null; chmod -R -N "$T" 2>/dev/null; chmod -R u+rwx "$T" 2>/dev/null; rm -rf "$T"' EXIT
 swift build --build-tests 2>&1 | grep -E "error:|Build complete" || exit 1
 Tests/media/make-fixtures.sh "$T/video" || exit 1
 ENGINE=no scripts/build-app.sh debug "$T" 2>&1 | grep Built || exit 1
@@ -24,13 +26,16 @@ together() {
 problems() { grep -E "FAIL|error:|not ok|✖|Error:" "$T/$(($1 + 1)).txt" | head -8; }
 export T
 together "unit tests" 'swift test --skip-build --parallel'
+together "full disks of the other kind" 'DOWNPOUR_TEST_VOLUME="$T/apfs" xcrun xctest -XCTest DownpourCoreTests.PartFileTests,DownpourCoreTests.CenterTests/testAnotherDiskAndAFullOne,DownpourCoreTests.StreamTests/testNoRoomForASecondCopy .build/debug/DownpourCoreTests.xctest'
 together "engine, part 1" 'node Tests/engine/run.mjs 1/2' "engine, part 2" 'node Tests/engine/run.mjs 2/2' "extension rules" 'node --test Tests/extension-*.test.mjs'
+together "engine with URLSession only, part 1" 'OWN=no node Tests/engine/run.mjs 1/2' "engine with URLSession only, part 2" 'OWN=no node Tests/engine/run.mjs 2/2'
+together "connections in a storm" 'Tests/engine/storm.sh'
 together "video" 'node Tests/media/run.mjs "$T/video"' "video behind pages" 'node Tests/media/page.mjs "$T/video"'
 together "results window" 'node Tests/app/find.mjs "$T/Downpour.app"' "results window with the real search" 'FINDER=real node Tests/app/find.mjs "$T/Downpour.app"' \
   "updates, part 1" 'node Tests/app/run.mjs "$T/Downpour.app" 1/2' "updates, part 2" 'node Tests/app/run.mjs "$T/Downpour.app" 2/2'
 [ "${BROWSERS:-yes}" = no ] && exit $status
 for b in "Google Chrome" "Firefox Developer Edition"; do
   binary="/Applications/$b.app/Contents/MacOS/$([[ $b = Firefox* ]] && echo firefox || echo "$b")"
-  if [ -x "$binary" ]; then export binary; together "$b" 'scripts/test-browser.sh "$T/Downpour.app" "$T/video" "$binary"'; together "$b, looking through pages" 'node Tests/e2e/dig.mjs "$binary"'; else echo "--    $b isn't installed"; fi
+  if [ -x "$binary" ]; then export binary; together "$b" 'scripts/test-browser.sh "$T/Downpour.app" "$T/video" "$binary"'; together "$b, looking through pages" 'node Tests/e2e/dig.mjs "$binary"' "$b, connecting" 'node Tests/e2e/connect.mjs "$T/Downpour.app" "$binary"'; else echo "--    $b isn't installed"; fi
 done
 exit $status

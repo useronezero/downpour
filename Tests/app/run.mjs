@@ -34,22 +34,25 @@ const github = http.createServer((q, r) => {
 });
 await new Promise(r => github.listen(0, '127.0.0.1', r));
 
-let n = 0;
+let n = 0; process.setMaxListeners(0); // each copy of the app is ended together with this
 /** A fresh copy of the app with a home of its own. `fill` puts something there before the app starts, and returns more settings. */
-async function fresh(fill, env) {
+async function fresh(fill, env, args) {
   const d = path.join(dir, 'run' + n++); fs.mkdirSync(path.join(d, 'home'), { recursive: true });
   fs.cpSync(process.argv[2], path.join(d, 'Downpour.app'), { recursive: true, verbatimSymlinks: true });
   fs.writeFileSync(path.join(d, 'home/settings.json'), JSON.stringify({ folder: d, showMenuBarIcon: false, ...fill?.(path.join(d, 'home'), d) }));
-  return again({ app: path.join(d, 'Downpour.app') }, env);
+  return again({ app: path.join(d, 'Downpour.app') }, env, args);
 }
-async function again({ app }, env) {
+async function again({ app }, env, args = ['--background']) {
   const d = path.dirname(app), home = env?.DOWNPOUR_HOME ?? path.join(d, 'home'), trace = path.join(d, 'trace.txt'); fs.rmSync(path.join(home, 'bridge.sock'), { force: true });
-  const p = spawn(path.join(app, 'Contents/MacOS/Downpour'), ['--background'], { env: { ...process.env, DOWNPOUR_HOME: home, DOWNPOUR_TRACE: trace, DOWNPOUR_GITHUB: `http://127.0.0.1:${github.address().port}`, DOWNPOUR_NO_TOOLS: '1', DOWNPOUR_FENCE_ALSO: '/bin', ...env }, stdio: 'ignore' });
+  const p = spawn(path.join(app, 'Contents/MacOS/Downpour'), args, { env: { ...process.env, DOWNPOUR_HOME: home, DOWNPOUR_TRACE: trace, DOWNPOUR_GITHUB: `http://127.0.0.1:${github.address().port}`, DOWNPOUR_NO_TOOLS: '1', DOWNPOUR_FENCE_ALSO: '/bin', ...env }, stdio: 'ignore' });
   const socket = path.join(home, 'bridge.sock'); await until('the app', () => fs.existsSync(socket));
   const kill = () => { try { execFileSync('pkill', ['-KILL', '-f', path.join(app, 'Contents/MacOS/Downpour')]); } catch {} }; process.on('exit', kill);
   const tell = m => new Promise((ok, no) => { const s = net.connect(socket, () => { s.write(JSON.stringify(m) + '\n'); setTimeout(() => { s.end(); ok(); }, 200); }); s.on('error', no); });
-  const lines = () => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(Boolean) : [];
-  return { app, home, kill, tell, pid: p.pid, socket, lines, said: what => until(what, () => fs.existsSync(trace) && fs.readFileSync(trace, 'utf8').split('\n').find(l => l.startsWith(what)), 25) };
+  const ask = m => new Promise((ok, no) => { let rest = ''; const s = net.connect(socket, () => s.write(JSON.stringify({ ...m, id: '1' }) + '\n')); s.on('error', no); s.on('data', d => { rest += d; const l = rest.split('\n').slice(0, -1).find(l => l.includes('"answer"')); if (l) { s.destroy(); ok(JSON.parse(l)); } }); });
+  const all = () => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').split('\n').filter(Boolean) : [], isMessage = l => l.startsWith('message ');
+  // What would have been a message in the corner of the screen is apart from what has opened.
+  const lines = () => all().filter(l => !isMessage(l)), messages = () => all().filter(isMessage).map(l => l.slice(8));
+  return { app, home, kill, tell, ask, pid: p.pid, socket, lines, messages, said: what => until(what, () => fs.existsSync(trace) && fs.readFileSync(trace, 'utf8').split('\n').find(l => l.startsWith(what)), 25) };
 }
 const mine = 'useronezero/downpour', now = versionOf(process.argv[2]);
 
@@ -108,6 +111,10 @@ const tests = {
     const b = await again(a); await until('the old things to go', () => !fs.existsSync(path.join(tools, 'yt-dlp-2026.12.12')) && !fs.existsSync(path.join(tools, 'Desks')));
     let runs = true; try { sh('pgrep', '-f', left); } catch { runs = false; } check(!runs, 'an engine without an app is still running'); check(sh(at).trim() === '2027.01.01', 'the current one is gone'); b.kill();
   },
+  async 'the main window does what Mac users try without thinking'() { await withKeys('list', 'a new window starts with everything'); },
+  async 'so does the window of a download'() { await withKeys('cardkeys', process.env.DOWNPOUR_TEST_VOLUME ? 'once they are gone, it is' : 'no small disk'); },
+  async 'so do those for links, and the menu bar'() { await withKeys('hands', 'there is a button'); },
+  async 'so does the one with what a page has'() { await withKeys('keys', 'closing it lets go of everything'); },
   async 'a page can’t bury anybody in questions'() {
     releases['some/page'] = { files: { 'a.zip': Buffer.alloc(300000, 1) } };
     const a = await fresh(), line = net.connect(a.socket), answers = []; let rest = '';
@@ -129,6 +136,18 @@ const tests = {
     check(fs.readFileSync(file).equals(film), 'not the same'); a.kill();
   },
 };
+/** Has the app press the keys itself, in windows that nobody can see and with a clipboard of its own. It says what came of it. */
+async function withKeys(part, last) {
+  const port = await new Promise(ok => { const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => ok(port)); }); }), d = path.join(dir, part), home = path.join(d, 'home'), disk = process.env.DOWNPOUR_TEST_VOLUME;
+  fs.mkdirSync(home, { recursive: true }); fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({ folder: d, showMenuBarIcon: false, updatesEngine: false }));
+  const server = spawn(process.execPath, [path.join(import.meta.dirname, '../../scripts/demo-server.mjs'), `${port}`], { stdio: 'ignore' }); let p, said = '';
+  try {
+    await until('the server', () => new Promise(ok => { const s = net.connect(port, '127.0.0.1', () => { s.destroy(); ok(true); }); s.on('error', () => ok(false)); }));
+    p = spawn(path.join(process.argv[2], 'Contents/MacOS/Downpour'), [], { env: { ...process.env, DOWNPOUR_HOME: home, DOWNPOUR_SNAPSHOTS: d, DOWNPOUR_ONLY: part, DOWNPOUR_DEMO: `http://127.0.0.1:${port}`, DOWNPOUR_PASTEBOARD: `downpour-test-${process.pid}`, DOWNPOUR_NO_TOOLS: '1', ...(disk ? { DOWNPOUR_SMALL_DISK: disk } : {}) }, stdio: ['ignore', 'pipe', 'ignore'] });
+    p.stdout.on('data', b => { said += b; }); await until('the end of it', () => p.exitCode !== null, 120);
+    const lines = said.trim().split('\n'), bad = lines.filter(l => l.startsWith('FAIL')); check(!bad.length && lines.some(l => l.includes(last)), bad.join('; ') || 'stopped after: ' + lines.at(-1));
+  } finally { p?.kill('SIGKILL'); server.kill(); if (disk) for (const f of ['ballast', 'Compressed']) fs.rmSync(path.join(disk, f), { recursive: true, force: true }); }
+}
 /** A server whose files only end when somebody says so. */
 async function patient() {
   let isOpen = false; const waiting = [], half = Buffer.alloc(200_000, 7);
@@ -136,7 +155,43 @@ async function patient() {
   await new Promise(ok => s.listen(0, '127.0.0.1', ok));
   return { url: name => `http://127.0.0.1:${s.address().port}/${name}`, open() { isOpen = true; waiting.splice(0).forEach(f => f()); }, shut() { isOpen = false; }, close() { s.closeAllConnections(); s.close(); } };
 }
+/** A server with files of 300 kB, apart from those that are “gone”, that notes what it is asked for. */
+async function files() {
+  const asked = [], body = Buffer.alloc(300_000, 5), s = http.createServer((q, r) => { asked.push(q.url); if (q.url.startsWith('/gone')) { r.writeHead(404); return r.end(); } r.writeHead(200, { 'content-length': body.length }); r.end(body); });
+  await new Promise(ok => s.listen(0, '127.0.0.1', ok));
+  return { asked, url: name => `http://127.0.0.1:${s.address().port}/${name}`, close() { s.closeAllConnections(); s.close(); } };
+}
+/** Uses the window for adding links, and says what it shows. */
+function adder(a) {
+  const line = net.connect(a.socket), waiting = new Map(); let rest = '', next = 1;
+  line.on('data', d => { rest += d; for (let i; (i = rest.indexOf('\n')) >= 0; rest = rest.slice(i + 1)) { const m = JSON.parse(rest.slice(0, i)); waiting.get(m.id)?.(m); } });
+  return { end: () => line.destroy(), ask: m => new Promise((ok, no) => { const id = `t${next++}`; waiting.set(id, ok); setTimeout(() => no(new Error('no answer to ' + JSON.stringify(m))), 8000).unref(); line.write(JSON.stringify({ type: 'test-add', ...m, id }) + '\n'); }) };
+}
+/** Puts something on a clipboard of the test's own: { text, html, marks, picture, file }. */
+const copy = (board, { text, html, marks = [], picture, file }) => sh('osascript', '-l', 'JavaScript', '-e', `ObjC.import('AppKit'); const b = $.NSPasteboard.pasteboardWithName(${JSON.stringify(board)}); b.clearContents;
+  ${file ? `b.writeObjects($([$.NSURL.fileURLWithPath(${JSON.stringify(file)})]));` : ''} ${text ? `b.setStringForType(${JSON.stringify(text)}, $.NSPasteboardTypeString);` : ''} ${html ? `b.setStringForType(${JSON.stringify(html)}, $.NSPasteboardTypeHTML);` : ''}
+  ${picture ? `b.setDataForType($.NSImage.imageNamed('NSApplicationIcon').TIFFRepresentation, $.NSPasteboardTypeTIFF);` : ''} ${marks.map(m => `b.setStringForType('', ${JSON.stringify(m)});`).join(' ')}`);
 const quietly = { askBeforeDownload: false, showProgressWindow: false, showCompleteWindow: false, playSound: false };
+/** A site with what makes life hard: /slow/ stops half way until somebody says so, /whole/ does that and only ever sends a file from the beginning. */
+async function site() {
+  const file = Buffer.alloc(3_000_000, 7), waiting = []; let isOpen = false, isGone = false;
+  const s = http.createServer((q, r) => {
+    const kind = q.url.split('/')[1]; if (isGone && kind !== 'quick') { r.writeHead(404); return r.end(); }
+    const g = kind === 'whole' ? null : /bytes=(\d+)-(\d*)/.exec(q.headers.range ?? ''), part = file.subarray(g ? +g[1] : 0, g?.[2] ? +g[2] + 1 : file.length), half = kind === 'quick' || isOpen ? part.length : part.length * 0.7 | 0;
+    r.writeHead(g ? 206 : 200, { 'content-length': part.length, 'accept-ranges': kind === 'whole' ? 'none' : 'bytes', etag: '"1"', ...(g ? { 'content-range': `bytes ${g[1]}-${+g[1] + part.length - 1}/${file.length}` } : {}) });
+    r.write(part.subarray(0, half)); if (half === part.length) r.end(); else waiting.push(() => r.end(part.subarray(half)));
+  });
+  await new Promise(ok => s.listen(0, '127.0.0.1', ok));
+  return { file, url: p => `http://127.0.0.1:${s.address().port}/${p}`, open() { isOpen = true; waiting.splice(0).forEach(f => f()); }, vanish() { isGone = true; s.closeAllConnections(); }, close() { s.closeAllConnections(); s.close(); } };
+}
+/** Speaks to the app and hears what it says. `card` does what a button in the window of a download does, and tells what is there now. */
+function talk(a) {
+  const line = net.connect(a.socket), waiting = new Map(); let rest = '', n = 0;
+  line.on('data', d => { rest += d; for (let i; (i = rest.indexOf('\n')) >= 0; rest = rest.slice(i + 1)) { const m = JSON.parse(rest.slice(0, i)); waiting.get(m.id)?.(m); } });
+  const ask = m => new Promise(ok => { const id = `q${n++}`; waiting.set(id, ok); line.write(JSON.stringify({ ...m, id }) + '\n'); });
+  return { ask, card: (name, what, as, folder) => ask({ type: 'test-card', name, do: what, as, in: folder }), say: m => line.write(JSON.stringify(m) + '\n'), end: () => line.destroy() };
+}
+const noSound = { playSound: false, updatesEngine: false }, alive = pid => { try { process.kill(pid, 0); return true; } catch { return false; } };
 /** Whether macOS has been told by this process not to fall asleep. */
 const heldAwake = pid => sh('pmset', '-g', 'assertions').split('\n').some(l => l.includes(`pid ${pid}(`) && l.includes('PreventUserIdleSystemSleep') && l.includes('Downloading'));
 Object.assign(tests, {
@@ -180,6 +235,101 @@ Object.assign(tests, {
       for (const x of [a, b, c]) x.kill();
     } finally { s.close(); }
   },
+  async 'a file that is here before the answer is saved with one click'() {
+    const s = await site(), a = await fresh(() => noSound), t = talk(a), at = f => path.join(a.app, '../Compressed', f), is = f => fs.existsSync(at(f)) && fs.readFileSync(at(f)).equals(s.file);
+    try {
+      t.ask({ type: 'download', url: s.url('quick/form.zip') }); await until('it to be here', async () => (await t.card('form.zip')).status === 'finished'); check((await t.card('form.zip')).asks, 'nobody was asked');
+      await t.card('form.zip', 'accept', 'Tax form 12.2025'); await until('the file', () => is('Tax form 12.2025.zip')); await sleep(500);
+      const c = await t.card('Tax form 12.2025.zip'); check(!c.isOpen && a.lines().join() === 'panel New download', `a second window: ${a.lines()}`);
+      // One that is still on its way shows how it gets on, and that it has arrived.
+      t.ask({ type: 'download', url: s.url('slow/film.zip') }); await until('the question', async () => (await t.card('film.zip')).asks); await t.card('film.zip', 'accept'); s.open();
+      await until('the end', () => a.lines().at(-1) === 'panel Download finished'); check(is('film.zip'), 'not the same');
+      // What has been moved since isn't there to be opened.
+      await t.card('film.zip', 'open'); await t.card('film.zip', 'show'); check(a.lines().slice(-2).join() === 'open film.zip,show film.zip', a.lines().join()); fs.rmSync(at('film.zip'));
+      await t.card('film.zip', 'show'); check(/^asks “film.zip” isn’t in .+ › Compressed any more\.$/.test(a.lines().at(-1)) && (await t.card('film.zip')).status === 'finished', a.lines().at(-1));
+    } finally { t.end(); a.kill(); s.close(); }
+  },
+  async 'a file that doesn’t fit is asked about, and goes where there is room'() {
+    const disk = process.env.DOWNPOUR_TEST_VOLUME; if (!disk) return; // a small one that is made for this
+    const s = await site(), ballast = path.join(disk, 'ballast-' + process.pid), folder = path.join(disk, 'Downloads'), free = () => { const f = fs.statfsSync(disk); return f.bavail * f.bsize; };
+    fs.writeFileSync(ballast, Buffer.alloc(Math.max(0, free() - 2e6))); const a = await fresh(() => ({ ...noSound, folder, showCompleteWindow: false })), t = talk(a), other = path.join(a.app, '../Elsewhere');
+    try {
+      a.tell({ type: 'add', url: s.url('quick/film.zip') }); const c = await until('it to find out', async () => { const c = await t.card('film.zip'); return c.status === 'failed' && c; });
+      check(c.asks && c.isOpen && c.lacks === s.file.length, JSON.stringify(c)); await t.card('film.zip', 'accept', 'Film', other);
+      await until('it to be there', () => fs.readFileSync(path.join(other, 'Film.zip')).equals(s.file)); check((await t.card('Film.zip')).status === 'finished' && !fs.existsSync(path.join(folder, 'Compressed/film.zip')), 'not in the right place');
+    } finally { t.end(); a.kill(); s.close(); fs.rmSync(ballast, { force: true }); fs.rmSync(folder, { recursive: true, force: true }); }
+  },
+  async 'one from the browser that doesn’t fit is asked about, whatever the settings say'() {
+    const disk = process.env.DOWNPOUR_TEST_VOLUME; if (!disk) return;
+    const s = await site(), ballast = path.join(disk, 'ballast-' + process.pid), folder = path.join(disk, 'Downloads'), free = () => { const f = fs.statfsSync(disk); return f.bavail * f.bsize; };
+    fs.writeFileSync(ballast, Buffer.alloc(Math.max(0, free() - 2e6)));
+    try {
+      for (const [settings, message] of [[{}, { isFirst: true }], [{ askBeforeDownload: false }, { isFirst: true }], [{ askBeforeDownload: false, showProgressWindow: false }, { size: s.file.length, mime: 'application/zip' }]]) {
+        const a = await fresh(() => ({ ...noSound, folder, ...settings })), t = talk(a), other = path.join(a.app, '../Elsewhere'), what = JSON.stringify(settings);
+        try {
+          // The browser would only notice when the disk is full, so it has nothing more to do with it.
+          check((await t.ask({ type: 'download', url: s.url('quick/film.zip'), name: 'film.zip', ...message })).taken, `${what}: left to the browser`);
+          const c = await t.card('film.zip'); check(c.asks && c.isOpen && c.lacks === s.file.length && c.count === 1, `${what}: ${JSON.stringify(c)}`);
+          await t.card('film.zip', 'accept', 'Film', other); await until('it to be there', () => fs.readFileSync(path.join(other, 'Film.zip')).equals(s.file));
+          await until('its window', () => a.lines().length === 2); check(a.lines()[0] === 'panel New download' && a.lines()[1] === (settings.showProgressWindow === false ? 'panel Film.zip' : 'panel Download finished'), `${what}: ${a.lines()}`);
+        } finally { t.end(); a.kill(); }
+      }
+    } finally { s.close(); fs.rmSync(ballast, { force: true }); fs.rmSync(folder, { recursive: true, force: true }); }
+  },
+  async 'fetches a file again that has been deleted'() {
+    const s = await site(), a = await fresh(() => ({ ...noSound, askBeforeDownload: false }), { DOWNPOUR_ANSWER: 'yes' }), t = talk(a), file = path.join(a.app, '../Compressed/a.zip');
+    try { t.ask({ type: 'download', url: s.url('quick/a.zip') }); await until('the file', () => fs.existsSync(file)); await sleep(300); fs.rmSync(file); await t.card('a.zip', 'open'); await until('it to be back', () => fs.existsSync(file)); check(!a.lines().some(l => l.startsWith('open')), a.lines().join()); } finally { t.end(); a.kill(); s.close(); }
+  },
+  async 'the keyboard goes from one question to the next, and a failure leaves it alone'() {
+    const s = await site(), a = await fresh(() => noSound), t = talk(a), holder = async () => (await t.card('a.zip')).keyboard;
+    try {
+      for (const n of ['a', 'b', 'c', 'd']) { t.ask({ type: 'download', url: s.url(`slow/${n}.zip`) }); await until('the question', async () => (await t.card(`${n}.zip`)).isOpen); }
+      check(await holder() === 'd.zip', 'the newest has it: ' + await holder()); await t.card('d.zip', 'accept'); check(await holder() === 'a.zip', 'then the oldest: ' + await holder());
+      await t.card('a.zip', 'close'); check(await holder() === 'b.zip', 'after Cancel: ' + await holder()); await t.card('c.zip', 'accept'); check(await holder() === 'b.zip', 'taken away: ' + await holder());
+      await t.card('b.zip', 'accept'); check(await holder() === '' && (await t.card('b.zip')).isOpen, 'after the last one: ' + await holder());
+      await t.card('b.zip', 'close'); s.vanish(); await until('it to fail', async () => (await t.card('b.zip')).status === 'failed', 20); check((await t.card('b.zip')).isOpen && await holder() === '', 'taken from somebody who types elsewhere');
+    } finally { t.end(); a.kill(); s.close(); }
+  },
+  async 'what is clicked on the page goes on with a download whose link is dead'() {
+    const s = await site(), a = await fresh(() => ({ ...noSound, askBeforeDownload: false, showCompleteWindow: false })), t = talk(a), page = 'https://video.example/1';
+    try {
+      t.say({ type: 'hello', browser: 'Chrome', version: '0' }); t.ask({ type: 'download', url: s.url('slow/film.mp4'), page }); await until('some of it', async () => (await t.card('film.mp4')).status === 'running'); await sleep(1000);
+      s.vanish(); await until('it to fail', async () => (await t.card('film.mp4')).status === 'failed', 20); await t.card('film.mp4', 'open page'); check(/^open https:\/\/video\.example\/1( in .+)?$/.test(a.lines().at(-1)), a.lines().at(-1));
+      // The button on a video that is an ordinary file.
+      await t.ask({ type: 'grab', title: 'film', page, url: page, choice: { id: '1', label: '1080p', ext: 'mp4', size: s.file.length, url: s.url('quick/another-address') } });
+      await until('the file', async () => { const c = await t.card('film.mp4'); check(c.count === 1, `${c.count} downloads`); return c.status === 'finished'; }, 20); await until('it to be in place', () => fs.readFileSync(path.join(a.app, '../Video/film.mp4')).equals(s.file));
+    } finally { t.end(); a.kill(); s.close(); }
+  },
+  async 'also while its window still asks where to save it'() {
+    const s = await site(), a = await fresh(() => noSound), t = talk(a), page = 'https://video.example/1', name = 'film.zip';
+    try {
+      t.say({ type: 'hello', browser: 'Chrome', version: '0' }); t.ask({ type: 'download', url: s.url('slow/' + name), page }); await until('the question', async () => (await t.card(name)).asks); await sleep(1500);
+      s.vanish(); await until('it to fail', async () => (await t.card(name)).status === 'failed', 20); await t.card(name, 'open page');
+      const answer = await t.ask({ type: 'download', url: s.url('quick/another-address'), name, size: s.file.length, page }); check(answer.taken, JSON.stringify(answer));
+      const c = await until('the rest', async () => { const c = await t.card(name); return c.status === 'finished' && c; }, 20); check(c.asks && c.isOpen && c.count === 1, JSON.stringify(c));
+      await t.card(name, 'accept'); await until('the file', () => fs.readFileSync(path.join(a.app, '../Compressed', name)).equals(s.file));
+    } finally { t.end(); a.kill(); s.close(); }
+  },
+  async 'asks before quitting or updating throws something away'() {
+    const s = await site(), settings = () => ({ ...noSound, askBeforeDownload: false, showCompleteWindow: false }), asked = a => a.lines().filter(l => l.startsWith('asks')), zip = later('sure', '99.0.0'); releases[mine] = { version: 'v99.0.0', files: { 'Downpour.zip': zip } };
+    const a = await fresh(settings), t = talk(a), b = await fresh(settings, { DOWNPOUR_ANSWER: 'yes' }), u = talk(b), question = /^asks Quit and lose the 2.1 MB of “source.zip”\?$/;
+    try {
+      for (const x of [t, u]) { x.ask({ type: 'download', url: s.url('whole/source.zip') }); await until('some of it', async () => (await x.card('source.zip')).status === 'running'); } await sleep(1500);
+      await t.card('source.zip', 'pause all'); await a.tell({ type: 'test-quit' }); await until('the question', () => asked(a).length === 1); check(question.test(asked(a)[0]), asked(a)[0]);
+      // The script that opens the app again must not be waiting when they say no: it would do that at any time later.
+      await a.tell({ type: 'test-update' }); await until('the second question', () => asked(a).length === 2); await a.said('update available'); await sleep(500); check(alive(a.pid) && (await t.card('source.zip')).status === 'running' && versionOf(a.app) === now, 'thrown away all the same');
+      let waits = true; try { sh('pgrep', '-f', `kill -0.* ${a.pid} `); } catch { waits = false; } check(!waits, 'the script waits for the end of the app');
+      await b.tell({ type: 'test-update' }); await until('the new version', () => versionOf(b.app) === '99.0.0', 20); await until('the old one to quit', () => !alive(b.pid)); check(asked(b).length === 1, `asked ${asked(b).length} times`);
+      s.open(); await until('the end', async () => (await t.card('source.zip')).status === 'finished'); await a.tell({ type: 'test-quit' }); await until('it to quit', () => !alive(a.pid)); check(asked(a).length === 2, 'asked for nothing');
+      // One that nobody has given a place yet is lost as well.
+      const c = await fresh(() => noSound), v = talk(c);
+      try {
+        await v.ask({ type: 'download', url: s.url('quick/film.zip') }); await until('all of it', async () => (await v.card('film.zip')).status === 'finished'); await c.tell({ type: 'test-quit' });
+        await until('a word about it', () => asked(c).length === 1); check(asked(c)[0] === 'asks Quit and lose the 3 MB of “film.zip”?', asked(c)[0]); await sleep(500); check(alive(c.pid) && (await v.card('film.zip')).asks, 'gone');
+        await v.card('film.zip', 'accept'); await until('it to be saved', async () => !(await v.card('film.zip')).asks); await c.tell({ type: 'test-quit' }); await until('it to quit without a word', () => !alive(c.pid)); check(asked(c).length === 1, 'asked twice');
+      } finally { v.end(); c.kill(); }
+    } finally { t.end(); u.end(); a.kill(); await sleep(300); b.kill(); s.close(); }
+  },
   async 'an extension from before an update finishes first what it is doing'() {
     const s = await patient(), a = await fresh(() => quietly, { DOWNPOUR_QUIET: '3' }), line = net.connect(a.socket), heard = [], bundled = JSON.parse(fs.readFileSync(path.join(a.app, 'Contents/Resources/Extension/manifest.json'))).version; let rest = '';
     line.on('data', d => { rest += d; for (let i; (i = rest.indexOf('\n')) >= 0; rest = rest.slice(i + 1)) heard.push(JSON.parse(rest.slice(0, i))); });
@@ -192,6 +342,37 @@ Object.assign(tests, {
       await until('the new version', () => told().length, 4); await sleep(3500); check(told().join() === bundled, told().join());
       heard.length = 0; say({ type: 'hello', browser: 'Chrome', version: bundled }); await until('a welcome', () => told().join() === bundled);
     } finally { line.destroy(); a.kill(); s.close(); }
+  },
+  async 'asks for a browser until there has been one, and not again'() {
+    const a = await fresh(() => quietly, {}, []), asked = () => a.lines().filter(l => l.includes('Connect a browser')).length, toDo = async () => (await a.ask({ type: 'test-browsers' })).toDo; let b;
+    try {
+      await until('the steps', () => asked() === 1); check(await toDo() === 'Connect a browser', await toDo());
+      // This one comes, and is closed again.
+      await a.tell({ type: 'hello', browser: 'Chrome', version: now }); await until('it to be gone', async () => !(await a.ask({ type: 'test-browsers' })).names.length); check(!await toDo(), await toDo());
+      a.kill(); b = await again(a, {}, []); await until('the main window', () => a.lines().filter(l => l === 'window Downpour').length === 2); await sleep(500); check(asked() === 1 && !await toDo(), `asks again: ${a.lines()}, ${await toDo()}`);
+      // Somebody who never does it isn't asked at every start for ever.
+      a.kill(); b.kill(); const c = await fresh(() => quietly, {}, []); let d = c; const steps = () => c.lines().filter(l => l.includes('Connect a browser')).length;
+      try { for (let n = 1; n <= 5; n++) { await until(`start ${n}`, () => c.lines().filter(l => l === 'window Downpour').length === n); await sleep(400); check(steps() === Math.min(n, 3), `${steps()} times after ${n} starts`); d.kill(); if (n < 5) d = await again(c, {}, []); } } finally { c.kill(); d.kill(); }
+    } finally { a.kill(); b?.kill(); }
+  },
+  async 'a browser is known as soon as the app is back'() {
+    let a = await fresh(() => quietly); const host = path.join(a.home, 'downpour-host'), all = []; await until('the helper', () => { fs.accessSync(host, fs.constants.X_OK); return true; });
+    /** A browser, as far as its helper can tell: that hears the length of each message, and then the message. */
+    const browser = (name, mark) => {
+      const p = spawn(host, { env: { ...process.env, DOWNPOUR_HOME: a.home }, stdio: ['pipe', 'pipe', 'ignore'] }), heard = []; let rest = Buffer.alloc(0); all.push(p);
+      p.stdout.on('data', d => { rest = Buffer.concat([rest, d]); for (let n; rest.length >= 4 && rest.length >= 4 + (n = rest.readUInt32LE()); rest = rest.subarray(4 + n)) heard.push(JSON.parse(rest.subarray(4, 4 + n))); });
+      const say = m => { const text = Buffer.from(JSON.stringify(m)), n = Buffer.alloc(4); n.writeUInt32LE(text.length); p.stdin.write(Buffer.concat([n, text])); }, hello = () => say({ type: 'hello', browser: name, version: now }); hello(); say({ type: 'folder', mark }); return { p, heard, hello };
+    };
+    const known = what => until(`the app to know ${what}`, async () => { const { names, strays } = await a.ask({ type: 'test-browsers' }); return `${names}, ${strays}` === what; }, 3);
+    try {
+      const chrome = browser('Chrome', 'of a copy'); await known('Chrome, Chrome');
+      // From here on, it has nothing more to say. What it has said about itself has to come from the helper.
+      a.kill(); await until('the browser to hear of it', () => chrome.heard.some(m => m.type === 'offline' && !m.isGone)); a = await again(a); await known('Chrome, Chrome'); check(chrome.heard.at(-1).type === 'welcome', JSON.stringify(chrome.heard));
+      // This one is opened while there is no app, and waits for it.
+      a.kill(); await sleep(500); const brave = browser('Brave', 'of a copy'); await until('it to hear that there is no app', () => brave.heard.some(m => m.type === 'offline')); await sleep(1000); a = await again(a); await known('Brave,Chrome, Brave,Chrome');
+      a.kill(); await until('the app to be gone', () => chrome.heard.at(-1).type === 'offline'); fs.renameSync(a.app, a.app + '.gone'); chrome.hello(); await until('the browser to hear that there is none any more', () => chrome.heard.at(-1).isGone);
+      chrome.p.stdin.end(); await until('the helper to end with its browser', () => chrome.p.exitCode === 0);
+    } finally { a.kill(); all.forEach(p => p.kill('SIGKILL')); }
   },
   async 'a browser with a copy that gets no updates is noticed'() {
     const a = await fresh(() => quietly, { DOWNPOUR_QUIET: '1' }), folder = path.join(a.home, 'Downpour extension'), bundled = JSON.parse(fs.readFileSync(path.join(a.app, 'Contents/Resources/Extension/manifest.json'))).version, lines = [];
@@ -213,6 +394,80 @@ Object.assign(tests, {
     const end = p => new Promise(ok => { p.on('exit', ok); p.stdin.end(); }), [a, b] = [start(), start()];
     await until('both', () => fs.existsSync(trace) && lines() === 'lid ignored,lid ignored'); await end(a); check(lines() === 'lid ignored,lid ignored', 'taken away from the other: ' + lines());
     await end(b); check(lines().endsWith(',lid as usual'), lines());
+  },
+  async 'a link that was copied is there when somebody adds one'() {
+    const s = await files(), board = 'downpour-add-' + process.pid, zip = s.url('rain.zip'), secret = 'org.nspasteboard.ConcealedType', magnet = 'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Rain+songs';
+    const a = await fresh(() => ({ ...quietly, askBeforeDownload: true }), { DOWNPOUR_PASTEBOARD: board }), { ask, end } = adder(a), open = async () => { await ask({ do: 'close' }); return ask({ do: 'open' }); };
+    try {
+      const ten = Array.from({ length: 10 }, (_, i) => s.url(`${i}.zip`)), html = `<p><a href="${s.url('two.zip')}">Two</a>, <a href="${s.url('three.mp3')}">three</a> and <a href="${s.url('about')}">more</a> <img src="${s.url('i.png')}"></p>`;
+      for (const [what, copied, text, more = {}] of [
+        ['an empty clipboard', {}, ''], ['one link', { text: zip }, zip, { title: 'rain.zip', detail: '127.0.0.1', button: 'Download', isCopied: true }], ['a sentence with a link in it', { text: `Get it from ${zip}, it is good.` }, zip],
+        ['ten links', { text: ten.join('\n') }, ten.join('\n'), { title: '10 links', button: 'Choose from 10 links' }], ['a piece of a web page', { text: 'Two, three and more', html }, [s.url('two.zip'), s.url('three.mp3')].join('\n'), { detail: 'two.zip, three.mp3' }],
+        ['a picture', { picture: true, html: `<img src="${s.url('i.png')}">` }, ''], ['a file from Finder', { file: '/etc/hosts' }, ''], ['a secret', { text: zip, marks: [secret] }, ''], ['a link without “https://”', { text: 'downloads.example.org/rain.zip' }, 'https://downloads.example.org/rain.zip'],
+        ['a web page', { text: s.url('news') }, ''], ['a magnet link without a service for it', { text: magnet }, ''], ['a password', { text: 'correct horse battery staple' }, ''], ['a video', { text: 'https://www.youtube.com/watch?v=aqz-KE-bpKQ' }, 'https://www.youtube.com/watch?v=aqz-KE-bpKQ', { title: 'Video', detail: 'youtube.com' }],
+      ]) {
+        copy(board, copied); const before = (await ask({ do: 'close' })).looks, w = await ask({ do: 'open' }); check(w.isOpen && w.text === text, `${what}: ${JSON.stringify(w)}`);
+        const at = await a.ask({ type: 'test-window', window: 'add' }); check(Math.abs(at.left - at.right) <= 2 && at.width > 300, `not in the middle: ${JSON.stringify(at)}`);
+        for (const k in more) check(w[k] === more[k], `${what}: ${k} is ${w[k]}`); check(!w.isWaiting && (w.looks > before) === !(copied.marks || copied.file), `${what}: looked ${w.looks - before} times`);
+      }
+      // What the user has written stays, whatever they copy after that. An empty field takes the next link.
+      copy(board, {}); await open(); await ask({ do: 'write', text: 'https://example.org/mine.zip' }); copy(board, { text: zip }); check((await ask({ do: 'look' })).text === 'https://example.org/mine.zip', 'wrote over it'); await ask({ do: 'write', text: '' });
+      copy(board, { text: ten[0] }); check((await ask({ do: 'look' })).text === ten[0], 'didn’t look again'); copy(board, { text: ten[1] }); check((await ask({ do: 'look' })).text === ten[1], 'didn’t take the next one'); check((await ask({ do: 'write', text: '' })).text === '' && (await ask({ do: 'look' })).text === '', 'came back after it was deleted');
+      // What is wrong, and what is to be pasted.
+      for (const [text, trouble] of [['sftp://example.org/a.zip', /begin with “sftp:”/], [magnet, /link service/], ['rain', /no link/], ['blob:https://example.org/1', /inside your browser/], ['https://example.org/a.zip', /^$/]]) { const w = await ask({ do: 'write', text }); check(trouble.test(w.trouble), `${text}: ${w.trouble}`); }
+      copy(board, { text: 'Two, three and more', html }); check((await ask({ do: 'paste' })).links.length === 2, 'the links in what was pasted');
+      await sleep(500); check(!s.asked.length, 'asked a server before the user has said anything: ' + s.asked);
+      // Return is all it takes. Then it is no news any more, until somebody copies it again.
+      copy(board, { text: zip }); await open(); check(!(await ask({ do: 'return' })).isOpen, 'still open'); await a.said('panel New download'); await until('the server to hear of it', () => s.asked.includes('/rain.zip')); check((await open()).text === '', 'offered again'); copy(board, { text: zip }); check((await open()).text === zip, 'not offered after it was copied again');
+      // Whoever has said that they don't want to be asked where to save things has it at once. But an address that says nothing could lead to a page.
+      // This one also has a link service, for magnet links and for a file host.
+      const b = await fresh(home => { fs.writeFileSync(path.join(home, 'file-hosts.json'), JSON.stringify({ 'real-debrid': { hosts: [{ name: 'hoster', domains: ['hoster.test'], patterns: ['hoster\\.test/file/[a-z0-9]+'], isUp: true }], read: Date.now() / 1000 - 978307200 } })); return { ...quietly, services: [{ id: 'real-debrid', isOn: true }] }; }, { DOWNPOUR_PASTEBOARD: board }), its = adder(b);
+      try { await its.ask({ do: 'open' }); await its.ask({ do: 'return' }); await until('the file', () => fs.existsSync(path.join(b.app, '../Compressed/rain.zip')), 20); check(!b.lines().includes('panel New download'), 'asked'); await its.ask({ do: 'open' }); await its.ask({ do: 'write', text: s.url('news') }); await its.ask({ do: 'return' }); await b.said('panel New download');
+        for (const [text, title, detail] of [[magnet, 'Rain songs', 'Torrent, with Real-Debrid'], ['https://hoster.test/file/x1', 'hoster.test/…/x1', 'hoster.test, with Real-Debrid']]) { copy(board, { text }); await its.ask({ do: 'close' }); const w = await its.ask({ do: 'open' }); check(w.text === text && w.title === title && w.detail === detail, JSON.stringify(w)); }
+      } finally { its.end(); b.kill(); }
+    } finally { end(); a.kill(); s.close(); }
+  },
+  async 'where macOS doesn’t let it look, the user pastes'() {
+    const s = await files(), board = 'downpour-closed-' + process.pid, a = await fresh(() => ({ ...quietly, watchClipboard: true }), { DOWNPOUR_PASTEBOARD: board, DOWNPOUR_PASTEBOARD_ACCESS: 'no' }), { ask, end } = adder(a), knows = parseFloat(sh('sw_vers', '-productVersion')) >= 15.4;
+    try {
+      copy(board, { text: s.url('rain.zip') }); await sleep(1800); check(!a.lines().length, 'a card: ' + a.lines()); await ask({ do: 'open' });
+      if (knows) await until('it to know that there is a link', async () => (await ask({})).isWaiting); let w = await ask({}); check(w.text === '' && w.looks === 0, 'has looked: ' + JSON.stringify(w));
+      w = await ask({ do: 'paste' }); check(w.text === s.url('rain.zip') && w.title === 'rain.zip', JSON.stringify(w)); await ask({ do: 'close' });
+      copy(board, { text: 'Hello' }); await ask({ do: 'open' }); await sleep(500); check(!(await ask({})).isWaiting, 'nothing to paste');
+    } finally { end(); a.kill(); s.close(); }
+  },
+  async 'a card comes for downloads, and not for what is there already'() {
+    const s = await files(), board = 'downpour-card-' + process.pid, a = await fresh(() => ({ ...quietly, watchClipboard: true }), { DOWNPOUR_PASTEBOARD: board }), { ask, end } = adder(a), cards = () => a.lines().filter(l => l.startsWith('card ')).map(l => l.slice(5));
+    try {
+      for (const text of [s.url('news'), s.url('i.png'), 'https://github.com/a/b/blob/main/README.md', 'https://x.com/kim/status/1234567890', 'https://www.linkedin.com/in/kim/', 'downloads.example.org/rain.zip', `![](${s.url('i.png')}) and ${s.url('i.png')}`]) { copy(board, { text }); await sleep(1300); check(!cards().length, `${text}: ${cards()}`); }
+      copy(board, { text: s.url('rain.zip') }); await until('a card', () => cards().join() === s.url('rain.zip')); await a.tell({ type: 'download', id: '1', url: s.url('rain.zip') }); await until('the file', () => fs.existsSync(path.join(a.app, '../Compressed/rain.zip')), 20);
+      await sleep(3000); copy(board, { text: s.url('rain.zip') }); await sleep(1500); check(cards().length === 1, 'a card for something that is in the list');
+      // If the window for links is open, that is where it goes.
+      await ask({ do: 'open' }); copy(board, { text: s.url('fog.zip') }); await until('the window to have it', async () => (await ask({ do: 'nothing' })).text === s.url('fog.zip')); check(cards().length === 1, 'and a card as well');
+      check(s.asked.every(u => u === '/rain.zip'), 'asked for ' + s.asked);
+    } finally { end(); a.kill(); s.close(); }
+  },
+  async 'what was started together ends with one message'() {
+    const s = await files(), a = await fresh(() => ({ ...quietly, showCompleteWindow: true }), { DOWNPOUR_PASTEBOARD: 'downpour-many-' + process.pid }), { ask, end } = adder(a), { messages } = a, there = n => fs.existsSync(path.join(a.app, '../Compressed', n));
+    const all = async names => { await ask({ do: 'open' }); await ask({ do: 'write', text: names.map(s.url).join('\n') }); await ask({ do: 'all' }); };
+    try {
+      await all(['a.zip', 'b.zip', 'gone.zip']); await until('the message', () => messages().length === 1); check(messages()[0] === 'Downloads finished | 2 files, 600 kB. 1 needs your help.', messages()[0]); check(there('a.zip') && there('b.zip'), 'before the files were there');
+      // More than run at once go through the queue.
+      await all([1, 2, 3, 4, 5, 6].map(n => `q${n}.zip`)); await until('the queue’s message', () => messages().length === 2); check(messages()[1] === 'Downloads finished | 6 files, 1.8 MB.', messages()[1]); check(!a.lines().some(l => /panel (Download finished|gone|a\.zip|q)/.test(l)), 'a window for each: ' + a.lines());
+      await sleep(1200); check(messages().length === 2, messages().join()); await all(['gone1.zip', 'gone2.zip']); await until('the third message', () => messages().length === 3); check(messages()[2] === '2 downloads need your help | Nothing has arrived.', messages()[2]);
+      // One alone has its window.
+      await a.tell({ type: 'download', id: '1', url: s.url('alone.zip') }); await a.said('panel alone.zip'); check(messages().length === 3, messages().join());
+    } finally { end(); a.kill(); s.close(); }
+  },
+  async 'a click on a message opens what it is about'() {
+    const s = await files(), a = await fresh(() => quietly), says = l => until(l, () => a.lines().concat(a.messages()).includes(l), 20), click = name => a.tell({ type: 'test-message', name });
+    try {
+      await a.tell({ type: 'download', id: '1', url: s.url('rain.zip') }); await says('rain.zip | Finished downloading'); await click('rain.zip'); await says('file rain.zip');
+      // Nothing shows that this one has failed, so somebody has to say it.
+      await a.tell({ type: 'add', id: '2', url: s.url('gone.zip') }); await a.said('message gone.zip couldn’t be downloaded | '); check(!a.lines().includes('panel gone.zip'), 'there was a window'); await click('gone.zip'); await says('panel gone.zip');
+      // Without the file, and without the download, there is still the list.
+      const windows = () => a.lines().filter(l => l === 'window Downpour').length; fs.rmSync(path.join(a.app, '../Compressed/rain.zip')); await click('rain.zip'); await until('the main window', () => windows() === 1); await click('nobody.zip'); await until('it again', () => windows() === 2);
+    } finally { a.kill(); s.close(); }
   },
   async 'shuts the Mac down with its lid closed'() { await shutDown('closed'); },
   async 'shuts the Mac down with its lid open'() { await shutDown('open'); },

@@ -73,9 +73,8 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     /// - Returns: a file for each track.
     func run(onReady: () throws -> Void) async throws -> [URL] {
         try restore()
-        let jar = URLSessionConfiguration.ephemeral.httpCookieStorage, who = tracks[0].request
-        who.fill(jar)
-        let crew = (0..<Self.most).map { Worker(who, index: $0, configuration: .download(jar: jar, proxy: proxy, perHost: 1), limiters: limiters) }
+        let who = tracks[0].request, cookies = Cookies(who), pump = Pump()
+        let crew = (0..<Self.most).map { Worker(who, index: $0, cookies: cookies, proxy: proxy, pump: pump, limiters: limiters) }
         lock.withLock { workers = crew }
         defer { crew.forEach { $0.close() } }
         let ticker = Task { [weak self] in
@@ -107,7 +106,7 @@ final class PieceDownload: PartJob, @unchecked Sendable {
         lock.withLock {
             let now = monotonicNow()
             meter.sample(received, at: now)
-            workers.forEach { $0.meter.sample($0.bytes, at: now) }
+            workers.forEach { $0.meter.sample($0.bytes, at: now); $0.look(at: now) }
             proven = max(proven, workers.count { $0.isReceiving })
             // After a refusal, test now and then whether the server will allow one more.
             if allowed < Self.most, now > growAt, alive != nil { allowed += 1; growAt = now + 8 }
@@ -393,7 +392,7 @@ final class PieceDownload: PartJob, @unchecked Sendable {
             opening = lock.withLock { openings[head] } ?? opening
         }
         let request = tracks[0].request.urlRequest(to: part.url, range: part.range.map { "bytes=\($0.lowerBound)-\($0.upperBound - 1)" })
-        try await worker.fetch(request, to: scratch, range: part.range, most: Self.largest / Int64(min(32, parts[place.track].count)), onBytes: onBytes)
+        try await worker.fetch(request, to: scratch, range: part.range, most: Self.largest / Int64(min(32, parts[place.track].count)), isKnown: lock.withLock { alive != nil }, onBytes: onBytes)
         let raw = try Data(contentsOf: scratch, options: .mappedIfSafe)
         // A range of a file is what it says. Any other answer can be anything, and still be called a success.
         if part.range == nil {
@@ -416,7 +415,11 @@ final class PieceDownload: PartJob, @unchecked Sendable {
                 if Muxer.container(of: scratch) == "mp4" { opening = try MP4Joiner.open(scratch, with: inner, after: opening) } else if !part.isHead { try inner?.openStream(scratch) }
                 if part.isHead { lock.withLock { openings[place] = opening } }
             }
-        } catch DownloadError.damaged { throw DownloadError.network(DownloadError.damaged.message) }
+        } catch DownloadError.damaged {
+            // If it comes just like that once more, it lies on the server like that, and asking on and on would fetch the whole film ten times.
+            try makeSure(of: place, [.strange], try Data(contentsOf: scratch, options: .mappedIfSafe))
+            throw DownloadError.network(DownloadError.damaged.message)
+        }
         try? fm.removeItem(at: target)
         try fm.moveItem(at: scratch, to: target)
         return Self.size(target) ?? 0
@@ -480,12 +483,18 @@ final class PieceDownload: PartJob, @unchecked Sendable {
 }
 
 /// Fetches one piece at a time into a file, over its own connection.
-private final class Worker: SessionGuard, URLSessionDataDelegate, @unchecked Sendable {
+private final class Worker: SessionGuard, URLSessionDataDelegate, WireUser, @unchecked Sendable {
     let index: Int
-    private let limiters: [RateLimiter]
-    private var session: URLSession!
+    private let limiters: [RateLimiter], cookies: Cookies, proxy: ProxySettings?, pump: Pump
+    private var session: URLSession?, jar: HTTPCookieStorage?
+    private var wire: Wire?
     private let lock = NSLock()
-    private var task: URLSessionDataTask?
+    private var task: (any Errand)?
+    /// What a wire has been asked for. If it gets nothing that could be used, URLSession asks the same.
+    private var request: URLRequest?
+    private var hasFailed = false, isFirst = true, lastAt = 0.0, site: Site?
+    /// A wire has been cut off in the middle of a piece, so the next one is for URLSession.
+    private var avoidsWire = false
     private var waiter: CheckedContinuation<Void, Error>?
     private var handle: FileHandle?
     private var failure: DownloadError?
@@ -500,13 +509,29 @@ private final class Worker: SessionGuard, URLSessionDataDelegate, @unchecked Sen
     private(set) var bytes: Int64 = 0
     var meter = SpeedMeter()
 
-    init(_ spec: RequestSpec, index: Int, configuration: URLSessionConfiguration, limiters: [RateLimiter]) {
+    init(_ spec: RequestSpec, index: Int, cookies: Cookies, proxy: ProxySettings?, pump: Pump, limiters: [RateLimiter]) {
         self.index = index
-        self.limiters = limiters
+        self.limiters = limiters; self.cookies = cookies; self.proxy = proxy; self.pump = pump
         super.init(spec)
+    }
+
+    private func overSession(_ request: URLRequest) -> any Errand {
+        let now = cookies.jar
+        if let session, jar === now { return session.dataTask(with: request) }
+        session?.finishTasksAndInvalidate()
         let q = OperationQueue()
         q.maxConcurrentOperationCount = 1
-        session = URLSession(configuration: configuration, delegate: self, delegateQueue: q)
+        let new = URLSession(configuration: .download(jar: now, proxy: proxy, perHost: 1), delegate: self, delegateQueue: q)
+        (session, jar) = (new, now)
+        return new.dataTask(with: request)
+    }
+
+    /// Wires don't hold anybody back in the middle of a piece, and nobody has to log in for them.
+    private func overWire(_ request: URLRequest, _ range: Range<Int64>?) -> (any Errand)? {
+        guard proxy == nil, spec.logins.isEmpty, limiters.allSatisfy({ $0.limit == 0 }), Wire.isFor(request) else { return nil }
+        let w = wire ?? Wire(for: self, cookies: cookies, pump: pump)
+        wire = w
+        return w.fetch(request, range)
     }
 
     var isReceiving: Bool { lock.withLock { task != nil && answered } }
@@ -515,24 +540,29 @@ private final class Worker: SessionGuard, URLSessionDataDelegate, @unchecked Sen
         return ConnectionInfo(id: index, received: bytes, speed: busy ? meter.rate : 0, status: !busy ? .idle : answered ? .receiving : .connecting)
     }
 
-    func close() { session.invalidateAndCancel(); interrupt.signal() }
-    func abort() { lock.withLock { task }?.cancel(); interrupt.signal() }
+    func close() { session?.invalidateAndCancel(); wire?.close(); interrupt.signal() }
+    func abort() { lock.withLock { request = nil; return task }?.cancel(); interrupt.signal() }
+    /// URLSession notices by itself when nothing comes any more. As long as no wire has got a piece from this server, it may be that none ever will.
+    func look(at now: Double) { lock.withLock { request != nil && now - lastAt > (answered || site.map(Wire.isTrusted) == true ? 25 : 5) ? task : nil }?.cancel() }
     /// Ends a pause that the speed limit has asked for.
     func goOn() { interrupt.signal() }
 
-    /// - Parameter range: what was asked for, if that isn't all of it.
-    func fetch(_ request: URLRequest, to file: URL, range: Range<Int64>?, most: Int64, onBytes: @escaping (Int) -> Void) async throws {
-        guard FileManager.default.createFile(atPath: file.path, contents: nil) else { throw DownloadError.cannotWrite("the folder isn't writable") }
+    /// - Parameters:
+    ///   - range: what was asked for, if that isn't all of it.
+    ///   - isKnown: the server has given out a piece before.
+    func fetch(_ request: URLRequest, to file: URL, range: Range<Int64>?, most: Int64, isKnown: Bool, onBytes: @escaping (Int) -> Void) async throws {
+        guard FileManager.default.createFile(atPath: file.path, contents: nil) else { throw DownloadError.cannotWrite("the folder isn’t writable") }
         let handle = try FileHandle(forWritingTo: file)
         defer { try? handle.close() }
         var request = request
         request.timeoutInterval = 25
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
-                let t = session.dataTask(with: request)
+                let isInstead = lock.withLock { avoidsWire }, w = isKnown && !isInstead ? overWire(request, range) : nil, t = w ?? overSession(request)
                 let cancelled: Bool = lock.withLock {
                     if Task.isCancelled { return true }
                     task = t; waiter = c; self.handle = handle; failure = nil; self.onBytes = onBytes; answered = false; self.range = range; room = range.map { Int64($0.count) } ?? most
+                    self.request = w == nil ? nil : request; hasFailed = isInstead; isFirst = true; lastAt = monotonicNow(); site = w == nil && !isInstead ? nil : Site(request.url)
                     return false
                 }
                 if cancelled { c.resume(throwing: CancellationError()) } else { t.resume() }
@@ -542,19 +572,22 @@ private final class Worker: SessionGuard, URLSessionDataDelegate, @unchecked Sen
     }
 
     private func settle(_ error: Error?, cancel: Bool = false) {
-        let (c, t): (CheckedContinuation<Void, Error>?, URLSessionDataTask?) = lock.withLock {
-            defer { waiter = nil; task = nil; handle = nil; onBytes = nil }
+        let (c, t): (CheckedContinuation<Void, Error>?, (any Errand)?) = lock.withLock {
+            defer { waiter = nil; task = nil; handle = nil; onBytes = nil; request = nil }
             return (waiter, task)
         }
         if cancel { t?.cancel(); interrupt.signal() }
         if let error { c?.resume(throwing: error) } else { c?.resume() }
     }
 
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
-                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
-        let http = response as? HTTPURLResponse, status = http?.statusCode ?? 0
-        let ok = lock.withLock { () -> Bool in
+    // MARK: Whatever it comes from
+
+    /// - Returns: whether that is what was asked for.
+    private func heard(_ http: HTTPURLResponse?) -> Bool {
+        let status = http?.statusCode ?? 0
+        return lock.withLock { () -> Bool in
             answered = true
+            lastAt = monotonicNow()
             if let range {
                 // A server that ignores the range would hand us the whole file for every piece.
                 if status == 200 { failure = .unsupported("This server only sends whole files, so Downpour can’t take parts of one.") }
@@ -563,21 +596,22 @@ private final class Worker: SessionGuard, URLSessionDataDelegate, @unchecked Sen
             } else if !(200..<300).contains(status) { failure = .http(status) }
             return failure == nil
         }
-        completionHandler(ok ? .allow : .cancel)
     }
 
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+    private func take(_ data: Data, of errand: any Errand) {
         let (h, report) = lock.withLock { () -> (FileHandle?, ((Int) -> Void)?) in
-            guard dataTask === task else { return (nil, nil) }
+            guard errand === task else { return (nil, nil) }
+            isFirst = false
+            lastAt = monotonicNow()
             room -= Int64(data.count)
             if room < 0 { failure = .network("The server sent more than it was asked for.") }
             return (handle, onBytes)
         }
         guard let h else { return }
-        guard lock.withLock({ failure == nil }) else { return dataTask.cancel() }
+        guard lock.withLock({ failure == nil }) else { return errand.cancel() }
         do { try h.write(contentsOf: data) } catch {
             lock.withLock { failure = .diskFull(needed: Int64(data.count)) }
-            dataTask.cancel()
+            errand.cancel()
             return
         }
         bytes += Int64(data.count)
@@ -589,13 +623,47 @@ private final class Worker: SessionGuard, URLSessionDataDelegate, @unchecked Sen
         }
     }
 
-    func urlSession(_ session: URLSession, task finished: URLSessionTask, didCompleteWithError error: Error?) {
-        guard lock.withLock({ finished === task }) else { return }
+    private func finished(_ errand: AnyObject, _ error: Error?) {
+        guard lock.withLock({ errand === task }) else { return }
+        // A wire has got nothing. That can be its own fault, so URLSession has the last word.
+        let left = lock.withLock { () -> URLRequest? in defer { request = nil }; return error != nil && failure == nil ? request : nil }
+        if let again = left, lock.withLock({ isFirst }) {
+            if error is Wire.Odd, let site = Site(again.url) { Wire.avoid(site) }
+            let t = overSession(again)
+            lock.withLock { task = t; answered = false; hasFailed = true; lastAt = monotonicNow() }
+            return t.resume()
+        }
+        // If only a part has come, that can be its fault as well. The next piece will show, because URLSession fetches that.
+        lock.withLock { avoidsWire = left != nil }
+        if error == nil, let site { hasFailed ? Wire.doubt(site) : Wire.trust(site) }
         let why = lock.withLock { failure }
         // An abort (after sleep, say) is a reason to try again, not to give up.
         let cancelled = (error as NSError?)?.code == NSURLErrorCancelled
         settle(why ?? (cancelled ? DownloadError.network("The connection was reset.") : error))
     }
+
+    // MARK: Wire
+
+    func fetch(_ f: Wire.Fetch, answered http: HTTPURLResponse, goOn: @escaping (Bool) -> Void) { goOn(f.isAnswered(by: http.statusCode) && heard(http)) }
+    func fetch(_ f: Wire.Fetch, received data: Data) { take(data, of: f) }
+    func fetch(_ f: Wire.Fetch, ended error: Error?) { finished(f, error) }
+
+    // MARK: URLSession
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        Wire.Habits.current.learn(from: dataTask.currentRequest, of: dataTask.originalRequest)
+        if let http = response as? HTTPURLResponse { cookies.keep(from: http, by: session); Wire.learn(from: http) }
+        completionHandler(heard(response as? HTTPURLResponse) ? .allow : .cancel)
+    }
+
+    override func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        cookies.keep(from: response, by: session)
+        super.urlSession(session, task: task, willPerformHTTPRedirection: response, newRequest: request, completionHandler: completionHandler)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) { take(data, of: dataTask) }
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) { Wire.Habits.current.learn(from: metrics.transactionMetrics.last?.request, of: task.originalRequest) }
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) { finished(task, error) }
 }
 
 /// Encryption keys are small and shared by many pieces, so each is fetched once.

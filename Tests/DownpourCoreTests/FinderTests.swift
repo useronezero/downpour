@@ -1,5 +1,6 @@
 import os
 import XCTest
+import os
 @testable import DownpourCore
 
 private func html(_ s: String) -> PageServer.Reply { .init(body: Data(s.utf8)) }
@@ -1193,15 +1194,16 @@ final class FinderTests: XCTestCase {
 
     func testGoingOnAfterStopping() async throws {
         let site = try PageServer(["/": html("<title>Page</title><iframe src='https://www.youtube.com/embed/dQw4w9WgXcQ'></iframe><iframe src='https://player.vimeo.com/video/22439234'></iframe>")])
-        nonisolated(unsafe) var asked = 0
+        // The three ask at the same time. Without a lock, one of them may not count, and this would wait for ever.
+        let asked = OSAllocatedUnfairLock(initialState: 0)
         let f = finder(site.base.appendingPathComponent("/")) { page, _, _ in
-            asked += 1
+            asked.withLock { $0 += 1 }
             try await Task.sleep(for: .milliseconds(400))
             guard page.host != "127.0.0.1" else { throw Engine.nothing }
             return Self.film(page.lastPathComponent, "Film " + page.lastPathComponent, heights: [720], at: page.absoluteString).merging(["extractor_key": page.host == "www.youtube.com" ? "Youtube" : "Vimeo"]) { $1 }
         }
         f.start()
-        while asked < 3 { try await Task.sleep(for: .milliseconds(10)) }
+        while asked.withLock({ $0 }) < 3 { try await Task.sleep(for: .milliseconds(10)) }
         f.stop()
         try await Task.sleep(for: .milliseconds(100))
         let (_, left, _) = try await finish(f)
@@ -1579,9 +1581,10 @@ final class FinderTests: XCTestCase {
         func at(_ path: String) -> URL { site.base.appendingPathComponent(path) }
         let engine = Engine { _, _ in throw Engine.nothing }
         nonisolated(unsafe) var visitors: [String: [String]] = [:]
+        let lock = NSLock()
         let leads = [Lead(url: frame, way: .frame), Lead(url: at("lead.zip"), way: .link, page: frame), Lead(url: at("both.zip"), way: .link, page: frame), Lead(url: at("embed/7"), way: .frame, page: frame), Lead(url: at("files/7"), way: .link, page: frame)]
         let f = ContentFinder(page: page, leads: leads, visitor: RequestSpec(url: page, cookies: [.init(name: "login", value: "x", domain: "127.0.0.1"), .init(name: "ad", value: "1", domain: "localhost")]), border: Border(around: page, isLocal: { _ in false }, leadsHome: { _ in false })) { p, who, o in
-            visitors[p.path] = who?.cookies.map(\.name)
+            lock.withLock { visitors[p.path] = who?.cookies.map(\.name) }
             return try await engine.read(p, o)
         }
         let first = try await finish(f)

@@ -155,7 +155,7 @@ extension MediaInspector {
             let sizes = o.files.map(\.size), size = o.isTakenOut || sizes.first == .some(nil) ? nil : sizes.reduce(0) { $0 + ($1 ?? 0) }
             return MediaChoice(id: o.id, label: o.label, detail: time, size: size.flatMap { Int64(checked: $0) }, ext: ext, source: .tool(page: page, format: o.files.map(\.id).joined(separator: "+"), quality: o.id, ext: ext), url: page)
         }
-        let listed = info["formats"] as? [[String: Any]] ?? (info["url"] is String ? [info] : []), isProtected = Self.formats(info).isEmpty && !listed.isEmpty
+        let listed = info["formats"] as? [[String: Any]] ?? (info["url"] is String ? [info] : []), isProtected = Self.formats(info).isEmpty && listed.contains { $0["has_drm"] as? Bool == true }
         return MediaOffer(title: title, choices: choices, problem: !choices.isEmpty ? nil : isProtected ? DownloadError.protected.message : "No downloadable video was found on this page.", note: note(options),
                           addresses: Array(Set(listed.flatMap { [$0["url"], $0["manifest_url"]] }.compactMap { $0 as? String }.filter { $0.utf8.count <= 4096 }).prefix(100)))
     }

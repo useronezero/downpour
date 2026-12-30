@@ -229,7 +229,7 @@ final class ServiceFlowTests: XCTestCase {
         let c = try await center()
         func copied(_ text: String?, _ html: String? = nil) -> [String] { Links.copied(text: text, html: html.map { Data($0.utf8) }, settings: c.settings, desk: c.desk).map(\.url.absoluteString) }
         XCTAssertEqual(copied("https://example.org/news"), []); XCTAssertEqual(copied("see https://example.org/a.zip, and https://hoster.test/file/x1."), ["https://example.org/a.zip", "https://hoster.test/file/x1"])
-        XCTAssertEqual(copied("https://example.org/index.html"), []); XCTAssertEqual(copied("https://example.org/photo.jpg"), ["https://example.org/photo.jpg"]); XCTAssertEqual(copied(magnet.absoluteString).count, 1)
+        XCTAssertEqual(copied("https://example.org/index.html"), []); XCTAssertEqual(copied("https://example.org/photo.jpg"), [], "mostly copied to be passed on"); XCTAssertEqual(copied(magnet.absoluteString).count, 1)
         let html = "<meta charset='utf-8'><p>Two <a href=\"https://hoster.test/file/a1#key\">first</a> <img src=\"https://example.org/i.png\"> <a href=\"/relative.zip\">x</a> <a href='https://example.org/b.mp4'>film</a> <a href=\"magnet:?xt=urn:btih:00&amp;dn=Fog\">m</a>"
         XCTAssertEqual(copied("Two first film m", html), ["https://hoster.test/file/a1#key", "https://example.org/b.mp4", "magnet:?xt=urn:btih:00&dn=Fog"])
         XCTAssertEqual(Links.Copied(url: magnet).name, "Rain songs"); XCTAssertEqual(Links.Copied(url: link, text: "Part 1").name, "Part 1")

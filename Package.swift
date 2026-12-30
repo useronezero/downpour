@@ -6,9 +6,11 @@ let package = Package(
     platforms: [.macOS(.v14)],
     targets: [
         // The engine. No UI, so it can be tested from the command line.
-        .target(name: "DownpourCore", dependencies: ["CurlShim"]),
+        .target(name: "DownpourCore", dependencies: ["CurlShim", "SealShim"]),
         // A thin layer over the libcurl that comes with macOS, for FTP.
         .target(name: "CurlShim", linkerSettings: [.linkedLibrary("curl")]),
+        // TLS without a socket, for the engine's own connections.
+        .target(name: "SealShim", linkerSettings: [.linkedFramework("Security")]),
         // A small JavaScript engine, for the puzzles on YouTube's pages. The video engine starts it as a program.
         // This is QuickJS-ng 0.19.0 as it comes, without its tests and documentation (Vendor/quickjs/LICENSE).
         .executableTarget(name: "qjs", path: "Vendor/quickjs", exclude: ["LICENSE"], publicHeadersPath: ".",

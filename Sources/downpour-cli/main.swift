@@ -106,7 +106,7 @@ var peak = 0
 func report(_ result: String) -> Never {
     let s = job.snapshot()
     let fields: [String: Any] = ["result": result, "name": name, "seconds": Date().timeIntervalSince(started),
-                                 "received": s.received, "total": s.total ?? -1, "resumable": s.resumable as Any? ?? "unknown", "peak": peak, "repairs": (job as? SegmentedDownload)?.repairs ?? 0, "note": s.note ?? ""]
+                                 "received": s.received, "total": s.total ?? -1, "resumable": s.resumable as Any? ?? "unknown", "peak": peak, "repairs": (job as? SegmentedDownload)?.repairs ?? 0, "wires": (job as? SegmentedDownload)?.overWires ?? 0, "note": s.note ?? ""]
     print(String(decoding: try! JSONSerialization.data(withJSONObject: fields, options: .sortedKeys), as: UTF8.self))
     exit(result == "finished" || result == "stopped" ? 0 : 1)
 }

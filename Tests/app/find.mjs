@@ -31,7 +31,7 @@ const port = site.address().port, base = `http://127.0.0.1:${port}`, elsewhere =
 
 // ------------------------------------------------------------ The app
 fs.mkdirSync(home); fs.mkdirSync(ours);
-fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({ folder: ours, sortByCategory: true, showProgressWindow: false, showCompleteWindow: false, playSound: false, showMenuBarIcon: false, checkForUpdates: false }));
+fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({ folder: ours, sortByCategory: true, showProgressWindow: false, showCompleteWindow: false, playSound: false, showMenuBarIcon: false, checkForUpdates: false, updatesEngine: false }));
 const app = spawn(path.join(path.resolve(process.argv[2]), 'Contents/MacOS/Downpour'), ['--background'], { env: { ...process.env, DOWNPOUR_HOME: home, DOWNPOUR_TRACE: trace, DOWNPOUR_PASTEBOARD: board, DOWNPOUR_FINDER: process.env.FINDER === 'real' ? '' : 'leads' }, stdio: 'ignore' });
 process.on('exit', () => app.kill('SIGKILL'));
 const socket = path.join(home, 'bridge.sock'); await until('the app', () => fs.existsSync(socket), 30);

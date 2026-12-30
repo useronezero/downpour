@@ -1,4 +1,5 @@
 import DownpourCore
+import QuickLook
 import SwiftUI
 
 enum Shelf: Hashable {
@@ -15,15 +16,90 @@ enum Shelf: Hashable {
     }
 }
 
+/// What the main window shows, what is chosen there, and what can be done with that. The keys, the menu at the top of the screen and
+/// the one behind a right click all do the same.
+@MainActor @Observable
+final class MainState {
+    var shelf: Shelf? = .all
+    var selection = Set<UUID>()
+    var search = ""
+    /// These wait for an answer: whether to remove them, and whether to open so many at once.
+    var removing: [Download] = []
+    var opening: [Download] = []
+    /// The finished files that Quick Look has, and the one that it shows.
+    var preview: URL?
+    private(set) var previews: [URL] = []
+
+    @ObservationIgnored private let center: DownloadCenter
+    @ObservationIgnored private let windows: WindowManager
+    /// What macOS shows the list with.
+    @ObservationIgnored weak var table: NSTableView?
+    // The tests only want to know what would open.
+    @ObservationIgnored lazy var openFiles: ([Download]) -> Void = { [unowned self] in windows.openFiles($0) }
+    @ObservationIgnored lazy var showFiles: ([Download]) -> Void = { [unowned self] in windows.showInFinder($0) }
+
+    init(center: DownloadCenter, windows: WindowManager) { self.center = center; self.windows = windows }
+
+    func shows(_ d: Download) -> Bool {
+        (shelf ?? .all).holds(d) && (search.isEmpty || d.record.name.localizedCaseInsensitiveContains(search) || (d.record.request.url.host ?? "").localizedCaseInsensitiveContains(search))
+    }
+    /// Only of those in view. Nobody expects something to happen to what a search has hidden.
+    var chosen: [Download] { selection.isEmpty ? [] : center.visible.filter { selection.contains($0.id) && shows($0) } }
+
+    /// What a double click does, and Return: finished files open, and all others show how far they are.
+    func open(_ list: [Download], isSure: Bool = false) {
+        // Return is quickly pressed, also while everything is chosen.
+        if list.count > 5, !isSure { opening = list; return }
+        openFiles(list.filter { $0.status == .finished })
+        list.filter { $0.status != .finished }.forEach { windows.showProgress($0) }
+    }
+    func showInFinder(_ list: [Download]) { showFiles(list.filter { $0.status == .finished }) }
+
+    /// The menu at the top has one command for both: as long as something chosen is running, it pauses.
+    var isPausing: Bool { let chosen = chosen; return chosen.isEmpty || chosen.contains(where: \.isRunning) }
+    var canPauseOrResume: Bool { isPausing ? chosen.contains(where: \.canPause) : chosen.contains(where: \.canResume) }
+    func pauseOrResume() { if isPausing { pause(chosen) } else { resume(chosen) } }
+    func pause(_ list: [Download]) { list.filter(\.canPause).forEach(center.pause) }
+    func resume(_ list: [Download]) { list.filter(\.canResume).forEach(center.startNow) }
+    /// What that is called for each of them, or if they differ, what fits all.
+    func resumeTitle(for list: [Download]) -> String { let titles = Set(list.filter(\.canResume).map(\.resumeTitle)); return titles.count == 1 ? titles.first! : "Resume" }
+    func copyLinks(of list: [Download]) { Clipboard.put(list.map(\.record.request.url.absoluteString).joined(separator: "\n")) }
+
+    /// What the Space bar does, as in Finder. Returns whether there was anything to show, or to put away again.
+    func look() -> Bool {
+        if preview != nil { preview = nil; return true }
+        previews = chosen.filter { $0.status == .finished }.map(\.record.file).filter { FileManager.default.fileExists(atPath: $0.path) }
+        preview = previews.first
+        return preview != nil
+    }
+
+    func remove(files: Bool) {
+        center.remove(removing, deleteFiles: files)
+        selection.subtract(removing.map(\.id))
+        removing = []
+    }
+
+    /// Gives the keyboard to the list, so that the arrow keys go on there. Whoever has it now may be in the middle of something, so this
+    /// waits for a moment, and then asks whether it can be taken from them.
+    func takeKeyboard(from isFree: @escaping (NSResponder?) -> Bool) {
+        DispatchQueue.main.async { [self] in if let window = table?.window, isFree(window.firstResponder) { window.makeFirstResponder(table) } }
+    }
+
+    /// The list is there. In a new window, it gets the keyboard at once.
+    func found(_ new: NSTableView) {
+        guard table !== new else { return }
+        table = new
+        takeKeyboard { !($0 is NSText) }
+    }
+}
+
 struct MainView: View {
     let center: DownloadCenter
     let windows: WindowManager
-    @State private var shelf: Shelf? = .all
-    @State private var selection = Set<UUID>()
-    @State private var search = ""
+    @Bindable var state: MainState
     @AppStorage("order", store: .own) private var order = Order.newest
-    @State private var removing: [Download] = []
     @State private var isTargeted = false
+    @State private var isSearching = false
 
     enum Order: String, CaseIterable { case newest = "Newest first", name = "Name", size = "Size" }
 
@@ -34,31 +110,29 @@ struct MainView: View {
             detail
         }
         .toolbar { toolbar }
-        .searchable(text: $search, placement: .toolbar, prompt: "Search")
+        .searchable(text: $state.search, isPresented: $isSearching, placement: .toolbar, prompt: "Search")
+        // From the search field, Return and Escape lead back to the list.
+        .onSubmit(of: .search) { state.takeKeyboard { _ in true } }
+        .onChange(of: isSearching) { if !isSearching { state.takeKeyboard { $0 is NSWindow } } }
         .dropDestination(for: URL.self) { urls, _ in windows.add(urls.filter { !$0.isFileURL }); return true } isTargeted: { isTargeted = $0 }
         .overlay { if isTargeted { RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.water, lineWidth: 3).padding(5).allowsHitTesting(false) } }
-        .confirmationDialog(removalTitle, isPresented: Binding { !removing.isEmpty } set: { if !$0 { removing = [] } }) {
-            Button("Remove from list") { remove(files: false) }
-            if removing.contains(where: { $0.status == .finished }) { Button("Remove and move files to Trash", role: .destructive) { remove(files: true) } }
+        .confirmationDialog(Words.removal(of: state.removing), isPresented: Binding { !state.removing.isEmpty } set: { if !$0 { state.removing = [] } }) {
+            Button("Remove from list") { state.remove(files: false) }
+            if state.removing.contains(where: { $0.status == .finished }) { Button("Remove and move files to Trash", role: .destructive) { state.remove(files: true) } }
         } message: {
-            if removing.contains(where: { $0.status != .finished }) { Text("What has been downloaded of unfinished files will be deleted.") }
+            if state.removing.contains(where: { $0.status != .finished }) { Text(Words.removalCosts) }
         }
+        .confirmationDialog("Open \(state.opening.count) downloads at once?", isPresented: Binding { !state.opening.isEmpty } set: { if !$0 { state.opening = [] } }) { Button("Open") { state.open(state.opening, isSure: true); state.opening = [] } }
+        // Not in pictures and tests, because it opens a window of its own.
+        .quickLookPreview(Snapshots.isRunning ? .constant(nil) : $state.preview, in: state.previews)
         .tint(Palette.water)
         .frame(minWidth: 640, minHeight: 400)
-    }
-
-    private var removalTitle: String { removing.count == 1 ? "Remove “\(removing[0].record.name)”?" : "Remove \(removing.count) downloads?" }
-
-    private func remove(files: Bool) {
-        center.remove(removing, deleteFiles: files)
-        selection.subtract(removing.map(\.id))
-        removing = []
     }
 
     // MARK: Sidebar
 
     private var sidebar: some View {
-        List(selection: $shelf) {
+        List(selection: $state.shelf) {
             entry("All downloads", "tray.full", .all)
             entry("Unfinished", "arrow.down.circle", .unfinished)
             entry("Finished", "checkmark.circle", .finished)
@@ -81,8 +155,8 @@ struct MainView: View {
             VStack(spacing: 0) {
                 if let version = windows.updater.offered {
                     Button { windows.showUpdate() } label: {
-                        Label("Update to \(version)", systemImage: "arrow.down.app").font(.callout.weight(.medium)).foregroundStyle(Palette.water)
-                            .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.top, 10).contentShape(Rectangle())
+                        Label("Update to \(version)", systemImage: "arrow.down.app").font(.callout.weight(.medium)).foregroundStyle(Palette.waterText)
+                            .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.top, 10).padding(.bottom, windows.browser?.toDo == nil ? 12 : 0).contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }
@@ -99,18 +173,19 @@ struct MainView: View {
         .badge(center.visible.count { s.holds($0) }).tag(s)
     }
 
+    /// Only there if somebody has to do something about a browser. That it is closed, or has nothing to say, is as it should be.
     @ViewBuilder private var connection: some View {
-        if let browser = windows.browser {
+        if let toDo = windows.browser?.toDo {
             Button { windows.showBrowserSetup() } label: {
                 HStack(spacing: 8) {
-                    Circle().fill(browser.names.isEmpty || !browser.needNewAddOn.isEmpty || !browser.strayNames.isEmpty ? Palette.lightning : Palette.water).frame(width: 7, height: 7)
-                    Text(browser.names.isEmpty ? "Connect a browser" : !browser.needNewAddOn.isEmpty ? "New add-on for Firefox" : browser.strayNames.first.map { "New extension for \($0)" } ?? browser.names.formatted()).lineLimit(1)
+                    Circle().fill(Palette.lightning).frame(width: 7, height: 7)
+                    Text(toDo.what).lineLimit(1)
                     Spacer(minLength: 0)
                 }
                 .font(.callout).foregroundStyle(.secondary).padding(.horizontal, 18).padding(.vertical, 12).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help(browser.names.isEmpty ? "Add the extension, so downloads come here by themselves" : !browser.needNewAddOn.isEmpty ? "\(browser.needNewAddOn.sorted().formatted()) still has the one from another version of Downpour" : browser.strayNames.isEmpty ? "Downloads from here are taken over" : "\(browser.strayNames.formatted()) uses a copy of the extension that gets no updates")
+            .help(toDo.why)
         }
     }
 
@@ -120,10 +195,7 @@ struct MainView: View {
 
     /// What needs doing comes first, then what is happening, then what is done.
     private var bunches: [Bunch] {
-        let shelf = shelf ?? .all
-        let found = center.visible.filter { d in
-            shelf.holds(d) && (search.isEmpty || d.record.name.localizedCaseInsensitiveContains(search) || (d.record.request.url.host ?? "").localizedCaseInsensitiveContains(search))
-        }
+        let found = center.visible.filter(state.shows)
         let calendar = Calendar.current
         func sorted(_ list: [Download], by date: (Download) -> Date) -> [Download] {
             switch order {
@@ -154,53 +226,79 @@ struct MainView: View {
 
     private var detail: some View {
         let bunches = bunches
-        return List(selection: $selection) {
+        return List(selection: $state.selection) {
             if let until = center.dataLimitUntil {
-                DataLimitNote(center: center, until: until).listRowSeparator(.hidden).listRowInsets(EdgeInsets(top: 6, leading: 4, bottom: 6, trailing: 4)).selectionDisabled()
+                DataLimitNote(center: center, until: until).listRowSeparator(.hidden).listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0)).selectionDisabled()
             }
-            if !center.active.isEmpty, search.isEmpty {
-                Reservoir(center: center).listRowSeparator(.hidden).listRowInsets(EdgeInsets(top: 6, leading: 4, bottom: 10, trailing: 4)).selectionDisabled()
+            if !center.active.isEmpty, state.search.isEmpty {
+                Reservoir(center: center).listRowSeparator(.hidden).listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 10, trailing: 0)).selectionDisabled()
             }
             ForEach(bunches) { bunch in
                 Section {
-                    ForEach(bunch.rows) { d in DownloadRow(d: d, center: center, windows: windows) { removing = [d] }.tag(d.id) }
+                    ForEach(Array(bunch.rows.enumerated()), id: \.element.id) { n, d in
+                        let isChosen = state.selection.contains(d.id), next = n + 1 < bunch.rows.count ? bunch.rows[n + 1].id : nil
+                        DownloadRow(d: d, center: center, windows: windows) { state.removing = [d] }.tag(d.id)
+                            // Lines only separate downloads of the same group. A chosen one has edges of its own.
+                            .listRowSeparator(isChosen || next.map(state.selection.contains) ?? true ? .hidden : .automatic, edges: .bottom)
+                            .listRowBackground(Highlight(isChosen: isChosen).padding(.horizontal, 10).padding(.vertical, 1))
+                    }
                 } header: {
                     HStack {
-                        Text(bunch.title)
+                        Text(bunch.title).accessibilityAddTraits(.isHeader)
                         Spacer()
-                        if let q = bunch.queue { Button(center.isRunning(queue: q) ? "Stop queue" : "Start queue") { center.toggle(queue: q) }.buttonStyle(.plain).foregroundStyle(Palette.water).font(.callout.weight(.medium)) }
+                        if let q = bunch.queue { Button(center.isRunning(queue: q) ? "Stop queue" : "Start queue") { center.toggle(queue: q) }.buttonStyle(.plain).foregroundStyle(Palette.waterText).font(.callout.weight(.medium)) }
                     }
+                    .listRowSeparator(.hidden)
+                    .background { TableFinder(found: state.found) }
                 }
             }
         }
         .listStyle(.inset)
         .alternatingRowBackgrounds(.disabled)
+        .accessibilityLabel("Downloads")
         .animation(.smooth(duration: 0.3), value: bunches.map { $0.rows.map(\.id) })
-        .contextMenu(forSelectionType: UUID.self) { ids in menu(for: center.visible.filter { ids.contains($0.id) }) } primaryAction: { ids in
-            ids.compactMap { center[$0] }.forEach { d in if d.status == .finished { NSWorkspace.shared.open(d.record.file) } else { windows.showProgress(d) } }
-        }
-        .onDeleteCommand { removing = center.visible.filter { selection.contains($0.id) } }
+        .contextMenu(forSelectionType: UUID.self) { ids in menu(for: center.visible.filter { ids.contains($0.id) }) } primaryAction: { ids in state.open(center.visible.filter { ids.contains($0.id) }) }
+        .onKeyPress(keys: [.return, "\u{3}"]) { _ in state.open(state.chosen); return .handled }
+        .onKeyPress(.space) { state.look() ? .handled : .ignored }
+        .onDeleteCommand { state.removing = state.chosen }
         .overlay { if bunches.isEmpty { empty } }
     }
 
     @ViewBuilder private var empty: some View {
-        if !search.isEmpty { ContentUnavailableView.search(text: search) }
-        else if !center.visible.isEmpty { ContentUnavailableView("Nothing here", systemImage: "tray") }
+        if !state.search.isEmpty { ContentUnavailableView.search(text: state.search) }
+        else if !center.visible.isEmpty { nothing }
         else {
+            // Without a browser, no click on a download gets here. That is the first thing to do, and until then the only one in colour.
+            let isFirst = windows.browser?.everConnected == false
             VStack(spacing: 18) {
                 Glyph().fill(Palette.water).frame(width: 64, height: 60)
                 VStack(spacing: 6) {
-                    Text("Ready when you are").font(.title2.weight(.semibold))
-                    Text("Click a download in your browser and it lands here.\nYou can also paste a link, or drop one on this window.").multilineTextAlignment(.center).foregroundStyle(.secondary)
+                    Text(isFirst ? "First, connect your browser" : "Ready when you are").font(.title2.weight(.semibold))
+                    Text("\(isFirst ? "Then every download you click lands here by itself." : "Click a download in your browser and it lands here.")\nYou can also paste a link, or drop one on this window.").multilineTextAlignment(.center).foregroundStyle(.secondary)
                 }
                 HStack {
-                    Button("Add link") { windows.showAdd() }.buttonStyle(.borderedProminent)
-                    if windows.browser?.names.isEmpty == true { Button("Connect a browser") { windows.showBrowserSetup() } }
-                    else { Button("Find downloadable content") { windows.showFinder() } }
+                    if isFirst {
+                        Button("Connect a browser") { windows.showBrowserSetup() }.buttonStyle(.borderedProminent)
+                        Button("Add link") { windows.showAdd() }
+                    } else {
+                        Button("Add link") { windows.showAdd() }.buttonStyle(.borderedProminent)
+                        Button("Find downloadable content") { windows.showFinder() }
+                    }
                 }
                 .controlSize(.large)
             }
         }
+    }
+
+    /// There are downloads, but none of this sort.
+    private var nothing: some View {
+        let (title, symbol, more) = switch state.shelf {
+        case .unfinished: ("All done", "checkmark.circle", "")
+        case .finished: ("Nothing finished yet", "tray", "")
+        case .queue: ("This queue is empty", "tray", "“Download later” puts a download here.")
+        default: ("Nothing here", "tray", "")
+        }
+        return ContentUnavailableView(title, systemImage: symbol, description: more.isEmpty ? nil : Text(more))
     }
 
     @ViewBuilder private func menu(for list: [Download]) -> some View {
@@ -209,11 +307,10 @@ struct MainView: View {
         } else {
             let one = list.count == 1 ? list[0] : nil
             let done = list.filter { $0.status == .finished }, open = list.filter { $0.status != .finished }
-            if let one, one.status == .finished { Button("Open") { NSWorkspace.shared.open(one.record.file) } }
-            if !done.isEmpty { Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting(done.map(\.record.file)) } }
-            if let one = open.first, list.count == 1 { Button("Show progress") { windows.showProgress(one) } }
-            if list.contains(where: \.canResume) { Button(list.allSatisfy { $0.status == .queued } ? "Start now" : "Resume") { list.filter(\.canResume).forEach(center.startNow) } }
-            if list.contains(where: \.canPause) { Button("Pause") { list.filter(\.canPause).forEach(center.pause) } }
+            if let one { Button(one.status == .finished ? "Open" : "Show progress") { state.open([one]) } }
+            if !done.isEmpty { Button("Show in Finder") { state.showInFinder(list) } }
+            if list.contains(where: \.canResume) { Button(state.resumeTitle(for: list)) { state.resume(list) } }
+            if list.contains(where: \.canPause) { Button("Pause") { state.pause(list) } }
             if let one = open.first, list.count == 1, one.hasLink { Button("Update link…") { windows.updateLink(one) } }
             let idle = open.filter { !$0.isRunning }
             if !idle.isEmpty {
@@ -226,29 +323,27 @@ struct MainView: View {
                 Button("Move down") { center.move(Set(list.map(\.id)), by: 1) }
             }
             Divider()
-            Button("Copy link") {
-                Clipboard.put(list.map(\.record.request.url.absoluteString).joined(separator: "\n"))
-            }
+            Button("Copy link") { state.copyLinks(of: list) }
             Button("Export links…") { windows.export(list.map(\.record)) }
             if let page = one?.record.page { Button("Open web page") { NSWorkspace.shared.open(page) } }
             Button("Move to…") { windows.chooseFolder(for: list) }
             if let one, one.status == .finished, one.record.source?.isVideo != false { Button("Check file…") { windows.check(one) } }
-            Button(done.isEmpty ? "Start over" : "Download again") { list.forEach(center.startOver) }
+            Button(done.isEmpty ? "Start over…" : "Download again") { windows.startOver(list) }
             Divider()
-            Button("Remove…") { removing = list }
+            Button("Remove…") { state.removing = list }
         }
     }
 
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
             Menu {
-                Button("Add links…") { windows.showAdd() }
+                Button("Add link…") { windows.showAdd() }
                 Button("Find downloadable content…") { windows.showFinder() }
                 Button("Grab a website…") { windows.showGrab() }
                 Button("Import a list…") { windows.importList() }
-            } label: { Label("Add", systemImage: "plus") } primaryAction: { windows.showAdd() }.help("Add links. Hold for more")
+            } label: { Label("Add", systemImage: "plus") } primaryAction: { windows.showAdd() }.help("Add a link. Hold for more")
             let resumable = center.visible.filter { $0.status == .paused || $0.status == .failed && $0.record.error?.needsFreshLink != true }
-            if center.active.isEmpty {
+            if !center.active.contains(where: \.canPause) {
                 Button { center.resumeAll() } label: { Label("Resume all", systemImage: "play") }.disabled(resumable.isEmpty).help("Resume everything")
             } else {
                 Button { center.pauseAll() } label: { Label("Pause all", systemImage: "pause") }.help("Pause everything")
@@ -258,6 +353,25 @@ struct MainView: View {
             } label: { Label("Sort", systemImage: "arrow.up.arrow.down") }.help("Sort")
         }
     }
+}
+
+/// Finds the table that macOS makes of the list. It marks chosen rows in a strong blue of its own, on which Downpour's colours can't be
+/// read, and there is no other way to switch that off. `Highlight` marks them instead.
+private struct TableFinder: NSViewRepresentable {
+    let found: (NSTableView) -> Void
+
+    final class Probe: NSView {
+        var found: ((NSTableView) -> Void)?
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard window != nil, let table = sequence(first: self as NSView, next: \.superview).first(where: { $0 is NSTableView }) as? NSTableView else { return }
+            table.selectionHighlightStyle = .none
+            found?(table)
+        }
+    }
+
+    func makeNSView(context: Context) -> Probe { let v = Probe(); v.found = found; return v }
+    func updateNSView(_ v: Probe, context: Context) {}
 }
 
 // MARK: - The speed graph
@@ -277,13 +391,14 @@ struct Reservoir: View {
                         LimitMenu(center: center)
                         SleepMenu(center: center)
                     }
+                    .padding(.top, 5) // level with the top of the number
                 }
                 Text(summary).foregroundStyle(.secondary).lineLimit(1)
             }
-            .padding(.horizontal, 18).padding(.vertical, 10)
+            .padding(.horizontal, 18).padding(.top, 7)
             .frame(maxHeight: .infinity, alignment: .top)
         }
-        .frame(height: 134)
+        .frame(height: 116)
         .background(Palette.sky)
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
@@ -304,7 +419,7 @@ struct SpeedCurve: View {
             // Always as wide as the panel, however little has happened yet. The tallest point leaves
             // room for the numbers above it.
             let step = size.width / Double(history.count - 1)
-            let points = history.enumerated().map { CGPoint(x: step * Double($0), y: size.height - 3 - (size.height * 0.4) * $1 / top) }
+            let points = history.enumerated().map { CGPoint(x: step * Double($0), y: size.height - 3 - (size.height * 0.3) * $1 / top) }
             var line = Path()
             line.move(to: points[0])
             for (a, b) in zip(points, points.dropFirst()) {
@@ -361,12 +476,27 @@ struct DownloadRow: View {
         .contentShape(Rectangle())
         .onHover { isHovered = $0 }
         .modifier(DragOut(file: d.status == .finished ? d.record.file : nil))
+        .modifier(Spoken(d: d))
+        .accessibilityAction { windows.main.open([d]) }
+        .accessibilityActions { actions }
+    }
+
+    /// Everything that the buttons do, also while the pointer is elsewhere.
+    @ViewBuilder private var actions: some View {
+        Button(d.status == .finished ? "Open" : "Show progress") { windows.main.open([d]) }
+        if d.status == .finished { Button("Show in Finder") { windows.main.showInFinder([d]) } }
+        else {
+            if d.isRunning { if d.canPause { Button("Pause") { center.pause(d) } } }
+            else if d.record.error?.needsFreshLink != true { Button(d.resumeTitle) { if d.status == .failed { center.begin(d) } else { center.startNow(d) } } }
+            if d.hasLink { Button("Update link") { windows.updateLink(d) } }
+        }
+        Button("Remove", action: remove)
     }
 
     private var details: some View {
         HStack(spacing: 14) {
             if let problem = Words.problem(d) {
-                Text(problem).foregroundStyle(d.tint).lineLimit(2).fixedSize(horizontal: false, vertical: true).help(problem)
+                Text(problem).foregroundStyle(d.ink).lineLimit(2).fixedSize(horizontal: false, vertical: true).help(Words.cause(d))
             } else if d.status == .finished {
                 Text(Words.size(d.total))
                 Text(d.host).lineLimit(1)
@@ -381,7 +511,7 @@ struct DownloadRow: View {
     private struct Share: View {
         let d: Download
         var body: some View {
-            if let p = Words.percent(d.progress) { Text(p).font(.numerals(17)).foregroundStyle(d.tint) }
+            if let p = Words.percent(d.progress) { Text(p).font(.numerals(17)).foregroundStyle(d.ink) }
         }
     }
 
@@ -396,8 +526,8 @@ struct DownloadRow: View {
     private struct Progress: View {
         let d: Download
         var body: some View {
-            Text(d.isElsewhere && d.isRunning ? d.total.map { "About \(Words.size($0))" } ?? d.host : d.total.map { "\(Words.size(d.received)) of \(Words.size($0))" } ?? (d.received > 0 ? Words.size(d.received) : d.host))
-            if d.speed > 0 { Text(Words.speed(d.speed)) } else if d.isRunning || d.record.waitsForData || d.record.tries > 0 { StatusText(d: d).foregroundStyle(d.tint).lineLimit(1).help(Words.status(d)) }
+            Text(d.amount ?? d.host)
+            if d.speed > 0 { Text(Words.speed(d.speed)) } else if d.isRunning || d.record.waitsForData || d.record.tries > 0 { StatusText(d: d).foregroundStyle(d.ink).lineLimit(1).help(Words.status(d)) }
             if let left = Words.time(d.eta), d.speed > 0 { Text("\(left) left") }
             if d.isRunning, let speed = d.live.speedElsewhere { Text(Words.speed(speed)) }
         }
@@ -407,19 +537,50 @@ struct DownloadRow: View {
         switch d.status {
         case .finished:
             if isHovered { icon("xmark", "Remove", remove) }
-            icon("folder", "Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([d.record.file]) }
+            icon("folder", "Show in Finder") { windows.showInFinder([d]) }
         case .failed where d.record.error?.needsFreshLink == true:
             icon("xmark", "Remove", remove).opacity(isHovered ? 1 : 0)
-            Button("Update link") { windows.updateLink(d) }.controlSize(.small).fixedSize()
+            Button("Get new link") { windows.updateLink(d) }.controlSize(.small).fixedSize()
         default:
             if isHovered { icon("xmark", "Remove", remove); if d.hasLink { icon("link", "Update link") { windows.updateLink(d) } } }
-            if d.isRunning { icon("pause.fill", "Pause") { center.pause(d) } }
+            if d.isRunning { if d.canPause { icon("pause.fill", "Pause") { center.pause(d) } } }
             else if d.status == .failed { icon("arrow.clockwise", "Try again") { center.begin(d) } }
             else { icon("play.fill", d.status == .queued ? "Start now" : "Resume") { center.startNow(d) } }
         }
     }
 
     private func icon(_ symbol: String, _ title: String, _ action: @escaping () -> Void) -> some View { IconButton(symbol: symbol, title: title, action: action) }
+}
+
+private extension Download {
+    /// How much there is of it, if anybody knows that yet.
+    @MainActor var amount: String? {
+        if status == .finished { return Words.size(total) }
+        if isElsewhere, isRunning { return total.map { "About \(Words.size($0))" } }
+        return total.map { "\(Words.size(received)) of \(Words.size($0))" } ?? (received > 0 ? Words.size(received) : nil)
+    }
+    @MainActor var resumeTitle: String { status == .failed ? "Try again" : status == .queued ? "Start now" : "Resume" }
+}
+
+/// For VoiceOver, a row is one thing: its name, how far it is, and on request the rest of what it shows. A modifier of its own, so that
+/// the row isn't made again with every percent.
+private struct Spoken: ViewModifier {
+    let d: Download
+    @Environment(\.accessibilityVoiceOverEnabled) private var isVoiceOverOn
+
+    func body(content: Content) -> some View {
+        // Nobody else asks for the rest, and it changes all the time.
+        let hasMore = isVoiceOverOn || Snapshots.isRunning
+        // Without a role, macOS would call it "unknown", and keep the value to itself.
+        content.accessibilityElement(children: .ignore).accessibilityAddTraits(.isButton).accessibilityLabel(d.record.name).accessibilityValue(Words.spoken(d))
+            .modifier(Detail(name: "Amount", text: hasMore ? d.amount : nil)).modifier(Detail(name: "Speed", text: hasMore && d.speed > 0 ? Words.speed(d.speed) : nil))
+            .modifier(Detail(name: "Time left", text: hasMore ? Words.time(d.eta) : nil)).modifier(Detail(name: "From", text: d.host)).modifier(Detail(name: "Note", text: d.record.note))
+    }
+
+    private struct Detail: ViewModifier {
+        let name: LocalizedStringKey, text: String?
+        func body(content: Content) -> some View { content.accessibilityCustomContent(AccessibilityCustomContentKey(name), text.map(Text.init(verbatim:))) }
+    }
 }
 
 /// What a download is doing. The time until its next try goes by without anything happening to it, so this looks at the clock.
@@ -445,7 +606,7 @@ struct DataLimitNote: View {
 
     var body: some View {
         HStack {
-            Label { Text("You have used up \(Words.size(center.settings.quota.bytes)). Downloading goes on \(Words.moment(until)).").fixedSize(horizontal: false, vertical: true) }
+            Label { Text("Your data limit of \(Words.size(center.settings.quota.bytes)) is used up. Downloads continue \(Words.moment(until)).").fixedSize(horizontal: false, vertical: true) }
                 icon: { Image(systemName: "drop.halffull").symbolRenderingMode(.monochrome).foregroundStyle(Palette.water) }
             Spacer()
             Button("Continue now") { center.liftDataLimit() }
@@ -472,11 +633,23 @@ struct IconButton: View {
     }
 }
 
+/// For menus that say how things are. They are grey, so that what has a colour is noticed: a limit that slows everything down.
+private struct QuietLabel: View {
+    let title: String
+    var color: Color?
+
+    var body: some View {
+        // macOS gives the text of a menu a colour of its own, unless it has one already.
+        HStack(spacing: 4) { Text(title); Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold)).accessibilityHidden(true) }
+            .foregroundStyle(color.map(AnyShapeStyle.init) ?? AnyShapeStyle(.secondary)).contentShape(Rectangle())
+    }
+}
+
 struct LimitMenu: View {
     let center: DownloadCenter
 
     var body: some View {
-        Menu(center.settings.limitOn ? "Limited to \(Words.speed(Double(center.settings.limit)))" : "No speed limit") {
+        Menu {
             Toggle("No limit", isOn: Binding { !center.settings.limitOn } set: { _ in center.settings.limitOn = false })
             Divider()
             ForEach([250_000, 500_000, 1_000_000, 2_000_000, 5_000_000, 10_000_000, 25_000_000] as [Int64], id: \.self) { rate in
@@ -485,10 +658,10 @@ struct LimitMenu: View {
                     center.settings.limitOn = true
                 })
             }
+        } label: {
+            QuietLabel(title: center.settings.limitOn ? "Limited to \(Words.speed(Double(center.settings.limit)))" : "No speed limit", color: center.settings.limitOn ? Palette.lightningText : nil)
         }
-        .fixedSize()
-        .menuStyle(.borderlessButton)
-        .foregroundStyle(center.settings.limitOn ? Palette.lightning : .secondary)
+        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
     }
 }
 
@@ -503,11 +676,9 @@ struct SleepMenu: View {
             if LidHelper.hasLid { Toggle("Even with the lid closed, while it is plugged in", isOn: $center.settings.staysAwakeClosed).disabled(!s.staysAwake) }
             Toggle("Then put it to sleep", isOn: $center.settings.sleepsWhenDone)
         } label: {
-            Label(s.sleepsWhenDone ? "Sleeps when done" : isAwake ? "Stays awake" : "May fall asleep", systemImage: s.sleepsWhenDone ? "moon.zzz.fill" : isAwake ? "cup.and.saucer.fill" : "moon.fill")
+            QuietLabel(title: s.sleepsWhenDone ? "Sleeps when done" : isAwake ? "Stays awake" : "May fall asleep")
         }
-        .fixedSize()
-        .menuStyle(.borderlessButton)
-        .foregroundStyle(.secondary)
+        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
         .help(isAwake ? "This Mac doesn’t go to sleep before everything is done" : "This Mac may go to sleep before everything is done")
     }
 }
@@ -518,5 +689,6 @@ extension DownloadCenter {
 
 extension Download {
     @MainActor var canResume: Bool { [.paused, .failed, .queued].contains(status) }
-    @MainActor var canPause: Bool { [.running, .queued].contains(status) }
+    /// Not if everything would be lost. Whoever wants to end that can cancel it.
+    @MainActor var canPause: Bool { status == .queued || isRunning && !isAllOrNothing }
 }

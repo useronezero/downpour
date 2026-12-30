@@ -6,7 +6,8 @@ import path from 'node:path';
 
 export const extensionId = 'fnheghheckheihongclbiippiplcicoc';
 
-export async function launch({ binary, profile, env, host, downloads, headless = true }) {
+/** @param {string} folder an extension that it has from the start, as one that is opened again would. Google's own build ignores this */
+export async function launch({ binary, profile, env, host, downloads, headless = true, folder }) {
   // Chrome and Edge look for helpers in the profile. Brave looks in the home folder, so it gets a
   // pretend one.
   const home = path.join(profile, '../pretend-home'), folders = [path.join(profile, 'NativeMessagingHosts')];
@@ -19,12 +20,13 @@ export async function launch({ binary, profile, env, host, downloads, headless =
     fs.mkdirSync(f, { recursive: true });
     fs.writeFileSync(path.join(f, 'io.github.useronezero.downpour.json'), JSON.stringify({ name: 'io.github.useronezero.downpour', description: 'test', type: 'stdio', path: host, allowed_origins: [`chrome-extension://${extensionId}/`] }));
   }
-  fs.writeFileSync(path.join(profile, 'Default/Preferences'), JSON.stringify({ download: { default_directory: downloads, prompt_for_download: false } }));
+  const preferences = path.join(profile, 'Default/Preferences'); // a browser that has been here before keeps its own
+  if (!fs.existsSync(preferences)) fs.writeFileSync(preferences, JSON.stringify({ download: { default_directory: downloads, prompt_for_download: false } }));
   const p = spawn(binary, [
     `--user-data-dir=${profile}`, '--remote-debugging-pipe', '--enable-unsafe-extension-debugging', '--no-first-run', '--no-default-browser-check',
     // Keeps the test profile away from the real keychain and from Google's services.
     '--use-mock-keychain', '--disable-background-networking', '--disable-sync', '--disable-component-update', '--disable-default-apps',
-    '--autoplay-policy=no-user-gesture-required', '--window-size=1100,800', ...(headless ? ['--headless=new'] : []), 'about:blank',
+    '--autoplay-policy=no-user-gesture-required', '--window-size=1100,800', ...(headless ? ['--headless=new'] : []), ...(folder ? [`--load-extension=${folder}`] : []), 'about:blank',
   ], { env: { ...process.env, ...env }, stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] });
   process.on('exit', () => p.kill('SIGKILL')); // whatever goes wrong
   let log = ''; p.stderr.on('data', d => log += d);

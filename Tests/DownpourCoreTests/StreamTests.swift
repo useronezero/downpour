@@ -184,7 +184,7 @@ final class StreamTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: work.path), [])
 
         XCTAssertEqual(DownloadError(CocoaError(.fileWriteOutOfSpace)), .diskFull(needed: 0))
-        XCTAssertEqual(DownloadError.diskFull(needed: 0).message, "There isn't enough disk space.")
+        XCTAssertEqual(DownloadError.diskFull(needed: 0).message, "There isn’t enough disk space.")
     }
 
     /// The number is there so that people know how much to clear away. One piece isn't enough.

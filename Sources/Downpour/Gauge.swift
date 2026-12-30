@@ -17,10 +17,13 @@ struct Gauge: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.isSeen) private var isSeen
+    /// The Mac is in Low Power Mode. Moving drops cost more than anything else that Downpour shows.
+    @State private var isSaving = ProcessInfo.processInfo.isLowPowerModeEnabled
 
     var body: some View {
         // Before the size is known, there is only rain.
-        Layers(spans: spans, isRaining: isActive && (speed > 0 || spans.isEmpty), pace: speed > 0 && isSeen && !reduceMotion ? 60 + 60 * max(0, log10(speed / 1e4)) : 0, tint: tint, radius: radius)
+        Layers(spans: spans, isRaining: isActive && (speed > 0 || spans.isEmpty), pace: speed > 0 && isSeen && !reduceMotion && !isSaving ? 60 + 60 * max(0, log10(speed / 1e4)) : 0, tint: tint, radius: radius)
+            .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).receive(on: RunLoop.main)) { _ in isSaving = ProcessInfo.processInfo.isLowPowerModeEnabled }
             .accessibilityElement()
             .accessibilityLabel("Progress of each part")
             .accessibilityValue("\(spans.filter { $0.filled >= $0.end }.count) of \(spans.count) parts complete")

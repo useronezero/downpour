@@ -16,7 +16,8 @@ ln -s /Applications "$MOUNT/Applications"
 swift scripts/dmg.swift "$MOUNT"
 rm -rf "$MOUNT/.fseventsd" "$MOUNT/.Trashes"
 sync
-for _ in 1 2 3 4 5; do hdiutil detach "$MOUNT" >/dev/null 2>&1 && { MOUNT=""; break; }; sleep 1; done
+# macOS looks through every new disk, and doesn't let go of it before it is done with that. After a while, it has to: everything is written.
+for n in $(seq 40); do hdiutil detach "$MOUNT" $([ "$n" -gt 20 ] && echo -force) >/dev/null 2>&1 && { MOUNT=""; break; }; sleep 1; done
 [ -z "$MOUNT" ] || { echo "Couldn't close the draft image"; exit 1; }
 rm -f "$OUT"
 hdi convert "$T/draft.dmg" -format UDZO -imagekey zlib-level=9 -o "$OUT" >/dev/null

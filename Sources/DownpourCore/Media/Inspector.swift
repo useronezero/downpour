@@ -81,7 +81,7 @@ public enum MediaInspector {
         let text = String(decoding: data.prefix(4096), as: UTF8.self), stream: Stream
         if text.contains("#EXTM3U") { stream = try await hls(String(decoding: data, as: UTF8.self), base: base, fetcher) }
         else if text.contains("<MPD") || text.contains("\"clip_id\"") { stream = try dash(data, base: base) }
-        else { throw DownloadError.unsupported("This isn't a video Downpour understands.") }
+        else { throw DownloadError.unsupported("This isn’t a video Downpour understands.") }
         guard border.map({ b in stream.pieces.allSatisfy { b.isOpen($0) } }) ?? true else { throw DownloadError.unsupported("This leads to a place where the page has no business.") }
         return stream
     }

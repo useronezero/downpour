@@ -31,6 +31,8 @@ public struct SegmentMap: Equatable {
     public let total: Int64
     public private(set) var segments: [Segment]
     private var nextID: Int
+    /// Where nobody has been yet, if the connections have to stay together, see `keepTogether`, and how much of that is given out at a time.
+    private var frontier: Int64?, stride: Int64 = 0
 
     public init(total: Int64) {
         precondition(total >= 0)
@@ -55,11 +57,12 @@ public struct SegmentMap: Equatable {
     ///   - overdue: connections that have been silent for unusually long. They lose their range as well.
     ///   - delay: how many seconds it will take until this connection gets anything.
     ///   - worth: how many seconds of work there must be on top of that, so that another request is worth it.
+    ///   - pending: how many seconds it will take until a connection that has a range already gets anything.
     ///   - speedOf: bytes per second of a connection, or nil if it is too new to judge.
-    public mutating func claim(by owner: Int, minSplit: Int64, overdue: Set<Int> = [], delay: Double = 0, worth: Double = 1, speedOf: (Int) -> Double?) -> Claim? {
-        func isFree(_ s: Segment) -> Bool { !s.isDone && s.owner == nil }
+    public mutating func claim(by owner: Int, minSplit: Int64, overdue: Set<Int> = [], delay: Double = 0, worth: Double = 1, pending: (Int) -> Double = { _ in 0 }, speedOf: (Int) -> Double?) -> Claim? {
+        func isFree(_ s: Segment) -> Bool { !s.isDone && s.owner == nil && s.start != frontier }
         func isStuck(_ s: Segment) -> Bool { !s.isDone && s.owner.map { $0 != owner && overdue.contains($0) } == true }
-        if let i = segments.firstIndex(where: isFree) ?? segments.firstIndex(where: isStuck) {
+        if let i = freeOne(isFree) ?? advance() ?? segments.firstIndex(where: isStuck) {
             let loser = segments[i].owner
             segments[i].owner = owner
             segments[i].reserved = segments[i].written
@@ -73,7 +76,7 @@ public struct SegmentMap: Equatable {
         var longest = 0.0
         for (i, s) in segments.enumerated() where s.owner != nil && s.owner != owner && s.splittable > 0 {
             let speed = max(s.owner.flatMap(speedOf) ?? average ?? 1, (average ?? 1) * 0.01, 1)
-            let eta = Double(s.splittable) / speed
+            let eta = (s.owner.map(pending) ?? 0) + Double(s.splittable) / speed
             if eta > longest { longest = eta; victim = i }
         }
         guard let v = victim, let victimOwner = segments[v].owner else { return nil }
@@ -87,19 +90,85 @@ public struct SegmentMap: Equatable {
         // Another request costs a few round trips, so leave alone anything that is about to finish.
         guard longest >= worth + delay else { return nil }
 
-        let victimSpeed = speedOf(victimOwner) ?? average
+        // Nobody is faster than somebody else because neither has got anything yet. Otherwise they would take it from each other for ever.
+        let victimSpeed = max(speedOf(victimOwner) ?? average, 1)
         let mySpeed = max(speedOf(owner) ?? average, 1)
-        // Until this one gets anything, the other one goes on alone.
-        let keep = Int64((Double(left) + delay * mySpeed) * victimSpeed / (victimSpeed + mySpeed))
+        // Until this one gets anything, the other one goes on alone. But that one may still be on its way itself.
+        let ahead = pending(victimOwner), keep = Int64((Double(left) + (delay - ahead) * mySpeed) * victimSpeed / (victimSpeed + mySpeed))
 
         if keep < max(64 << 10, Int64(victimSpeed * worth / 2)) {
-            guard mySpeed > victimSpeed * 2, longest > delay * 2 else { return nil }
+            // Far from here, a new connection takes seconds to get going. If one that stands already has nothing to do, it can be done with the last
+            // piece before the other one has begun.
+            guard mySpeed > victimSpeed * 2 && longest > delay * 2 || ahead > delay && delay + Double(left) / mySpeed < longest * 0.7 else { return nil }
             segments[v].owner = owner
             segments[v].reserved = segments[v].written
             return Claim(segment: segments[v], evicted: victimOwner)
         }
         guard left - keep >= min(minSplit, 64 << 10) else { return nil }
         return split(v, keeping: keep, for: owner)
+    }
+
+    /// Some disks can't leave gaps in a file: macOS fills everything in front of the farthest byte with zeros before it goes on. There, the connections
+    /// go through the file from the front, next to each other.
+    /// - Parameter stride: how much each of them gets at a time.
+    public mutating func keepTogether(stride: Int64) {
+        guard let last = segments.last, !last.isDone else { return }
+        self.stride = max(1, stride)
+        guard last.owner != nil || last.reserved > last.start else { frontier = last.start; return }
+        // After a pause, whoever was in front has all that nobody has seen as well. Those who come would share that, all over the file.
+        let cut = last.reserved + self.stride
+        guard last.end - cut > self.stride / 2 else { return }
+        segments[segments.count - 1].end = cut
+        segments.append(Segment(id: nextID, start: cut, end: last.end, written: cut, reserved: cut, owner: nil))
+        nextID += 1
+        frontier = cut
+    }
+
+    /// The next one that nobody has seen.
+    private mutating func advance() -> Int? {
+        guard let f = frontier, let last = segments.last, last.start == f, last.owner == nil else { return nil }
+        // No crumbs at the end.
+        guard last.end - f > stride + stride / 2 else { frontier = nil; return segments.count - 1 }
+        segments[segments.count - 1].end = f + stride
+        segments.append(Segment(id: nextID, start: f + stride, end: last.end, written: f + stride, reserved: f + stride, owner: nil))
+        nextID += 1
+        frontier = f + stride
+        return segments.count - 2
+    }
+
+    /// Of all the ranges that nobody has, the one to begin with. A stream that reaches the end of its own may go on with the next (see `extend`), and
+    /// whoever had just asked for that would have asked in vain. So it isn't the one right behind somebody, but one in the middle of the longest row.
+    private func freeOne(_ isFree: (Segment) -> Bool) -> Int? {
+        var best: (index: Int, size: Int64)?, first: Int?
+        for i in 0...segments.count {
+            if i < segments.count, isFree(segments[i]) { first = first ?? i; continue }
+            guard let a = first else { continue }
+            first = nil
+            let size = segments[a..<i].reduce(0) { $0 + $1.remaining }, isBehind = a > 0 && segments[a - 1].owner != nil && !segments[a - 1].isDone
+            if size > best?.size ?? 0 { best = (isBehind ? a + (i - a) / 2 : a, size) }
+        }
+        return best?.index
+    }
+
+    /// Cuts what is left into as many ranges as there may be connections in the end. Whoever is at work keeps the beginning of what they have,
+    /// and the rest is there for those who come. Otherwise, each of them would cut off a part of what somebody else has asked for already.
+    public mutating func divide(into count: Int, minSplit: Int64) {
+        let page: Int64 = 16 << 10, open = segments.filter { !$0.isDone }, all = open.reduce(0) { $0 + $1.splittable }
+        guard frontier == nil, open.count < count, all >= 2 * minSplit else { return }
+        let size = max(minSplit, all / Int64(count))
+        segments = segments.flatMap { s -> [Segment] in
+            let parts = s.isDone ? 1 : (s.splittable + size / 2) / size
+            guard parts > 1 else { return [s] }
+            var cuts = (1..<parts).map { (s.reserved + s.splittable * $0 / parts + page - 1) / page * page }.filter { $0 > s.reserved && $0 < s.end }
+            cuts = cuts.enumerated().filter { $0.offset == 0 || $0.element > cuts[$0.offset - 1] }.map(\.element)
+            var all = [s]
+            for (i, cut) in cuts.enumerated() {
+                all[all.count - 1].end = cut
+                all.append(Segment(id: nextID, start: cut, end: i + 1 < cuts.count ? cuts[i + 1] : s.end, written: cut, reserved: cut, owner: nil))
+                nextID += 1
+            }
+            return all
+        }
     }
 
     private mutating func split(_ i: Int, keeping keep: Int64, for owner: Int) -> Claim? {
@@ -143,6 +212,7 @@ public struct SegmentMap: Equatable {
     public mutating func extend(_ owner: Int) -> Claim? {
         guard let i = segments.firstIndex(where: { $0.owner == owner }), segments[i].isDone, i + 1 < segments.count,
               segments[i + 1].reserved == segments[i + 1].start, !segments[i + 1].isDone else { return nil }
+        if segments[i + 1].start == frontier { _ = advance() }
         let next = segments.remove(at: i + 1)
         segments[i].end = next.end
         return Claim(segment: segments[i], evicted: next.owner)
@@ -150,6 +220,8 @@ public struct SegmentMap: Equatable {
 
     /// Makes one range out of neighbours that nobody has. Where only one connection is left to fetch them all, it then needs a single request.
     public mutating func joinFree() {
+        // Whoever is alone goes from the front to the end anyway. Until somebody else comes, see `keepTogether`.
+        frontier = nil
         for i in segments.indices.dropLast().reversed() {
             let next = segments[i + 1]
             guard segments[i].owner == nil, !segments[i].isDone, next.owner == nil, !next.isDone, next.reserved == next.start else { continue }

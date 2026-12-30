@@ -32,13 +32,18 @@ func connectToApp() -> Int32? {
     return nil
 }
 
-/// Opens the app, without bringing it in front of the browser. The app leaves a note saying where it is.
-/// Returns false if there is no app any more.
+/// Where the app is, for "open". It leaves a note about that. If it has been moved since, macOS knows where to. Nil if this Mac has none any more.
+func findApp() -> [String]? {
+    if let path = try? String(contentsOfFile: home + "/app-path", encoding: .utf8), FileManager.default.fileExists(atPath: path) { return [path] }
+    // A test must not end up with another copy.
+    guard ProcessInfo.processInfo.environment["DOWNPOUR_HOME"] == nil else { return nil }
+    let id = "io.github.useronezero.downpour", all = LSCopyApplicationURLsForBundleIdentifier(id as CFString, nil)?.takeRetainedValue() as? [URL] ?? []
+    return all.contains { !$0.path.contains("/.Trash/") } ? ["-b", id] : nil
+}
+
+/// Opens the app, without bringing it in front of the browser. Returns false if that isn't possible.
 func openApp() -> Bool {
-    let note = try? String(contentsOfFile: home + "/app-path", encoding: .utf8)
-    let isTest = ProcessInfo.processInfo.environment["DOWNPOUR_HOME"] != nil
-    // If it has been moved since, macOS knows where to. A test must not end up with another copy, though.
-    guard let app = note.flatMap({ FileManager.default.fileExists(atPath: $0) ? [$0] : nil }) ?? (isTest ? nil : ["-b", "io.github.useronezero.downpour"]) else { return false }
+    guard let app = findApp() else { return false }
     let open = Process()
     open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
     // Apps opened this way don't inherit the environment, so tests pass theirs along.
@@ -82,6 +87,8 @@ func toBrowser(_ json: Data) {
     output.withLock { _ = writeAll(1, Data(bytes: &length, count: 4) + json) }
 }
 func toBrowser(_ message: [String: Any]) { if let d = try? JSONSerialization.data(withJSONObject: message) { toBrowser(d) } }
+/// The app can't be reached. Whoever waits for the answer to a message gets to know that by its number.
+func sayOffline(_ id: Any? = nil) { toBrowser(["type": "offline", "id": id ?? NSNull(), "isGone": findApp() == nil]) }
 
 /// Arc, Vivaldi and others all claim to be Chrome, so look at which app started this helper.
 let browserName: String? = {
@@ -94,7 +101,9 @@ let browserName: String? = {
 
 let state = NSLock()
 var app: Int32?
-var greeting: Data?
+/// What the browser says about itself. The app may have been restarted since, so it hears that anew on every connection.
+let introduction = ["hello", "folder"]
+var said: [String: Data] = [:]
 
 /// Passes everything the app says on to the browser until the app goes away.
 func listen(_ fd: Int32) {
@@ -112,22 +121,50 @@ func listen(_ fd: Int32) {
         }
         state.withLock { if app == fd { app = nil } }
         close(fd)
-        toBrowser(["type": "offline"])
+        sayOffline()
+        waitForApp()
     }
 }
 
+let reaching = NSLock() // the browser can have something to say at the moment in which the app comes back
 func reachApp(openIfNeeded: Bool) -> Int32? {
-    if let fd = state.withLock({ app }) { return fd }
-    var fd = connectToApp()
-    if fd == nil, openIfNeeded, openApp() {
-        for _ in 0..<100 where fd == nil { usleep(100_000); fd = connectToApp() }
+    reaching.withLock {
+        if let fd = state.withLock({ app }) { return fd }
+        var fd = connectToApp()
+        if fd == nil, openIfNeeded, openApp() {
+            for _ in 0..<100 where fd == nil { usleep(100_000); fd = connectToApp() }
+        }
+        guard let fd else { return nil }
+        let lines = state.withLock { app = fd; return introduction.compactMap { said[$0] } }
+        listen(fd)
+        for line in lines { _ = writeAll(fd, line) }
+        return fd
     }
-    guard let fd else { return nil }
-    state.withLock { app = fd }
-    listen(fd)
-    // The app may have been restarted, so introduce the browser again.
-    if let greeting { _ = writeAll(fd, greeting) }
-    return fd
+}
+
+/// When the app has been opened again, it should know at once which browser is there, and not only when the next download comes. It doesn't
+/// call the helper, but it puts its socket into this folder. So the folder is watched, which costs nothing, even if it takes days.
+let watching = DispatchQueue(label: "downpour.host.watch")
+var folder: DispatchSourceFileSystemObject? // only on that queue
+func waitForApp() {
+    watching.async {
+        guard folder == nil else { return }
+        let fd = open(home, O_EVTONLY)
+        guard fd >= 0 else { return }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: .write, queue: watching)
+        source.setEventHandler(handler: lookForApp)
+        source.setCancelHandler { close(fd) }
+        source.activate()
+        folder = source
+        lookForApp() // it can have come back in the meantime
+    }
+}
+func lookForApp() {
+    // The socket is there a moment before the app listens to it.
+    for _ in 0..<5 {
+        if reachApp(openIfNeeded: false) != nil { folder?.cancel(); folder = nil; return }
+        usleep(50_000)
+    }
 }
 
 while let header = readExactly(4) {
@@ -143,13 +180,13 @@ while let header = readExactly(4) {
     // Re-encoding guarantees there are no line breaks in it.
     guard var line = try? JSONSerialization.data(withJSONObject: message) else { continue }
     line.append(10)
-    let type = message["type"] as? String ?? ""
-    if type == "hello" { greeting = line }
-    let alreadyConnected = state.withLock { app != nil }
+    let type = message["type"] as? String ?? "", isIntroduction = introduction.contains(type)
+    let alreadyConnected = state.withLock { if isIntroduction { said[type] = line }; return app != nil }
     guard let fd = reachApp(openIfNeeded: message["open"] as? Bool ?? false) else {
-        toBrowser(["type": "offline", "id": message["id"] ?? NSNull()])
+        sayOffline(message["id"])
+        waitForApp()
         continue
     }
-    if type == "hello", !alreadyConnected { continue } // already introduced on connecting
-    if !writeAll(fd, line) { toBrowser(["type": "offline", "id": message["id"] ?? NSNull()]) }
+    if isIntroduction, !alreadyConnected { continue } // already said on connecting
+    if !writeAll(fd, line) { sayOffline(message["id"]) }
 }

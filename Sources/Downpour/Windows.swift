@@ -5,8 +5,21 @@ import UniformTypeIdentifiers
 
 /// Dialogs that appear over the browser and take the keyboard without switching apps.
 private final class FloatingPanel: NSPanel {
-    override var canBecomeKey: Bool { true }
+    /// The keyboard is on its way back to the app that is in use, and none of these should catch it.
+    static var standBack = false
+    /// It asks something that can be answered with Return.
+    var isQuestion = false
+    private var hasKeyboardSince = 0.0
+
+    override var canBecomeKey: Bool { !Self.standBack }
     override func cancelOperation(_ sender: Any?) { performClose(sender) }
+    override func close() { super.close(); Self.standBack = false }
+    override func becomeKey() { super.becomeKey(); hasKeyboardSince = CACurrentMediaTime() }
+
+    /// Whoever presses Return twice, or holds it down, means the question before this one. So for a moment, this one doesn't hear it.
+    func isTooSoon(_ e: NSEvent) -> Bool {
+        isQuestion && [36, 76, 53].contains(e.keyCode) && (e.isARepeat || CACurrentMediaTime() - hasKeyboardSince < 0.5) // Return, Enter, Escape
+    }
 }
 
 /// Whether a window can be seen, for what moves in it. macOS leaves out only the very last step of drawing when a window is
@@ -33,8 +46,14 @@ final class WindowManager: NSObject, NSWindowDelegate {
     private var cards: [UUID: CardState] = [:]
     private(set) var countdown: Countdown?
     private var finders: [String: FinderModel] = [:]
+    /// What is in the window for adding links, while it is open.
+    private(set) var adding: AddModel?
     private(set) lazy var services = ServicesModel(center: center)
+    /// What the main window shows. Each time it opens, it starts with everything.
+    private(set) lazy var main = MainState(center: center, windows: self)
     private var sights: [String: Sight] = [:]
+    /// Those that came while the window was asking. Whoever has said where to keep them knows all there is to know.
+    private var saved = Set<UUID>()
     /// The one below the icon in the menu bar.
     var isPanelOpen = false { didSet { lookAround() } }
 
@@ -45,12 +64,15 @@ final class WindowManager: NSObject, NSWindowDelegate {
         self.center = center; self.engine = engine; self.updater = updater
         super.init()
         lookAround()
+        // The windows themselves would hear of it too late: macOS presses the button that a key belongs to before that.
+        NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in (e.window as? FloatingPanel)?.isTooSoon(e) == true ? nil : e }
     }
 
     // MARK: Full windows
 
     func showMain() {
-        window("main", title: "Downpour", size: NSSize(width: 900, height: 620)) { MainView(center: self.center, windows: self) }
+        if open["main"] == nil { main = MainState(center: center, windows: self) }
+        window("main", title: "Downpour", size: NSSize(width: 900, height: 620)) { MainView(center: self.center, windows: self, state: self.main) }
     }
 
     func showSettings(_ tab: SettingsPane.Tab = .general) {
@@ -73,7 +95,8 @@ final class WindowManager: NSObject, NSWindowDelegate {
         }
         (open["settings"]?.contentViewController as? NSTabViewController)?.selectedTabViewItemIndex = SettingsPane.Tab.allCases.firstIndex(of: tab) ?? 0
         // A window that asks something floats above all others, also above this one, which it may have led to.
-        for case let p as FloatingPanel in open.values where p.isFloatingPanel { p.isFloatingPanel = false; p.level = .normal }
+        // The steps for a browser stay where they are: they are in a corner, and needed in front of the browser.
+        for case let p as FloatingPanel in open.values where p.isFloatingPanel && p !== open["browser"] { p.isFloatingPanel = false; p.level = .normal }
         if Trace.isOn { return Trace.note("window Settings") }
         if !Snapshots.isRunning { NSApp.activate() }
         open["settings"]?.makeKeyAndOrderFront(nil)
@@ -82,7 +105,21 @@ final class WindowManager: NSObject, NSWindowDelegate {
     func showBrowserSetup() {
         guard let browser else { return }
         browser.problems = Browsers.register() // there may be a new browser since the app was opened
-        window("browser", title: "Connect a browser", resizable: false) { BrowserSetupView(link: browser) { self.close("browser") } }
+        // It says so for the first time while its window is still being made.
+        panel("browser", title: "Connect a browser", inCorner: true) { BrowserSetupView(link: browser, keepInView: { on in DispatchQueue.main.async { self.keepSetupInView(on) } }) { self.close("browser") } }
+    }
+
+    /// The steps are done in the browser, with this window next to it. So until that is connected, it stays above everything, wherever
+    /// the browser is, also in full screen. Then it is a window like any other.
+    private func keepSetupInView(_ on: Bool) {
+        guard let p = open["browser"] as? NSPanel else { return }
+        p.isFloatingPanel = on
+        p.level = on ? .floating : .normal
+        p.collectionBehavior = [on ? .canJoinAllSpaces : .moveToActiveSpace, .fullScreenAuxiliary, .participatesInCycle]
+        // A click on a button here leaves the keyboard to the browser, where something may have to be pasted next. Older versions
+        // of macOS only take that click if the window is in use.
+        if #available(macOS 15, *) { p.becomesKeyOnlyIfNeeded = on }
+        if !on { p.styleMask.insert(.miniaturizable) }
     }
 
     func showUpdate() {
@@ -92,17 +129,32 @@ final class WindowManager: NSObject, NSWindowDelegate {
     // MARK: Dialogs
 
     func showAdd() {
-        panel("add", title: "Add links") { AddLinksView { urls in self.close("add"); self.add(urls) } }
+        // It asks about the same.
+        close("copied")
+        let model = adding ?? AddModel(center)
+        adding = model
+        model.look()
+        panel("add", title: "Add link") { AddLinksView(model: model, center: center, windows: self) { [unowned self] in close("add") } }
+        onClose["add"] = { [unowned self] in adding = nil }
     }
 
-    /// Links that were just copied, or found in a piece of a page.
-    func add(_ links: [Links.Copied]) {
-        if links.count == 1 { showNew(for: .init(request: RequestSpec(url: links[0].url))) }
-        else if links.count > 1 { showLinks(links.map { LinkItem(offer: $0.offer, text: $0.text) }, title: "Copied links") }
+    /// Links that were just copied, found in a piece of a page, or entered. One is asked about like any other download. Several are chosen
+    /// from a list.
+    func add(_ links: [Links.Copied], title: String? = "Copied links") {
+        if links.count > 1 { return showLinks(links.map { LinkItem(offer: $0.offer, text: $0.text) }, title: title) }
+        guard let link = links.first else { return }
+        if link.isVideo { return showVideo(on: link.url) }
+        // An address that could also lead to a page is always asked about, because then they may want something that is on it.
+        if center.settings.askBeforeDownload || !Links.isDownload(link.url, settings: center.settings, desk: center.desk) { return showNew(for: link.offer) }
+        let d = center.add(link.offer)
+        center.begin(d)
+        if center.settings.showProgressWindow { showProgress(d) } else { showMain() }
     }
 
     /// Asks in a corner of the screen, without getting in the way of whatever the user is doing.
     func showCopied(_ links: [Links.Copied]) {
+        // If the window for links is open, and nothing has been written there, that is where they go.
+        if let adding { adding.look(); if adding.isFromClipboard { return } }
         close("copied")
         let host = NSHostingController(rootView: CopiedCard(links: links, center: center, windows: self) { [unowned self] in close("copied") })
         host.sizingOptions = [.preferredContentSize]
@@ -123,11 +175,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
         p.orderFrontRegardless()
     }
 
-    /// One link is asked about like any other download. Several are chosen from a list.
-    func add(_ urls: [URL]) {
-        if urls.count == 1 { showNew(for: .init(request: RequestSpec(url: urls[0]))) }
-        else if urls.count > 1 { showLinks(urls.map { LinkItem(offer: .init(request: RequestSpec(url: $0)), text: nil) }, title: nil) }
-    }
+    func add(_ urls: [URL]) { add(urls.map { Links.Copied(url: $0) }, title: nil) }
 
     /// Starts fetching at once and asks where to put it, so the time spent reading the question isn't wasted.
     func showNew(for offer: DownloadCenter.Offer, startNow: Bool = true) {
@@ -143,7 +191,8 @@ final class WindowManager: NSObject, NSWindowDelegate {
     }
 
     func ask(about d: Download) { showCard(d, floating: true) }
-    func showProgress(_ d: Download) { showCard(d, floating: false) }
+    /// - Parameter takesKeyboard: false if nobody has asked for it here, because they may be typing in another app.
+    func showProgress(_ d: Download, takesKeyboard: Bool = true) { showCard(d, floating: false, takesKeyboard: takesKeyboard) }
 
     func updateLink(_ d: Download) {
         showProgress(d)
@@ -151,9 +200,10 @@ final class WindowManager: NSObject, NSWindowDelegate {
     }
 
     private func showCard(_ d: Download, floating: Bool, takesKeyboard: Bool = true) {
-        let key = "card-\(d.id)", state = cards[d.id] ?? CardState()
+        let key = "card-\(d.id)", state = cards[d.id] ?? CardState(d)
         cards[d.id] = state
         panel(key, title: d.isProvisional ? "New download" : d.record.name, floating: floating, takesKeyboard: takesKeyboard) { DownloadCard(d: d, center: self.center, windows: self, state: state) }
+        (open[key] as? FloatingPanel)?.isQuestion = d.isProvisional
         onClose[key] = { [unowned self] in
             cards[d.id] = nil
             // Closing the question means no. Closing anything later only hides it.
@@ -161,19 +211,48 @@ final class WindowManager: NSObject, NSWindowDelegate {
         }
     }
 
-    /// The question has been answered: the same window now shows progress.
+    /// The question has been answered: the same window now shows progress. If everything has come already, that was all.
     /// - Parameter picking: only these files out of a ZIP.
     func accept(_ d: Download, name: String, folder: URL, later: Bool, queue: String = Queue.main, picking: [ZipIndex.Entry]? = nil, files: [String]? = nil) {
+        let isHere = d.status == .finished && picking == nil
+        if isHere { saved.insert(d.id) }
         if let picking { center.confirm(d, picking: picking, folder: folder, later: later, queue: queue) }
         else { center.confirm(d, name: name, folder: folder, later: later, queue: queue, files: files) }
-        guard !later, center.settings.showProgressWindow || d.status == .finished, let w = open["card-\(d.id)"] as? NSPanel else { return closeCard(d) }
+        guard !later, !isHere, center.settings.showProgressWindow, let w = open["card-\(d.id)"] as? FloatingPanel else { return closeCard(d) }
         w.title = d.record.name
+        w.isQuestion = false
         w.isFloatingPanel = false
         w.level = .normal
         w.styleMask.insert(.miniaturizable)
+        passKeyboardOn(from: w)
     }
+    /// Whether the user has said where to keep it when it was here already. To be asked once.
+    func wasSaved(_ d: Download) -> Bool { saved.remove(d.id) != nil }
 
     func closeCard(_ d: Download) { close("card-\(d.id)") }
+    #if DEBUG
+    /// For the pictures.
+    func card(_ d: Download) -> CardState? { cards[d.id] }
+
+    /// For the tests: does what the buttons in the window of a download do, and says what came of it.
+    func tryCard(_ name: String, _ action: String?, as other: String?, in folder: URL?) -> [String: Any] {
+        let d = center.downloads.last { $0.record.name == name }
+        if let d {
+            switch action {
+            case "accept": accept(d, name: other ?? name, folder: folder ?? d.record.folder, later: false)
+            case "choose": if let folder { center.begin(d, in: folder) }
+            case "close": closeCard(d)
+            case "open": openFiles([d])
+            case "show": showInFinder([d])
+            case "open page": openPage(of: d)
+            case "pause all": center.pauseAll()
+            default: break
+            }
+        }
+        return ["status": d.map { "\($0.status)" } ?? "none", "asks": d?.isProvisional ?? false, "isOpen": d.map { open["card-\($0.id)"] != nil } ?? false, "count": center.downloads.count, "lacks": d?.lacksRoom ?? -1,
+                "keyboard": center.downloads.first { "card-\($0.id)" == keyboard }?.record.name ?? keyboard ?? ""]
+    }
+    #endif
 
     /// Comes to the front, but never takes the keyboard from whatever the user is typing in.
     func showComplete(_ d: Download) {
@@ -199,8 +278,126 @@ final class WindowManager: NSObject, NSWindowDelegate {
     }
 
     func failed(_ d: Download) {
+        // Whoever has just clicked on “Save” thinks that it is saved.
+        let mustKnow = wasSaved(d)
         // An open card already shows what went wrong. Otherwise open one, unless it is one of a batch.
-        if open["card-\(d.id)"] == nil, !d.record.inQueue, !d.isProvisional, !isInFinder(d), center.settings.showProgressWindow { showProgress(d) }
+        if open["card-\(d.id)"] == nil, !d.record.inQueue, !d.isProvisional, !isInFinder(d), center.settings.showProgressWindow || mustKnow { showProgress(d, takesKeyboard: false) }
+    }
+
+    // MARK: Who has the keyboard
+
+    /// The tests have no windows on the screen. This is the one that would have the keyboard.
+    private(set) var keyboard: String?
+    private func hasKeyboard(_ w: NSWindow) -> Bool { Trace.isOn ? keyboard == w.identifier?.rawValue : w.isKeyWindow }
+
+    /// The question that has been waiting for the longest time.
+    private func nextQuestion(after w: NSWindow) -> NSWindow? { center.downloads.lazy.filter(\.isProvisional).compactMap { self.open["card-\($0.id)"] }.first { $0 !== w } }
+
+    /// Somebody has clicked on several links in a row, and answers one question after the other. After the last one, they go on in their browser.
+    private func passKeyboardOn(from w: NSWindow, isClosing: Bool = false) {
+        guard hasKeyboard(w), !Snapshots.isRunning else { return }
+        if let next = nextQuestion(after: w) {
+            keyboard = next.identifier?.rawValue
+            if !Trace.isOn { next.makeKeyAndOrderFront(nil); next.orderFrontRegardless() }
+            return
+        }
+        keyboard = nil
+        // If Downpour is the app in use, macOS knows best.
+        guard !Trace.isOn, !NSApp.isActive else { return }
+        FloatingPanel.standBack = true
+        guard !isClosing else { return } // it takes back its word itself
+        // macOS only gives the keyboard back when the window that has it goes away. So it does, and is back before anybody can see that.
+        NSAnimationContext.runAnimationGroup { $0.duration = 0; w.orderOut(nil); w.orderFrontRegardless() }
+        FloatingPanel.standBack = false
+    }
+
+    // MARK: Files and pages
+
+    static func launch(_ url: URL, in app: URL? = nil) {
+        if Trace.isOn { return Trace.note("open \(url.isFileURL ? url.lastPathComponent : url.absoluteString)" + (app.map { " in \($0.deletingPathExtension().lastPathComponent)" } ?? "")) }
+        if let app { NSWorkspace.shared.open([url], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration()) } else { NSWorkspace.shared.open(url) }
+    }
+    func launch(_ url: URL) { Self.launch(url) }
+
+    /// Opens finished files. Returns false if there is nothing to open.
+    @discardableResult func openFiles(_ list: [Download]) -> Bool {
+        let files = files(of: list)
+        files.forEach { Self.launch($0) }
+        return !files.isEmpty
+    }
+
+    @discardableResult func showInFinder(_ list: [Download]) -> Bool {
+        let files = files(of: list)
+        if !files.isEmpty { if Trace.isOn { Trace.note("show \(files.map(\.lastPathComponent).joined(separator: ", "))") } else { NSWorkspace.shared.activateFileViewerSelecting(files) } }
+        return !files.isEmpty
+    }
+
+    /// Whatever opens or shows a finished file comes through here, because by then it may be somewhere else, and macOS says nothing about that.
+    private func files(of list: [Download]) -> [URL] {
+        // Some may still be on their way to another disk.
+        let done = list.filter { $0.status == .finished && $0.record.ready == nil }, files = done.map(\.record.file).filter { FileManager.default.fileExists(atPath: $0.path) }
+        if let d = done.first, files.isEmpty {
+            let isOne = done.count == 1
+            if asks(isOne ? "“\(d.record.name)” isn’t in \(Words.folder(d.record.folder)) any more." : "None of these \(done.count) files is where it was saved.", isOne ? "It was moved or deleted." : "They were moved or deleted.", yes: "Download again", no: "OK") { done.forEach(center.startOver) }
+        }
+        return files
+    }
+
+    /// Opens the page that a download came from, or the link itself if there is none. The next click on it there continues this one.
+    func openPage(of d: Download) {
+        // A video is recognised by itself when it is picked again.
+        if d.record.source == nil { center.awaitLink(for: d) }
+        Self.launch(d.record.page ?? d.record.request.url, in: browser?.listener.flatMap { $0.isUsual ? nil : $0.browser.app })
+    }
+
+    // MARK: Before something is lost
+
+    /// A question where Return and Escape mean the harmless answer.
+    func asks(_ title: String, _ text: String, yes: String, no: String = "Cancel", isLoss: Bool = false) -> Bool {
+        if Trace.isOn { Trace.note("asks \(title)"); return ProcessInfo.processInfo.environment["DOWNPOUR_ANSWER"] == "yes" }
+        // Each button has only one key.
+        let escape = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
+            guard e.keyCode == 53 else { return e }
+            NSApp.stopModal(withCode: .alertFirstButtonReturn)
+            return nil
+        }
+        defer { escape.map(NSEvent.removeMonitor) }
+        NSApp.activate()
+        return Self.alert(title, text, yes: yes, no: no, isLoss: isLoss).runModal() == .alertSecondButtonReturn
+    }
+
+    static func alert(_ title: String, _ text: String, yes: String, no: String, isLoss: Bool) -> NSAlert {
+        let a = NSAlert()
+        a.messageText = title
+        a.informativeText = text
+        a.addButton(withTitle: no).keyEquivalent = "\r"
+        a.addButton(withTitle: yes).hasDestructiveAction = isLoss
+        return a
+    }
+
+    /// Fetches them again from the beginning, unless that is a pity.
+    func startOver(_ list: [Download]) {
+        let lost = list.filter { $0.status != .finished }.reduce(Int64(0)) { $0 + $1.received }
+        if lost > 1_000_000, !asks(Words.startingOver, Words.startingOverCosts(lost), yes: "Start over", isLoss: true) { return }
+        list.forEach(center.startOver)
+    }
+
+    /// What can go on later is no reason to ask. But some servers only send a file from the beginning, and then everything that has come is lost.
+    func mayQuit() -> Bool {
+        // Nobody has said yet where these should go, and what isn't saved is gone.
+        let unsaved = center.downloads.filter { $0.isProvisional && $0.received > 1_000_000 }
+        if let d = unsaved.first {
+            let size = Words.size(unsaved.reduce(0) { $0 + $1.received }), isOne = unsaved.count == 1
+            guard asks("Quit and lose the \(size) of \(isOne ? "“\(d.record.name)”" : "\(unsaved.count) downloads")?", isOne ? "Its window still asks where to save it." : "Their windows still ask where to save them.", yes: "Quit", no: "Don’t quit", isLoss: true) else {
+                ask(about: d)
+                return false
+            }
+        }
+        let lost = center.atStake
+        guard let d = lost.first else { return true }
+        let size = Words.size(lost.reduce(0) { $0 + $1.received })
+        return asks("Quit and lose the \(size) of \(lost.count == 1 ? "“\(d.record.name)”" : "\(lost.count) downloads")?", lost.count == 1 ? "This server only sends the file from the beginning, so it would have to start over." : "Their servers only send them from the beginning, so they would have to start over.",
+                    yes: "Quit", no: "Keep downloading", isLoss: true)
     }
 
     /// Says what is about to happen, so there is time to object.
@@ -213,8 +410,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
             answered(go)
         }
         countdown = new
-        let what = switch action { case .sleep: "put this Mac to sleep"; case .shutDown: "shut this Mac down"; default: "quit" }
-        panel("power", title: "Downloads finished") { CountdownView(message: "Nothing is downloading any more. Downpour will \(what) in", countdown: new) }
+        panel("power", title: "Downloads finished") { CountdownView(action: action, countdown: new) }
         // Closing the window means no.
         onClose["power"] = { new.answer(false) }
     }
@@ -257,6 +453,29 @@ final class WindowManager: NSObject, NSWindowDelegate {
     }
 
     #if DEBUG
+    /// For the tests: where a window is, how far from the lower right corner, and whether it stays above others.
+    func describe(_ key: String) -> [String: Any] {
+        guard let w = open[key] else { return ["isOpen": false] }
+        let area = NSScreen.screens.first { $0.frame.contains(NSPoint(x: w.frame.midX, y: w.frame.midY)) }?.visibleFrame ?? .zero
+        return ["isOpen": true, "isAbove": w.level == .floating, "isEverywhere": w.collectionBehavior.contains(.canJoinAllSpaces), "left": w.frame.minX - area.minX, "right": area.maxX - w.frame.maxX, "bottom": w.frame.minY - area.minY, "width": w.frame.width, "height": w.frame.height]
+    }
+
+    /// For the tests: does something in the window for adding links, and says what it shows.
+    func tryAdd(_ action: String?, _ text: String?) -> [String: Any] {
+        switch action {
+        case "open": showAdd()
+        case "write": adding?.text = text ?? ""; adding?.isDoneTyping = true
+        case "paste": let (text, html) = Clipboard.paste(); adding?.paste(text, html)
+        case "return": if let adding, !adding.links.isEmpty { let links = adding.links; close("add"); add(links) }
+        case "all": if let adding { let links = adding.links; close("add"); center.download(center.add(links.map(\.offer))) }
+        case "close": close("add")
+        default: adding?.look()
+        }
+        guard let m = adding else { return ["isOpen": false, "looks": Clipboard.looks] }
+        return ["isOpen": true, "looks": Clipboard.looks, "text": m.text, "links": m.links.map(\.url.absoluteString), "isCopied": m.isFromClipboard, "isWaiting": m.isLinkWaiting, "button": m.button, "trouble": m.trouble ?? "",
+                "title": m.links.isEmpty ? "" : m.title, "detail": m.links.isEmpty ? "" : m.detail]
+    }
+
     /// For the tests: does something in the window about a page, and says what it shows.
     func tryFinder(on page: String?, _ action: String?) -> [String: Any] {
         guard let (key, model) = finders.first(where: { $0.value.page?.absoluteString == page }) else { return ["windows": finders.count] }
@@ -366,7 +585,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
         open[key]?.makeKeyAndOrderFront(nil)
     }
 
-    private func panel<V: View>(_ key: String, title: String, floating: Bool = true, takesKeyboard: Bool = true, @ViewBuilder _ content: () -> V) {
+    private func panel<V: View>(_ key: String, title: String, floating: Bool = true, takesKeyboard: Bool = true, inCorner: Bool = false, @ViewBuilder _ content: () -> V) {
         if open[key] == nil {
             let host = NSHostingController(rootView: watched(key, content()))
             host.sizingOptions = [.preferredContentSize]
@@ -385,9 +604,12 @@ final class WindowManager: NSObject, NSWindowDelegate {
             p.hidesOnDeactivate = false
             p.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
             adopt(p, key, title)
-            place(p)
+            // By itself, it only gets its size once it is shown, and its place depends on that.
+            p.setContentSize(host.sizeThatFits(in: NSSize(width: 1000, height: 1000)))
+            place(p, inCorner: inCorner)
         }
-        if Trace.isOn { return Trace.note("panel \(title)") }
+        if Trace.isOn { if takesKeyboard { keyboard = key }; return Trace.note("panel \(title)") }
+        if open[key]?.isMiniaturized == true { open[key]?.deminiaturize(nil) }
         // While pictures are taken, somebody may be typing in another app.
         if takesKeyboard, !Snapshots.isRunning { open[key]?.makeKeyAndOrderFront(nil) }
         open[key]?.orderFrontRegardless()
@@ -402,12 +624,14 @@ final class WindowManager: NSObject, NSWindowDelegate {
         open[key] = w
     }
 
-    /// Centred on the screen being used, stepping down and right when there are several.
-    private func place(_ w: NSWindow) {
+    /// Centred on the screen being used, stepping down and right when there are several. Or in its lower right corner, where it is
+    /// least in the way.
+    private func place(_ w: NSWindow, inCorner: Bool = false) {
         let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
         guard let area = screen?.visibleFrame else { return w.center() }
         w.layoutIfNeeded()
-        let others = open.values.filter { $0 is FloatingPanel && $0 !== w && $0.isVisible }.count
+        if inCorner { return w.setFrameOrigin(NSPoint(x: area.maxX - w.frame.width - 20, y: area.minY + 20)) }
+        let others = open.values.filter { $0 is FloatingPanel && $0 !== w && $0 !== open["browser"] && $0.isVisible }.count
         let step = CGFloat(others % 8) * 24
         w.setFrameOrigin(NSPoint(x: area.midX - w.frame.width / 2 + step, y: area.midY - w.frame.height / 2 + area.height * 0.08 - step))
     }
@@ -419,6 +643,15 @@ final class WindowManager: NSObject, NSWindowDelegate {
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) { lookAround() }
+
+    /// Windows grow downwards, and in its corner there is no room for that.
+    func windowDidResize(_ notification: Notification) {
+        guard let w = notification.object as? NSWindow, w === open["browser"], let area = w.screen?.visibleFrame, w.frame.minY < area.minY else { return }
+        w.setFrameOrigin(NSPoint(x: w.frame.minX, y: area.minY + 20))
+    }
+
+    /// Whoever has gone back to copy a link finds it there.
+    func windowDidBecomeKey(_ notification: Notification) { if (notification.object as? NSWindow)?.identifier?.rawValue == "add" { adding?.look() } }
 
     /// Finds out what of all this can be seen.
     private func lookAround() {
@@ -433,6 +666,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         guard let w = notification.object as? NSWindow, let key = w.identifier?.rawValue, open[key] === w else { return }
+        if w is FloatingPanel { passKeyboardOn(from: w, isClosing: true) }
         open[key] = nil
         sights[key] = nil
         lookAround()

@@ -388,8 +388,9 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
             if isFirst { onAddress(address.connections); isFirst = false }
             early = nil
             if f.isNamed == false, let own = address.name { try? Data(FileNaming.sanitize(own).utf8).write(to: name(target)) }
-            // Nothing that the browser said to the file host is meant for this server.
-            let request = RequestSpec(url: address.url)
+            // Nothing that the browser said to the file host is meant for this server. And if it says no, the service has another address, so nobody asks
+            // there again under another name.
+            let request = RequestSpec(url: address.url, userAgent: RequestSpec.defaultUserAgent)
             SegmentedDownload.edit(state(target)) { saved in
                 if saved.finalURL.host != address.url.host { saved.etag = nil; saved.lastModified = nil }
                 saved.finalURL = address.isSecret == true ? address.url.withoutQuery : address.url

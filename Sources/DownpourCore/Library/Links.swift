@@ -7,9 +7,13 @@ public enum Links {
     /// Finds web addresses in pasted text, one or many. Magnet links as well, which name a torrent.
     public static func find(in text: String) -> [URL] {
         var seen = Set<URL>()
-        return text.split(whereSeparator: { $0.isWhitespace || $0 == "\"" || $0 == "<" || $0 == ">" })
-            .flatMap { word in word.contains(":") ? expand(trimmed(word)) : [] } // Whatever has no scheme isn't an address, however many "[1-9000]" there are in a text.
-            .filter { ($0.isMagnet || schemes.contains($0.scheme?.lowercased() ?? "") && $0.host != nil) && seen.insert($0).inserted }
+        return words(of: text).flatMap(addresses).filter { seen.insert($0).inserted }
+    }
+
+    private static func words(of text: String) -> [String] { text.split(whereSeparator: { $0.isWhitespace || $0 == "\"" || $0 == "<" || $0 == ">" }).map(trimmed) }
+    /// Whatever has no scheme isn't an address, however many "[1-9000]" there are in a text.
+    private static func addresses(in word: String) -> [URL] {
+        word.contains(":") ? expand(word).filter { $0.isMagnet || schemes.contains($0.scheme?.lowercased() ?? "") && $0.host?.isEmpty == false } : []
     }
 
     /// Without the full stop or bracket of the sentence around it.
@@ -42,6 +46,57 @@ public enum Links {
         return values.flatMap { expand(pattern.replacingCharacters(in: match, with: $0), room: room / values.count, patterns: patterns - 1) }
     }
 
+    // MARK: What the user enters
+
+    /// The addresses in what somebody has typed or pasted where links go. Nobody types "https://", so it does without.
+    public static func entered(_ text: String) -> [URL] {
+        var seen = Set<URL>()
+        let words = words(of: text)
+        return words.flatMap { word in
+            let found = addresses(in: word)
+            return found.isEmpty && isBare(word, isAlone: words.count == 1) ? addresses(in: "https://" + word) : found
+        }.filter { seen.insert($0).inserted }
+    }
+
+    /// "example.com/rain.zip". In a text, it takes more than a dot in a word.
+    private static func isBare(_ word: String, isAlone: Bool) -> Bool {
+        guard let host = word.range(of: #"^(?:[\p{L}\d](?:[\p{L}\d-]*[\p{L}\d])?\.)+\p{L}{2,}(?=[:/?#]|$)|^localhost(?=[:/])|^\d{1,3}(?:\.\d{1,3}){3}(?=[:/])"#, options: .regularExpression) else { return false }
+        return isAlone || word[host.upperBound...].hasPrefix("/")
+    }
+
+    /// Why nothing can be downloaded from something that has been entered.
+    public enum Obstacle: Equatable, Sendable {
+        /// There is no address in it.
+        case noLink
+        /// Downpour doesn't know this kind: "sftp".
+        case scheme(String)
+        /// Only the page that has made it can do something with it.
+        case insideBrowser
+        case onThisMac
+        /// It is a torrent, and there is no link service.
+        case needsService
+        /// More addresses in one go than `expand` makes.
+        case tooMany
+    }
+
+    /// What there is in it that can't be used, one for each. Words that nobody would take for an address only count if there is nothing else.
+    public static func obstacles(in text: String, desk: ServiceDesk) -> [Obstacle] {
+        let words = words(of: text)
+        let found = words.compactMap { word -> Obstacle? in
+            let start = word.contains(":") ? word.prefix { $0 != ":" }.lowercased() : ""
+            switch start {
+            case "magnet": return desk.isOpen ? nil : .needsService
+            case "blob", "data": return .insideBrowser
+            case "file": return .onThisMac
+            default:
+                guard word.contains("://") || isBare(word, isAlone: words.count == 1) else { return nil }
+                if word.range(of: #"\[\d+-\d+\]"#, options: .regularExpression) != nil, expand(word).isEmpty { return .tooMany }
+                return word.lowercased().hasPrefix(start + "://") && !schemes.contains(start) ? .scheme(start) : nil
+            }
+        }
+        return found.isEmpty && !words.isEmpty && entered(text).isEmpty ? [.noLink] : found
+    }
+
     // MARK: The clipboard
 
     /// Something that was copied and could be downloaded.
@@ -50,37 +105,59 @@ public enum Links {
         /// What the link said, if it was on a page.
         public var text: String?
         public init(url: URL, text: String? = nil) { self.url = url; self.text = text }
-        /// What to ask for. The page of a video isn't worth anything by itself.
+        /// It leads to a page with a video on it, and the video engine gets that.
+        public var isVideo: Bool { MediaInspector.isVideoPage(url) || ContentFinder.video(at: url) != nil }
+        /// What to ask for. The page of a video isn't worth anything by itself, and neither is one that only shows a file.
         public var offer: DownloadCenter.Offer {
-            guard MediaInspector.isVideoPage(url) else { return .init(request: RequestSpec(url: url)) }
+            guard isVideo else {
+                let file = ContentFinder.file(behind: url)
+                return .init(request: RequestSpec(url: file ?? url), page: file == nil ? nil : url)
+            }
             return .init(request: RequestSpec(url: url), name: (text.flatMap { $0.count > 2 ? $0.replacingOccurrences(of: "/", with: "-") : nil } ?? "Video") + ".mp4", source: .tool(page: url, format: "", quality: "best", ext: "mp4"), page: url, needsTitle: true)
         }
         /// What to call it before anybody has asked for it.
         public var name: String {
             if let name = url.magnetName { return name }
             if url.isMagnet { return "Torrent" }
-            let last = url.lastPathComponent
+            let last = Links.fileName(at: url), text = text.flatMap { $0.count > 2 ? $0 : nil }
+            if isVideo { return text ?? "Video" }
             if !(last as NSString).pathExtension.isEmpty { return FileNaming.sanitize(last) }
-            if let text, text.count > 2 { return text }
+            if let text { return text }
             return last.count > 1 ? "\(url.host ?? "")/…/\(last)" : url.host ?? ""
         }
     }
 
-    /// What is worth downloading of something that was copied: links to files, to pages of videos, to file hosts that a link
-    /// service knows, and to torrents. People copy addresses of ordinary pages all day long, and those are left alone.
-    /// - Parameter html: the same piece of a web page as it was written, with all the addresses that nobody sees.
-    public static func copied(text: String?, html: Data?, settings: Settings, desk: ServiceDesk) -> [Copied] {
-        let files = Set(settings.categories.flatMap(\.extensions)).subtracting(settings.skipExtensions), pictures = Set(settings.category(id: "pictures").extensions)
+    /// What is worth downloading of something that was copied: links to files, to videos, to file hosts that a link service knows, and
+    /// to torrents. People copy addresses of ordinary pages all day long, and those are left alone. This goes by the address alone.
+    /// Some links work only once, so nobody asks a server about them.
+    /// - Parameters:
+    ///   - html: the same piece of a web page as it was written, with all the addresses that nobody sees.
+    ///   - isAsked: the user has opened a window for links, so it isn't about everything that they ever copy. Then an address without its
+    ///     "https://" counts as well, a page that shows a file, and a post that may have a video in it.
+    public static func copied(text: String?, html: Data?, settings: Settings, desk: ServiceDesk, isAsked: Bool = false) -> [Copied] {
+        let files = Set(settings.categories.flatMap(\.extensions)).subtracting(settings.skipExtensions)
+        // Next to a text there are always some pictures. And the address of one that a browser shows is mostly copied to be passed on, as that of a text is.
+        let shown = Set(settings.category(id: "pictures").extensions + (isAsked ? [] : ["txt", "md"]))
         func isWorthIt(_ u: URL, isLoose: Bool) -> Bool {
             if u.isMagnet { return desk.isOpen }
-            let ending = u.pathExtension.lowercased()
-            // Next to a text there are always some pictures. Only a link that somebody has copied for itself is about one.
-            return files.contains(ending) && (isLoose || !pictures.contains(ending)) || !desk.services(for: u).isEmpty || MediaInspector.isVideoPage(u)
+            if !desk.services(for: u).isEmpty { return isAsked || !ServiceDesk.isForReading(u) }
+            if ContentFinder.video(at: u) != nil || isAsked && (isPost(u) || ContentFinder.file(behind: u) != nil) { return true }
+            let ending = (fileName(at: u) as NSString).pathExtension.lowercased()
+            return files.contains(ending) && (isLoose || !shown.contains(ending)) && !isAboutFile(u)
         }
-        var seen = Set<URL>(), found: [Copied] = []
+        var seen = Set<URL>(), found: [Copied] = [], prose = 0
         func add(_ u: URL, _ text: String?, isLoose: Bool) { if found.count < 2000, isWorthIt(u, isLoose: isLoose), seen.insert(u).inserted { found.append(Copied(url: u, text: text)) } }
-        let plain = text.map(find) ?? []
-        plain.forEach { add($0, nil, isLoose: true) }
+        if let text {
+            let plain = words(of: text).flatMap { word in
+                let there = addresses(in: word)
+                if there.isEmpty { prose += word.utf16.count + 1 }
+                return there
+            }
+            // Several addresses and nothing else are a list of things to get.
+            plain.forEach { add($0, nil, isLoose: isAsked || prose == 0 && plain.count > 1) }
+            // "old.files/rain.zip" can also be a file in a folder. macOS knows what websites can be called.
+            if isAsked, plain.isEmpty, text.utf8.count < 20_000 { entered(text).filter { isWebsite($0.host ?? "") }.forEach { add($0, nil, isLoose: true) } }
+        }
         if let html, let base = URL(string: "https://nowhere.invalid/") {
             let page = Links.text(of: html)
             for r in PageScan.html(page, at: base).references where (r.kind == .link || r.kind == .media) && r.url.host != base.host {
@@ -89,8 +166,32 @@ public enum Links {
             }
             if page.contains("magnet:?") { find(in: page.replacingOccurrences(of: "&amp;", with: "&")).filter(\.isMagnet).forEach { add($0, nil, isLoose: false) } }
         }
-        return found
+        // Whoever copies a long text isn't after a link that is somewhere in it.
+        return isAsked || prose < 500 * (found.count + 1) ? found : []
     }
+
+    /// Whether an address says by itself that there is something to download. Many don't, and could just as well lead to a page.
+    public static func isDownload(_ url: URL, settings: Settings, desk: ServiceDesk) -> Bool { !copied(text: url.absoluteString, html: nil, settings: settings, desk: desk, isAsked: true).isEmpty }
+
+    /// "rain.zip", also if the address goes on with "/download", as it does at SourceForge.
+    fileprivate static func fileName(at url: URL) -> String {
+        let last = url.lastPathComponent, before = url.deletingLastPathComponent().lastPathComponent
+        return last.lowercased() == "download" && !(before as NSString).pathExtension.isEmpty ? before : last
+    }
+
+    /// "/wiki/File:Rain.ogg" and "/blob/main/rain.zip" are pages about a file, and "/rain.zip/" is a folder. The extension has the same rule, see files.js.
+    private static func isAboutFile(_ url: URL) -> Bool { url.hasDirectoryPath || url.path.range(of: #"/[^/\d:.]{2,30}:[^/]+$|/blob/"#, options: .regularExpression) != nil }
+
+    /// A single post on a site where those often have a video in them. The address doesn't say whether this one has.
+    private static func isPost(_ url: URL) -> Bool { MediaInspector.isVideoPage(url) && ((url.host ?? "") + url.path).range(of: posts, options: .regularExpression) != nil }
+    private static let posts = #"(?i)^(?:(?:www|m|mobile|old|new)\.)?(?:(?:x|twitter)\.com/\w+/status/\d|reddit\.com/(?:r|u|user)/[^/]+/(?:comments|s)/\w|instagram\.com/(?:[^/]+/)?(?:p|reels?)/\w|facebook\.com/(?:(?:reel|share|watch)/|.+/(?:posts|videos)/)\w|linkedin\.com/(?:posts|feed/update)/\w|pinterest\.com/pin/\d|(?:[\w-]+\.)?tumblr\.com/(?:[\w-]+/)?(?:post/)?\d{6}|tiktok\.com/t/\w|v[mt]\.tiktok\.com/\w|twitch\.tv/[^/]+/clip/\w|youtube\.com/clip/\w|(?:vk\.com|ok\.ru)/(?:video|clip)[-/]?\d|soundcloud\.com/(?!(?:you|discover|search|charts|settings)/)[^/]+/(?!sets/|likes|tracks|albums|reposts|comments|follow)\w)"#
+
+    private static func isWebsite(_ host: String) -> Bool {
+        // Nobody writes one with capitals. "Rain.app/Contents/icon.png" is a file on this Mac.
+        guard host == host.lowercased(), let match = sites?.firstMatch(in: host, range: NSRange(host.startIndex..., in: host)) else { return false }
+        return match.range.length == host.utf16.count
+    }
+    private static let sites = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
 
     // MARK: Lists
 

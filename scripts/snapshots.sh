@@ -1,15 +1,18 @@
 #!/bin/bash
 # Saves pictures of every window, filled with made-up downloads. Nothing shows on the screen.
-# Usage: snapshots.sh <output folder> ["finder" for only that window, "keys" to have it used with keyboard and mouse, or "links" for link services and copied links]
+# Usage: snapshots.sh <output folder> [only a part: "main" or "finder" for only that window, "links" for link services and copied links, "browser" for
+# connecting one, "card" for the window of a single download, "add" for adding and choosing links and the panel in the menu bar. Or what is used with
+# real keys and clicks: "list" for the main window, "keys" for that with results, "cardkeys" for that of a single download, "hands" for adding links]
 set -euo pipefail
 cd "$(dirname "$0")/.."; mkdir -p "$1"; OUT="$(cd "$1" && pwd)"; T="$(mktemp -d)"
-trap 'kill $SERVER 2>/dev/null; rm -rf "$T"' EXIT; SERVER=
+trap 'set +e; kill $SERVER 2>/dev/null; rm -rf "$T"' EXIT; SERVER=
 ENGINE=no scripts/build-app.sh debug "$T" 2>&1 | grep -E "error|Built"
 for A in light dark; do
   node scripts/demo-server.mjs 8799 & SERVER=$!; sleep 0.4
-  mkdir -p "$T/$A"; echo "{\"folder\":\"$T/$A/Downloads\",\"showMenuBarIcon\":false}" > "$T/$A/settings.json"
-  DOWNPOUR_APPEARANCE=$A DOWNPOUR_ONLY="${2:-}" DOWNPOUR_HOME="$T/$A" DOWNPOUR_SNAPSHOTS="$OUT" DOWNPOUR_DEMO=http://127.0.0.1:8799 "$T/Downpour.app/Contents/MacOS/Downpour" 2>/dev/null
-  kill $SERVER; wait $SERVER 2>/dev/null || true
-  if [ "${2:-}" = keys ]; then exit; fi
+  # Without an engine of its own, the app would fetch one from GitHub, which are 50 MB each time.
+  mkdir -p "$T/$A"; echo "{\"folder\":\"$T/$A/Downloads\",\"showMenuBarIcon\":false,\"updatesEngine\":false}" > "$T/$A/settings.json"
+  DOWNPOUR_APPEARANCE=$A DOWNPOUR_ONLY="${2:-}" DOWNPOUR_PASTEBOARD="downpour-pictures-$$" DOWNPOUR_HOME="$T/$A" DOWNPOUR_SNAPSHOTS="$OUT" DOWNPOUR_DEMO=http://127.0.0.1:8799 "$T/Downpour.app/Contents/MacOS/Downpour" 2>/dev/null
+  kill $SERVER; wait $SERVER 2>/dev/null || true; rm -rf "$T/$A"
+  if [[ "${2:-}" = *keys || "${2:-}" = list || "${2:-}" = hands ]]; then exit; fi
 done
 ls "$OUT"

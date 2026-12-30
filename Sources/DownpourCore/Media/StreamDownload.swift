@@ -182,7 +182,10 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
         var options = options
         options.connections = lock.withLock { connections }
         options.largestRequest = track.largestRequest
-        let job = SegmentedDownload(spec: track.request, part: part, state: state, options: options, limiters: limiters)
+        // Whoever has looked at the video has said this name, and the address may only be good for that one.
+        var request = track.request
+        request.userAgent = request.userAgent ?? RequestSpec.defaultUserAgent
+        let job = SegmentedDownload(spec: request, part: part, state: state, options: options, limiters: limiters)
         lock.withLock { current = (n, job) }
         do {
             let file = try await job.run { [self] info in

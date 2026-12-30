@@ -4,6 +4,9 @@ import http from 'node:http';
 import zlib from 'node:zlib';
 
 const block = Buffer.alloc(1 << 20, 5);
+// Everything is only a tenth of what its address says, and as much slower. Downpour reserves the room for a whole file at once, and the
+// pictures of all windows would take 4 GB. WHOLE=yes is for those that people get to see.
+const small = process.env.WHOLE === 'yes' ? 1 : 0.1;
 
 /** A ZIP that isn't compressed, so there is something to look inside. */
 function zip(files) {
@@ -54,10 +57,16 @@ http.createServer((q, r) => {
   if (pages[u.pathname]) { r.writeHead(200, { 'content-type': 'text/html' }); return r.end(pages[u.pathname]); }
   if (u.pathname === '/gone.m3u8') { r.writeHead(403); return r.end(); }
   if (u.pathname === '/dies' && (globalThis.t0 ??= Date.now()) + 3500 < Date.now()) { r.writeHead(403); return r.end(); }
+  if (u.pathname === '/members') { r.writeHead(403); return r.end(); }
+  if (u.pathname === '/login' && q.headers.authorization !== `Basic ${Buffer.from('heron:marsh').toString('base64')}`) { r.writeHead(401, { 'www-authenticate': 'Basic realm="Members"' }); return r.end(); }
+  // How fast it is: the app reserves room for every file, so those for pictures are small, and slow in return.
+  const pace = +(u.searchParams.get('pace') ?? 1), share = u.searchParams.has('pace') ? 1 : small;
+  // Sends a file only from the beginning, and quickly, because there is only one connection.
+  if (u.pathname === '/whole') { const size = +u.searchParams.get('size'); r.writeHead(200, { 'content-length': size, 'accept-ranges': 'none' }); let left = size; const go = () => { if (r.destroyed || !left) return r.end(); const n = Math.min(left, 2e6 * pace | 0); left -= n; r.write(block.subarray(0, Math.min(n, block.length))); if (n > block.length) r.write(block.subarray(0, n - block.length)); setTimeout(go, 40); }; return go(); }
   const whole = u.pathname === '/bundle.zip' ? photos : null, made = u.pathname.startsWith('/site/') ? 400_000 + u.pathname.length * 97_311 : 5e6;
-  const size = whole?.length ?? +(u.searchParams.get('size') ?? made); let a = 0, b = size - 1; const m = /bytes=(\d+)-(\d*)/.exec(q.headers.range ?? ''); if (m) { a = +m[1]; if (m[2]) b = Math.min(b, +m[2]); }
+  const isAnother = u.pathname === '/changes' && (globalThis.t1 ??= Date.now()) + 2500 < Date.now(), size = whole?.length ?? Math.ceil((u.searchParams.get('size') ?? made) * share) + isAnother; let a = 0, b = size - 1; const m = /bytes=(\d+)-(\d*)/.exec(q.headers.range ?? ''); if (m) { a = +m[1]; if (m[2]) b = Math.min(b, +m[2]); }
   r.writeHead(m ? 206 : 200, { 'content-length': b - a + 1, 'content-range': `bytes ${a}-${b}/${size}`, 'accept-ranges': 'bytes', etag: '"1"' });
-  const speed = whole ? b - a < 70_000 ? 0 : 2e5 : ['/slow', '/dies'].includes(u.pathname) ? 1.2e6 + Math.random() * 3.5e6 : 0; let left = b - a + 1, dead = false;
+  const speed = whole ? b - a < 70_000 ? 0 : 2e5 : ['/slow', '/dies', '/changes'].includes(u.pathname) ? (1.2e6 + Math.random() * 3.5e6) * pace * share : 0; let left = b - a + 1, dead = false;
   if (u.pathname === '/dies') setTimeout(() => q.socket.destroy(), 3600);
   r.on('close', () => dead = true);
   const go = () => { while (left > 0 && !dead) { const n = Math.min(left, speed ? speed / 25 | 0 : block.length); left -= n; const ok = r.write(whole ? whole.subarray(b + 1 - left - n, b + 1 - left) : block.subarray(0, n)); if (speed) return setTimeout(go, 40); if (!ok) return r.once('drain', go); } if (!dead) r.end(); };

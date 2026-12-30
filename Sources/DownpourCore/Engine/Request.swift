@@ -78,6 +78,9 @@ public struct RequestSpec: Codable, Equatable, Sendable {
     /// Used when a download did not come from a browser. Some servers turn away unknown clients.
     public static let defaultUserAgent =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+    /// For servers that have something else for browsers.
+    static let ownName = "Downpour/" + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1")
+    var hasOwnName: Bool { userAgent?.hasPrefix("Downpour/") == true }
 
     /// Headers that belong to one connection or that the engine sets itself.
     private static let managed: Set<String> = [
@@ -192,24 +195,25 @@ public enum DownloadError: Error, Equatable, Codable, Sendable {
 
     public var message: String {
         switch self {
-        case .http(let code) where code == 404 || code == 410: return "The file isn't on the server any more (\(code))."
+        case .http(let code) where code == 404 || code == 410: return "The file isn’t on the server any more (\(code))."
         case .http(403): return "The server refused access to this file (403)."
         case .http(429): return "The server says there have been too many requests (429). Try again later."
         case .http(let code) where code >= 500: return "The server is having problems (\(code)). Try again later."
         case .http(let code): return "The server answered with an error (\(code))."
-        case .linkExpired(let code): return "This link has expired (\(code)). Update it to carry on where it stopped."
+        case .linkExpired: return "This link has expired. Get a new one and the download goes on."
         case .authRequired: return "This site needs a user name and password."
         case .fileChanged: return "The file on the server has changed since this download started."
         case .cannotResume: return "The server no longer allows this download to be resumed."
         case .differentFile: return "That link leads to a different file. What you already have is safe, so try another link."
         case .sizeMismatch(let expected, let got):
             return "The file ended early: got \(got.formatted(.byteCount(style: .file))) of \(expected.formatted(.byteCount(style: .file)))."
-        case .diskFull(let needed): return "There isn't enough disk space." + (needed > 0 ? " \(needed.formatted(.byteCount(style: .file))) is needed." : "")
-        case .cannotWrite(let why): return "Couldn't write to the download folder: \(why)."
+        case .diskFull(let needed): return "There isn’t enough disk space." + (needed > 0 ? " \(needed.formatted(.byteCount(style: .file))) is needed." : "")
+        case .cannotWrite(let why): // What macOS says is a whole sentence.
+            return "Couldn’t write to the download folder: \(why)" + (why.hasSuffix(".") ? "" : ".")
         case .network(let why): return why
-        case .insecure(let why): return "The connection isn't secure: \(why)"
+        case .insecure(let why): return "The connection isn’t secure: \(why)"
         case .damaged: return "The file keeps arriving damaged. Something between this Mac and the server is changing it."
-        case .protected: return "This video is protected by DRM and can't be downloaded."
+        case .protected: return "This video is protected by DRM and can’t be downloaded."
         case .unsupported(let why), .service(let why): return why
         case .passwordRequired: return "This file has a password."
         }

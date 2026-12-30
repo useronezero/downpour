@@ -25,7 +25,7 @@ struct VideoPageView: View {
                 choices(offer)
                 if let note = offer.note { Text(note).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
             }
-            else if let problem = offer?.problem { Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Palette.lightning).fixedSize(horizontal: false, vertical: true) }
+            else if let problem = offer?.problem { Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Palette.lightningText).fixedSize(horizontal: false, vertical: true) }
             else if isLooking { ProgressView { Text("Looking for the video").foregroundStyle(.secondary) }.frame(maxWidth: .infinity) }
             HStack {
                 // There may be more than the one video. And now and then, somebody does want the page.

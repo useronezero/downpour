@@ -20,6 +20,10 @@ public final class DownloadCenter {
     @ObservationIgnored public var onFinished: ((Download) -> Void)?
     @ObservationIgnored public var onFailed: ((Download, DownloadError) -> Void)?
     @ObservationIgnored public var onQueueDone: ((Queue) -> Void)?
+    @ObservationIgnored public var onAdded: (([Download]) -> Void)?
+    /// What was started together has come to its end: what a queue has worked through, or a few files that the user has chosen at once.
+    /// Without a queue for those.
+    @ObservationIgnored public var onBatchDone: ((_ arrived: [Download], _ failed: [Download], Queue?) -> Void)?
     /// Everything is done, and the user wanted this to happen next: quit, sleep or shut down.
     @ObservationIgnored public var onAllDone: ((WhenDone) -> Void)?
     /// Everything is done, and the user hasn't asked for anything in particular to happen next.
@@ -55,6 +59,9 @@ public final class DownloadCenter {
     @ObservationIgnored private var hasEnded = false
     /// Queues that have downloaded something since they were started.
     @ObservationIgnored private var busyQueues = Set<String>()
+    /// Downloads that were started together. All of them end with one message, and not each with its own.
+    private struct Batch { var queue: String?; var ids: Set<UUID> }
+    @ObservationIgnored private var batches: [Batch] = []
     @ObservationIgnored private var queuesToAdvance = Set<String>()
     /// Downloads whose last job is still putting its things away, whether to go on after that, and what else
     /// is waiting for it.
@@ -78,7 +85,13 @@ public final class DownloadCenter {
         _ = Self.moreOpenFiles
         try? FileManager.default.createDirectory(at: self.home.appendingPathComponent("State"), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let decoder = JSONDecoder()
-        settings = (try? Data(contentsOf: self.home.appendingPathComponent("settings.json"))).flatMap { try? decoder.decode(Settings.self, from: $0) } ?? Settings()
+        var chosen = (try? Data(contentsOf: self.home.appendingPathComponent("settings.json"))).flatMap { try? decoder.decode(Settings.self, from: $0) }
+        if chosen == nil {
+            chosen = Settings()
+            // Whoever has a list, but has never changed a setting, isn't new, and hasn't asked for anything to look at what they copy.
+            if FileManager.default.fileExists(atPath: self.home.appendingPathComponent("downloads.json").path) { chosen!.watchClipboard = false }
+        }
+        settings = chosen!
         if let data = try? Data(contentsOf: self.home.appendingPathComponent("downloads.json")) {
             if let records = try? decoder.decode([Record].self, from: data) {
                 downloads = records.map(Download.init)
@@ -105,6 +118,8 @@ public final class DownloadCenter {
         let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.tick() } }
         RunLoop.main.add(t, forMode: .common) // keeps updating while a menu is open or a window is resized
         timer = t
+        // With a list, somebody who has never changed a setting no longer looks like a new user. What they have now is to stay.
+        if !FileManager.default.fileExists(atPath: home.appendingPathComponent("settings.json").path) { write(settings, to: "settings.json") }
         clearStreams()
         // Complete, but the app was closed before they had been put in their place.
         downloads.filter { $0.status == .finished && $0.record.ready != nil }.forEach(settle)
@@ -176,6 +191,7 @@ public final class DownloadCenter {
         if provisional, case .service(var order) = d.record.source, order.isTorrent { order.asksForFiles = true; d.record.source = .service(order: order) }
         downloads.append(d)
         dirty = true
+        onAdded?([d])
         return d
     }
 
@@ -185,6 +201,7 @@ public final class DownloadCenter {
         let list = offers.map { make($0, &taken) }
         downloads += list
         dirty = true
+        onAdded?(list)
         return list
     }
 
@@ -239,6 +256,12 @@ public final class DownloadCenter {
         return downloads.last { $0 !== d && !$0.isProvisional && $0.record.request.url == d.record.request.url && kind($0) == kind(d) }
     }
 
+    /// What a download will be called if somebody types this. It keeps its type, unless they have typed another.
+    public func name(of d: Download, typed: String) -> String {
+        // A torrent, a website and a choice out of a ZIP can all be folders, where a dot means nothing.
+        d.record.source?.isVideo == false ? typed : FileNaming.renaming(d.record.name, to: typed, types: settings.categories)
+    }
+
     /// The user agreed to a provisional download, perhaps with changes.
     /// - Parameters:
     ///   - queue: the queue to wait in, for "Download later".
@@ -251,34 +274,65 @@ public final class DownloadCenter {
             d.record.source = .service(order: order)
             (d.job as? ServiceDownload)?.decide(files)
         }
-        let sameVolume = Self.volume(folder) == Self.volume(d.record.folder)
-        d.record.name = FileNaming.sanitize(name)
+        let isElsewhere = isOnAnotherDisk(d, than: folder)
+        // Until the server has answered, there is only the link to go by, and that may not say what kind of file it is.
+        if d.record.source == nil, d.record.version == nil, name != d.record.name, nameIsGuess(d) { d.typed = name }
+        d.record.name = FileNaming.sanitize(self.name(of: d, typed: name))
         d.record.needsTitle = false
         d.record.folder = folder
         d.record.category = settings.category(for: d.record.name).id
         dirty = true
         if d.status == .finished { return settle(d) } // it was quicker than the user
-        if !sameVolume, d.record.source == nil {
-            // Finishing on another disk would mean copying the whole file at the end, so move now.
-            let old = d.record.part
-            halt(d) { [self] in
+        if isElsewhere { takeAlong(d, to: folder) { [self] in if later { enqueue([d], to: queue) } else { begin(d) } } }
+        else if later {
+            if d.status == .running { halt(d) { [self] in enqueue([d], to: queue) } } else { enqueue([d], to: queue) }
+        } else if d.status != .running { begin(d) }
+    }
+
+    /// Where there is no room for a file, there may be some in another folder.
+    public func begin(_ d: Download, in folder: URL) {
+        guard d.record.source == nil else { return }
+        let isElsewhere = isOnAnotherDisk(d, than: folder)
+        d.record.folder = folder
+        dirty = true
+        if isElsewhere { takeAlong(d, to: folder) { [self] in begin(d) } } else { begin(d) }
+    }
+
+    /// Whether it is under way on another disk than the one where it is meant to be now.
+    private func isOnAnotherDisk(_ d: Download, than folder: URL) -> Bool {
+        // Where nothing could be saved, nothing will be, although it may be on the same disk.
+        if d.record.source == nil, d.status == .failed, case .cannotWrite? = d.record.error, d.record.received == 0 { return folder != d.record.folder }
+        // The disk that is full is the one with the unfinished file on it, whatever folder has been chosen since.
+        return d.growsInItsFolder && Self.volume(folder) != Self.volume(d.record.source == nil && d.lacksRoom != nil ? d.record.part : d.record.folder)
+    }
+
+    /// Finishing on another disk would mean copying the whole file at the end, so it goes there now.
+    private func takeAlong(_ d: Download, to folder: URL, then next: @escaping @MainActor () -> Void) {
+        let old = d.record.part, source = d.record.source
+        halt(d) { [self] in
+            if let source {
+                let new = work(d.id, for: source, in: folder)
+                try? FileManager.default.createDirectory(at: new.deletingLastPathComponent(), withIntermediateDirectories: true)
+                // Little has arrived by now. If it can't be moved, it stays where it is.
+                if (try? FileManager.default.moveItem(at: old, to: new)) != nil { d.record.part = new }
+            } else {
                 try? FileManager.default.removeItem(at: old)
                 try? FileManager.default.removeItem(at: state(d))
                 d.record.received = 0
                 d.record.part = freePart(d.record.name, in: folder)
-                if later { enqueue([d], to: queue) } else { begin(d) }
             }
-        } else if !sameVolume, let source = d.record.source, case .service = source {
-            halt(d) { [self] in
-                let new = work(d.id, for: source, in: folder)
-                try? FileManager.default.createDirectory(at: new.deletingLastPathComponent(), withIntermediateDirectories: true)
-                // Little has arrived by now. If it can't be moved, it stays where it is.
-                if (try? FileManager.default.moveItem(at: d.record.part, to: new)) != nil { d.record.part = new }
-                if later { enqueue([d], to: queue) } else { begin(d) }
-            }
-        } else if later {
-            if d.status == .running { halt(d) { [self] in enqueue([d], to: queue) } } else { enqueue([d], to: queue) }
-        } else if d.status != .running { begin(d) }
+            next()
+        }
+    }
+
+    /// How much room there is in a folder, which may not be there yet: right now, and once macOS has cleared away what it doesn't need. And how much of
+    /// that the downloads that are under way will still take. Nil if the disk doesn't say.
+    public nonisolated static func room(in folder: URL) -> (now: Int64, most: Int64, taken: Int64)? {
+        var at = folder.standardizedFileURL
+        while at.path != "/", !FileManager.default.fileExists(atPath: at.path) { at.deleteLastPathComponent() }
+        // A URL remembers the answer, so this takes a new one.
+        guard let space = try? URL(fileURLWithPath: at.path).resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeAvailableCapacityForImportantUsageKey]), let now = space.volumeAvailableCapacity.map(Int64.init) else { return nil }
+        return (now, max(now, space.volumeAvailableCapacityForImportantUsage ?? 0), PartFile.promised(in: at))
     }
 
     /// The user only wants some of the files in a ZIP. What has arrived of the archive is of no use for that.
@@ -321,8 +375,8 @@ public final class DownloadCenter {
         // One that has been removed can still have something waiting to be done with it.
         guard d.job == nil, d.status != .finished, downloads.contains(where: { $0 === d }) else { return }
         if let file = d.record.ready {
-            // Everything is there. Only moving it to its folder went wrong.
-            if FileManager.default.fileExists(atPath: file.path) { d.record.status = .finished; d.record.error = nil; return settle(d) }
+            // Everything is there. Only moving it to its folder went wrong. Unless the disk has gone at that moment, and lost what came last.
+            if FileManager.default.fileExists(atPath: file.path), d.record.source != nil || PartFile.gaps(in: file).isEmpty { d.record.status = .finished; d.record.error = nil; return settle(d) }
             d.record.ready = nil
         }
         if dataLimitUntil != nil, !d.isProvisional {
@@ -399,6 +453,7 @@ public final class DownloadCenter {
     /// Starts one that was waiting in a queue. From now on it is on its own.
     public func startNow(_ d: Download) {
         d.record.inQueue = false
+        leaveBatch([d])
         begin(d)
     }
 
@@ -407,15 +462,20 @@ public final class DownloadCenter {
         case .ready(let info):
             d.record.previousRequest = nil
             d.record.previousSource = nil
+            if d.record.source == nil, info.askedAs != nil || d.record.request.hasOwnName { d.record.request.userAgent = info.askedAs }
             d.mime = info.mime
             if d.record.source == nil {
                 d.record.version = FileVersion(etag: info.etag, lastModified: info.lastModified, size: info.total)
                 if let total = info.total { d.record.total = total }
                 // The browser's name wins. Otherwise use the server's, now that it is known.
-                if d.isProvisional || d.record.received == 0, nameIsGuess(d) {
+                var name = (d.isProvisional || d.record.received == 0) && nameIsGuess(d) ? info.suggestedName : nil
+                // Somebody has typed one before that. Then only the ending is missing, if the server has one.
+                if let typed = d.typed, FileNaming.stem(of: info.suggestedName) != info.suggestedName { name = FileNaming.sanitize(FileNaming.renaming(info.suggestedName, to: typed, types: settings.categories)) }
+                d.typed = nil
+                if let name {
                     // The user agreed to replace a file with the old name, not one with this.
-                    if info.suggestedName != d.record.name { d.record.replaces = nil }
-                    d.record.name = info.suggestedName
+                    if name != d.record.name { d.record.replaces = nil }
+                    d.record.name = name
                     let category = settings.category(for: d.record.name)
                     if d.record.folder == settings.folder(for: settings.category(id: d.record.category)) { d.record.folder = settings.folder(for: category) }
                     d.record.category = category.id
@@ -598,6 +658,8 @@ public final class DownloadCenter {
         if let s = d.job?.snapshot(), s.received > 0 || d.record.received == 0 { count(s, for: d); absorb(s, into: d) }
         d.job = nil
         d.record.error = error
+        // It is so large that nothing of it has arrived, not even how large it is.
+        if case .diskFull(let needed) = error, needed > 0, d.record.source == nil, d.record.total == nil, d.record.received == 0 { d.record.total = needed }
         dirty = true
         updateActivity()
         let queue = settings.queue(d.record.queue)
@@ -633,12 +695,14 @@ public final class DownloadCenter {
         if s.received > 0 || s.phase == .downloading { d.recent.received = s.received }
         // How large a video will be is estimated anew with every piece of it.
         if let total = s.total, total != d.record.total, s.totalIsExact || abs(Double(total - (d.record.total ?? 0))) > Double(total) * 0.05 { d.record.total = total }
-        if let r = s.resumable, r != d.record.resumable { d.record.resumable = r }
+        // That it can't go on later is only certain once something arrives.
+        if let r = s.resumable, r != d.record.resumable, r || s.phase == .downloading { d.record.resumable = r }
         if let note = s.note, note != d.record.note { d.record.note = note }
     }
 
     public func pause(_ d: Download) {
         d.record.inQueue = false
+        leaveBatch([d])
         d.record.waitsForData = false
         if d.status == .queued { if runningQueues.contains(d.record.queue) { hasEnded = false }; d.record.status = .paused; dirty = true; return }
         halt(d) {}
@@ -651,11 +715,16 @@ public final class DownloadCenter {
         pausedQueues.forEach { startQueue($0) }
     }
 
+    /// What would have to begin again goes on. Whoever wants to end that can remove it.
     public func pauseAll() {
         pausedQueues = runningQueues
         runningQueues = []
-        for d in downloads where d.isRunning && !d.isProvisional { halt(d, leaving: d.record.inQueue ? .queued : .paused) {} }
+        batches = []
+        for d in downloads where d.isRunning && !d.isProvisional && !d.isAllOrNothing { halt(d, leaving: d.record.inQueue ? .queued : .paused) {} }
     }
+
+    /// What would be lost by quitting now. Hardly anything isn't worth a question, and neither is what nobody can finish anyway.
+    public var atStake: [Download] { active.filter { $0.isAllOrNothing && !$0.isStuck && $0.received > 1_000_000 } }
 
     private func halt(_ d: Download, leaving status: Record.Status = .paused, then next: @escaping @MainActor () -> Void) {
         if stopping[d.id] != nil {
@@ -827,6 +896,8 @@ public final class DownloadCenter {
         }
         guard let match else { return nil }
         awaitingLink[match.id] = nil
+        // A link that was refused from the start has never said what the file is called.
+        if match.record.received == 0, nameIsGuess(match) { rename(match, to: offer.name ?? FileNaming.name(disposition: nil, url: offer.request.url, mime: nil), isGuess: true) }
         replaceLink(match, with: offer.request)
         return match
     }
@@ -903,7 +974,26 @@ public final class DownloadCenter {
     /// Files that the user wants now. A few simply start. More than run at a time take their turn in the main queue, and
     /// then what was waiting there already starts as well.
     public func download(_ list: [Download]) {
-        if list.count <= settings.queue(Queue.main).maxActive { list.forEach(begin) } else { enqueue(list); startQueue() }
+        if list.count > settings.queue(Queue.main).maxActive { enqueue(list); return startQueue() }
+        if list.count > 1 { leaveBatch(list); batches.append(Batch(queue: nil, ids: Set(list.map(\.id)))) }
+        list.forEach(begin)
+    }
+
+    /// Whether it is one of several that were started together. Then nothing is said about it alone.
+    public func isInBatch(_ d: Download) -> Bool { batches.contains { $0.ids.contains(d.id) } }
+
+    private func leaveBatch(_ list: [Download]) { for i in batches.indices { batches[i].ids.subtract(list.map(\.id)) } }
+
+    /// Once a queue is through, its last file can still be on its way to its folder.
+    private func closeBatches() {
+        for b in batches where b.queue.map(runningQueues.contains) != true {
+            let list = downloads.filter { b.ids.contains($0.id) }
+            // One that is starting over has no job for a moment.
+            guard !list.contains(where: { $0.isRunning && !$0.isStuck || stopping[$0.id] != nil || destinations[$0.id] != nil || $0.record.waitsForData }) else { continue }
+            batches.removeAll { $0.queue == b.queue && $0.ids == b.ids }
+            let arrived = list.filter { $0.status == .finished }, failed = list.filter { $0.status == .failed }
+            if !arrived.isEmpty || !failed.isEmpty { onBatchDone?(arrived, failed, b.queue.map(settings.queue)) }
+        }
     }
 
     public func startQueue(_ id: String = Queue.main) {
@@ -916,6 +1006,7 @@ public final class DownloadCenter {
 
     public func stopQueue(_ id: String = Queue.main) {
         if runningQueues.remove(id) != nil { hasEnded = false }
+        batches.removeAll { $0.queue == id }
         for d in downloads where d.isRunning && d.record.inQueue && d.record.queue == id { halt(d, leaving: .queued) {} }
     }
 
@@ -929,6 +1020,8 @@ public final class DownloadCenter {
             if let time = d.record.notBefore, time > now { isWaiting = true; continue }
             guard running < queue.maxActive else { return }
             busyQueues.insert(id)
+            leaveBatch([d])
+            if let i = batches.firstIndex(where: { $0.queue == id }) { batches[i].ids.insert(d.id) } else { batches.append(Batch(queue: id, ids: [d.id])) }
             begin(d)
             if d.isRunning { running += 1 }
         }
@@ -1099,6 +1192,7 @@ public final class DownloadCenter {
         checkDataLimit()
         // Something may have been waiting for another try.
         if ticks % 4 == 0 { runningQueues.forEach(advance); updateActivity() }
+        if !batches.isEmpty { closeBatches() }
         sayGoodbyeIfIdle()
         if clock().timeIntervalSince(lastScheduleCheck) > 5 { checkSchedules() }
         // The engine keeps notes of its own about what has arrived. In the list, that can wait.

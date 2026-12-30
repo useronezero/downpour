@@ -11,6 +11,17 @@ enum Palette {
     static let lightning = dynamic(0xB87400, 0xF2B632)
     static let clay = dynamic(0xB93D2C, 0xF17A66)
 
+    // Words need more contrast than a bar or a number as large as a thumb. Where the background is light, theirs are a little darker.
+    static let waterText = dynamic(0x0B6F87, 0x43B9D3)
+    static let rainText = dynamic(0x4A6E7C, 0x8FB4C1)
+    static let lightningText = dynamic(0x8F5A00, 0xF2B632)
+    /// For words on a button, which is grey in the dark. `clay` could hardly be read there.
+    static let clayButton = dynamic(0xB93D2C, 0xFFCFC5)
+    /// Behind white words and check marks. In the dark, `water` is too bright for that.
+    static let deep = dynamic(0x0E7C96, 0x0E7C96)
+    /// What one of the colours above is for words.
+    static func ink(_ c: Color) -> Color { c == water ? waterText : c == rain ? rainText : c == lightning ? lightningText : c }
+
     private static func dynamic(_ light: UInt32, _ dark: UInt32) -> Color {
         Color(nsColor: NSColor(name: nil) { $0.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua ? NSColor(hex: dark) : NSColor(hex: light) })
     }
@@ -51,16 +62,35 @@ enum Words {
         return Calendar.current.isDateInToday(date) || Calendar.current.isDateInTomorrow(date) ? s.prefix(1).lowercased() + s.dropFirst() : s
     }
 
+    /// "Downloads › Compressed": the last two folders, as Finder calls them. That is enough to find something, and nobody has to read a path.
+    static func folder(_ url: URL) -> String {
+        let fm = FileManager.default, places = [NSHomeDirectory(), "/Volumes", "/"]
+        var names: [String] = [], at = url.standardizedFileURL
+        while names.count < 2, !places.contains(at.path) { names.insert(fm.displayName(atPath: at.path), at: 0); at.deleteLastPathComponent() }
+        return names.isEmpty ? fm.displayName(atPath: at.path) : names.joined(separator: " › ")
+    }
+    /// VoiceOver would read the sign between them as well.
+    static func spoken(folder url: URL) -> String { folder(url).replacingOccurrences(of: " › ", with: ", ") }
+    /// The same in full, for those who want to know exactly.
+    static func path(_ url: URL) -> String { (url.path as NSString).abbreviatingWithTildeInPath }
+
     static func percent(_ p: Double?) -> String? { p.map { "\(Int(($0 * 100).rounded(.down)))%" } }
+
+    /// How far a download is, for VoiceOver. Nothing in it changes every second, or it would never get to the end of a sentence.
+    @MainActor static func spoken(_ d: Download) -> String {
+        let state = problem(d) ?? (d.isRunning && d.phase == .downloading ? "Downloading" : d.status == .queued && d.record.tries > 0 ? "Didn’t work. Trying again soon" : status(d))
+        guard d.status != .finished, let progress = d.progress, progress > 0, let share = percent(progress), !state.contains(share) else { return state }
+        return "\(share), \(state)"
+    }
 
     @MainActor static func status(_ d: Download) -> String {
         switch d.status {
-        case .finished: return "Finished"
+        case .finished: return d.record.ready == nil ? "Finished" : "Moving it to its folder"
         case .queued:
             if let next = d.record.notBefore, d.record.tries > 0 { return "Didn’t work. Trying again in \(time(next.timeIntervalSinceNow) ?? "a moment")" }
-            return d.record.waitsForData ? "Waiting for the data limit" : "In queue"
+            return d.record.waitsForData ? "Held back by your data limit" : "In queue"
         case .paused:
-            if d.record.waitsForData { return "Waiting for the data limit" }
+            if d.record.waitsForData { return "Held back by your data limit" }
             return percent(d.progress).map { "Paused at \($0)" } ?? "Paused"
         case .failed: return d.record.error?.needsFreshLink == true ? "Link expired" : "Stopped"
         case .running:
@@ -74,13 +104,47 @@ enum Words {
         }
     }
 
-    /// One sentence saying what is wrong, if anything is.
-    @MainActor static func problem(_ d: Download) -> String? { d.status == .failed ? d.record.error?.message : nil }
+    /// One sentence saying what is wrong, if anything is, and what helps.
+    @MainActor static func problem(_ d: Download) -> String? {
+        guard d.status == .failed, let error = d.record.error else { return nil }
+        if d.isRefused { return "The site doesn’t give this file to Downpour. You probably have to be signed in there." }
+        if let need = d.lacksRoom { return need == 0 ? "There is no room left for this file." : "This file needs \(size(need)), and there isn’t that much room for it." }
+        guard case .linkExpired = error, d.received > 0 else { return error.message }
+        return "This link has expired. Get a new one and it goes on" + (percent(d.progress).map { " at \($0)." } ?? " from here.")
+    }
+    /// For those who want to know what exactly went wrong.
+    @MainActor static func cause(_ d: Download) -> String {
+        switch d.record.error { case .linkExpired(let code)?, .http(let code)?: "The server answered with \(code)"; default: problem(d) ?? "" }
+    }
+
+    /// Both numbers, so that anybody can see how much is missing. Nothing is broken, so it doesn't sound like that.
+    static func lack(of need: Int64, in room: Room?) -> String {
+        let start = need == 0 ? "This file doesn’t fit." : "This file needs \(size(need))."
+        guard let room else { return start }
+        if need > 0, room.takes(need) { return "\(start.dropLast()), and there is enough room \(room.place) now." }
+        // Otherwise it would look as if there were enough.
+        if need > 0, room.now >= need, !room.mayTake(need) { return "\(start) There are \(size(room.now)) free \(room.place), but other downloads still need \(size(room.taken)) of that." }
+        return "\(start) There are \(size(room.now)) free \(room.place)" + (need > 0 && room.mayTake(need) ? ", and macOS can clear away \(size(room.most - room.now)) more." : ".")
+    }
+
+    // MARK: Before something is lost
+
+    /// Asked about a removal, in the list as well as in the window of a single download.
+    @MainActor static func removal(of list: [Download]) -> String { list.count == 1 ? "Remove “\(list[0].record.name)”?" : "Remove \(list.count) downloads?" }
+    static let removalCosts = "What has been downloaded of unfinished files will be deleted."
+    static let startingOver = "Start over from the beginning?"
+    static func startingOverCosts(_ bytes: Int64) -> String { "The \(size(bytes)) you have will be deleted." }
 }
 
 extension Download {
     /// Whether a new address could be of any use. For a video on a page, Downpour gets that itself.
     @MainActor var hasLink: Bool { switch record.source { case .tool, .site, .service: false; default: true } }
+
+    /// The site has the file, but not for Downpour. A browser that is signed in there usually gets it.
+    @MainActor var isRefused: Bool { status == .failed && record.source == nil && record.error == .http(403) }
+
+    /// Somebody has to sign in first, or knows the password of the file. The window has fields for that.
+    @MainActor var wantsPassword: Bool { switch record.error { case .authRequired?, .passwordRequired?: status == .failed; default: false } }
 
     /// Where it comes from.
     @MainActor var host: String {
@@ -91,12 +155,15 @@ extension Download {
 
     @MainActor var tint: Color {
         switch status {
-        case .failed: record.error?.needsFreshLink == true ? Palette.lightning : Palette.clay
+        case .failed: record.error?.needsFreshLink == true || isRefused || lacksRoom != nil ? Palette.lightning : Palette.clay
         case .running: [.retrying, .offline].contains(phase) ? Palette.lightning : isElsewhere ? Palette.rain : Palette.water
         case .paused, .queued: Palette.rain
         case .finished: Palette.water
         }
     }
+
+    /// The same for its words. The other is for its bar, its columns and its large number.
+    @MainActor var ink: Color { Palette.ink(tint) }
 
     /// The icon Finder would show for this file, before it exists.
     @MainActor var icon: NSImage {
@@ -108,6 +175,32 @@ extension Download {
         }
         if status == .finished, FileManager.default.fileExists(atPath: record.file.path) { return NSWorkspace.shared.icon(forFile: record.file.path) }
         return IconCache.icon(for: record.name)
+    }
+}
+
+/// How much room there is where a folder is.
+struct Room: Equatable {
+    var folder: URL
+    /// Right now, and once macOS has cleared away what it doesn't need.
+    var now: Int64, most: Int64
+    /// What other downloads will still take of that.
+    var taken: Int64
+    /// "on this Mac", or "on “Backup”".
+    var place: String
+
+    /// If nobody knows how much it needs, it takes more than a few crumbs to be worth another try.
+    func takes(_ need: Int64) -> Bool { now - taken >= (need == 0 ? 100_000_000 : need) }
+    func mayTake(_ need: Int64) -> Bool { most - taken >= (need == 0 ? 100_000_000 : need) }
+
+    /// macOS can take a moment to add it all up.
+    static func look(in folder: URL) async -> Room? {
+        await Task.detached {
+            guard let (now, most, taken) = DownloadCenter.room(in: folder) else { return nil }
+            var at = folder
+            while at.path != "/", !FileManager.default.fileExists(atPath: at.path) { at.deleteLastPathComponent() }
+            let disk = try? at.resourceValues(forKeys: [.volumeLocalizedNameKey, .volumeIsRootFileSystemKey]), name = disk?.volumeIsRootFileSystem == true ? nil : disk?.volumeLocalizedName
+            return Room(folder: folder, now: now, most: most, taken: taken, place: name.map { "on “\($0)”" } ?? "on this Mac")
+        }.value
     }
 }
 
@@ -135,9 +228,9 @@ extension View {
 struct ChipStyle: ToggleStyle {
     func makeBody(configuration: Configuration) -> some View {
         Button { configuration.isOn.toggle() } label: {
-            configuration.label.font(.callout).padding(.horizontal, 10).padding(.vertical, 4).contentShape(Capsule())
+            configuration.label.font(.callout).padding(.horizontal, 9).padding(.vertical, 4).contentShape(Capsule())
                 .foregroundStyle(configuration.isOn ? AnyShapeStyle(.white) : AnyShapeStyle(.primary))
-                .background(configuration.isOn ? AnyShapeStyle(Palette.water) : AnyShapeStyle(.quaternary.opacity(0.6)), in: Capsule())
+                .background(configuration.isOn ? AnyShapeStyle(Palette.deep) : AnyShapeStyle(.quaternary.opacity(0.6)), in: Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(configuration.isOn ? .isSelected : [])

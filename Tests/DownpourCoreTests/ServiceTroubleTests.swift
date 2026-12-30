@@ -218,6 +218,16 @@ final class ServiceTroubleTests: XCTestCase {
         XCTAssertEqual(d.status, .finished, "\(String(describing: d.record.error)), asked \(service.calls)")
     }
 
+    /// Where the service has another address, nobody asks the old one again under another name.
+    func testAnAddressThatIsRefusedIsAskedOnce() async throws {
+        let body = Self.noise(400_000, 1), old = try FlexServer { _ in .init(status: 403) }, new = try FlexServer { FlexServer.file(body, $0) }, c = try await center()
+        service.toLink = { _ in .ready(ticket: "", [RemoteFile(id: "1", path: "A.bin", size: 400_000)]) }
+        service.toAddress = { _, n in DirectAddress(url: n == 0 ? old.url() : new.url()) }
+        let d = c.add(.init(request: RequestSpec(url: link))); c.begin(d)
+        try await until { self.isOver(d) }
+        XCTAssertEqual(d.status, .finished, "\(String(describing: d.record.error)), asked \(service.calls)"); XCTAssertEqual(old.log.map { $0.headers["user-agent"] }, [RequestSpec.defaultUserAgent])
+    }
+
     /// Real-Debrid can hand out an address while it is still busy with the file. Then there is nothing behind it.
     func testNothingIsNotTheFile() async throws {
         let body = Self.noise(400_000, 1), server = try FlexServer { q in q.number == 0 ? .init(status: 200) : FlexServer.file(body, q) }, c = try await center()

@@ -2,33 +2,6 @@ import Combine
 import DownpourCore
 import SwiftUI
 
-// MARK: - Adding by hand
-
-struct AddLinksView: View {
-    let add: ([URL]) -> Void
-    @State private var text = ""
-    private var links: [URL] { Links.find(in: text) }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("Paste one or more links")
-                Spacer()
-                PasteButton(payloadType: String.self) { strings in text = strings.joined(separator: "\n") }.controlSize(.small)
-            }
-            TextEditor(text: $text).font(.system(size: 13)).frame(height: 96).scrollContentBackground(.hidden).padding(6)
-                .background(.background, in: RoundedRectangle(cornerRadius: 6)).overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(.separator) }
-            Text(verbatim: "For a numbered series, write the range: https://example.com/photo[01-20].jpg").font(.callout).foregroundStyle(.secondary)
-            HStack {
-                Spacer()
-                Button(links.count > 1 ? "Choose from \(links.count) links" : "Download") { add(links) }.primary().disabled(links.isEmpty)
-            }
-        }
-        .padding(20)
-        .frame(width: 520)
-    }
-}
-
 struct LinkItem: Identifiable {
     let id = UUID()
     var offer: DownloadCenter.Offer
@@ -76,18 +49,10 @@ struct LinksView: View {
                 Button("Select none") { chosen.subtract(shown.map(\.id)) }
             }
             .padding(12)
-            Table(shown) {
-                TableColumn("") { l in
-                    Toggle("Download \(l.name)", isOn: Binding { chosen.contains(l.id) } set: { if $0 { chosen.insert(l.id) } else { chosen.remove(l.id) } }).labelsHidden()
-                }
-                .width(20)
-                TableColumn("Name") { l in
-                    HStack(spacing: 8) { Image(nsImage: IconCache.icon(for: l.name, at: l.offer.request.url)).resizable().frame(width: 16, height: 16); Text(l.name.isEmpty ? l.offer.request.url.host ?? "" : l.name).lineLimit(1).truncationMode(.middle) }
-                }
-                .width(min: 160, ideal: 240)
-                TableColumn("Link text") { Text($0.text ?? "").lineLimit(1).foregroundStyle(.secondary) }.width(min: 80, ideal: 150)
-                TableColumn("Address") { Text($0.offer.request.url.absoluteString).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary) }
-            }
+            // Only links from a page have a text of their own.
+            let texts: [TickTable<LinkItem>.Column] = links.contains { $0.text != nil } ? [.init(title: "Link text", width: 150, cut: .byTruncatingTail) { $0.text ?? "" }] : []
+            TickTable(rows: shown, ticked: $chosen, columns: [.init(title: "Name", width: 240, icon: { IconCache.icon(for: $0.name, at: $0.offer.request.url) }) { $0.name.isEmpty ? $0.offer.request.url.host ?? "" : $0.name }]
+                + texts + [.init(title: "Address", width: 260) { $0.offer.request.url.absoluteString }])
             HStack {
                 Button("Cancel", role: .cancel, action: cancel).keyboardShortcut(.cancelAction)
                 Spacer()
@@ -103,16 +68,21 @@ struct LinksView: View {
 }
 
 struct CountdownView: View {
-    let message: String
+    let action: WhenDone
     let countdown: Countdown
 
     var body: some View {
+        let (what, no, yes) = switch action {
+        case .sleep: ("This Mac goes to sleep", "Stay awake", "Sleep now")
+        case .shutDown: ("This Mac shuts down", "Stay on", "Shut down now")
+        default: ("Downpour quits", "Stay open", "Quit now")
+        }
         VStack(alignment: .leading, spacing: 14) {
-            Text("\(message) \(countdown.left) \(countdown.left == 1 ? "second" : "seconds").").monospacedDigit().fixedSize(horizontal: false, vertical: true)
+            Text("\(what) in \(countdown.left) \(countdown.left == 1 ? "second" : "seconds").").monospacedDigit().fixedSize(horizontal: false, vertical: true)
             HStack {
                 Spacer()
-                Button("Cancel", role: .cancel) { countdown.answer(false) }.keyboardShortcut(.cancelAction)
-                Button("Do it now") { countdown.answer(true) }
+                Button(no, role: .cancel) { countdown.answer(false) }.keyboardShortcut(.cancelAction)
+                Button(yes) { countdown.answer(true) }
             }
         }
         .padding(20)

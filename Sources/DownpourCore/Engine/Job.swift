@@ -152,6 +152,9 @@ extension SegmentedDownload: PartJob {}
 public struct EngineOptions: Sendable {
     public var connections = 16
     public var minSplit: Int64 = 256 << 10
+    /// On a disk that can't leave gaps in a file, the connections stay together, so that macOS doesn't fill it with zeros first. Up to this size, that is
+    /// quicker than the additional requests it takes.
+    public var mostFilled: Int64 = 256 << 20
     /// How many times to retry in a row without receiving a single byte.
     public var maxAttempts = 12
     /// For how long to go on after the last byte, in seconds, if nobody can be reached. That may only be the router, which is starting
@@ -170,6 +173,8 @@ public struct EngineOptions: Sendable {
     public var isSecret = false
     /// The server is known to give out parts of a file. So if it turns down a request, that isn't what it doesn't understand.
     public var knowsRanges = false
+    /// Whether the engine may make connections of its own, where it can.
+    var usesWires = Wire.isOn
 
     public init() {}
 }

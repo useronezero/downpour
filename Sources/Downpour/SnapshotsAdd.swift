@@ -1,0 +1,262 @@
+#if DEBUG
+import AppKit
+import DownpourCore
+import SwiftUI
+
+/// Pictures of the windows where links are added and chosen, and a test that uses them the way a person would.
+extension Snapshots {
+    private static func wait(_ s: Double = 0.5) async { try? await Task.sleep(for: .seconds(s)) }
+    private static let ten = ["dawn-chorus.mp4", "north-loop.pdf", "lapwing.mp3", "reed-warbler.mp3", "marsh.jpg", "field-recordings.zip", "checklist-2026.pdf", "BirdSongID.dmg", "bittern.flac", "tide-table.xlsx"].map { "https://downloads.example.org/marsh/\($0)" }
+
+    static func menuBar(_ app: AppDelegate, _ file: URL) {
+        let panel = NSWindow(contentViewController: NSHostingController(rootView: MenuBarPanel(center: app.center, windows: app.windows) {}))
+        hide(panel)
+        panel.orderFront(nil)
+        save(panel, file)
+        panel.close()
+    }
+
+    static func adding(_ app: AppDelegate, _ base: String, _ folder: URL, _ end: String, _ shoot: (String, String) -> Void) async {
+        let w = app.windows, c = app.center
+        func show(_ name: String, copied: String? = nil, written: String? = nil, isClosed: Bool = false) async {
+            NSPasteboard.pretend(copied)
+            Clipboard.isClosed = isClosed
+            w.showAdd()
+            if let written { w.adding?.text = written; w.adding?.isDoneTyping = true }
+            await wait(isClosed ? 1 : 0.5)
+            shoot("add", "add-\(name)-\(end)")
+            w.close("add")
+            Clipboard.isClosed = false
+        }
+        await show("empty")
+        await show("one", copied: "https://downloads.example.org/marsh/field-recordings-2026.zip")
+        await show("many", copied: ten.joined(separator: "\n"))
+        await show("video", copied: "https://www.youtube.com/watch?v=aqz-KE-bpKQ")
+        await show("long", copied: "https://downloads.example.org/marsh/2026/december/recordings/the-marsh-at-dawn-with-a-very-long-name.zip?key=0a1b2c3d4e5f60718293a4b5c6d7e8f9&expires=1798564779&for=marsh.heron")
+        await show("closed", copied: "https://downloads.example.org/marsh/field-recordings-2026.zip", isClosed: true)
+        await show("page", written: "example.org/marsh/birds")
+        await show("series", written: "https://example.org/marsh/photo[01-20].jpg")
+        await show("wrong", written: "sftp://files.example.org/marsh.zip")
+        await show("torrent", written: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Sounds+of+the+marsh")
+        await show("mixed", written: "https://example.org/a.zip\nblob:https://example.org/1234\nhttps://example.org/b.zip")
+        w.add(ten.map { Links.Copied(url: URL(string: $0)!) })
+        await wait()
+        guard let key = w.open.keys.first(where: { $0.hasPrefix("links-") }), let table = w.open[key]?.contentView.flatMap({ find(TickingTable.self, in: $0) }) else { return print("FAIL no list") }
+        table.selectRowIndexes([1, 2, 3], byExtendingSelection: false)
+        await wait(0.2)
+        shoot(key, "choose-\(end)")
+
+        // The panel in the menu bar. Small files will do for that.
+        menuBar(app, folder.appendingPathComponent("menubar-empty-\(end).png"))
+        func fetch(_ files: [(String, String)]) async {
+            c.settings.showCompleteWindow = false; c.settings.showProgressWindow = false
+            for (name, path) in files {
+                let d = c.add(.init(request: RequestSpec(url: URL(string: base + path)!), name: name)); c.begin(d)
+                for _ in 0..<60 where d.isRunning || d.record.ready != nil { await wait(0.1) }
+            }
+        }
+        await fetch([("Keynote handout.pages", "/quick?size=1900000"), ("annual-report-2026.pdf", "/quick?size=4200000"), ("Field recordings.zip", "/quick?size=8800000")])
+        menuBar(app, folder.appendingPathComponent("menubar-latest-\(end).png"))
+        await fetch([("design-assets.7z", "/gone.m3u8?1"), ("map of the marsh.pdf", "/gone.m3u8?2")])
+        menuBar(app, folder.appendingPathComponent("menubar-help-\(end).png"))
+    }
+
+    /// Key presses and clicks for one window. They go straight there, so nobody at the Mac notices.
+    @MainActor private struct Hands {
+        let window: NSWindow
+        init(_ window: NSWindow) {
+            self.window = window
+            // Otherwise it would take the keyboard from whatever is in use on this Mac.
+            window.styleMask.remove(.nonactivatingPanel)
+            window.makeKeyAndOrderFront(nil)
+        }
+        func press(_ key: Character, _ code: UInt16 = 0, _ flags: NSEvent.ModifierFlags = []) async {
+            for type in [NSEvent.EventType.keyDown, .keyUp] {
+                NSApp.postEvent(NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, characters: String(key), charactersIgnoringModifiers: String(key), isARepeat: false, keyCode: code)!, atStart: false)
+            }
+            await wait(0.12)
+        }
+        func write(_ text: String) async { for c in text { await press(c) } }
+        /// Does what the Edit menu does.
+        func choose(_ command: Selector) async { window.firstResponder?.tryToPerform(command, with: nil); await wait(0.12) }
+        func mouse(_ type: NSEvent.EventType, _ p: NSPoint, _ flags: NSEvent.ModifierFlags = [], count: Int = 1) {
+            NSApp.postEvent(NSEvent.mouseEvent(with: type, location: p, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: count, pressure: 1)!, atStart: false)
+        }
+        func click(_ p: NSPoint, _ flags: NSEvent.ModifierFlags = []) async { mouse(.leftMouseDown, p, flags); mouse(.leftMouseUp, p, flags); await wait(0.15) }
+    }
+
+    /// What VoiceOver finds in a window: "AXButton Open rain.zip". SwiftUI only has an answer once somebody has asked for it like this.
+    private static func voices(in view: NSView?) async -> [String] {
+        NSApp.perform(NSSelectorFromString("accessibilitySetValue:forAttribute:"), with: true as NSNumber, with: "AXEnhancedUserInterface")
+        await wait(0.6)
+        var all: [String] = []
+        func look(at thing: Any, _ depth: Int) {
+            guard depth < 20, let thing = thing as? NSObject else { return }
+            func ask(_ what: String) -> Any? { let s = NSSelectorFromString("accessibility" + what); return thing.responds(to: s) ? thing.perform(s)?.takeUnretainedValue() : nil }
+            all.append([ask("Role"), ask("Label"), ask("Value")].compactMap { $0.map { "\($0)" } }.joined(separator: " "))
+            (ask("Children") as? [Any] ?? []).forEach { look(at: $0, depth + 1) }
+        }
+        if let view { look(at: view, 0) }
+        return all
+    }
+
+    /// Uses the windows with real key presses and clicks, and says what came of it.
+    static func hands(_ app: AppDelegate, _ base: String) async {
+        await adds(app, base)
+        await chooses(app, base)
+        await drags(app, base)
+    }
+
+    private static func adds(_ app: AppDelegate, _ base: String) async {
+        let w = app.windows, one = "https://downloads.example.org/rain.zip", other = "https://downloads.example.org/fog.zip"
+        NSPasteboard.pretend(one)
+        w.showAdd()
+        await wait()
+        guard let window = w.open["add"], let model = w.adding, let field = window.contentView.flatMap({ find(NSTextView.self, in: $0) }) else { return print("FAIL no window for links") }
+        let hands = Hands(window)
+        let said = await voices(in: window.contentView)
+        await check("VoiceOver finds the question, the field, what is in it, and the button", said.contains { $0.contains("What would you like to download?") } && said.contains("AXTextArea Links " + one) && said.contains { $0.contains("rain.zip, downloads.example.org") && $0.contains("clipboard") } && said.contains { $0.hasPrefix("AXButton Download") }, said)
+        await check("the link is there, and selected", field.string == one && field.selectedRange().length == one.count && window.firstResponder === field, (field.string, field.selectedRange(), window.firstResponder as Any))
+        await hands.write("sftp")
+        await check("typing replaces it", model.text == "sftp" && !model.isFromClipboard, model.text)
+        await check("nobody is told what is wrong while they type", !model.isDoneTyping)
+        await check("but soon after", model.isDoneTyping && model.trouble != nil, model.trouble as Any)
+        await hands.press("\r", 36)
+        await check("Return does nothing with that", w.open["add"] === window && model.text == "sftp", model.text)
+        NSPasteboard.pretend(other)
+        await hands.choose(#selector(NSResponder.selectAll(_:))); await hands.choose(#selector(NSText.paste(_:)))
+        await check("pasting replaces it", model.text == other && model.links.count == 1, model.text)
+        await hands.choose(#selector(NSText.paste(_:)))
+        await check("a second link goes on a line of its own", model.text == other + "\n" + other && model.links.count == 1, model.text)
+        let low = field.enclosingScrollView!.frame.height
+        NSPasteboard.pretend(ten.joined(separator: "\n"))
+        await hands.choose(#selector(NSText.paste(_:)))
+        await check("there is room for many", model.links.count == 11 && field.enclosingScrollView!.frame.height > low + 60, (model.links.count, low, field.enclosingScrollView!.frame.height))
+        await hands.press("\u{1b}", 53)
+        await check("Escape closes it", w.open["add"] == nil && w.adding == nil)
+
+        // The first click of the day: copy, open, Return.
+        NSPasteboard.pretend(base + "/bundle.zip")
+        w.showAdd()
+        await wait()
+        if let window = w.open["add"] { await Hands(window).press("\r", 36) }
+        await check("Return is all it takes", w.open["add"] == nil && w.open.keys.contains { $0.hasPrefix("card-") }, Array(w.open.keys))
+        w.open.filter { $0.key.hasPrefix("card-") }.values.forEach { $0.close() }
+        let dock = app.applicationDockMenu(NSApp)?.items.first
+        if let act = dock?.action { app.perform(act) }
+        await check("the menu of the Dock icon opens it as well", dock?.title == "Add link…" && w.open["add"] != nil)
+        w.close("add")
+    }
+
+    private static func chooses(_ app: AppDelegate, _ base: String) async {
+        let w = app.windows
+        w.add(ten.map { Links.Copied(url: URL(string: $0)!) })
+        await wait()
+        guard let window = w.open.first(where: { $0.key.hasPrefix("links-") })?.value, let table = window.contentView.flatMap({ find(TickingTable.self, in: $0) }) else { return print("FAIL no list") }
+        let hands = Hands(window), up = Character(UnicodeScalar(NSUpArrowFunctionKey)!), down = Character(UnicodeScalar(NSDownArrowFunctionKey)!), arrows: NSEvent.ModifierFlags = [.numericPad, .function]
+        func ticks() -> [Int] { (0..<table.numberOfRows).filter(table.showsTick) }
+        func place(_ n: Int, _ x: Double) -> NSPoint { let r = table.convert(table.rect(ofRow: n), to: nil); return NSPoint(x: r.minX + x, y: r.midY) }
+        let all = Array(0..<10)
+        await check("the list has the keyboard", window.firstResponder === table, window.firstResponder as Any)
+        await check("everything is ticked at first", ticks() == all, ticks())
+        await hands.click(place(2, 200))
+        await check("a click on a line takes its tick away", ticks() == all.filter { $0 != 2 } && table.selectedRowIndexes == [2], (ticks(), table.selectedRowIndexes))
+        await wait(0.6); await hands.click(place(2, table.bounds.width - 30))
+        await check("another, elsewhere on it, brings it back", ticks() == all, ticks())
+        await wait(0.6); await hands.click(place(3, 30))
+        await check("the box is a part of the line", ticks() == all.filter { $0 != 3 }, ticks())
+        await wait(0.6); await hands.click(place(7, 300), .shift)
+        await check("Shift does the same to all between", ticks() == [0, 1, 2, 8, 9] && table.selectedRowIndexes == IndexSet(3...7), (ticks(), table.selectedRowIndexes))
+        await wait(0.6); await hands.click(place(5, 30))
+        await check("the box of one that is marked stands for all that are", ticks() == all, ticks())
+        await hands.press(" ", 49)
+        await check("so does Space", ticks() == [0, 1, 2, 8, 9], ticks())
+        await wait(0.6); await hands.click(place(0, 200), .command)
+        await check("Command-click changes only this one", ticks() == [1, 2, 8, 9] && table.selectedRowIndexes == [0, 3, 4, 5, 6, 7], (ticks(), table.selectedRowIndexes))
+        await wait(0.6); await hands.click(place(9, 200))
+        await hands.press(up, 126, arrows); await hands.press(" ", 49)
+        await check("arrow keys and Space", ticks() == [1, 2] && table.selectedRowIndexes == [8], (ticks(), table.selectedRowIndexes))
+        await hands.press(up, 126, arrows); await hands.press(down, 125, arrows.union(.shift)); await hands.press(" ", 49)
+        await check("Shift and an arrow key", ticks() == [1, 2, 7, 8] && table.selectedRowIndexes == [7, 8], (ticks(), table.selectedRowIndexes))
+        await hands.choose(#selector(NSResponder.selectAll(_:)))
+        await check("Command-A ticks everything", ticks() == all, ticks())
+        let said = await voices(in: table.view(atColumn: 0, row: 0, makeIfNecessary: true))
+        await check("VoiceOver finds the boxes", said.contains("AXCheckBox Download dawn-chorus.mp4 1"), said)
+        window.close()
+
+        let had = app.center.visible.count
+        w.add((1...3).map { Links.Copied(url: URL(string: base + "/bundle.zip?\($0)")!) })
+        await wait()
+        guard let window = w.open.first(where: { $0.key.hasPrefix("links-") })?.value, let table = window.contentView.flatMap({ find(TickingTable.self, in: $0) }) else { return print("FAIL no second list") }
+        let again = Hands(window), first = table.convert(table.rect(ofRow: 0), to: nil)
+        await again.click(NSPoint(x: first.minX + 200, y: first.midY)); await again.press("\r", 36)
+        await check("Return downloads what is ticked", app.center.visible.count == had + 2 && !w.open.keys.contains { $0.hasPrefix("links-") }, app.center.visible.count - had)
+        app.center.remove(app.center.visible, deleteFiles: false)
+        w.open["main"]?.close()
+
+        // The files of a website come one after the other.
+        w.showGrab(start: base + "/site/")
+        guard let site = w.open.first(where: { $0.key.hasPrefix("grab-") })?.value else { return print("FAIL no website") }
+        let there = Hands(site)
+        await wait(); await there.choose(#selector(NSResponder.selectAll(_:))); await there.write(base + "/site/"); await there.press("\r", 36)
+        func files() -> TickingTable? { site.contentView.flatMap { find(TickingTable.self, in: $0) } }
+        await check("the files of a website have the keyboard once there are some", (files()?.numberOfRows ?? 0) > 5 && site.firstResponder === files(), (files()?.numberOfRows as Any, site.firstResponder as Any))
+        await there.press(down, 125, arrows); await there.press(" ", 49)
+        await check("and are unticked with it", files()?.showsTick(0) == false && files()?.showsTick(1) == true)
+        site.close()
+
+        // As many as there can be.
+        let many = Links.expand("https://downloads.example.org/marsh/[0001-9000].jpg").map { Links.Copied(url: $0) }, began = CACurrentMediaTime()
+        w.add(many)
+        guard let crowd = w.open.first(where: { $0.key.hasPrefix("links-") })?.value, let lines = crowd.contentView.flatMap({ find(TickingTable.self, in: $0) }) else { return print("FAIL no third list") }
+        crowd.contentView!.layoutSubtreeIfNeeded()
+        let opened = CACurrentMediaTime(); lines.selectAll(nil); crowd.contentView!.layoutSubtreeIfNeeded()
+        let ticked = CACurrentMediaTime(); for y in stride(from: 0, to: 60_000, by: 300) { lines.scroll(NSPoint(x: 0, y: y)); crowd.contentView!.layoutSubtreeIfNeeded() }
+        print(String(format: "     9000 links: %.0f ms to open, %.0f ms to tick all, %.1f ms for each page", (opened - began) * 1000, (ticked - opened) * 1000, (CACurrentMediaTime() - ticked) * 5))
+        crowd.close()
+    }
+
+    /// A file is dragged out of the panel in the menu bar. Nothing leaves the window here: whether AppKit begins to drag is all there is to know.
+    private static func drags(_ app: AppDelegate, _ base: String) async {
+        let c = app.center, w = app.windows
+        let d = c.add(.init(request: RequestSpec(url: URL(string: base + "/quick?size=300000&pace=1")!), name: "rain.zip")); c.begin(d)
+        for _ in 0..<60 where d.status != .finished || d.record.ready != nil { await wait(0.1) }
+        w.closeCard(d)
+        var opened = 0, dragged = 0
+        let window = NSWindow(contentViewController: NSHostingController(rootView: MenuBarPanel(center: c, windows: w) { opened += 1 }))
+        hide(window); window.orderFront(nil); await wait()
+        if let m = class_getInstanceMethod(NSView.self, #selector(NSView.beginDraggingSession(with:event:source:))) {
+            method_setImplementation(m, imp_implementationWithBlock({ _, items, _, _ in dragged += items.count; return NSDraggingSession() } as @convention(block) (AnyObject, NSArray, NSEvent, AnyObject) -> NSDraggingSession))
+        }
+        let hands = Hands(window), row = NSPoint(x: 120, y: window.contentView!.bounds.height - 26)
+        hands.mouse(.leftMouseDown, row); await wait(0.1)
+        for x in 1...8 { hands.mouse(.leftMouseDragged, NSPoint(x: row.x + Double(x) * 6, y: row.y - Double(x) * 4)); await wait(0.03) }
+        hands.mouse(.leftMouseUp, NSPoint(x: row.x + 60, y: row.y - 40)); await wait(0.2)
+        await check("a file can be dragged out of the menu bar, which doesn’t open it", dragged == 1 && opened == 0, (dragged, opened))
+        await hands.click(row)
+        await check("a click opens it", opened == 1 && dragged == 1, (dragged, opened))
+        let said = await voices(in: window.contentView)
+        await check("for the keyboard and VoiceOver, there is a button", said.contains { $0.hasPrefix("AXButton Open rain.zip 300 kB") } && said.contains("AXButton Show rain.zip in Finder"), said)
+
+        let whole = c.add(.init(request: RequestSpec(url: URL(string: base + "/whole?size=90000000&pace=0.1")!), name: "source.zip")); c.begin(whole)
+        for _ in 0..<60 where !whole.isAllOrNothing { await wait(0.1) }
+        let alone = await voices(in: window.contentView)
+        await check("nothing to pause where everything would be lost", alone.contains { $0.hasPrefix("AXButton source.zip") } && !alone.contains("AXButton Pause everything"), alone)
+        let other = c.add(.init(request: RequestSpec(url: URL(string: base + "/slow?size=300000000&pace=0.1")!), name: "fog.iso")); c.begin(other)
+        for _ in 0..<60 where other.received == 0 { await wait(0.1) }
+        let both = await voices(in: window.contentView)
+        await check("but next to another one there is", both.contains("AXButton Pause everything") && both.contains { $0.hasPrefix("AXButton fog.iso, ") && !$0.contains("parts") }, both)
+        c.remove([whole, other], deleteFiles: false)
+        window.close()
+    }
+}
+
+private extension NSPasteboard {
+    /// Puts something on the clipboard that this run has to itself.
+    @MainActor static func pretend(_ text: String?) {
+        let board = NSPasteboard(name: .init(ProcessInfo.processInfo.environment["DOWNPOUR_PASTEBOARD"] ?? "downpour-\(getpid())"))
+        board.clearContents()
+        if let text { board.setString(text, forType: .string) }
+    }
+}
+#endif

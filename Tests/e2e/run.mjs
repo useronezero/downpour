@@ -59,7 +59,7 @@ const MB = 1e6, sha = b => crypto.createHash('sha256').update(b).digest('hex');
 const files = {}; // name → content
 const file = (name, size, seed) => (files[name] ??= new Content(size, seed ?? name.length * 7919 + size));
 const words = Buffer.alloc(0.3 * MB, 'It rained all day.\n');
-const seen = []; const used = new Set();
+const seen = []; const used = new Set(), hosted = { tokens: 0, given: 0 };
 
 function sendFile(req, res, content, name, extra = {}) {
   let a = 0, b = content.size - 1; const m = /bytes=(\d+)-(\d*)/.exec(req.headers.range ?? '');
@@ -101,6 +101,19 @@ const site = http.createServer(async (req, res) => {
     case '/greedy': return html(page(`<script>let n = 0; const timer = setInterval(() => { if (++n > 3) return clearInterval(timer); location.href = '/files/greedy' + n + '.zip'; }, 700)</script>`));
     case '/pages/setup.exe': case '/pages/tab.exe': return html(page('<p>All about it</p>'));
     case '/leaflet.pdf': return sendFile(req, res, file('leaflet.pdf', 1 * MB), '', { 'content-type': 'application/pdf' });
+    // As file hosts do it: a button that thinks for a moment, then an address that says nothing, which leads on to the storage. Or there is no
+    // storage, and the host only gives a file to one at a time.
+    case '/host': return html(page(`<h2>Download your file</h2><button id=get onclick="setTimeout(() => { location.href = '/api/files/proxy-download/0f32e485-3f7d-4fef${u.search.split('&')[0]}'; }, 800)">Download</button>`, 'Download your file'));
+    case '/api/files/proxy-download/0f32e485-3f7d-4fef': {
+      if (u.search === '?one') { if (hosted.isBusy) { res.writeHead(302, { location: '/host?one&error=busy&retry_after=9' }); return res.end(); } hosted.isBusy = true; const name = `one-${++hosted.given}.pkg`; return sendFile(req, res, file(name, 1 * MB), name); }
+      res.writeHead(307, { location: `http://localhost:${port}/storage/8d1f?${u.search.slice(1)}&token=${++hosted.tokens}` }); return res.end();
+    }
+    case '/storage/8d1f': {
+      if (!u.search.startsWith('?large')) return sendFile(req, res, file('hosted.pkg', 6 * MB), 'hosted.pkg');
+      const size = 2e15, a = +(/bytes=(\d+)/.exec(req.headers.range ?? '')?.[1] ?? 0); // more than anybody has room for
+      res.writeHead(req.headers.range ? 206 : 200, { 'content-type': 'application/octet-stream', 'content-length': size - a, 'content-range': `bytes ${a}-${size - 1}/${size}`, 'accept-ranges': 'bytes', 'content-disposition': 'attachment; filename="large.pkg"' });
+      res.write(Buffer.alloc(1e5)); return; // the rest never comes
+    }
     // Works once as well, and nothing says beforehand that it is a file.
     case '/ticket': if (used.has('/ticket')) return html('<h1>This link has already been used</h1>'); used.add('/ticket'); return sendFile(req, res, file('once.zip', 1 * MB), 'once.zip');
     case '/locked/': case '/locked/plans.zip':
@@ -199,6 +212,10 @@ const site = http.createServer(async (req, res) => {
     case '/app': case '/app/2': return html(page(`<h2>An app</h2><a id=zip href=/files/app.zip>zip</a><script>fetch('/video/ts/master.m3u8')</script>`, 'App'));
     case '/worker/': return html(page(`<h2>Worker</h2><script>navigator.serviceWorker.register('/worker/sw.js'); navigator.serviceWorker.oncontrollerchange = () => fetch('/video/ts/master.m3u8')</script>`));
     case '/worker/sw.js': res.writeHead(200, { 'content-type': 'text/javascript' }); return res.end(`addEventListener('install', () => skipWaiting()); addEventListener('activate', e => e.waitUntil(clients.claim())); addEventListener('fetch', e => e.respondWith(fetch(e.request.url)))`);
+    // A page that makes a file by itself, in a service worker, under an address that no server knows.
+    case '/maker/': return html(page(`<button id=make onclick="document.body.append(Object.assign(document.createElement('iframe'), { hidden: true, src: '/maker/4711/made.zip' }))">make</button><script>navigator.serviceWorker.register('/maker/sw.js')</script>`, 'Maker'));
+    case '/maker/sw.js': res.writeHead(200, { 'content-type': 'text/javascript' }); return res.end(`addEventListener('install', () => skipWaiting()); addEventListener('activate', e => e.waitUntil(clients.claim()));
+      addEventListener('fetch', e => { if (e.request.url.endsWith('/made.zip')) e.respondWith(new Response('It rained all day.\\n'.repeat(9e4), { headers: { 'content-type': 'application/octet-stream', 'content-disposition': 'attachment; filename="made.zip"' } })); })`);
     // Some of it is only told to a player, some comes when the page is scrolled, and some when a player starts.
     case '/deep': return html(page(`<h2>Deep</h2><a href=/files/deep.zip>The storm of March</a><div data-video="${Buffer.from(base + '/video/secret.mp4').toString('base64')}"></div>
       <iframe src="http://localhost:${port}/inner" width=300 height=100></iframe><video id=v width=480 height=270></video><div style="height:4000px"></div><iframe loading=lazy src="http://localhost:${port}/lazy" width=300 height=100></iframe><p id=end>The end</p>
@@ -290,9 +307,9 @@ async function front(url) {
   return p;
 }
 /** Runs `(root, ...args) => …` in the closed corner where the extension draws. Null if it hasn't drawn anything. */
-const inside = async (p, f, ...args) => {
-  if (isFirefox) return p.inside(f, ...args);
-  const { result } = await p.run('Runtime.evaluate', { expression: `document.querySelector('downpour-button')` }); if (!result.objectId) return null;
+const inside = async (p, f, ...args) => isFirefox ? p.inside(f, ...args) : within(p, 'downpour-button', f, ...args);
+const within = async (p, tag, f, ...args) => {
+  const { result } = await p.run('Runtime.evaluate', { expression: `document.querySelector('${tag}')` }); if (!result.objectId) return null;
   const { node } = await p.run('DOM.describeNode', { objectId: result.objectId, depth: -1, pierce: true }); if (!node.shadowRoots) return null;
   const { object } = await p.run('DOM.resolveNode', { backendNodeId: node.shadowRoots[0].backendNodeId });
   const r = await p.run('Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: `function(...args) { return (${f})(this, ...args); }`, arguments: args.map(value => ({ value })), returnByValue: true });
@@ -362,6 +379,28 @@ const tests = {
   async 'a link that only works once'() { await click('#once'); await goesToDownpour('ticket.zip', file('ticket.zip', 2 * MB)); },
   async 'a link that expires politely'() { await click('#expired'); await goesToDownpour('expired.zip', file('expired.zip', 1 * MB, 79)); },
   async 'a link that only works once, and doesn’t say what it is, stays in the browser'() { const p = await browser.page(base + '/buttons?once'); await p.click('#once'); await staysInBrowser('once.zip', file('once.zip', 1 * MB)); },
+  async 'a button that thinks for a moment, and an address that says nothing'() {
+    const p = await browser.page(base + '/host?redirect'); await p.click('#get'); await goesToDownpour('hosted.pkg', file('hosted.pkg', 6 * MB));
+  },
+  async 'a host that gives a file to one at a time: the next time, Downpour is first'() {
+    const p = await browser.page(base + '/host?one'); await p.click('#get'); await staysInBrowser('one-1.pkg', file('one-1.pkg', 1 * MB));
+    if (!isFirefox) await until('the page to say so', async () => /only once. Next time, Downpour asks first/.test(await within(p, 'downpour-note', 'root => root.textContent')), 4); await shot(p, 'stays');
+    if (!isFirefox) { const b = await within(p, 'downpour-note', `root => { const b = root.querySelector('p').getBoundingClientRect(); return [b.width, b.height, innerWidth - b.right, innerHeight - b.bottom]; }`); check(b[0] > 250 && b[1] < 90 && b[2] >= 0 && b[3] >= 0, `the note looks odd: ${b}`); }
+    // Too early. The host has something to say about that, and nobody may be in its way.
+    await p.click('#get'); await until('the words of the host', async () => /error=busy/.test(await p.evaluate('location.href')), 6);
+    check(hosted.given === 1, `${hosted.given} given out`); hosted.isBusy = false;
+    await until('the page to be there again', () => p.evaluate(`document.readyState === 'complete' && !!document.getElementById('get')`)); await p.click('#get'); await goesToDownpour('one-2.pkg', file('one-2.pkg', 1 * MB));
+  },
+  async 'a file that the page makes by itself isn’t blamed on a server'() {
+    const p = await browser.page(base + '/maker/'); await until('the service worker', () => p.evaluate('!!navigator.serviceWorker.controller')); await p.click('#make'); await staysInBrowser('made.zip'); await sleep(700);
+    check(!await p.evaluate(`document.querySelectorAll('downpour-note').length`), 'the page has something to say about it'); if (isFirefox) return;
+    check(!/maker/.test(await worker.evaluate(`chrome.storage.local.get('firsts').then(s => JSON.stringify(s))`)), 'wants to be the first next time');
+  },
+  async 'a file that doesn’t fit on the disk is not left to the browser'() {
+    const p = await browser.page(base + '/host?large'); await p.click('#get');
+    await until('the window that says so', () => fs.existsSync(trace) && /panel New download/.test(fs.readFileSync(trace, 'utf8')), 15);
+    check(!(await inBrowser()).some(d => d.name.startsWith('large')), 'the browser goes on with it');
+  },
   async 'a text behind a link that works once stays in the browser'() {
     const all = { sha: () => sha(words) }; await click('#json'); await staysInBrowser('data.json', all); await click('#text'); await staysInBrowser('log.txt', all); await click('#notes'); await goesToDownpour('notes.txt', all);
   },
@@ -684,6 +723,8 @@ const tests = {
   },
   async 'the app is gone: right-clicking still downloads'() {
     if (isFirefox) return 'only in Chrome'; await stopApp(); fs.renameSync(app, app + '.gone');
+    // Whoever has thrown it away gets to know where there is another, instead of a button that does nothing.
+    const popup = await browser.page(`chrome-extension://${id}/popup.html`); await until('the popup to say so', () => popup.evaluate(`/isn’t on this Mac/.test(document.body.innerText) && document.getElementById('open').textContent === 'Get app'`)); await popup.close();
     const t = Date.now(); await worker.evaluate(`chrome.tabs.query({}).then(l => { const tab = l.find(t => t.url?.startsWith('${base}')); return chrome.contextMenus.onClicked.dispatch({ menuItemId: 'link', linkUrl: '${base}/files/right.zip' }, tab); })`);
     await landed(theirs, 'right.zip', file('right.zip', 3 * MB)); fs.renameSync(app + '.gone', app); return `after ${((Date.now() - t) / 1000).toFixed(1)}s`;
   },
@@ -702,13 +743,14 @@ setTimeout(() => { console.log('  FAIL the browser is gone, or everything takes 
 let failed = 0; const shard = /^(\d+)\/(\d+)$/.exec(filter);
 const names = Object.keys(tests).filter((n, i) => shard ? i % +shard[2] === shard[1] - 1 : n.toLowerCase().includes(filter.toLowerCase()));
 // Those that have to be alone go first or last, so that the others can all run side by side.
-const turn = name => /^a new link/.test(name) ? 0 : /^the app is/.test(name) ? 2 : 1;
+const changes = /^(never on this site|switching off|with the question switched on)/; // the settings, for everybody
+const turn = name => /^a new link/.test(name) ? 0 : changes.test(name) ? 2 : /^the app is/.test(name) ? 3 : 1;
 names.sort((a, b) => turn(a) - turn(b));
 // The browser has one pointer, so clicks go one after another. Waiting for files happens side by side.
 const running = [];
 for (const name of names) {
-  // These stop the app, or have it wait for a link, so everything else has to be done with it first.
-  const alone = /^(the app is|a new link)/.test(name);
+  // These stop the app, have it wait for a link, or switch it off for a moment, so everything else has to be done with it first.
+  const alone = turn(name) !== 1;
   if (alone) await Promise.all(running);
   running.push(tests[name]().then(note => console.log(`  ok   ${name}${note ? ' — ' + note : ''}`), e => { failed++; console.log(`  FAIL ${name}: ${e.message}${browser.starts?.length > 1 ? ` (the extension was started at ${browser.starts.map(s => s.toFixed(1)).join(', ')} s, this ended at ${((Date.now() - began) / 1000).toFixed(1)} s)` : ''}`); }));
   if (alone) await Promise.all(running); else await sleep(450);

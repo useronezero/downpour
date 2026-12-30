@@ -44,7 +44,7 @@ export async function launch({ binary, profile, env, host, downloads, replace = 
   // Versions before 140 refuse a manifest that says what data is collected, so they are tested without it.
   const version = +/(\d+)/.exec(execFileSync(binary, ['--version'], { encoding: 'utf8' }))[1];
   if (version < 140) {
-    const T = path.join(profile, '../old'); fs.mkdirSync(T); execFileSync('unzip', ['-q', xpi, 'manifest.json', '-d', T]);
+    const T = path.join(profile, '../old'); fs.mkdirSync(T, { recursive: true }); execFileSync('unzip', ['-q', '-o', xpi, 'manifest.json', '-d', T]);
     const m = JSON.parse(fs.readFileSync(path.join(T, 'manifest.json'))); m.browser_specific_settings.gecko = { id: addOn };
     fs.writeFileSync(path.join(T, 'manifest.json'), JSON.stringify(m)); execFileSync('zip', ['-q', xpi, 'manifest.json'], { cwd: T });
   }

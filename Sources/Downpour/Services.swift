@@ -89,9 +89,9 @@ final class ServicesModel {
         case .unknown, .checking: return ("Checking the account", .secondary)
         case .bad(let why): return (why, Palette.clay)
         case .good(let a):
-            guard a.isPremium else { return ("This account isn’t premium, or not any more", Palette.lightning) }
+            guard a.isPremium else { return ("This account isn’t premium, or not any more", Palette.lightningText) }
             let until = a.until.map { " until \($0.formatted(date: .abbreviated, time: .omitted))" } ?? ""
-            return ((a.name.map { "\($0), premium" } ?? "Premium") + until, Palette.water)
+            return ((a.name.map { "\($0), premium" } ?? "Premium") + until, Palette.waterText)
         }
     }
 }
@@ -109,15 +109,17 @@ struct LinksSettings: View {
             Section {
                 Toggle(isOn: $center.settings.watchClipboard) {
                     Text("Offer to download links that I copy")
-                    Text("\(inUse > 0 ? "Files, videos and torrents" : "Files and videos"), also when they are hidden in a piece of a web page. A small card asks first.")
+                    Text("\(inUse > 0 ? "Files, videos and torrents" : "Files and videos"), also when they are hidden in a piece of a web page. A small card asks as soon as you copy them.")
                 }
-                if center.settings.watchClipboard, !Clipboard.isOpen {
-                    LabeledContent { Button("Open System Settings") { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Pasteboard")!) } } label: {
+                if !Clipboard.isOpen {
+                    LabeledContent { Button("Allow…") { Clipboard.askForPermission() } } label: {
                         Text("macOS keeps the clipboard from Downpour")
-                        Text("Allow it under Privacy & Security, or paste links into Downpour yourself.")
+                        Text("Choose “Allow” for Downpour in System Settings, or paste your links yourself.")
                     }
                 }
-            } header: { Text("Copied links") }
+            } header: { Text("Copied links") } footer: {
+                if Clipboard.isOpen { Text("When you add a link, the one that you have copied last is there already, whether this is on or not. No website hears of it before you download something.").modifier(Footnote()) }
+            }
             Section {
                 ForEach(Array(center.settings.services.enumerated()), id: \.element.id) { n, s in
                     ServiceRow(service: s, place: s.isOn && inUse > 1 ? n + 1 : nil, words: windows.services.words(for: s),
@@ -159,7 +161,7 @@ private struct ServiceRow: View {
         HStack(spacing: 10) {
             ZStack {
                 Circle().fill(service.isOn ? Palette.water.opacity(0.16) : Color.secondary.opacity(0.1))
-                if let place { Text("\(place)").font(.numerals(15)).foregroundStyle(Palette.water) }
+                if let place { Text("\(place)").font(.numerals(15)).foregroundStyle(Palette.waterText) }
                 else { Image(systemName: service.isOn ? "checkmark" : "plus").font(.system(size: 11, weight: .semibold)).foregroundStyle(service.isOn ? AnyShapeStyle(Palette.water) : AnyShapeStyle(.secondary)).accessibilityHidden(true) }
             }
             .frame(width: 26, height: 26)

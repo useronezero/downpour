@@ -10,9 +10,10 @@ const send = async message => chrome.runtime.sendMessage({ ...message, tabId: (a
 const hand = (id, type, words = () => 'App not found') => { $(id).onclick = async () => { if (await send({ type })) close(); else ($(id).querySelector('span') ?? $(id)).textContent = words(); }; };
 let s; // what the background says of the app and this site
 hand('find', 'find');
-hand('links', 'links', () => s?.online ? 'No links here' : 'App not found');
+hand('links', 'links', () => s?.installed ? 'No links here' : 'App not found');
 hand('grab', 'site');
 $('open').onclick = () => { send({ type: 'show' }).then(close, close); };
+const HOME = 'https://github.com/useronezero/downpour#install';
 
 const tab = await here;
 const isPage = /^https?:/.test(tab?.url ?? '');
@@ -38,8 +39,10 @@ if (isPage) {
 }
 
 s = await send({ type: 'status' });
-$('status').textContent = s.online ? 'Connected' : s.installed ? 'The app isn’t open. It opens when you download something.' : 'Open the Downpour app once to connect it.';
+$('status').textContent = s.online ? 'Connected' : s.installed ? 'The app isn’t open. It opens when you download something.' : s.isGone ? 'The Downpour app isn’t on this Mac any more.' : 'Open the Downpour app once to connect it.';
 $('status').classList.toggle('bad', !s.installed);
+// From here, nobody can open what isn't there.
+if (!s.installed) { $('open').textContent = 'Get app'; $('open').onclick = () => { chrome.tabs.create({ url: HOME }).then(close, close); }; }
 $('capture').checked = s.settings.captureOn;
 $('video').checked = s.settings.captureVideo;
 for (const b of document.querySelectorAll('.site')) b.textContent = s.host;

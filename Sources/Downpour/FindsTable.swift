@@ -211,17 +211,17 @@ private struct FindRow: View {
                     .pickerStyle(.inline).labelsHidden()
                 } label: {
                     HStack(spacing: 4) { Text(choice.label).font(.body.weight(.medium)); Image(systemName: "chevron.down").font(.system(size: 9, weight: .bold)) }
-                        .foregroundStyle(Palette.water).padding(.vertical, 8).contentShape(Rectangle())
+                        .foregroundStyle(Palette.waterText).padding(.vertical, 8).contentShape(Rectangle())
                 }
                 .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize().accessibilityLabel("Quality of \(f.name)")
             }
             Text(f.detail ?? choice?.detail ?? "").frame(width: 76, alignment: .trailing)
             Text(model.list.size(of: f.id).map { Words.size($0) } ?? "").frame(width: 60, alignment: .trailing)
-            FindButton(f: f, model: model, isTaken: d != nil)
+            FindButton(f: f, model: model, d: d)
         }
         .font(.callout).monospacedDigit().foregroundStyle(.secondary).lineLimit(1)
         .padding(.leading, 16).padding(.trailing, 10).frame(maxHeight: .infinity)
-        .background { Highlight(isTicked: isTicked, isHovered: hovered == f.id, isCurrent: model.showsCurrent && model.current == f.id).padding(.horizontal, 6).padding(.vertical, 1) }
+        .background { Highlight(isChosen: isTicked, isHovered: hovered == f.id, isCurrent: model.showsCurrent && model.current == f.id).padding(.horizontal, 6).padding(.vertical, 1) }
         .contentShape(Rectangle())
         .modifier(FindActions(f: f, model: model, hovered: $hovered))
     }
@@ -239,7 +239,7 @@ private struct FindTile: View {
             Thumbnail(f: f, model: model).id(f.id)
                 .overlay { RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Palette.water, lineWidth: isTicked ? 3 : 0) }
                 .overlay(alignment: .topLeading) { Tick(name: f.name, isOn: Binding { isTicked } set: { model.setTicked(f.id, $0) }, isOnPicture: true).padding(7) }
-                .overlay(alignment: .bottomTrailing) { if hovered == f.id || d != nil { FindButton(f: f, model: model, isTaken: d != nil).background(.regularMaterial, in: Circle()).padding(5) } }
+                .overlay(alignment: .bottomTrailing) { if d.map({ $0.status == .finished }) ?? (hovered == f.id) { FindButton(f: f, model: model, d: d).background(.regularMaterial, in: Circle()).padding(5) } }
             VStack(alignment: .leading, spacing: 1) {
                 Text(f.name).truncationMode(.middle)
                 HStack {
@@ -276,7 +276,7 @@ private struct FindActions: ViewModifier {
                 model.click(f.id, count: event?.clickCount ?? 1, shift: event?.modifierFlags.contains(.shift) == true)
             }
             .contextMenu {
-                Button("Download") { model.download([f.id], .atOnce) }
+                Button(model.download(of: f.id) == nil ? "Download" : "Download again") { model.download([f.id], .atOnce) }
                 Button("Add to queue") { model.download([f.id], .later) }
                 Divider()
                 Button("Copy address") { Clipboard.put(f.url.absoluteString) }
@@ -287,15 +287,16 @@ private struct FindActions: ViewModifier {
     }
 }
 
-/// Downloads this one at once. For those that have been taken, it says so.
+/// Downloads this one at once. While it is on its way, its percentage says enough. A check mark means that it is here, and shows where.
 private struct FindButton: View {
     let f: ContentFinder.Found
     let model: FinderModel
-    let isTaken: Bool
+    let d: Download?
 
     var body: some View {
-        IconButton(symbol: isTaken ? "checkmark" : "arrow.down", title: isTaken ? "Download again" : "Download this one") { model.download([f.id], .atOnce) }
-            .accessibilityLabel(isTaken ? "Download \(f.name) again" : "Download \(f.name) now")
+        if let d, d.status != .finished { Color.clear.frame(width: 28, height: 28) }
+        else if let d { IconButton(symbol: "checkmark", title: "Show in Finder") { model.showInFinder(d) }.accessibilityLabel("Show \(f.name) in Finder") }
+        else { IconButton(symbol: "arrow.down", title: "Download this one") { model.download([f.id], .atOnce) }.accessibilityLabel("Download \(f.name) now") }
     }
 }
 
@@ -305,18 +306,22 @@ private struct FindStatus: View {
     let model: FinderModel
 
     var body: some View {
-        Button(Words.status(d)) { model.showProgress(d) }.buttonStyle(.plain).foregroundStyle(d.tint)
+        Button(Words.status(d)) { model.showProgress(d) }.buttonStyle(.plain).foregroundStyle(d.ink)
             .help(Words.problem(d) ?? "Show this download")
     }
 }
 
-private struct Highlight: View {
-    let isTicked: Bool, isHovered: Bool, isCurrent: Bool
+/// Behind a line that is chosen, that the pointer is on, or that the keyboard is at. The main window has it, too.
+struct Highlight: View {
+    var isChosen = false, isHovered = false, isCurrent = false
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
+        // So faint a colour isn't enough for people who have asked macOS for more contrast.
+        let hasEdge = isChosen && contrast == .increased
         RoundedRectangle(cornerRadius: 8, style: .continuous)
-            .fill(isTicked ? AnyShapeStyle(Palette.water.opacity(0.1)) : isHovered ? AnyShapeStyle(.quaternary.opacity(0.5)) : AnyShapeStyle(.clear))
-            .strokeBorder(Palette.water.opacity(isCurrent ? 0.7 : 0), lineWidth: 2)
+            .fill(isChosen ? AnyShapeStyle(Palette.water.opacity(0.1)) : isHovered ? AnyShapeStyle(.quaternary.opacity(0.5)) : AnyShapeStyle(.clear))
+            .strokeBorder(Palette.water.opacity(isCurrent || hasEdge ? 0.7 : 0), lineWidth: isCurrent ? 2 : 1)
     }
 }
 
@@ -329,8 +334,8 @@ private struct Tick: View {
     var body: some View {
         Button { isOn.toggle() } label: {
             RoundedRectangle(cornerRadius: 4.5, style: .continuous)
-                .fill(isOn ? AnyShapeStyle(Palette.water) : isOnPicture ? AnyShapeStyle(.white.opacity(0.75)) : AnyShapeStyle(.background))
-                .strokeBorder(isOn ? AnyShapeStyle(.clear) : isOnPicture ? AnyShapeStyle(.black.opacity(0.3)) : AnyShapeStyle(.tertiary), lineWidth: 1)
+                .fill(isOn ? AnyShapeStyle(Palette.deep) : isOnPicture ? AnyShapeStyle(.white.opacity(0.75)) : AnyShapeStyle(.background))
+                .strokeBorder(isOn ? AnyShapeStyle(.clear) : isOnPicture ? AnyShapeStyle(.black.opacity(0.3)) : AnyShapeStyle(.secondary), lineWidth: 1)
                 .overlay { if isOn { Image(systemName: "checkmark").font(.system(size: 10, weight: .bold)).foregroundStyle(.white) } }
                 .frame(width: 16, height: 16).padding(6).contentShape(Rectangle())
         }

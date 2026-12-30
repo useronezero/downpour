@@ -32,6 +32,22 @@ enum Browsers {
     /// Every browser on this Mac that Downpour can work with, the well-known ones first.
     @MainActor private(set) static var installed = find()
 
+    /// The one that this Mac opens links in, whether Downpour can work with it or not.
+    @MainActor static var usual = findUsual()
+    @MainActor private static func findUsual() -> (id: String, name: String)? {
+        var app = NSWorkspace.shared.urlForApplication(toOpen: URL(string: "https://example.com")!)
+        #if DEBUG
+        if let test = ProcessInfo.processInfo.environment["DOWNPOUR_USUAL"] { app = URL(fileURLWithPath: test) }
+        #endif
+        guard let app, let id = Bundle(url: app)?.bundleIdentifier else { return nil }
+        return (id, app.deletingPathExtension().lastPathComponent)
+    }
+    /// Its name, if it can't be connected. Safari lets no extension near its downloads, and regular Firefox only takes those that Mozilla has signed.
+    @MainActor static var outsider: String? {
+        guard let usual, ["com.apple.Safari", "com.apple.SafariTechnologyPreview", "org.mozilla.firefox"].contains(usual.id), !installed.contains(where: { $0.id == usual.id }) else { return nil }
+        return usual.name
+    }
+
     @MainActor private static func find() -> [Browser] {
         let workspace = NSWorkspace.shared
         var list = chromium.compactMap { b in workspace.urlForApplication(withBundleIdentifier: b.id).map { Browser(name: b.name, id: b.id, family: .chromium, data: [b.data], app: $0) } }
@@ -75,6 +91,7 @@ enum Browsers {
         // Tests run with their own home folder and must not touch the user's browsers.
         guard ProcessInfo.processInfo.environment["DOWNPOUR_HOME"] == nil else { return [] }
         installed = find()
+        usual = findUsual()
         return register(in: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0], installed)
     }
 
@@ -158,6 +175,8 @@ enum Browsers {
 final class BrowserLink {
     private(set) var clients: [SocketServer.Client: String] = [:]
     var names: [String] { Set(clients.values).sorted() }
+    /// Whether there has been any, on whatever day. That none is there now only means that it is closed.
+    private(set) var everConnected: Bool
     /// Browsers that macOS keeps Downpour away from.
     var problems = Set<String>()
     /// Firefox keeps a copy of its own of the add-on, which only the user can replace. In these it is from another version of the app.
@@ -185,9 +204,24 @@ final class BrowserLink {
     /// Extensions of another version than the one in this app, and when they have last said something.
     @ObservationIgnored private var outdated: [SocketServer.Client: Date] = [:]
 
-    init(center: DownloadCenter, windows: WindowManager) { self.center = center; self.windows = windows }
+    init(center: DownloadCenter, windows: WindowManager) {
+        self.center = center; self.windows = windows
+        everConnected = FileManager.default.fileExists(atPath: marker.path)
+    }
 
-    var everConnected: Bool { FileManager.default.fileExists(atPath: marker.path) }
+    /// What somebody has to do so that downloads come here, and why. Nil if there is nothing.
+    var toDo: (what: String, why: String)? {
+        if !everConnected { return ("Connect a browser", "Add the extension, so downloads come here by themselves") }
+        if !needNewAddOn.isEmpty { return ("New add-on for Firefox", "\(needNewAddOn.sorted().formatted()) still has the one from another version of Downpour") }
+        return strayNames.first.map { ("New extension for \($0)", "\(strayNames.formatted()) uses a copy of the extension that gets no updates") }
+    }
+
+    /// The browser in which a click on a download comes here: the usual one if Downpour hears from it, otherwise another. Nil if it hears from none.
+    var listener: (browser: Browsers.Browser, isUsual: Bool)? {
+        let names = names, heard = Browsers.installed.filter { names.contains($0.name) || names.contains($0.app.deletingPathExtension().lastPathComponent) }
+        let usual = NSWorkspace.shared.urlForApplication(toOpen: URL(string: "https://example.com")!).flatMap { Bundle(url: $0)?.bundleIdentifier }
+        return heard.first { $0.id == usual }.map { ($0, true) } ?? heard.first.map { ($0, false) }
+    }
 
     /// False if another copy of the app is already running.
     func start() -> Bool {
@@ -244,6 +278,7 @@ final class BrowserLink {
         switch m["type"] as? String {
         case "hello":
             clients[client] = m["browser"] as? String ?? "browser"
+            everConnected = true
             FileManager.default.createFile(atPath: marker.path, contents: nil)
             let isOther = m["version"] as? String != Browsers.bundledVersion, name = clients[client]!
             outdated[client] = isOther ? Date() : nil
@@ -268,12 +303,17 @@ final class BrowserLink {
         case "test-update":
             let updater = windows.updater
             updater.check()
-            Task { while updater.state == .looking { try? await Task.sleep(for: .milliseconds(50)) }; updater.install(); while updater.state != .ready, !updater.isFailed { try? await Task.sleep(for: .milliseconds(50)) }; Trace.note("update \(updater.state)") }
+            Task { while updater.state == .looking { try? await Task.sleep(for: .milliseconds(50)) }; updater.install(); while case .fetching = updater.state { try? await Task.sleep(for: .milliseconds(50)) }; Trace.note("update \(updater.state)") }
+        case "test-quit": Power.quit()
+        case "test-card": return client.send(["type": "answer", "id": m["id"] ?? NSNull()].merging(windows.tryCard(m["name"] as? String ?? "", m["do"] as? String, as: m["as"] as? String, in: (m["in"] as? String).map { URL(fileURLWithPath: $0) })) { $1 })
         case "test-finder": return client.send(["type": "answer", "id": m["id"] ?? NSNull()].merging(windows.tryFinder(on: m["page"] as? String, m["do"] as? String)) { $1 })
-        case "test-browsers": return client.send(["type": "answer", "id": m["id"] ?? NSNull(), "names": names, "strays": strayNames, "mark": Browsers.mark ?? ""])
+        case "test-browsers": return client.send(["type": "answer", "id": m["id"] ?? NSNull(), "names": names, "strays": strayNames, "mark": Browsers.mark ?? "", "toDo": toDo?.what ?? NSNull()])
+        case "test-window": return client.send(["type": "answer", "id": m["id"] ?? NSNull()].merging(windows.describe(m["window"] as? String ?? "")) { $1 })
         case "test-copied":
             center.settings.watchClipboard = m["watches"] as? Bool ?? false
             return client.send(["type": "answer", "id": m["id"] ?? NSNull(), "address": Clipboard.address(center) ?? NSNull()])
+        case "test-add": return client.send(["type": "answer", "id": m["id"] ?? NSNull()].merging(windows.tryAdd(m["do"] as? String, m["text"] as? String)) { $1 })
+        case "test-message": Main.delegate.answer(center.visible.first { $0.record.name == m["name"] as? String }?.id)
         case "test-await": center.downloads.filter { $0.record.error?.needsFreshLink == true }.forEach(center.awaitLink)
         case "test-engine":
             let engine = windows.engine
@@ -336,9 +376,9 @@ final class BrowserLink {
             return present(d)
         }
         questions[d.id] = Question(client: client, id: id, url: request.url, mime: m["mime"] as? String, size: offer.size, isFreshLink: fresh != nil, isFirst: isFirst)
-        if fresh != nil { windows.showProgress(d) } else { center.begin(d) }
+        if fresh != nil { windows.showProgress(d, takesKeyboard: false) } else { center.begin(d) }
         // The browser won't wait for ever before asking its own questions. If it hasn't started yet, there is more time.
-        DispatchQueue.main.asyncAfter(deadline: .now() + (isFirst ? 15 : 11)) { [weak self] in MainActor.assumeIsolated { self?.decline(d, "The server didn't answer in time.", .late) } }
+        DispatchQueue.main.asyncAfter(deadline: .now() + (isFirst ? 15 : 11)) { [weak self] in MainActor.assumeIsolated { self?.decline(d, "The server didn’t answer in time.", .late) } }
     }
 
     /// The engine reached the server. Is it really the file the browser was about to save?
@@ -346,15 +386,15 @@ final class BrowserLink {
         otherwise[d.id] = nil
         guard let q = questions[d.id] else { return }
         // When in doubt, the browser keeps what it has: if ours turned out to be wrong, there would be nothing left.
-        if let expected = q.size, expected != info.total { return decline(d, "The server sent something else.") }
         let got = Self.vagueness(of: info.mime), isShort = info.total ?? 0 < 100_000
+        if let expected = q.size, expected != info.total { return decline(d, "The server sent something else.", got > Self.vagueness(of: q.mime) ? .refused : .other) }
         if q.isFirst {
             // Nobody has seen the answer yet. A page is something for the browser, and so are a few words in place of a file.
             if got == 2 || got == 1 && isShort && !Self.texts.contains(d.record.request.url.pathExtension.lowercased()) { return decline(d, "The server sent a page instead of a file.", .page) }
         } else if got > Self.vagueness(of: q.mime) || got > 0 && q.size == nil && isShort {
             // Links that work once, or only with a login we don't have, usually lead to a web page or a message. Next to a
             // text of unknown size, only its length gives a message away.
-            return decline(d, "The server sent a message instead of the file.")
+            return decline(d, "The server sent a message instead of the file.", .refused)
         }
         questions[d.id] = nil
         q.client.send(["type": "answer", "id": q.id, "taken": true])
@@ -375,12 +415,20 @@ final class BrowserLink {
     func failed(_ d: Download) -> Bool {
         if let fetch = otherwise.removeValue(forKey: d.id), d.record.error == .differentFile { fetch() }
         guard let q = questions[d.id] else { return false }
-        decline(d, d.record.error?.message ?? "")
+        if !q.isFreshLink, case .diskFull(let needed)? = d.record.error, needed > 1_000_000, q.size == nil || q.size == needed {
+            // The browser would only notice when the disk is full to the brim. Somebody has to say where else it could go.
+            questions[d.id] = nil
+            q.client.send(["type": "answer", "id": q.id, "taken": true])
+            windows.ask(about: d)
+            return true
+        }
+        let isRefused = if case .http(let code)? = d.record.error { (400..<500).contains(code) } else { d.record.error?.needsFreshLink == true }
+        decline(d, d.record.error?.message ?? "", isRefused ? .refused : .other)
         return !q.isFreshLink
     }
 
-    /// What the browser needs to know about it, to find its own way.
-    private enum Refusal: String { case page, late, other }
+    /// What the browser needs to know about it, to find its own way. `refused` is for what the server has given to the browser, but not to us.
+    private enum Refusal: String { case page, late, refused, other }
     private func decline(_ d: Download, _ why: String, _ kind: Refusal = .other) {
         guard let q = questions.removeValue(forKey: d.id) else { return }
         q.client.send(["type": "answer", "id": q.id, "taken": false, "why": why, "kind": kind.rawValue])
@@ -394,7 +442,7 @@ final class BrowserLink {
     private func present(_ d: Download) {
         if center.settings.askBeforeDownload { return windows.ask(about: d) }
         center.confirm(d, name: d.record.name, folder: d.record.folder, later: false)
-        if d.status == .running, center.settings.showProgressWindow { windows.showProgress(d) }
+        if d.status == .running, center.settings.showProgressWindow { windows.showProgress(d, takesKeyboard: false) }
     }
 
     // MARK: Video and links
@@ -422,7 +470,8 @@ final class BrowserLink {
         // Slashes in a title are punctuation, not folders.
         let name = title.replacingOccurrences(of: "/", with: "-") + "." + choice.ext
         let offer = DownloadCenter.Offer(request: request, name: name, size: choice.size, source: choice.source, page: page(m))
-        take(offer, continuing: center.claimStream(offer))
+        // An ordinary file can be what a download with a dead link is waiting for. Only that has nothing but its address to pass on.
+        take(offer, continuing: center.claimStream(offer) ?? (choice.source == nil ? center.claimFreshLink(offer) : nil))
     }
 
     /// - Parameter old: one in the list that goes on with this.
@@ -435,7 +484,7 @@ final class BrowserLink {
         guard let old else { return fetch() }
         // If it turns out to be something else, that something is what the user wanted.
         otherwise[old.id] = fetch
-        windows.showProgress(old)
+        windows.showProgress(old, takesKeyboard: false)
     }
 
     /// Everything on a page. Returns false if there is no window for it, so the browser needn't go on.

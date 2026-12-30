@@ -17,7 +17,7 @@ public struct Category: Codable, Equatable, Identifiable, Hashable, Sendable {
         Category(id: "video", name: "Video", symbol: "film", extensions: words("mp4 mkv mov avi webm m4v wmv flv mpg mpeg ts m2ts 3gp ogv vob rm rmvb asf")),
         Category(id: "music", name: "Music", symbol: "music.note", extensions: words("mp3 m4a flac wav aac ogg opus wma aiff aif weba alac mid")),
         Category(id: "pictures", name: "Pictures", symbol: "photo", extensions: words("jpg jpeg png gif webp avif heic heif svg bmp tif tiff ico psd raw cr2 cr3 nef arw dng")),
-        Category(id: "programs", name: "Programs", symbol: "app.badge", extensions: words("dmg pkg mpkg xip iso img exe msi apk ipa deb rpm appimage jar bin run vsix")),
+        Category(id: "programs", name: "Programs", symbol: "macwindow", extensions: words("dmg pkg mpkg xip iso img exe msi apk ipa deb rpm appimage jar bin run vsix")),
         Category(id: "compressed", name: "Compressed", symbol: "archivebox", extensions: words("zip rar 7z tar gz tgz bz2 xz zst lz lzma cab arj sit sitx z")),
         Category(id: "documents", name: "Documents", symbol: "doc.text", extensions: words("pdf doc docx xls xlsx ppt pptx txt rtf csv epub mobi azw3 pages numbers key odt ods odp djvu md")),
         other,
@@ -159,7 +159,8 @@ public struct Settings: Codable, Equatable, Sendable {
     public var staysAwakeClosed = false
     /// Whether it is put to sleep after that, unless somebody is using it.
     public var sleepsWhenDone = false
-    public var watchClipboard = false
+    /// Whether a small card offers what could be downloaded as soon as it is copied. On for new users only, see below.
+    public var watchClipboard = true
     public var checkForUpdates = true
     /// Whether yt-dlp may be renewed on its own.
     public var updatesEngine = true
@@ -193,6 +194,8 @@ public struct Settings: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         self.init()
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        // Whoever has settings from before there was this one hasn't asked for it.
+        watchClipboard = false
         c.read(.connections, &connections); c.read(.sites, &sites); c.read(.queues, &queues); c.read(.folder, &folder)
         c.read(.sortByCategory, &sortByCategory); c.read(.categories, &categories); c.read(.askBeforeDownload, &askBeforeDownload)
         c.read(.showProgressWindow, &showProgressWindow); c.read(.showCompleteWindow, &showCompleteWindow); c.read(.playSound, &playSound)
@@ -205,6 +208,8 @@ public struct Settings: Codable, Equatable, Sendable {
         proxy = try? c.decodeIfPresent(ProxySettings.self, forKey: .proxy)
         services = ServiceChoice.complete(services)
         if categories.isEmpty { categories = Category.defaults }
+        // The one from before had a dot on it that looked like a message waiting.
+        for i in categories.indices where categories[i].id == "programs" && categories[i].symbol == "app.badge" { categories[i].symbol = "macwindow" }
         if !categories.contains(where: { $0.id == Category.other.id }) { categories.append(.other) }
         if !queues.contains(where: { $0.id == Queue.main }) { queues.insert(Queue(id: Queue.main, name: "Main queue"), at: 0) }
     }

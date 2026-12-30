@@ -42,6 +42,7 @@ async function sendChanges() {
 // ---------------------------------------------------------------- Talking to the app
 
 let port = null, online = false, nextId = 1;
+let isGone = false; // there is no app on this Mac any more
 const waiting = new Map();
 
 function connect() {
@@ -78,8 +79,8 @@ function browserName() {
 }
 
 function received(m) {
-  if (m.type === 'offline') { if (m.id == null) online = false; else settle(m.id, null); return; }
-  online = true;
+  if (m.type === 'offline') { isGone = m.isGone === true; if (m.id == null) online = false; else settle(m.id, null); return; }
+  online = true; isGone = false;
   // What only this browser knows has to be read before anything is saved.
   if (m.type === 'welcome' || m.type === 'settings') {
     ready.then(() => { learn(settings.unsent.reduce(withChange, m)); if (m.type === 'welcome') sendChanges(); });
@@ -127,10 +128,11 @@ connect();
 
 const sent = new Map();   // requestId → how the browser asked
 const recent = new Map(); // address → the same, for matching downloads to requests
+const relayed = new Set(); // addresses that a service worker has asked for, on behalf of its page
 
 chrome.webRequest.onSendHeaders.addListener(d => {
   // One that is sent on to another address is still the same.
-  const headers = {}, seen = { method: d.method, headers, cookies: [], tabId: d.tabId, type: d.type, time: sent.get(d.requestId)?.time ?? now() };
+  const headers = {}, seen = { method: d.method, headers, cookies: [], tabId: d.tabId, type: d.type, time: sent.get(d.requestId)?.time ?? now(), first: sent.get(d.requestId)?.first ?? d.url };
   // Of the cookies, only a mark of each is kept, to tell later which ones the browser has sent.
   for (const h of d.requestHeaders ?? []) if (h.name.toLowerCase() === 'cookie') seen.cookies = marksIn(h.value ?? new TextDecoder().decode(new Uint8Array(h.binaryValue ?? []))); else headers[h.name] = h.value;
   sent.set(d.requestId, seen);
@@ -141,6 +143,7 @@ chrome.webRequest.onSendHeaders.addListener(d => {
     recent.set(d.url, seen);
     if (recent.size > 300) recent.delete(recent.keys().next().value);
   }
+  if (d.type === 'xmlhttprequest' && d.tabId < 0) { relayed.add(d.url); if (relayed.size > 300) relayed.delete(relayed.values().next().value); }
 }, { urls: WEB, types: TYPES }, ['requestHeaders', ...EXTRA]);
 
 for (const event of [chrome.webRequest.onCompleted, chrome.webRequest.onErrorOccurred]) event.addListener(d => sent.delete(d.requestId), { urls: WEB, types: TYPES });
@@ -202,7 +205,7 @@ async function pageOf(tabId) {
   // A link that opens in a new tab leaves that tab empty. The page is the one it was opened from.
   if (tab && !isWeb(tab.url) && tab.openerTabId) tab = await chrome.tabs.get(tab.openerTabId).catch(() => tab);
   if (!tab || !isWeb(tab.url)) [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
-  return { url: isWeb(tab?.url) ? tab.url : '', title: tab?.title ?? '' };
+  return { url: isWeb(tab?.url) ? tab.url : '', title: tab?.title ?? '', shownIn: tab?.id };
 }
 
 // ---------------------------------------------------------------- Taking over downloads
@@ -219,6 +222,31 @@ function isBypassed(tabId, time = now()) {
 const declined = new Map(); // address → until when
 const isDeclined = (...urls) => urls.some(u => declined.get(u) > Date.now());
 
+/**
+ * Some sites give a file only to the first who asks, or to one at a time, and nothing says beforehand that it is one. What their addresses look like
+ * is remembered, so that the next time, Downpour is the first. Three times in a row without a file, and it is forgotten again.
+ * @param has true if Downpour got a file there, false if it was none, undefined if only the browser got one
+ * @returns how often it has asked first in vain since then, if that is remembered
+ */
+let firsts, noting = Promise.resolve();
+chrome.storage.local.get('firsts').then(s => { firsts = s.firsts; }, () => {});
+chrome.storage.onChanged.addListener((changes, area) => { if (area === 'local' && changes.firsts) firsts = changes.firsts.newValue; });
+const noteFirst = (url, has) => noting = noting.then(async () => {
+  const shape = globalThis.downpourFiles.shapeOf(url), { firsts = {} } = await chrome.storage.local.get('firsts'), { [shape]: old, ...others } = firsts;
+  const n = has === undefined ? old ?? 0 : has ? 0 : old + 1;
+  if (!shape || has !== undefined && old === undefined) return;
+  if (n !== old) await chrome.storage.local.set({ firsts: { ...Object.fromEntries(Object.entries(others).slice(-99)), [shape]: n } });
+  return n;
+}).catch(() => {});
+
+/** The browser keeps a download that the app was asked about, and the page says so. In private windows, nothing is remembered. */
+async function stays(url, { kind }, tabId, incognito) {
+  const { isForFirst, shapeOf } = globalThis.downpourFiles;
+  // Some servers turn Downpour away for other reasons. Once it has been the first and was still refused, that can't have been it.
+  const inVain = kind === 'refused' && !incognito && isForFirst(url, settings, { [shapeOf(url)]: 0 }) ? await noteFirst(url) : undefined;
+  if (tabId >= 0) chrome.tabs.sendMessage(tabId, { type: 'stays', host: hostOf(url), isForFirst: inVain === 0 }, { frameId: 0 }).catch(() => {});
+}
+
 /** Tabs in which a page has started a download without a click. As in the browser, once is enough until the user does something. */
 const eager = new Set();
 
@@ -228,7 +256,8 @@ const eager = new Set();
  */
 async function catchFirst({ url, name, isQuiet, isFar, isClick, isHosted }, tab, sender) {
   if (/^magnet:/i.test(url)) return settings.takesTorrents && deliver({ type: 'magnet', url, page: tab.url, title: tab.title });
-  const frame = frameOf(sender), page = pages.get(tab.id);
+  // Where Downpour only asks first because of what happened there before, it may be a page as well.
+  const frame = frameOf(sender), page = pages.get(tab.id), mayBePage = isHosted || globalThis.downpourFiles.isForFirst(url, settings, firsts);
   if (isClick) eager.delete(tab.id); else if (eager.has(tab.id)) return false; else eager.add(tab.id);
   if (isDeclined(url)) return false;
   if (!isHosted && !shouldTake({ url, filename: name ?? '' }, { method: 'GET', type: 'main_frame' }, tab.url, settings)) return false;
@@ -236,13 +265,14 @@ async function catchFirst({ url, name, isQuiet, isFar, isClick, isHosted }, tab,
     type: 'download', open: true, isFirst: true, isHosted, url, name: extensionOf(name) ? name : undefined, page: frame ?? tab.url, title: tab.title,
     ...await asBrowser([url], null, { ...visitor(tab, frame), isLink: isFar || !frame }), ...(isQuiet ? { referrer: '' } : {}),
   }, 18);
+  if (answer && !tab.incognito) noteFirst(url, answer.taken === true);
   if (answer?.taken === true) return true;
   // If it was refused, it may still get the file when it asks exactly as the browser does, see `takeOver`.
   if (!answer || answer.kind === 'late') declined.set(url, Date.now() + 60000);
   if (declined.size > 100) declined.delete(declined.keys().next().value);
   // Many pages go on to say thank you, and then there is nobody left to send the browser to the file.
   // One that has only changed its address is still there, and mustn't do it as well.
-  return !!page && pages.get(tab.id) !== page && answer?.kind !== 'page' && (!isHosted || globalThis.downpourFiles.isFile(url, settings, name)) && saveHere(url, tab).then(() => true, () => false);
+  return !!page && pages.get(tab.id) !== page && answer?.kind !== 'page' && (!mayBePage || globalThis.downpourFiles.isFile(url, settings, name)) && saveHere(url, tab).then(() => true, () => false);
 }
 
 /** Has the browser save something. In Chrome, what an extension downloads never belongs to a private window, so that gets a tab. */
@@ -274,6 +304,8 @@ async function takeOver(item) {
     type: 'download', open: true, url, name: item.filename.split(/[\\/]/).pop(), mime: item.mime, page: page.url, title: page.title,
     size: Math.max(item.totalBytes ?? 0, item.fileSize ?? 0), ...await asBrowser([url, item.url], seen, { page: item.referrer, pages: [page.url].filter(isWeb), incognito: item.incognito, tabId: seen?.tabId, isLink: true }),
   }, 14);
+  // A page can also make a file by itself, in a service worker, under an address that no server knows. Then there is nothing to say about one, or to remember.
+  if (answer && answer.taken !== true && (seen || relayed.has(url))) stays(item.url, answer, page.shownIn, item.incognito);
   return answer?.taken === true;
 }
 
@@ -292,6 +324,7 @@ if (isFirefox) chrome.webRequest.onHeadersReceived.addListener(async d => {
     type: 'download', open: true, url: d.url, mime, page: source, title: page.title, size,
     ...await asBrowser([d.url], seen, { page: source, pages: [source].filter(isWeb), incognito: d.incognito, store: d.cookieStoreId, tabId: d.tabId, isLink: true }),
   }, 14).catch(() => null);
+  if (answer && answer.taken !== true) stays(seen.first ?? d.url, answer, page.shownIn, d.incognito);
   if (answer?.taken !== true) return {};
   if (d.type === 'main_frame') closeEmpty(d.tabId);
   return { cancel: true };
@@ -300,7 +333,7 @@ if (isFirefox) chrome.webRequest.onHeadersReceived.addListener(async d => {
 // It can hold a request back before it is sent as well. That is for what scripts do, which catch.js only hears of in newer
 // versions. Only for what the browser would save anyway: an address of a film could also have been opened to watch it.
 if (isFirefox) chrome.webRequest.onBeforeRequest.addListener(async d => {
-  if (d.method !== 'GET' || !globalThis.downpourFiles.isSaved(d.url, settings) || isDeclined(d.url) || bypass?.tabId === d.tabId && now() < bypass.time + 4000) return {};
+  if (d.method !== 'GET' || !globalThis.downpourFiles.isSaved(d.url, settings) && !globalThis.downpourFiles.isForFirst(d.url, settings, firsts) || isDeclined(d.url) || bypass?.tabId === d.tabId && now() < bypass.time + 4000) return {};
   // An address that somebody has typed has nothing to do with the page that is there.
   const tab = await chrome.tabs.get(d.tabId).catch(() => null), page = isWeb(d.originUrl) ? await pageOf(d.tabId) : { url: '', title: '' };
   if (!tab || !await catchFirst({ url: d.url, isFar: d.type === 'main_frame', isClick: true }, { ...tab, ...page }, { frameId: d.type === 'main_frame' ? 0 : 1, url: d.originUrl }).catch(() => false)) return {};
@@ -873,10 +906,10 @@ chrome.runtime.onMessage.addListener((m, sender, reply) => {
     if (!isPopup(sender)) return null;
     switch (m.type) {
       case 'status': {
-        // Nobody says when the app has been opened. The helper only looks for it if there is something to pass on.
+        // The helper notices by itself when the app opens, unless it is still the one from before an update. That only looks if there is something to pass on.
         if (!online) { if (port) hello(); else connect(); await sleep(350); }
         const host = hostOf(tab?.url);
-        return { online, installed: port !== null, settings, host, skipped: onHost(host, settings.skipHosts), quiet: onHost(host, settings.quietHosts), isForbidden: isFromStore && storeForbids(tab?.url) };
+        return { online, installed: port !== null && !isGone, isGone, settings, host, skipped: onHost(host, settings.skipHosts), quiet: onHost(host, settings.quietHosts), isForbidden: isFromStore && storeForbids(tab?.url) };
       }
       case 'set': await change(m.values); return settings;
       // The site can be on the list under a shorter name, which is the one that the app knows.

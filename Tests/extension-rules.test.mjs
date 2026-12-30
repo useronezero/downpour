@@ -27,6 +27,22 @@ test('tells files from pages before anybody has asked for them', () => {
   assert(!isFile('https://x.com/a.zip', { ...defaults, captureMinimum: 50000 }), 'nobody knows yet how large it is');
   assert(isSaved('https://x.com/a.zip', defaults)); assert(!isSaved('https://x.com/a.mp4', defaults), 'could be there to be watched');
 });
+test('remembers what the files of a site have in common', () => {
+  const { shapeOf, isForFirst } = globalThis.downpourFiles, same = (a, b) => assert.equal(shapeOf(a), shapeOf(b));
+  assert.equal(shapeOf('https://host.com/api/files/proxy-download/0f32e485-3f7d-4fef-b693-8a04a07ae712'), 'host.com/api/files/proxy-download/*');
+  same('https://host.com/get.php?id=17&token=ab#x', 'https://host.com/get.php?token=cd&id=18'); same('https://host.com/dl/aBcdEf/Rain%20song', 'https://host.com/dl/x7/Fog%20horn'); same('https://host.com/get/17', 'https://host.com/get/18?download_token=ab');
+  assert.notEqual(shapeOf('https://host.com/index.php?download=17'), shapeOf('https://host.com/index.php?page=about'));
+  for (const url of ['https://host.com/', 'https://host.com/x7k2m9', 'https://host.com/a1/b2', 'https://host.com/?5f3a=1', 'blob:https://host.com/get/1', 'nonsense']) assert.equal(shapeOf(url), undefined, url);
+  assert.notEqual(shapeOf('https://host.com/get/1'), shapeOf('https://host.com/file/1')); assert.notEqual(shapeOf('https://host.com/get/1'), shapeOf('https://other.com/get/1'));
+  // A site's pages mustn't look like its files, or Downpour would ask for them first as well.
+  const differ = (file, page) => assert.notEqual(shapeOf('https://host.com' + file), shapeOf('https://host.com' + page), file);
+  differ('/mail/u/0/?view=att&attid=0.1&ui=2', '/mail/u/0/'); differ('/v2/index.php?download=17', '/v2/index.php?page=about'); differ('/mp3/get.php?id=17', '/mp3/get.php');
+  differ('/index.php?action=download&id=17', '/index.php?action=delete&id=17'); differ('/doku.php?do=export&id=17', '/doku.php?do=logout&id=17');
+  same('https://host.com/v2/index.php?action=download&id=17', 'https://host.com/v2/index.php?action=download&id=18'); same('https://host.com/files/0f32/download?token=ab', 'https://host.com/files/77ac/download');
+  const firsts = { 'host.com/get/*': 0, 'host.com/old/*': 3 }, is = (url, more) => isForFirst(url, { ...defaults, ...more }, firsts);
+  assert(is('https://host.com/get/7')); assert(!is('https://host.com/get')); assert(!is('https://host.com/old/7'), 'it wasn’t a file any more'); assert(!isForFirst('https://host.com/get/7', defaults, undefined));
+  for (const more of [{ captureOn: false }, { skipHosts: ['host.com'] }, { captureMinimum: 50000 }]) assert(!is('https://host.com/get/7', more), JSON.stringify(more));
+});
 test('leaves the rest to the browser', () => {
   assert(!shouldTake(item({ url: 'blob:https://x.com/1' }), get, '', defaults));
   assert(!shouldTake(item({ url: 'data:text/plain,hi' }), get, '', defaults));

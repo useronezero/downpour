@@ -152,6 +152,9 @@ struct GrabView: View {
 
     private func look() {
         guard let plan else { return }
+        // The keyboard is for the list now. The window may have given it to the field by itself, which `isTyping` knows nothing of.
+        isTyping = false
+        NSApp.keyWindow?.makeFirstResponder(nil)
         model.start(plan, spec: spec?.aimed(at: plan.start), proxy: center.settings.proxy)
     }
 
@@ -172,19 +175,12 @@ struct GrabView: View {
             }
             .frame(maxHeight: .infinity)
         } else {
-            Table(shown) {
-                TableColumn("") { r in
-                    Toggle("Download \(r.found.name)", isOn: Binding { model.chosen.contains(r.id) } set: { if $0 { model.chosen.insert(r.id) } else { model.chosen.remove(r.id) } }).labelsHidden()
-                }
-                .width(20)
-                TableColumn("Name") { r in
-                    HStack(spacing: 8) { Image(nsImage: IconCache.icon(for: r.found.name)).resizable().frame(width: 16, height: 16); Text(r.found.name).lineLimit(1).truncationMode(.middle) }.help(r.found.url.absoluteString)
-                }
-                .width(min: 180, ideal: 300)
-                TableColumn("Size") { r in Text(r.found.size.map { Words.size($0) } ?? "").monospacedDigit().foregroundStyle(.secondary) }.width(min: 60, ideal: 80)
-                TableColumn("Link text") { r in Text(r.found.text ?? "").lineLimit(1).foregroundStyle(.secondary) }.width(min: 80, ideal: 150)
-                TableColumn("Found on") { r in Text(r.found.page.path.isEmpty ? "/" : r.found.page.path).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary) }
-            }
+            TickTable(rows: shown, ticked: $model.chosen, columns: [
+                .init(title: "Name", width: 300, icon: { IconCache.icon(for: $0.found.name) }) { $0.found.name },
+                .init(title: "Size", width: 80, cut: .byTruncatingTail) { $0.found.size.map { Words.size($0) } ?? "" },
+                .init(title: "Link text", width: 150, cut: .byTruncatingTail) { $0.found.text ?? "" },
+                .init(title: "Found on", width: 130) { $0.found.page.path.isEmpty ? "/" : $0.found.page.path },
+            ], help: { $0.found.url.absoluteString })
         }
     }
 

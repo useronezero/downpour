@@ -31,7 +31,7 @@ public struct DASHManifest {
         if data.first(where: { $0 > 32 }) == UInt8(ascii: "{") { try readVimeo(data, base); return }
         guard let document = try? XMLDocument(data: data, options: [.nodeLoadExternalEntitiesNever]),
               let mpd = document.rootElement(), mpd.localName == "MPD" else {
-            throw DownloadError.unsupported("That isn't a DASH manifest.")
+            throw DownloadError.unsupported("That isn’t a DASH manifest.")
         }
         isLive = mpd.value("type") == "dynamic"
         let total = Self.seconds(mpd.value("mediaPresentationDuration"))

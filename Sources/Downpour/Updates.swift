@@ -59,6 +59,8 @@ final class Updater {
             NSWorkspace.shared.open(release.page)
             return
         }
+        // Now, and not when the script already waits for the end of the app: it would open it again whenever that is.
+        guard Main.delegate.windows.mayQuit() else { return }
         state = .fetching(0)
         Task {
             do {
@@ -247,8 +249,12 @@ enum Installer {
         return (info as? [CFString: Any])?[kSecCodeInfoTeamIdentifier] as? String
     }
 
+    /// Everybody has been asked, and the app ends in any case.
+    private(set) static var isRestarting = false
+
     /// A small script waits for this copy to finish, so that nothing is cut off, and opens the app again.
     static func restart(_ app: URL? = nil) {
+        isRestarting = true
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
         // Apps opened this way don't inherit the environment, so tests pass theirs along.

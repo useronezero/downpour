@@ -50,6 +50,7 @@ final class FinderModel {
     @ObservationIgnored var takeKeyboard: () -> Void = {}
     /// Opens the window of a download.
     @ObservationIgnored let showProgress: (Download) -> Void
+    @ObservationIgnored var showInFinder: (Download) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0.record.file]) }
     /// Typing in the list is looking for something. This passes the key on to the field for that.
     @ObservationIgnored var startTyping: (NSEvent) -> Void = { _ in }
 
@@ -258,7 +259,7 @@ final class FinderModel {
 
 extension FinderList.Kind {
     var title: String {
-        switch self { case .video: "Videos"; case .audio: "Music"; case .picture: "Pictures"; case .document: "Documents"; case .archive: "Archives"; case .program: "Programs"; case .other: "Other" }
+        switch self { case .video: "Videos"; case .audio: "Music"; case .picture: "Pictures"; case .document: "Documents"; case .archive: "Compressed"; case .program: "Programs"; case .other: "Other" }
     }
 }
 
@@ -358,10 +359,11 @@ struct FinderView: View {
     }
 
     private func chip(_ name: String, _ kind: FinderModel.Kind?, _ count: Int) -> some View {
-        func label(_ count: Int) -> some View { HStack(spacing: 5) { Text(name); Text("\(count)").opacity(0.6).monospacedDigit() } }
+        // In the chosen one, both are white, and the name is a little bolder. Its edges have room for that.
+        func label(_ count: Int, isChosen: Bool = false) -> some View { HStack(spacing: 5) { Text(name).fontWeight(isChosen ? .semibold : .regular); Text("\(count)").opacity(isChosen ? 1 : 0.6).monospacedDigit() } }
         return Toggle(isOn: Binding { model.kind == kind } set: { _ in model.kind = kind }) {
             // With room for a larger number, so that counting up doesn't push the others around.
-            label(max(count, kind == nil || kind == .picture ? 100 : 10)).hidden().overlay { label(count).fixedSize() }
+            label(max(count, kind == nil || kind == .picture ? 100 : 10)).hidden().overlay { label(count, isChosen: model.kind == kind).fixedSize() }
         }
         .toggleStyle(ChipStyle())
         .accessibilityLabel("\(name), \(count)")
@@ -383,7 +385,7 @@ struct FinderView: View {
             } description: {
                 Text(model.progress.problem ?? "If there is a video, start it in your browser, and use Downpour’s button there. If the page needs a login, log in there first.")
             } actions: {
-                Button("Open the page") { if let page = model.page { NSWorkspace.shared.open(page) } }
+                Button("Open web page") { if let page = model.page { NSWorkspace.shared.open(page) } }
             }
         }
     }

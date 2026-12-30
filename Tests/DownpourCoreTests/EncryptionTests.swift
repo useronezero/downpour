@@ -619,6 +619,18 @@ final class EncryptionTests: XCTestCase {
         }
     }
 
+    /// What lies on the server damaged comes the same every time. Nobody should fetch all of it ten times to find that out.
+    func testPiecesThatNobodyCanOpen() async throws {
+        var site = Site()
+        site.key("SAMPLE-AES", Lock().key, iv: Lock().iv)
+        // Packets of a stream without the table that says what is in them.
+        for n in 0..<60 { site.piece(Data((0..<400).flatMap { [0x47, 0x01, 0x00, 0x10] + [UInt8](repeating: UInt8(($0 + n) % 251), count: 184) })) }
+        let server = try PageServer(site.replies("film")), began = Date()
+        do { _ = try await fetch(server); XCTFail("that is no film") } catch { XCTAssertEqual(error as? DownloadError, .wrongKey) }
+        XCTAssertLessThan(server.requests.count { $0.hasSuffix(".ts") }, 120)
+        XCTAssertLessThan(Date().timeIntervalSince(began), 30)
+    }
+
     /// Some sites give everybody a key, but the right one only to those who are signed in. The film looks as it should from the outside, and
     /// is nothing but noise.
     func testAnotherKey() async throws {

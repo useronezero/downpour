@@ -46,7 +46,7 @@ struct QueueSettings: View {
                     LabeledContent("Days") { days(q.schedule.days) }
                 }
             } footer: {
-                Text("Choose “Download later” to put a download in the queue. This Mac has to be awake, with Downpour open." + (center.settings.staysAwake ? " While downloads are waiting, Downpour sees to that in the 12 hours before, if the Mac is plugged in." : "")).modifier(Footnote())
+                Text("“Download later” puts a download in the queue. A queue runs while this Mac is awake and Downpour is open." + (center.settings.staysAwake ? " If downloads are waiting and the Mac is plugged in, Downpour keeps it awake for the 12 hours before the start." : "")).modifier(Footnote())
             }
             Section {
                 Toggle("Keep its files up to date", isOn: q.keepsUpToDate)

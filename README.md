@@ -26,22 +26,22 @@ After that, Downpour tells you when there is a new version, and installs it when
 
 <img src="docs/connect.png" width="380" align="right" alt="Downpour's window for connecting a browser: open the extensions page, turn on Developer mode, drag the folder onto the page">
 
-Downpour shows you this window when you open it for the first time. Later it is under **Downpour > Connect a browser**.
+Downpour shows you this window when you open it for the first time, and keeps it in view until the browser is connected. Later it is under **Downpour > Connect a browser**.
 
 **Chrome, Edge, Brave, Arc, Vivaldi, Opera and others built on Chrome**
 1. Open the page for extensions: `chrome://extensions`, `edge://extensions` or `brave://extensions`.
 2. Turn on **Developer mode**. The switch is at the top right, in Edge on the left. Leave it on, because without it the browser turns the extension off again.
-3. Drag the folder **Downpour extension** from Downpour's window onto that page. You can also click **Load unpacked** there and drag it into the window that opens. Take the folder itself and not a copy, because Downpour keeps it up to date. If a browser has a copy, Downpour tells you.
+3. Drag the folder **Downpour extension** from Downpour's window onto that page. Or, without dragging: click **Copy its location** in that window and **Load unpacked** on the page, press Shift-Command-G, paste, and press Return twice. Take the folder itself and not a copy, because Downpour keeps it up to date. If a browser has a copy, Downpour tells you.
 4. Downpour says that it is connected. Do the same in every browser you use.
 5. In most of them, the Downpour icon is behind the puzzle piece next to the address bar at first. Click that, and then the pin next to Downpour (in Edge, the eye), to always see it.
 
 **Firefox Developer Edition and Nightly**, version 140 or newer
 1. Open `about:config`, search for `xpinstall.signatures.required`, and set it to `false`.
-2. Drag **Downpour for Firefox** from Downpour's window onto a Firefox window, and click **Add**.
+2. Drag **Downpour for Firefox** from Downpour's window onto a Firefox window, and click **Add**. Or, without dragging: click **Copy its location**, open `about:addons`, choose **Install Add-on From File** behind the gear, press Shift-Command-G, paste, press Return twice, and click **Add**.
 
 **Firefox:** not yet. It only accepts extensions that Mozilla has signed.
 
-**Safari** gives extensions no access to downloads. Drag links onto the Downpour window or its drop target (**Window > Drop target**), paste them with **+**, or have Downpour offer to download links you copy (**Settings > Links**).
+**Safari** gives extensions no access to downloads. Drag links onto the Downpour window or its drop target (**Window > Drop target**), or copy one and click **+** in Downpour, where it is waiting for you. Downpour can also offer to download links as soon as you copy them (**Settings > Links**).
 
 If another download manager's extension is on, turn it off. Otherwise both grab the same downloads.
 
@@ -57,13 +57,15 @@ If another download manager's extension is on, turn it off. Otherwise both grab 
 <img src="docs/card.png" width="420" align="right" alt="One download. Every column is a connection, filling its part of the file">
 
 **Speed**
-- Splits each file over up to 32 connections. When one is done, it takes over part of what the slowest one still has to do.
-- Adapts to servers that allow fewer.
+- Splits each file over up to 32 connections. It begins with one and climbs to your setting within about a second, as long as the server plays along. Where a server draws the line, Downpour stays, and remembers that for the next download.
+- When a connection is done, it takes over part of what the slowest one still has to do.
+- Keeps the space for a file free, and tells you at the start if it doesn't fit. Nothing is written twice.
+- Goes easy on your Mac: most data comes over connections of its own, which need a fraction of the processor time that macOS's networking takes for the same.
 - Limits the speed when you want it to, for everything or for one download, and how much is downloaded in a day.
 
 **Never starting over**
 - Continues after a lost connection, a restart, or a crash, if the server allows it.
-- When a link has expired, **Update link** carries on with a new one and keeps everything you have.
+- When a link has expired, **Get new link** carries on with a new one and keeps everything you have.
 - Neighbouring parts overlap and have to match. What arrives damaged is fetched again.
 
 **Your browser**
@@ -92,7 +94,7 @@ If another download manager's extension is on, turn it off. Otherwise both grab 
 
 **Many files at once**
 - Choose from all the links on a page, or search a whole website for pictures, music or documents.
-- Copy links, or a piece of a web page with links in it, and Downpour offers to download the files, if you turn that on (**Settings > Links**).
+- Copy links, or a piece of a web page with links in it, and click **+**: they are there already. A small card can also offer them as soon as you copy them (**Settings > Links**).
 - Save a website to read offline.
 - Queues with their own schedule. They can try again after errors, keep files up to date, and put the Mac to sleep or shut it down when they are done.
 - Your Mac stays awake until everything has been downloaded, even with the lid closed if you want that. Then it can go to sleep by itself, unless somebody is using it.
@@ -113,7 +115,7 @@ If another download manager's extension is on, turn it off. Otherwise both grab 
 | Connection exceptions for a server | **Settings > Speed** |
 | Categories | **Settings > Folders** |
 | Site logins, proxy | **Settings > Network** |
-| Add batch download | **File > Add links**, with a range such as `[01-20]` |
+| Add batch download | **File > Add link**, with a range such as `[01-20]` |
 | Import and export, `.ef2` files | **File > Import a list**, **File > Export links** |
 | Virus checking | macOS checks downloaded apps itself. For another scanner: **Settings > General > Hand it to a program** |
 
@@ -148,6 +150,7 @@ scripts/install.sh
 | `Sources/DownpourCore` | Engine, video, websites, queues. No user interface |
 | `Sources/Downpour` | The app |
 | `Sources/DownpourHost` | The helper that browsers start to reach the app |
+| `Sources/SealShim` | The encryption of Downpour's own connections, which macOS does |
 | `Extension`, `Extension-Firefox` | The browser extension |
 | `Vendor/quickjs` | A small JavaScript engine that the video engine needs for YouTube |
 | `Tests` | Unit tests, badly behaved servers, and tests that click links in a real browser |

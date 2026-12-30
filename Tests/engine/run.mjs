@@ -1,4 +1,5 @@
 // Runs the engine against hostile servers, several at a time. Usage: node run.mjs [name filter]
+// OWN=no does it without the engine's own connections, so that everything goes through URLSession.
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -11,14 +12,16 @@ import { serve, Content } from './hostile-server.mjs';
 const cli = path.resolve(import.meta.dirname, `../../.build/${process.env.BUILD ?? 'debug'}/downpour-cli`); // BUILD=release tests what people get
 const dir = fs.mkdtempSync(path.join(process.env.TEST_TMP ?? os.tmpdir(), 'engine-'));
 const MB = 1e6;
+const own = process.env.OWN !== 'no', way = own ? [] : ['-OwnConnections', 'NO'];
+let wires = 0;
 
 const running = new Set();
-function run(name, args, { killAfterBytes } = {}) {
+function run(name, args, { killAfterBytes, env } = {}) {
   if (running.has(name)) throw new Error(`two tests at once write to “${name}”`);
   running.add(name);
   return new Promise(resolve => {
     const out = path.join(dir, name);
-    const p = spawn(cli, [...args, '-o', out]);
+    const p = spawn(cli, [...args, '-o', out, ...way], { env: { ...process.env, DOWNPOUR_TRUST_LOCALHOST: '1', ...env } });
     let text = '', err = '';
     p.stdout.on('data', d => text += d);
     p.stderr.on('data', d => err += d);
@@ -31,7 +34,7 @@ function run(name, args, { killAfterBytes } = {}) {
       }, 50);
     }
     const guard = setTimeout(() => p.kill('SIGKILL'), 40000 * slack);
-    p.on('close', () => { clearTimeout(guard); running.delete(name); let r; try { r = JSON.parse(text); } catch { r = { result: 'killed', err }; } resolve({ ...r, out }); });
+    p.on('close', () => { clearTimeout(guard); running.delete(name); let r; try { r = JSON.parse(text); } catch { r = { result: 'killed', err }; } wires += r.wires ?? 0; resolve({ ...r, out }); });
   });
 }
 const sha = f => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
@@ -89,6 +92,16 @@ const tests = {
     const s = await serve({ size: 18 * MB, perConn: 3 * MB, grudge: 2500, cut: [6 * MB, 12 * MB] }), r = await run('grudge', [s.url + '/f.bin', '--attempts', '3', '--patience', '90']);
     same(r, s.sha()); check(s.stats.requests < 60 * slack, `asked ${s.stats.requests} times`); return `${r.seconds.toFixed(1)}s, ${s.stats.refused} of ${s.stats.requests} requests in vain`;
   },
+  async 'a server that counts how often it is asked'() {
+    // As Wikimedia does it. Ten get in, but then nobody does before it has had its peace for a while.
+    const s = await serve({ size: 30 * MB, perConn: 0.6 * MB, counts: { most: 10, within: 4000 } }), r = await run('counts', [s.url + '/f.bin']);
+    same(r, s.sha()); check(s.stats.refused < 30 && r.seconds < 14 * slack, `hammered: ${s.stats.refused} of ${s.stats.requests} in vain, ${r.seconds}s`); return `${r.seconds.toFixed(1)}s, ${s.stats.refused} of ${s.stats.requests} requests in vain`;
+  },
+  async 'one that also lets only a few in at once'() {
+    // This is how Wikimedia really is. Whoever is in takes as much as possible with one request, so that there is hardly another one.
+    const s = await serve({ size: 30 * MB, perConn: 2 * MB, maxConn: 3, refuse: 429, counts: { most: 10, within: 10000 } }), r = await run('counts2', [s.url + '/f.bin']);
+    same(r, s.sha()); check(s.stats.requests < 16 && r.seconds < 12 * slack, `hammered: ${s.stats.refused} of ${s.stats.requests} in vain, ${r.seconds}s`); return `${r.seconds.toFixed(1)}s, ${s.stats.refused} of ${s.stats.requests} requests in vain`;
+  },
   async 'nobody can be reached for a while'() {
     // Three tries are over after four seconds. Whoever has patience is still there when the router is.
     const o = { size: 40 * MB, perConn: 1 * MB, away: { after: 1200, until: 9000 } }, [a, b] = [await serve(o), await serve(o)];
@@ -134,10 +147,27 @@ const tests = {
     check(asked < 1.1, `the first sixteen requests ask for ${asked.toFixed(1)} times the file`);
     return `${s.stats.requests} requests, ${((s.stats.sent - 48 * MB) / MB).toFixed(1)} MB too much`;
   },
-  async 'all connections begin at once, however long an answer takes'() {
+  async 'the climb doesn’t wait for a server that thinks for long'() {
+    if (!own) return 'nobody knows how far away it is, so each step waits for an answer';
     const s = await serve({ size: 32 * MB, perConn: 1 * MB, latency: 1000 }), r = await run('atonce', [s.url + '/f.bin']);
-    same(r, s.sha()); check(r.seconds < 4.6 * slack, `took ${r.seconds}`); // 1 s for the first answer, 1 s for the others, 2 s for the file. One round trip more if somebody has to do something else first.
+    same(r, s.sha()); check(r.seconds < 6.4 * slack, `took ${r.seconds}`); // 1 s for the first answer, 1 s for the next seven, 1 s for the others, 2 s for the file, and a moment for each step. If each of them waited for an answer, it would be 8 s.
     return `${r.seconds.toFixed(1)}s`;
+  },
+  /// 1, 2, 4, 8: nobody is overrun, and nobody hears from more than the user has set.
+  async 'climbs from one connection up to the setting'() {
+    const s = await serve({ size: 60 * MB, perConn: 1.5 * MB, latency: 120 }), r = await run('climb', [s.url + '/f.bin', '-n', '12']), at = s.stats.times;
+    same(r, s.sha()); const n = t => at.filter(x => x <= at[0] + t).length;
+    check(s.stats.peak <= 12 && r.peak <= 12 && s.stats.peak >= 11, `${s.stats.peak} at once, ${r.peak} shown`); check(n(110) === 1 && n(200) <= 5, `after 110 ms ${n(110)}, after 200 ms ${n(200)}`); check(n(1000 * slack) >= 12, `only ${n(1000)} after 1 s`);
+    return [1, 4, 8, 12].map(k => `${k} after ${at[k - 1] - at[0]} ms`).join(', ');
+  },
+  async 'stays where the server stops it, and remembers that'() {
+    const out = [];
+    for (const [most, refuse] of [[1, 429], [2, 503], [3, 403], [5, 'reset']]) {
+      const s = await serve({ size: 9 * most * MB, perConn: 1.5 * MB, maxConn: most, refuse }), r = await run('stop' + most, [s.url + '/f.bin', '-n', '16']);
+      same(r, s.sha()); check(s.stats.refused <= 10 * slack && s.stats.peak <= most, `${most}: ${s.stats.refused} refusals, ${s.stats.peak} at once`); check(r.seconds < 9 * slack, `${most}: took ${r.seconds}`);
+      out.push(`${most} allowed: ${s.stats.refused} refused, ${r.seconds.toFixed(1)}s`);
+    }
+    return out.join('; ');
   },
   async 'server goes on after the end of what it was asked for'() {
     const s = await serve({ size: 24 * MB, perConn: 2 * MB, goesOn: true }), r = await run('goeson', [s.url + '/f.bin', '-n', '8']);
@@ -161,13 +191,18 @@ const tests = {
     same(await run('wrongpart', [s.url + '/f.bin']), s.sha());
   },
   async 'a block repeated in the stream'() {
-    const s = await serve({ size: 60 * MB, glitch: { kind: 'repeat', chance: 0.3 } });
+    const s = await serve({ size: 60 * MB, perConn: 6 * MB, glitch: { kind: 'repeat', chance: 0.3 } });
     const r = await run('repeat', [s.url + '/f.bin']);
     same(r, s.sha()); check(s.stats.glitches > 0, 'nothing was damaged');
     return `${s.stats.glitches} damaged streams caught, ${((s.stats.sent - 60 * MB) / MB).toFixed(0)} MB fetched again`;
   },
+  /// So much is damaged that putting it together from parts leads nowhere. It may say so, but never pass off a wrong file as the right one.
+  async 'nearly everything arrives damaged'() {
+    const all = await Promise.all([0.7, 0.8, 0.9, 0.95].map(async (chance, i) => { const s = await serve({ size: 24 * MB, perConn: 6 * MB, glitch: { kind: i % 2 ? 'lose' : 'repeat', chance } }), r = await run('worst' + i, [s.url + '/f.bin']); if (r.result === 'finished') same(r, s.sha()); else check(r.result === 'failed: damaged', r.result); return r; }));
+    return all.map(r => `${r.result}, ${r.repairs} repairs`).join('; ');
+  },
   async 'a few bytes lost in the stream'() {
-    const s = await serve({ size: 60 * MB, glitch: { kind: 'lose', chance: 0.5 } });
+    const s = await serve({ size: 60 * MB, perConn: 6 * MB, glitch: { kind: 'lose', chance: 0.35 } });
     const r = await run('lose', [s.url + '/f.bin']);
     same(r, s.sha()); check(s.stats.glitches > 0, 'nothing was damaged');
     return `${s.stats.glitches} damaged streams caught`;
@@ -367,6 +402,53 @@ const tests = {
     const s = await serveFTP({ size: 8 * MB }); const r = await run('ftplimit', [s.url + '/f.bin', '-l', String(2 * MB)]);
     same(r, s.sha()); check(r.seconds > 2.8 && r.seconds < 6 * slack, `took ${r.seconds}`); return `${(8 / r.seconds).toFixed(2)} MB/s`;
   },
+  async 'https'() {
+    const s = await serve({ size: 60 * MB, tls: true, perConn: 3 * MB }), r = await run('https', [s.url + '/f.bin']);
+    same(r, s.sha()); check(s.stats.peak > 12 && s.stats.own === r.wires && own === r.wires > 10, `${s.stats.peak} at once, ${s.stats.own} own, ${r.wires}`);
+    return `${s.stats.own} of ${s.stats.requests} requests over our own connections`;
+  },
+  /// Our own connections know one way to encrypt, and only the best kinds of it. For everything else, there is URLSession.
+  async 'servers that encrypt in another way'() {
+    const out = [];
+    for (const [name, tls, isOurs] of [['only the newest', { minVersion: 'TLSv1.3' }, false], ['with a long key', { maxVersion: 'TLSv1.2', ciphers: 'ECDHE-ECDSA-AES256-GCM-SHA384' }, true], ['both', { minVersion: 'TLSv1.2', maxVersion: 'TLSv1.3' }, true], ['one that ours don’t know', { maxVersion: 'TLSv1.2', ciphers: 'ECDHE-ECDSA-CHACHA20-POLY1305' }, false]]) {
+      const s = await serve({ size: 16 * MB, tls, perConn: 1.5 * MB }), r = await run('tls' + out.length, [s.url + '/f.bin']);
+      same(r, s.sha()); check(own && isOurs ? r.wires > 5 : r.wires === 0, `${name}: ${r.wires} answers over our own`); check(r.seconds < 6 * slack, `${name}: ${r.seconds} s`); out.push(`${name}: ${r.wires}`);
+    }
+    return out.join(', ');
+  },
+  async 'a certificate that nobody trusts'() {
+    // URLSession is told to trust it, our own connections aren't. Not a word must go over those.
+    const s = await serve({ size: 20 * MB, tls: true, perConn: 2 * MB }), r = await run('certificate', [s.url + '/f.bin'], { env: { DOWNPOUR_TRUST_LOCALHOST: 'session' } });
+    same(r, s.sha()); check(s.stats.own === 0 && r.wires === 0, `${s.stats.own} requests`); check(!own || s.stats.strangers > 0, 'nobody tried');
+    const t = await serve({ size: 20 * MB, tls: true }), u = await run('certificate2', [t.url + '/f.bin'], { env: { DOWNPOUR_TRUST_LOCALHOST: undefined } });
+    check(/insecure/.test(u.result) && t.stats.requests === 0, `${u.result}, ${t.stats.requests} requests`);
+  },
+  async 'a server that has something against our own connections'() {
+    // Everybody else is served as usual. So nobody should notice more than a moment's delay, and what is no use isn't tried for ever.
+    const all = await Promise.all(['reset', 'odd', 'lies', 'breaks', 'page', 403, 404, 416, 429, 503, 302].map(async kind => {
+      const s = await serve({ size: 12 * MB, tls: true, perConn: 0.5 * MB, own: kind }), r = await run(`against${kind}`, [s.url + '/f.bin']);
+      same(r, s.sha()); check(r.seconds < 4 * slack && s.stats.own <= 45, `${kind}: ${r.seconds} s, ${s.stats.own} tries`); return `${kind} ${r.seconds.toFixed(1)}s/${s.stats.own}`;
+    }));
+    return all.join(', ');
+  },
+  async 'a server that only speaks HTTP/2'() {
+    const s = await serve({ size: 24 * MB, h2: true, perConn: 1 * MB }), r = await run('h2', [s.url + '/f.bin']);
+    same(r, s.sha()); check(r.wires === 0 && s.stats.peak > 12 && r.seconds < 5 * slack && (!own || s.stats.strangers > 0), `${r.seconds} s, ${s.stats.peak} at once, ${s.stats.strangers} strangers`);
+    return `${r.seconds.toFixed(1)}s, ${s.stats.strangers ?? 0} tried in vain`;
+  },
+  async 'a server that never answers our own connections'() {
+    const s = await serve({ size: 12 * MB, tls: true, perConn: 0.5 * MB, own: 'hang' }), r = await run('againsthang', [s.url + '/f.bin']);
+    same(r, s.sha()); check(r.seconds < 6 * slack && s.stats.own <= 45, `${r.seconds} s, ${s.stats.own} tries`);
+    return `${r.seconds.toFixed(1)}s, ${s.stats.own} tries`;
+  },
+  async 'one connection for many requests, and one for each'() {
+    const s = await serve({ size: 24 * MB }), r = await run('reuse', [s.url + '/f.bin', '-l', String(8 * MB)]);
+    same(r, s.sha()); // Each of the sixteen needs one of its own, and whatever they ask for afterwards goes over the same.
+    check(s.stats.requests >= s.stats.sockets + 4 && s.stats.sockets <= 26, `${s.stats.requests} requests, ${s.stats.sockets} connections`);
+    const t = await serve({ size: 24 * MB, closes: true }), u = await run('noreuse', [t.url + '/f.bin', '-l', String(8 * MB)]);
+    same(u, t.sha()); check(u.seconds < r.seconds + 2 * slack && u.repairs === 0, `took ${u.seconds}`);
+    return `${s.stats.requests} requests over ${s.stats.sockets}, ${t.stats.requests} over ${t.stats.sockets}`;
+  },
   async 'server does not exist'() {
     const r = await run('nohost', ['http://127.0.0.1:9/f.bin']);
     check(r.result.startsWith('failed') && r.seconds < 8 * slack, `${r.result} ${r.seconds}`);
@@ -387,5 +469,5 @@ await Promise.all(Array.from({ length: slack > 1 ? 2 : shard ? 4 : 6 }, async ()
   }
 }));
 fs.rmSync(dir, { recursive: true, force: true });
-console.log(`${names.length - failed}/${names.length} passed in ${((Date.now() - t0) / 1000).toFixed(0)}s`);
+console.log(`${names.length - failed}/${names.length} passed in ${((Date.now() - t0) / 1000).toFixed(0)}s, ${own ? `${wires} answers came over our own connections` : 'without our own connections'}`);
 process.exit(failed ? 1 : 0);

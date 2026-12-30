@@ -1,9 +1,31 @@
 // A web server that misbehaves on request. Each scenario gets its own instance.
 import http from 'node:http';
+import http2 from 'node:http2';
+import https from 'node:https';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 
 const BLOCK = 65536;
+
+// Home-made, for "localhost" and for these tests only. With DOWNPOUR_TRUST_LOCALHOST, the engine accepts it.
+const key = `-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgreOkb+Poa8mAAv1Q
+LA+/m2dGWuXu2tS2TJJX39GwdUWhRANCAAQmtaLurmLvTcGuxJ1QSNups1q8YN9M
+UDNKxDELBOSxGtA+G4GGomelil8YiUCUIzYb4dIbvEYWzXCMyyPO3VqO
+-----END PRIVATE KEY-----`;
+const cert = `-----BEGIN CERTIFICATE-----
+MIIBlDCCATugAwIBAgIUb1hYrXkCrX74ZpRksXS1EkcBi8owCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIyOTE2MzYwMFoYDzIxMjYxMjA1
+MTYzNjAwWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwWTATBgcqhkjOPQIBBggqhkjO
+PQMBBwNCAAQmtaLurmLvTcGuxJ1QSNups1q8YN9MUDNKxDELBOSxGtA+G4GGomel
+il8YiUCUIzYb4dIbvEYWzXCMyyPO3VqOo2kwZzAdBgNVHQ4EFgQUs9PC9OvXjtXv
+Ox6eq9fTqiAkavcwHwYDVR0jBBgwFoAUs9PC9OvXjtXvOx6eq9fTqiAkavcwDwYD
+VR0TAQH/BAUwAwEB/zAUBgNVHREEDTALgglsb2NhbGhvc3QwCgYIKoZIzj0EAwID
+RwAwRAIgG4WPKKCeBQbt6F0oht5H4MFWWpIIexi+KoDDVFjs7EkCIDXSRNxeoCIq
+sQ0in/T2vn0CJ/hQfSlxgUrHJH4zMnmU
+-----END CERTIFICATE-----`;
+/** The engine's own connections say the same as URLSession, but they put most of it in the order of the alphabet. */
+function isOwn(req) { const names = req.rawHeaders.filter((_, i) => i % 2 === 0), rest = names.slice(names.indexOf('Connection') + 1); return rest.length > 3 && rest.join() === [...rest].sort().join(); }
 
 /** Deterministic content in which every block is different, so a misplaced range always changes the hash. */
 export class Content {
@@ -33,13 +55,14 @@ export class Content {
 
 export function serve(o) {
   let content = new Content(o.size ?? 0, o.seed ?? 1);
-  const stats = { requests: 0, active: 0, peak: 0, refused: 0, dropped: 0, sent: 0, sockets: 0, log: [], headers: [] };
+  const stats = { requests: 0, active: 0, peak: 0, refused: 0, dropped: 0, sent: 0, sockets: 0, own: 0, log: [], headers: [], times: [] };
   const born = Date.now();
   let served = 0;
 
-  const server = http.createServer(async (req, res) => {
+  const handle = async (req, res) => {
     const number = ++stats.requests;
-    stats.headers.push(req.headers);
+    stats.headers.push(req.headers); stats.times.push(Date.now() - born);
+    if (o.closes) res.shouldKeepAlive = false;
     const url = new URL(req.url, `http://${req.headers.host}`);
     const range = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range ?? '');
     // Only one at a time, and whoever asks for more, or asks again too soon, makes everybody wait.
@@ -48,9 +71,23 @@ export function serve(o) {
       if (stats.busy || isAnnoyed) { stats.refused++; stats.annoyed = now; res.writeHead(503, { 'content-type': 'application/xml' }); return res.end('<Error><Code>SlowDown</Code></Error>'); }
       stats.busy = true; res.on('close', () => { stats.busy = false; });
     }
+    // It counts how often it is asked, whatever the answer was, and says when it wants to hear from somebody again.
+    if (o.counts) {
+      const now = Date.now(), asked = stats.asked = (stats.asked ?? []).filter(t => now - t < o.counts.within); asked.push(now);
+      if (asked.length > o.counts.most) { stats.refused++; res.writeHead(429, { 'retry-after': '1' }); return res.end('Too many requests'); }
+    }
     // As if the router were starting again: nobody gets through to it.
     if (o.away && Date.now() - born > o.away.after && Date.now() - born < o.away.until) { stats.refused++; return req.socket.destroy(); }
     if (o.latency) await new Promise(r => setTimeout(r, o.latency));
+    if (!o.h2 && isOwn(req)) {
+      stats.own++;
+      if (o.own === 'reset') return req.socket.destroy();
+      if (o.own === 'hang') return;
+      if (o.own === 'odd') return req.socket.end('HTTP/1.0 206 Partial Content\n\nwrong');
+      if (o.own === 'lies') { const m = /(\d+)-(\d+)/.exec(req.headers.range); res.writeHead(206, { 'content-range': `bytes ${m[1]}-${m[2]}/${o.size}`, 'content-length': 10 }); return res.end('0123456789'); }
+      if (o.own === 'breaks') { const a = +/(\d+)-/.exec(req.headers.range)[1]; res.writeHead(206, { 'content-range': `bytes ${req.headers.range.slice(6)}/${o.size}`, 'content-length': +req.headers.range.split('-')[1] - a + 1, etag: '"v1"' }); res.write(content.slice(a, Math.min(o.size, a + 5000))); return setTimeout(() => req.socket.destroy(), 20); }
+      if (o.own) { res.writeHead(o.own === 'page' ? 200 : o.own, { 'content-type': 'text/html' }); return res.end('<h1>Are you a robot?</h1>'); }
+    }
 
     // Redirect chain, optionally ending in a signed address that expires.
     if (o.redirect && url.pathname === '/start') {
@@ -153,18 +190,21 @@ export function serve(o) {
         const n = Math.min(slice, end - pos);
         const ok = res.write(file.slice(pos, pos + n));
         pos += n; stats.sent += n;
+        if (pos >= end) break; // with the last byte, it is over, and somebody else can have the place
         if (speed) return setTimeout(pump, 1000 * n / speed);
         if (!ok) return res.once('drain', pump);
       }
       if (!done) res.end();
     };
     pump();
-  });
+  };
+  const server = o.h2 ? http2.createSecureServer({ key, cert }, handle) : o.tls ? https.createServer({ key, cert, ...o.tls }, handle) : http.createServer(handle);
   server.on('connection', () => stats.sockets++);
+  server.on('tlsClientError', () => stats.strangers = (stats.strangers ?? 0) + 1);
   server.keepAliveTimeout = 30000;
   if (o.away) setTimeout(() => server.closeAllConnections(), o.away.after).unref();
   return new Promise(resolve => server.listen(o.port ?? 0, '127.0.0.1', () => {
     const port = server.address().port;
-    resolve({ port, url: `http://127.0.0.1:${port}`, stats, sha: () => new Content(o.size ?? 0, o.seed ?? 1).sha(), close: () => { server.closeAllConnections(); server.close(); } });
+    resolve({ port, url: o.tls || o.h2 ? `https://localhost:${port}` : `http://127.0.0.1:${port}`, stats, sha: () => new Content(o.size ?? 0, o.seed ?? 1).sha(), close: () => { server.closeAllConnections?.(); server.close(); } });
   }));
 }

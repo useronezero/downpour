@@ -63,7 +63,7 @@ public struct HLSPlaylist {
     public init(_ text: String, base: URL) throws {
         let lines = text.replacingOccurrences(of: "\r\n", with: "\n").split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
         guard lines.first?.replacingOccurrences(of: "\u{FEFF}", with: "").hasPrefix("#EXTM3U") == true else {
-            throw DownloadError.unsupported("That isn't a video playlist.")
+            throw DownloadError.unsupported("That isn’t a video playlist.")
         }
         func resolve(_ s: String) -> URL? { URL(string: s, relativeTo: base)?.absoluteURL }
 

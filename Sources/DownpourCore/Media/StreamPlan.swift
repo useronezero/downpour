@@ -169,7 +169,7 @@ extension StreamPlan {
                     return Track(isVideo: isVideo, request: r.singleFile.map(visitor.fetching) ?? visitor, parts: r.singleFile == nil ? r.parts : nil, container: r.mime.contains("webm") ? "webm" : "mp4", id: id,
                                  size: Int64(checked: Double(r.bandwidth) / 8 * mpd.duration).flatMap { $0 > 0 ? $0 : nil })
                 }
-                guard !tracks.isEmpty, tracks.allSatisfy({ $0.parts?.isEmpty != true }) else { throw DownloadError.unsupported("This video's manifest couldn't be understood.") }
+                guard !tracks.isEmpty, tracks.allSatisfy({ $0.parts?.isEmpty != true }) else { throw DownloadError.unsupported("This video’s manifest couldn’t be understood.") }
                 return StreamPlan(tracks: tracks)
 
             case .tool(let page, let format, let quality, _): return try await self.page(page, format, quality ?? "max", as: visitor, isFresh: isFresh, proxy: proxy)

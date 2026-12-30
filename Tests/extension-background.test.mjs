@@ -27,14 +27,14 @@ async function start({ isFirefox, manifest, saved = {}, session = {}, slow = 0, 
         let hear; const say = m => queueMicrotask(() => hear(m));
         return { onMessage: { addListener(f) { hear = f; } }, onDisconnect: { addListener() {} }, postMessage(m) {
           told.push(m);
-          if (!browser.app) return say({ type: 'offline', id: m.id ?? null });
+          if (!browser.app) return say({ type: 'offline', id: m.id ?? null, isGone: browser.isGone });
           if (m.type === 'hello') say({ type: 'welcome', captureOn: true, captureVideo: true, captureMinimum: 0, skipHosts: [], skipExtensions: [], extensionVersion: '1.0.0', ...welcome });
           if (m.id) Promise.resolve(browser.app(m)).then(a => say({ type: 'answer', id: m.id, ...a }));
         } };
       },
     },
     downloads: { onDeterminingFilename: isFirefox ? undefined : event('naming'), download: call('download', 1), erase: call('erase'), async search({ id }) { return calls.some(([n, o]) => n === 'erase' && o.id === id) ? [] : [{ id }]; } },
-    storage: { local: store(saved, slow), session: store(session, 0) },
+    storage: { local: store(saved, slow), session: store(session, 0), onChanged: { addListener() {} } },
     action: { setIcon() {}, setTitle() {}, setBadgeBackgroundColor() {}, async setBadgeText() {} },
     webRequest: Object.fromEntries(['onBeforeRequest', 'onSendHeaders', 'onHeadersReceived', 'onResponseStarted', 'onCompleted', 'onErrorOccurred'].map(n => [n, event(n)])),
     tabs: { async get(id) { return tabs.find(t => t.id === id) ?? Promise.reject(new Error('gone')); }, async query(q) { return tabs.filter(t => !q.muted || t.mutedInfo?.muted); }, async sendMessage(id, m, o) { return hears(m, id, o); }, create: call('create'), update: call('update'), remove: call('remove'), onRemoved: event('removed'), onUpdated: event('updated') },
@@ -74,6 +74,14 @@ test('a copy says that it isn’t the one that is kept up to date', async () => 
   const real = globalThis.fetch, said = async (answer, options) => { globalThis.fetch = async url => { assert.match(url, /folder\.json$/); if (!answer) throw new TypeError('gone'); return { json: async () => answer }; }; try { return (await start(options)).told.filter(m => m.type === 'folder').map(m => m.mark); } finally { globalThis.fetch = real; } };
   assert.deepEqual(await said({ id: 'mark' }), ['mark']); assert.deepEqual(await said({ id: '' }), ['']); assert.deepEqual(await said(null), ['']);
   assert.deepEqual(await said({ id: 'mark' }, { isFirefox: true }), []); assert.deepEqual(await said({ id: 'mark' }, { manifest: { update_url: 'https://store.test' } }), []);
+});
+
+test('the popup hears whether the app is open, closed, or gone for good', async () => {
+  const b = await start(), status = async () => { const { online, installed, isGone } = await b.ask({ type: 'status' }, popup); return { online, installed, isGone }; }, app = b.app;
+  assert.deepEqual(await status(), { online: true, installed: true, isGone: false });
+  b.app = null; await b.ask({ type: 'show' }, popup); await sleep(5); assert.deepEqual(await status(), { online: false, installed: true, isGone: false });
+  b.isGone = true; assert.deepEqual(await status(), { online: false, installed: false, isGone: true });
+  b.app = app; assert.deepEqual(await status(), { online: true, installed: true, isGone: false });
 });
 
 test('a site comes off the list under the name that it has there', async () => {
@@ -181,6 +189,38 @@ test('without the app, a private window’s download stays private', async () =>
   await chrome.fire('menu', link, { ...tab, incognito: false }); assert.deepEqual(chrome.calls[1], ['download', { url: link.linkUrl }]);
   const firefox = await start({ app: null, isFirefox: true }); await firefox.fire('menu', link, tab);
   assert.deepEqual(firefox.calls, [['download', { url: link.linkUrl, incognito: true, cookieStoreId: 'firefox-private' }]]);
+});
+
+test('the page only says that a file is given out once as long as nothing speaks against it', async () => {
+  const says = [], url = n => `https://site.test/get/${n}`, b = await start({ app: () => ({ taken: false, kind: 'refused' }), hears: m => { if (m.type === 'stays') says.push(m.isForFirst); } });
+  const asks = (n, path) => ({ requestId: `${n}`, url: path, method: 'GET', tabId: 1, type: 'main_frame', requestHeaders: [] });
+  const save = async (n, path = url(n)) => { await b.fire('onSendHeaders', asks(n, path)); await b.fire('naming', { id: n, url: path, filename: 'a.zip', totalBytes: 5e6 }, () => {}); await sleep(20); };
+  await save(1);
+  // The next time, Downpour does ask first, and is turned away as well. So that isn't the reason, and it doesn't get any better by asking first.
+  for (const n of [2, 3, 4]) { await b.ask({ type: 'catch', url: url(n), isClick: true }); await save(n); }
+  await save(5); assert.deepEqual(says, [true, false, false, false, false]);
+  // Downpour never asks first for what is on the list of endings that the user leaves to the browser.
+  const c = await start({ app: () => ({ taken: false, kind: 'refused' }), welcome: { skipExtensions: ['php'] }, hears: m => { if (m.type === 'stays') says.push(m.isForFirst); } });
+  await c.fire('onSendHeaders', asks(1, 'https://site.test/get.php?id=1')); await c.fire('naming', { id: 1, url: 'https://site.test/get.php?id=1', filename: 'a.zip', totalBytes: 5e6 }, () => {}); await sleep(20); assert.equal(says.at(-1), false);
+});
+
+test('a file that the page has made by itself is no server’s doing', async () => {
+  const says = [], url = 'https://site.test/made/4711/a.zip', b = await start({ app: () => ({ taken: false, kind: 'refused' }), hears: m => { if (m.type === 'stays') says.push(m.isForFirst); } });
+  const save = async id => { await b.fire('naming', { id, url, filename: 'a.zip', totalBytes: 0 }, () => {}); await sleep(20); };
+  await save(1); assert.deepEqual([says, b.saved.firsts], [[], undefined]);
+  // Here, a service worker has only passed the question on.
+  await b.fire('onSendHeaders', { requestId: '2', url, method: 'GET', tabId: -1, type: 'xmlhttprequest', requestHeaders: [] }); await save(2); assert.deepEqual([says, b.saved.firsts], [[true], { 'site.test/made/*/a.zip': 0 }]);
+});
+
+test('a private window changes nothing in what is remembered', async () => {
+  const saved = { firsts: { 'site.test/get/*': 1 } }, tab = { id: 1, url: page, windowId: 5, incognito: true }, from = { url: page, frameId: 0, tab };
+  for (const answer of [{ taken: true }, { taken: false, kind: 'page' }]) { const b = await start({ saved, app: () => answer, tabs: [tab] }); await b.ask({ type: 'catch', url: 'https://site.test/get/7', isClick: true }, from); await sleep(20); assert.deepEqual(saved.firsts, { 'site.test/get/*': 1 }); }
+});
+
+test('what may be a page isn’t saved once the user has gone on', async () => {
+  const b = await start({ saved: { firsts: { 'site.test/get/*': 0 } }, app: async () => { await sleep(60); return { taken: false, kind: 'late' }; } }); await b.load({ url: page, type: 'main_frame' });
+  const done = b.ask({ type: 'catch', url: 'https://site.test/get/7', isClick: true }); await sleep(10); await b.load({ url: 'https://site.test/thanks', type: 'main_frame' });
+  await done; assert.equal(b.calls.some(([n]) => n === 'download'), false);
 });
 
 test('Option-click in Firefox keeps to its container, and says little to other sites', async () => {

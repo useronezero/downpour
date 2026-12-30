@@ -49,7 +49,29 @@ globalThis.downpourFiles = (() => {
     return FILED.test(path) || /^#(?:F?!|\/file\/)./.test(u.hash) || asked.some(a => /^[a-z\d]{10,}$/i.test(a)) || [path, u.hash, ...asked].some(t => NUMBERED.test(t) || MIXED.test(t));
   }
 
+  /**
+   * What the addresses have in common under which a site gives out its files: "host.com/api/files/get/*", "host.com/get.php?id",
+   * "host.com/index.php?action=download&id". What comes after the question mark only counts if what is right in front of it doesn't say which file it is.
+   * Nothing if every part is a different one for each file, because then the site's pages could look the same.
+   */
+  const DOES = /^(?:action|act|do|op|cmd|task|page|route|mode|view|func|method|type|module|option|controller)$/i;
+  function shapeOf(url) {
+    let u; try { u = new URL(url); } catch { return; }
+    if (!/^https?:$/.test(u.protocol)) return;
+    // "/v2/" is the same for all files, and so is "/u/0/", which says who is signed in at Google.
+    const isOwn = part => !/^v\d$/.test(part) && /\d|[a-z][A-Z]|.{25}|%/.test(part), parts = u.pathname.replace(/\/u\/\d(?=\/|$)/, '/u').split('/').filter(Boolean).slice(0, 12), [before = '', last = ''] = ['', ...parts].slice(-2);
+    const named = k => { const what = DOES.test(k) && u.searchParams.get(k); return what && !isOwn(what) ? `${k}=${what}` : k; };
+    const asked = isOwn(last) || isOwn(before) && !/\.\w+$/.test(last) ? [] : [...new Set(u.searchParams.keys())].filter(k => !isOwn(k)).sort().slice(0, 12).map(named);
+    return parts.some(p => !isOwn(p)) || asked.length ? `${u.host}/${parts.map(p => isOwn(p) ? '*' : p).join('/')}${asked.length ? '?' + asked.join('&') : ''}` : undefined;
+  }
+
   return {
+    shapeOf,
+    /**
+     * Whether a site gives this only to the first who asks, going by what has happened there before.
+     * @param firsts shape → how often it wasn't a file since then, one time after the other
+     */
+    isForFirst: (url, settings, firsts) => endingOf(url, settings) !== undefined && firsts?.[shapeOf(url)] < 3,
     /**
      * @param name what the link wants the file to be called: empty if it only says that this is a download, null if not even that
      * @param label everything that the link says to the user

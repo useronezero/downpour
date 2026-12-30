@@ -24,7 +24,7 @@ struct CheckFileView: View {
                 if let problem { Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Palette.clay) }
                 else if let result, result.kind == kind {
                     if let expected {
-                        if expected.value == result.value { Label("It matches. This is the original file.", systemImage: "checkmark.seal.fill").foregroundStyle(Palette.water).fontWeight(.medium) }
+                        if expected.value == result.value { Label("It matches. This is the original file.", systemImage: "checkmark.seal.fill").foregroundStyle(Palette.waterText).fontWeight(.medium) }
                         else { Label("It doesn’t match. The file is damaged, or not the one the website means.", systemImage: "xmark.seal.fill").foregroundStyle(Palette.clay).fontWeight(.medium) }
                     } else {
                         VStack(alignment: .leading, spacing: 4) {
@@ -77,7 +77,7 @@ struct DropTarget: View {
         .onTapGesture(count: 2) { windows.showMain() }
         .contextMenu {
             Button("Open Downpour") { windows.showMain() }
-            Button("Add links…") { windows.showAdd() }
+            Button("Add link…") { windows.showAdd() }
             Divider()
             Button("Hide drop target") { center.settings.showDropTarget = false }
         }

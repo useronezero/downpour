@@ -1,3 +1,4 @@
+import Accessibility
 import AppKit
 import DownpourCore
 import SwiftUI
@@ -8,13 +9,16 @@ import SwiftUI
 @MainActor
 enum Snapshots {
     /// Pictures are of windows that have been used, so those open themselves up.
-    static let isRunning = ProcessInfo.processInfo.environment["DOWNPOUR_SNAPSHOTS"] != nil
+    static let isRunning = folder != nil
+    private static let folder = ProcessInfo.processInfo.environment["DOWNPOUR_SNAPSHOTS"].map { URL(fileURLWithPath: $0) }
 
     static func start(_ app: AppDelegate, folder: URL) {
         #if DEBUG
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         guard let base = ProcessInfo.processInfo.environment["DOWNPOUR_DEMO"] else { return }
         pretendToBeActive()
+        // Whatever it is on this Mac, the pictures should be the same.
+        Browsers.usual = ("com.google.Chrome", "Google Chrome")
         let c = app.center, w = app.windows
         func url(_ path: String) -> URL { URL(string: base + path)! }
         func offer(_ path: String, _ name: String) -> DownloadCenter.Offer { .init(request: RequestSpec(url: url(path)), name: name, page: url("/page")) }
@@ -28,8 +32,14 @@ enum Snapshots {
             await dark(isDark)
             if let page = ProcessInfo.processInfo.environment["DOWNPOUR_PAGE"].flatMap(URL.init(string:)) { await visit(page, app, end, shoot); exit(0) }
             if part == "keys" { await keys(app, base); exit(0) }
+            if part == "list" { await list(app, offer); exit(0) }
             if part == "finder" { await finder(app, base, end, shoot); exit(0) }
             if part == "links" { await links(app, end, shoot); exit(0) }
+            if part == "browser" { await setup(app, end, shoot); exit(0) }
+            if part == "card" { await cards(app, base, end, shoot); exit(0) }
+            if part == "cardkeys" { await answers(app, base); exit(0) }
+            if part == "add" { await adding(app, base, folder, end, shoot); exit(0) }
+            if part == "hands" { await hands(app, base); exit(0) }
             if !isDark { shoot("main", "main-empty") }
 
             let finished = ["annual-report-2026.pdf": "/quick?size=4200000", "Field recordings.zip": "/quick?size=88000000", "Keynote handout.pages": "/quick?size=1900000"].map { c.add(offer($0.value, $0.key)) }
@@ -38,6 +48,11 @@ enum Snapshots {
             try? await Task.sleep(for: .seconds(1))
             shoot("card-\(finished[0].id)", "card-done")
             finished.forEach(w.closeCard)
+            if !isDark {
+                for (shelf, name) in [(Shelf.unfinished, "main-none-unfinished"), (.queue(Queue.main), "main-none-queue")] { w.main.shelf = shelf; try? await Task.sleep(for: .seconds(0.4)); shoot("main", name) }
+                w.main.shelf = .all
+            }
+            menuBar(app, folder.appendingPathComponent("menubar-latest-\(end).png"))
 
             let big = c.add(offer("/slow?size=940000000", "ubuntu-26.04-desktop-arm64.iso")); c.begin(big)
             let second = c.add(offer("/slow?size=610000000", "Rainforest at dawn 4K.mp4")); c.begin(second)
@@ -52,13 +67,29 @@ enum Snapshots {
             w.updateLink(video)
             w.showAdd()
             w.showBrowserSetup()
-            let panel = NSWindow(contentViewController: NSHostingController(rootView: MenuBarPanel(center: c, windows: w) {}))
-            hide(panel)
-            panel.orderFront(nil)
             try? await Task.sleep(for: .seconds(0.5))
             shoot("main", "main-\(end)"); shoot("card-\(big.id)", "card-running-\(end)"); shoot("card-\(asked.id)", "card-asking-\(end)")
             shoot("card-\(gone.id)", "card-expired-\(end)"); shoot("card-\(video.id)", "card-update-\(end)"); shoot("browser", "browser-\(end)")
-            save(panel, folder.appendingPathComponent("menubar-\(end).png"))
+            menuBar(app, folder.appendingPathComponent("menubar-running-\(end).png"))
+            // One that is running and one that needs help are chosen, and there is a limit.
+            w.main.selection = [second.id, gone.id]
+            c.settings.limitOn = true
+            try? await Task.sleep(for: .seconds(0.4)); shoot("main", "main-chosen-\(end)")
+            w.main.selection = []
+            c.settings.limitOn = false
+            /// Two queues, and a data limit that has been reached.
+            @MainActor func queues() async {
+                c.settings.queues.append(Queue(id: "night", name: "Overnight"))
+                c.settings.queues[1].schedule.isOn = true
+                c.enqueue(["backup-2026-12.tar.gz", "Season 2.zip"].map { c.add(offer("/slow?size=700000000", $0)) }, to: "night")
+                c.settings.quota.isOn = true
+                c.settings.quota.bytes = 1_000_000
+                c.begin(c.add(offer("/quick?size=3000000", "last-one.zip")))
+                try? await Task.sleep(for: .seconds(1.6))
+                shoot("main", isDark ? "main-queues-dark" : "main-queues")
+                c.settings.quota.isOn = false
+            }
+            if part == "main" { await queues(); exit(0) }
             await finder(app, base, end, shoot)
             if isDark { exit(0) }
             // One card through its whole life. It should grow and shrink in place, not jump around.
@@ -85,16 +116,7 @@ enum Snapshots {
             try? await Task.sleep(for: .seconds(2.5))
             shoot("card-\(zip.id)", "card-zip"); shoot("card-\(twin.id)", "card-twin"); shoot("card-\(linked.id)", "card-linked"); shoot("card-\(page.id)", "card-page"); shoot("card-\(show.id)", "card-stream"); if let key = w.open.keys.first(where: { $0.hasPrefix("video-") }) { shoot(key, "video-page") }; shoot("check-\(finished[1].id)", "check")
             if let key = w.open.keys.first(where: { $0.hasPrefix("grab-") }) { shoot(key, "grab") }
-            // Two queues, and a data limit that has been reached.
-            c.settings.queues.append(Queue(id: "night", name: "Overnight"))
-            c.settings.queues[1].schedule.isOn = true
-            c.enqueue(["backup-2026-12.tar.gz", "Season 2.zip"].map { c.add(offer("/slow?size=700000000", $0)) }, to: "night")
-            c.settings.quota.isOn = true
-            c.settings.quota.bytes = 1_000_000
-            c.begin(c.add(offer("/quick?size=3000000", "last-one.zip")))
-            try? await Task.sleep(for: .seconds(1.6))
-            shoot("main", "main-queues")
-            c.settings.quota.isOn = false
+            await queues()
             for tab in SettingsPane.Tab.allCases {
                 w.showSettings(tab)
                 try? await Task.sleep(for: .seconds(0.6))
@@ -114,6 +136,185 @@ enum Snapshots {
     }
 
     #if DEBUG
+    // MARK: One download
+
+    /// The window of a single download in all its states, and the questions that belong to it.
+    private static func cards(_ app: AppDelegate, _ base: String, _ end: String, _ shoot: (String, String) -> Void) async {
+        let c = app.center, w = app.windows
+        func wait(_ s: Double) async { try? await Task.sleep(for: .seconds(s)) }
+        func offer(_ path: String, _ name: String, hasPage: Bool = true) -> DownloadCenter.Offer { .init(request: RequestSpec(url: URL(string: base + path)!), name: name, page: hasPage ? URL(string: base + "/page") : nil) }
+        /// - Parameter first: what has to be so before the window opens. For downloads from a browser, the size is known by then.
+        @MainActor func ask(_ path: String, _ name: String, after first: (Download) -> Bool = { _ in true }) async -> Download { let d = c.add(offer(path, name), provisional: true); c.begin(d); while !first(d) { await wait(0.02) }; w.ask(about: d); return d }
+        @MainActor func start(_ path: String, _ name: String, hasPage: Bool = true) -> Download { let d = c.add(offer(path, name, hasPage: hasPage)); c.begin(d); w.showProgress(d); return d }
+        /// How large the window is, to see whether anything moves.
+        @MainActor func size(_ d: Download) -> String { w.open["card-\(d.id)"].map { "\(Int($0.frame.width))x\(Int($0.frame.height)) at \(Int($0.frame.maxY))" } ?? "no window" }
+
+        // Nobody has ever connected a browser.
+        let alone = start("/members?2", "Members only.pdf"); await wait(0.8); shoot("card-\(alone.id)", "card-refused-alone-\(end)"); w.closeCard(alone)
+        browserIsConnected(app)
+        let coming = await ask("/slow?size=145000000&pace=0.1", "Xcode-tools.dmg"), small = await ask("/quick?size=182000", "Tax form 2025.pdf") { $0.status == .finished }, later = await ask("/quick?size=8800000", "Field recordings.wav")
+        let little = await ask("/slow?size=4900000&pace=0.007", "Program 2026.pdf") { $0.total != nil }, turnedAway = await ask("/members?1", "lecture-notes.pdf")
+        w.showNew(for: offer("/slow?size=50000000", "From a link on a web page.dmg"), startNow: false)
+        let linked = c.downloads.last!
+        w.showNew(for: offer("/bundle.zip", "Holiday photos.zip"), startNow: false)
+        let linkedZip = c.downloads.last!, first = size(later)
+        let running = start("/slow?size=94000000&pace=0.1", "ubuntu-26.04-desktop-arm64.iso"), whole = start("/whole?size=90000000&pace=0.1", "source-code.zip"), gone = start("/dies?size=40000000&pace=0.1", "design-assets.7z"), refused = start("/members?3", "Lecture 12 - Slides.pdf"), pasted = start("/members?4", "handout.pdf", hasPage: false), changed = start("/changes?size=40000000&pace=0.1", "dataset.csv")
+        await wait(2); c.pause(changed); await wait(1); c.begin(changed)
+        await wait(3.5)
+        for (d, name) in [(coming, "asking"), (small, "here"), (little, "small"), (later, "here-later"), (linked, "linked"), (linkedZip, "linked-zip"), (running, "running"), (whole, "whole"), (gone, "expired"), (refused, "refused"), (turnedAway, "refused-asking"), (pasted, "refused-pasted"), (changed, "changed")] { shoot("card-\(d.id)", "card-\(name)-\(end)") }
+        print("while asking: \(first), and once it is here: \(size(later))")
+        c.pause(running); w.card(running)?.question = .remove; w.card(whole)?.question = .startOver
+        await wait(0.6); shoot("card-\(running.id)", "card-cancel-\(end)"); shoot("card-\(whole.id)", "card-startover-\(end)"); w.card(running)?.question = nil
+        await wait(0.6); shoot("card-\(running.id)", "card-paused-\(end)")
+        w.showMain(); await wait(0.6); shoot("main", "main-card-\(end)")
+        let done = c.add(offer("/quick?size=13000000", "One window, three states.dmg")); c.begin(done); w.showProgress(done)
+        while done.status != .finished || done.record.ready != nil { await wait(0.05) }
+        await wait(0.8); shoot("card-\(done.id)", "card-done-\(end)")
+        // Never with the disk of whoever takes these pictures. DOWNPOUR_SMALL_DISK is one made for this, with a few megabytes.
+        if let disk = ProcessInfo.processInfo.environment["DOWNPOUR_SMALL_DISK"] {
+            let usual = c.settings.folder
+            c.settings.folder = disk
+            let asked = c.add(offer("/slow?size=212000000&pace=1&n=1", "Season archive.zip"), provisional: true), later = c.add(offer("/slow?size=212000000&pace=1&n=2", "Season archive.zip"))
+            for d in [asked, later] { c.begin(d); while d.status != .failed { await wait(0.05) } }
+            w.ask(about: asked); w.showProgress(later); await wait(1.2); shoot("card-\(asked.id)", "card-noroom-\(end)"); shoot("card-\(later.id)", "card-noroom-later-\(end)")
+            c.settings.folder = usual
+        }
+        let missing = WindowManager.alert("“\(done.record.name)” isn’t in \(Words.folder(done.record.folder)) any more.", "It was moved or deleted.", yes: "Download again", no: "OK", isLoss: false)
+        let quitting = WindowManager.alert("Quit and lose the 1.2 GB of “source-code.zip”?", "This server only sends the file from the beginning, so it would have to start over.", yes: "Quit", no: "Keep downloading", isLoss: true)
+        for (a, name) in [(missing, "alert-missing"), (quitting, "alert-quit")] { a.layout(); hide(a.window); a.window.orderFrontRegardless(); await wait(0.4); save(a.window, folder!.appendingPathComponent("\(name)-\(end).png")); a.window.orderOut(nil) }
+    }
+
+    /// Answers the questions of these windows with real key presses, and says what came of it.
+    private static func answers(_ app: AppDelegate, _ base: String) async {
+        let c = app.center, w = app.windows
+        func wait(_ s: Double = 0.15) async { try? await Task.sleep(for: .seconds(s)) }
+        @MainActor func window(_ d: Download) -> NSWindow? { w.open["card-\(d.id)"] }
+        @MainActor func ask(_ path: String, _ name: String) async -> Download {
+            let d = c.add(.init(request: RequestSpec(url: URL(string: base + path)!), name: name, page: URL(string: base + "/page")), provisional: true)
+            c.begin(d); w.ask(about: d); await wait(0.5); return d
+        }
+        @MainActor func press(_ key: String, _ code: UInt16, in d: Download, isRepeat: Bool = false) async {
+            guard let window = window(d) else { return }
+            onlyActive = window
+            NSApp.postEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, characters: key, charactersIgnoringModifiers: key, isARepeat: isRepeat, keyCode: code)!, atStart: false)
+            await wait()
+        }
+        @MainActor func editor(_ d: Download) -> NSTextView? { window(d)?.firstResponder as? NSTextView }
+        @MainActor func fields(_ d: Download) -> [NSTextField] { func look(_ v: NSView) -> [NSTextField] { ((v as? NSTextField).map { $0.isEditable ? [$0] : [] } ?? []) + v.subviews.flatMap(look) }; return window(d)?.contentView.map(look) ?? [] }
+        @MainActor func type(_ text: String, in d: Download) async { editor(d)?.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0)); await wait() }
+        @MainActor func marked(_ d: Download) -> String { editor(d).map { ($0.string as NSString).substring(with: $0.selectedRange()) } ?? "no field" }
+        // What VoiceOver finds in the window. Without somebody who asks, SwiftUI doesn't make any of it.
+        NSApp.perform(NSSelectorFromString("accessibilitySetValue:forAttribute:"), with: true as NSNumber, with: "AXEnhancedUserInterface")
+        func ask(_ o: Any, _ what: String) -> Any? { (o as? NSObject).flatMap { $0.responds(to: NSSelectorFromString(what)) ? $0.perform(NSSelectorFromString(what))?.takeUnretainedValue() : nil } }
+        @MainActor func buttons(_ d: Download) -> [(title: String, isOn: Bool, press: () -> Void)] {
+            (window(d)?.contentView.flatMap { ask($0, "accessibilityChildren") } as? [Any] ?? []).filter { ["AXButton", "AXMenuButton"].contains(ask($0, "accessibilityRole") as? String) }.map { o in (["accessibilityLabel", "accessibilityTitle"].compactMap { ask(o, $0) as? String }.first { !$0.isEmpty } ?? "?", (o as? NSObject)?.value(forKey: "accessibilityEnabled") as? Bool ?? true, { (o as? NSObject)?.perform(NSSelectorFromString("accessibilityPerformPress")) }) }
+        }
+        @MainActor func titles(_ d: Download) -> String { buttons(d).map { $0.title + ($0.isOn ? "" : " (off)") }.joined(separator: ", ") }
+        @MainActor func click(_ title: String, in d: Download) async { if let b = buttons(d).first(where: { $0.title == title }) { b.press() } else { print("     no button \(title) among \(titles(d))") }; await wait(0.4) }
+
+        // Otherwise the keys would go there.
+        w.close("main"); w.close("browser"); await wait(0.3)
+        let zip = await ask("/slow?size=90000000&pace=0.1", "export_2025-11(3).tar.gz")
+        await check("only the name is marked, and not its ending", marked(zip) == "export_2025-11(3)", marked(zip))
+        await type("Lisbon", in: zip)
+        await check("so typing keeps the ending", editor(zip)?.string == "Lisbon.tar.gz", editor(zip)?.string as Any)
+        editor(zip)?.selectAll(nil)
+        await type("Tax form 12.2025", in: zip)
+        await check("all of it can be replaced", editor(zip)?.string == "Tax form 12.2025" && titles(zip) == "Choose…, Cancel, Download later, Download", titles(zip))
+        window(zip)?.becomeKey()
+        await press("\r", 36, in: zip); await press("\u{1b}", 53, in: zip)
+        await check("a question that has just been given the keyboard hears neither Return nor Escape", zip.isProvisional && window(zip) != nil, zip.status)
+        await wait(0.6); await press("\r", 36, in: zip, isRepeat: true)
+        await check("nor a Return that is held down", zip.isProvisional, zip.status)
+        await press("\r", 36, in: zip); await wait(0.5)
+        await check("then Return answers, and the ending comes back", !zip.isProvisional && zip.record.name == "Tax form 12.2025.tar.gz" && zip.record.folder.lastPathComponent == "Compressed", zip.record.name)
+        await check("Cancel stays where it was, and Pause is one of several", titles(zip) == "\(zip.live.connections.count { $0.status == .receiving || $0.status == .waiting }) connections, Cancel, Options, Hide, Pause", titles(zip))
+        await press("\r", 36, in: zip)
+        await check("while it downloads, Return does nothing", zip.isRunning && window(zip) != nil, zip.status)
+        await press("\u{1b}", 53, in: zip); await wait(0.3)
+        await check("and Escape hides the window", window(zip) == nil && zip.isRunning, zip.status)
+        w.showProgress(zip); await wait(0.5)
+        for _ in 0..<60 where zip.received < 12_000_000 { await wait(0.1) }
+        await click("Cancel", in: zip)
+        await check("Cancel asks first", window(zip) != nil && titles(zip).hasSuffix(", Remove from list, Keep it") && !titles(zip).contains("Cancel") && c.visible.contains { $0 === zip }, titles(zip))
+        await press("\u{1b}", 53, in: zip)
+        await check("Escape keeps it, and the window", window(zip) != nil && titles(zip).contains("Pause"), titles(zip))
+        await click("Cancel", in: zip); await press("\r", 36, in: zip)
+        await check("so does Return", window(zip) != nil && titles(zip).contains("Pause"), titles(zip))
+        await click("Pause", in: zip); await wait(0.5)
+        await check("Pause pauses", zip.status == .paused, zip.status)
+        await press("\r", 36, in: zip)
+        await check("and Return resumes", zip.isRunning, zip.status)
+        let part = zip.record.part
+        await click("Cancel", in: zip); await click("Remove from list", in: zip)
+        await check("then it is gone, and nothing is left behind", window(zip) == nil && !c.downloads.contains { $0 === zip } && !FileManager.default.fileExists(atPath: part.path), titles(zip))
+
+        // A small file is here before anybody has read the question.
+        let form = await ask("/quick?size=182000", "Tax form.pdf")
+        await check("a file that is here is saved, and not downloaded", titles(form) == "Choose…, Cancel, Save and open, Save", titles(form))
+        await press("\r", 36, in: form); await wait(0.5)
+        await check("with one click", form.status == .finished && form.record.ready == nil && FileManager.default.fileExists(atPath: form.record.file.path) && window(form) == nil, form.status)
+
+        let whole = await ask("/whole?size=90000000&pace=0.1", "source.zip")
+        await press("\r", 36, in: whole); for _ in 0..<40 where !whole.isAllOrNothing { await wait(0.1) }
+        await wait(0.3)
+        await check("no Pause where everything would be lost", titles(whole) == "1 connection, Cancel, Options, Hide", titles(whole))
+        c.remove([whole], deleteFiles: false)
+
+        // Somebody who has typed a password and presses Return wants to sign in, and not to try the same thing once more.
+        let minutes = c.add(.init(request: RequestSpec(url: URL(string: base + "/login?size=182000")!), name: "Minutes.pdf")); c.begin(minutes); w.showProgress(minutes)
+        for _ in 0..<60 where minutes.status != .failed { await wait(0.1) }
+        await wait(0.5)
+        for (f, text) in Swift.zip(fields(minutes), ["heron", "marsh"]) { window(minutes)?.makeFirstResponder(f); await type(text, in: minutes) }
+        await press("\r", 36, in: minutes)
+        for _ in 0..<40 where minutes.status != .finished || minutes.record.ready != nil { await wait(0.1) }
+        await check("Return signs in", minutes.status == .finished && FileManager.default.fileExists(atPath: minutes.record.file.path), (minutes.status, titles(minutes))); w.closeCard(minutes)
+
+        // The link dies while the window still asks. Then there has to be a way on in it.
+        let dying = await ask("/dies?size=40000000&pace=0.1", "design-assets.7z")
+        for _ in 0..<200 where dying.status != .failed { await wait(0.1) }
+        await wait(0.4); let had = dying.received
+        await check("a link that dies while the window asks can be replaced there", had > 0 && titles(dying).contains("Continue (off), Open web page, Choose…, Cancel, Try again, Download later, Download (off)"), titles(dying))
+        for f in fields(dying) where f.placeholderString == "https://" { window(dying)?.makeFirstResponder(f) }
+        await type(base + "/slow?size=40000000&pace=0.1&new", in: dying); await press("\r", 36, in: dying); await wait(1)
+        await check("and it goes on from where it was", dying.isProvisional && dying.isRunning && dying.received >= had && titles(dying) == "Choose…, Cancel, Download later, Download", (dying.status, dying.received, had, titles(dying))); w.closeCard(dying)
+
+        // A folder where nothing can be saved, as on a disk that isn't there, and then another one.
+        let locked = DownloadCenter.defaultHome.appendingPathComponent("locked"), compressed = c.settings.categories.firstIndex { $0.id == "compressed" }!
+        try? FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o555])
+        c.settings.categories[compressed].folder = locked.appendingPathComponent("Compressed").path
+        let map = await ask("/quick?size=182000&pace=1", "map.zip")
+        await check("nothing can be saved there", map.status == .failed && titles(map) == "Choose…, Cancel, Try again, Download later, Download (off)", (map.status, titles(map)))
+        editor(map)?.selectAll(nil); await type("map.pdf", in: map) // which belongs into another folder
+        await check("in another folder, it can", titles(map) == "Choose…, Cancel, Download later, Download", titles(map))
+        await press("\r", 36, in: map); for _ in 0..<40 where map.status != .finished || map.record.ready != nil { await wait(0.1) }
+        await check("and Return downloads it there", map.record.folder.lastPathComponent == "Documents" && FileManager.default.fileExists(atPath: map.record.file.path), map.record.error as Any); w.closeCard(map)
+        c.settings.categories[compressed].folder = nil
+
+        // Never with the disk of whoever runs this.
+        guard let disk = ProcessInfo.processInfo.environment["DOWNPOUR_SMALL_DISK"].map({ URL(fileURLWithPath: $0) }) else { return print("     no small disk to fill up") }
+        let ballast = disk.appendingPathComponent("ballast")
+        try? Data(count: 40_000_000).write(to: ballast)
+        c.settings.folder = disk.path
+        let large = await ask("/quick?size=30000000&pace=1", "Season archive.7z")
+        await check("a file that doesn't fit says so, and shows the way out", large.lacksRoom == 30_000_000 && titles(large) == "Choose another folder…, Choose…, Cancel, Download later, Download (off)", titles(large))
+        try? FileManager.default.removeItem(at: ballast)
+        for _ in 0..<100 where titles(large).contains("folder") { await wait(0.1) }
+        await check("once somebody has made room, there is nothing more to say", titles(large) == "Choose…, Cancel, Download later, Download", titles(large))
+        await press("\r", 36, in: large); for _ in 0..<60 where large.status != .finished || large.record.ready != nil { await wait(0.1) }
+        await check("and Return downloads it", FileManager.default.fileExists(atPath: disk.appendingPathComponent("Compressed/Season archive.7z").path), large.record)
+
+        // There would be enough for this one, but not next to another one that is under way.
+        c.remove([large], deleteFiles: false); try? FileManager.default.removeItem(at: disk.appendingPathComponent("Compressed/Season archive.7z")); w.closeCard(large)
+        let first = c.add(.init(request: RequestSpec(url: URL(string: base + "/slow?size=40000000&pace=0.01")!), name: "Season 1.7z")); c.begin(first)
+        for _ in 0..<60 where first.received == 0 { await wait(0.1) }
+        let second = await ask("/quick?size=30000000&pace=1&n=2", "Season 2.7z"); await wait(1)
+        await check("what others still need isn't free", second.lacksRoom == 30_000_000 && titles(second) == "Choose another folder…, Choose…, Cancel, Download later, Download (off)", titles(second))
+        c.remove([first], deleteFiles: false)
+        for _ in 0..<100 where titles(second).contains("folder") { await wait(0.1) }
+        await check("once they are gone, it is", titles(second) == "Choose…, Cancel, Download later, Download", titles(second))
+    }
+
     // MARK: What is on a page
 
     /// A page about birds, with some of everything.
@@ -145,6 +346,8 @@ enum Snapshots {
         let c = app.center, w = app.windows
         func wait(_ s: Double = 0.6) async { try? await Task.sleep(for: .seconds(s)) }
         w.showSettings(.links); await wait(); shoot("settings", "links-none-\(end)")
+        w.open["settings"]?.close(); Clipboard.isClosed = true; w.showSettings(.links); await wait(); shoot("settings", "links-closed-\(end)")
+        w.open["settings"]?.close(); Clipboard.isClosed = false; w.showSettings(.links)
         c.settings.watchClipboard = true
         c.settings.services = [ServiceChoice(.realDebrid, isOn: true), ServiceChoice(.torBox, isOn: true), ServiceChoice(.allDebrid, isOn: true), ServiceChoice(.debridLink), ServiceChoice(.premiumize)]
         let day = 86400.0
@@ -161,6 +364,44 @@ enum Snapshots {
         w.accept(asked, name: asked.record.name, folder: asked.record.folder, later: false); w.showMain()
         for _ in 0..<40 where !asked.live.isElsewhere || asked.live.fraction ?? 0 < 0.2 { await wait(0.2) }
         await wait(0.3); shoot("card-\(asked.id)", "torrent-elsewhere-\(end)"); shoot("main", "torrent-main-\(end)")
+    }
+
+    /// From the first start to a connected browser, and what there is to do later.
+    private static func setup(_ app: AppDelegate, _ end: String, _ shoot: (String, String) -> Void) async {
+        let w = app.windows, chrome = (id: "com.google.Chrome", name: "Google Chrome"), fox = Browsers.installed.first { $0.family == .firefox }
+        func wait(_ s: Double = 0.8) async { try? await Task.sleep(for: .seconds(s)) }
+        func steps(_ usual: (id: String, name: String), _ name: String) async {
+            w.close("browser"); Browsers.usual = usual; await wait(0.2)
+            w.showBrowserSetup(); await wait(); shoot("browser", "browser-\(name)-\(end)")
+        }
+        await wait(); shoot("main", "main-first-\(end)")
+        await steps((id: "com.apple.Safari", name: "Safari"), "safari")
+        if let fox { await steps((id: fox.id, name: fox.name), "firefox") }
+        await steps(chrome, "steps")
+        await firstPress(w)
+        let line = browserIsConnected(app); await wait(); shoot("browser", "browser-done-\(end)"); shoot("main", "main-ready-\(end)")
+        w.showSettings(.browser); await wait(); shoot("settings", "settings-connected-\(end)")
+        if let line { close(line) }
+        await wait(); shoot("settings", "settings-closed-\(end)")
+        guard let fox else { return }
+        browserIsConnected(app, fox.name); await wait(); shoot("main", "main-new-add-on-\(end)")
+        await steps(chrome, "new-add-on")
+    }
+
+    /// The browser is in use while somebody presses on the window with the steps. AppKit asks what is under the pointer whether that
+    /// counts, or only wakes the window up. So does this, because a real press would take the keyboard from whoever is at this Mac.
+    private static func firstPress(_ windows: WindowManager) async {
+        guard let window = windows.open["browser"], let view = window.contentView, let handle = find(DragHandle.Handle.self, in: view) else { return print("FAIL no folder to drag") }
+        let folder = handle.convert(handle.bounds, to: nil)
+        func under(_ p: NSPoint) -> (NSView?, NSEvent?) {
+            (view.superview.flatMap { view.hitTest($0.convert(p, from: nil)) }, NSEvent.mouseEvent(with: .leftMouseDown, location: p, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        }
+        for (what, p) in [("the icon of the folder", NSPoint(x: folder.minX + 20, y: folder.midY)), ("its name", NSPoint(x: folder.maxX - 30, y: folder.midY)), ("the button next to it", NSPoint(x: folder.maxX + 50, y: folder.midY))] {
+            let (hit, event) = under(p)
+            await check("a first press on \(what) counts", hit?.acceptsFirstMouse(for: event) == true, hit as Any)
+            await check("and leaves the keyboard where it is", hit?.needsPanelToBecomeKey == false, hit as Any)
+        }
+        await check("what is dragged is the folder itself", handle.file == Browsers.extensionFolder, handle.file as Any)
     }
 
     private static func finder(_ app: AppDelegate, _ base: String, _ end: String, _ shoot: (String, String) -> Void) async {
@@ -209,7 +450,7 @@ enum Snapshots {
         if model.list.count(of: .picture) > 0 { model.kind = .picture; try? await Task.sleep(for: .seconds(8)); shoot(key, "visit-pictures-\(end)") }
     }
 
-    private static func check(_ what: String, _ ok: @autoclosure () -> Bool, _ why: @autoclosure () -> Any = "") async {
+    static func check(_ what: String, _ ok: @autoclosure () -> Bool, _ why: @autoclosure () -> Any = "") async {
         for _ in 0..<60 where !ok() { try? await Task.sleep(for: .seconds(0.05)) }
         print(ok() ? "ok   \(what)" : "FAIL \(what): \(why())")
     }
@@ -227,14 +468,146 @@ enum Snapshots {
         await check("closing it lets go of everything", held.model == nil)
     }
 
-    private static func use(_ window: NSWindow, _ model: FinderModel, _ search: Pretender, _ all: [ContentFinder.Found]) async {
-        func wait(_ s: Double = 0.12) async { try? await Task.sleep(for: .seconds(s)) }
-        func press(_ key: Character, _ code: UInt16 = 0, _ flags: NSEvent.ModifierFlags = []) async {
-            for type in [NSEvent.EventType.keyDown, .keyUp] {
-                NSApp.postEvent(NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, characters: String(key), charactersIgnoringModifiers: String(key), isARepeat: false, keyCode: code)!, atStart: false)
-            }
-            await wait()
+    private static func wait(_ s: Double = 0.12) async { try? await Task.sleep(for: .seconds(s)) }
+    private static func press(_ key: Character, _ code: UInt16 = 0, _ flags: NSEvent.ModifierFlags = [], in window: NSWindow) async {
+        for type in [NSEvent.EventType.keyDown, .keyUp] {
+            NSApp.postEvent(NSEvent.keyEvent(with: type, location: .zero, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, characters: String(key), charactersIgnoringModifiers: String(key), isARepeat: false, keyCode: code)!, atStart: false)
         }
+        await wait()
+    }
+    /// With Command. Menus take keys like the one above for others that also have Shift, so these are made the way a keyboard does it.
+    private static func command(_ code: CGKeyCode) async {
+        let key = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true)!
+        key.flags = .maskCommand
+        NSApp.postEvent(NSEvent(cgEvent: key)!, atStart: false)
+        await wait()
+    }
+
+    /// The same for the main window: what Mac users try without thinking.
+    private static func list(_ app: AppDelegate, _ offer: (String, String) -> DownloadCenter.Offer) async {
+        let c = app.center, w = app.windows, state = w.main, down = Character(UnicodeScalar(NSDownArrowFunctionKey)!), arrows: NSEvent.ModifierFlags = [.numericPad, .function]
+        guard let window = w.open["main"], let name = ProcessInfo.processInfo.environment["DOWNPOUR_PASTEBOARD"] else { return print("FAIL no window, or no clipboard of its own") }
+        let board = NSPasteboard(name: .init(name))
+        // Whatever is copied in here stays off the clipboard of whoever is using the Mac, also if macOS does it by itself.
+        if let m = class_getClassMethod(NSPasteboard.self, #selector(getter: NSPasteboard.general)) { method_setImplementation(m, imp_implementationWithBlock({ _ in board } as @convention(block) (AnyObject) -> NSPasteboard)) }
+        func press(_ key: Character, _ code: UInt16 = 0, _ flags: NSEvent.ModifierFlags = []) async { await Self.press(key, code, flags, in: window) }
+        func cards() -> Set<String> { Set(w.open.keys.filter { $0 != "main" }) }
+        // Keys go to the window that was in front last.
+        func closeAll() { cards().forEach(w.close); window.makeKeyAndOrderFront(nil) }
+        var opened: [String] = [], shown: [String] = []
+        state.openFiles = { opened += $0.map(\.record.name) }
+        state.showFiles = { shown += $0.map(\.record.name) }
+        /// What an entry of the menu at the top is called now, or nil if it is grey.
+        func entry(_ action: Selector) -> String? {
+            let item = NSApp.mainMenu!.items.lazy.compactMap { $0.submenu?.items.first { $0.action == action } }.first!
+            return app.validateMenuItem(item) ? item.title : nil
+        }
+
+        c.settings.limitOn = true
+        c.settings.limit = 500_000 // so that the slow one lasts, although it isn't large
+        let done = ["a.pdf", "b.pdf", "c.pdf", "d.pdf", "e.pdf", "f.pdf"].map { c.add(offer("/quick?size=10000&name=\($0)", $0)) }, slow = c.add(offer("/slow?size=400000000", "slow.iso")), late = c.add(offer("/slow?size=300000000", "late.zip"))
+        done.forEach(c.begin); c.begin(slow)
+        await check("everything is there", done.allSatisfy { $0.status == .finished } && slow.phase == .downloading, slow.status)
+        closeAll(); await wait(0.6)
+        await check("the list has the keyboard", state.table != nil && window.firstResponder === state.table, window.firstResponder as Any)
+        await check("nothing to do without a choice", [#selector(AppDelegate.openChosen), #selector(AppDelegate.showChosenInFinder), #selector(AppDelegate.pauseOrResumeChosen), #selector(AppDelegate.removeChosen), #selector(NSText.copy(_:))].allSatisfy { entry($0) == nil })
+        await press(down, 125, arrows)
+        await check("the arrow keys choose", state.chosen.map(\.record.name) == ["slow.iso"], state.chosen.map(\.record.name))
+
+        await press("\r", 36)
+        await check("Return shows how far one is", w.open["card-\(slow.id)"] != nil, cards()); closeAll()
+        state.selection = [done[1].id]; await wait()
+        await press("\r", 36)
+        await check("and opens one that is finished", opened == ["b.pdf"] && cards().isEmpty, opened)
+        state.selection = Set(done.map(\.id)); await wait()
+        await press("\r", 36)
+        await check("but not many without a question", state.opening.count == 6 && opened.count == 1, (state.opening.count, opened)); state.opening = []; await wait(0.5)
+
+        await press(" ", 49)
+        await check("Space shows what is finished", state.preview?.lastPathComponent == "a.pdf" && state.previews.count == 6, state.preview as Any)
+        await press(" ", 49)
+        await check("and puts it away", state.preview == nil)
+        state.selection = [slow.id]; await wait()
+        await press(" ", 49)
+        await check("Space does nothing to what is still coming", state.preview == nil && slow.isRunning, slow.status)
+
+        await check("the menu says what it would do", entry(#selector(AppDelegate.openChosen)) == "Show progress" && entry(#selector(AppDelegate.pauseOrResumeChosen)) == "Pause" && entry(#selector(AppDelegate.showChosenInFinder)) == nil)
+        c.enqueue([late]); state.selection = [late.id]
+        await check("also with one that waits for its turn", entry(#selector(AppDelegate.pauseOrResumeChosen)) == "Start now"); state.selection = [slow.id]
+        app.pauseOrResumeChosen()
+        await check("Pause", slow.status == .paused && entry(#selector(AppDelegate.pauseOrResumeChosen)) == "Resume", slow.status)
+        await wait(0.5); app.pauseOrResumeChosen()
+        await check("Resume", slow.isRunning && !late.isRunning, slow.status)
+        for _ in 0..<60 where slow.speed == 0 || slow.progress ?? 0 < 0.01 { await wait(0.1) }
+        await check("VoiceOver says how far each one is", Words.spoken(slow).hasSuffix("%, Downloading") && Words.spoken(late) == "In queue" && Words.spoken(done[0]) == "Finished", [slow, late, done[0]].map(Words.spoken))
+        if let heard = rows() {
+            func row(_ d: Download) -> Heard? { heard.first { $0.name == d.record.name } }
+            await check("one thing for each row", heard.count > 5 && heard.allSatisfy { $0.parts == 0 }, heard)
+            await check("with how far it is", row(slow)?.value.hasSuffix("Downloading") == true && row(done[0])?.value == "Finished" && row(late)?.value == "In queue", heard.map(\.value))
+            await check("the rest on request", row(done[0])?.more == ["Amount: \(Words.size(done[0].total))", "From: \(done[0].host)"] && ["Amount", "Speed", "Time left"].allSatisfy { part in row(slow)?.more.contains { $0.hasPrefix(part) } == true }, heard.map(\.more))
+            await check("and what can be done", Set(row(slow)?.actions ?? []) == ["AXPress", "Show progress", "Pause", "Update link", "Remove"] && Set(row(done[0])?.actions ?? []) == ["AXPress", "Open", "Show in Finder", "Remove"], heard.map(\.actions))
+        } else { print("     macOS doesn't say what VoiceOver would hear: the screen is locked, or nobody has allowed this app to ask") }
+        state.selection = [done[0].id, done[2].id]
+        await check("the menu for what is finished", entry(#selector(AppDelegate.openChosen)) == "Open" && entry(#selector(AppDelegate.pauseOrResumeChosen)) == nil)
+        app.showChosenInFinder()
+        await check("Show in Finder", shown == ["a.pdf", "c.pdf"], shown)
+
+        board.clearContents()
+        await command(8)
+        await check("Command-C copies the links", board.string(forType: .string) == [done[0], done[2]].map(\.record.request.url.absoluteString).joined(separator: "\n"), board.string(forType: .string) as Any)
+        Clipboard.put(offer("/slow?size=100000000", "").request.url.absoluteString + "&new"); closeAll()
+        await command(9)
+        await check("Command-V asks where to save a link", cards().count == 1 && c.downloads.last?.isProvisional == true && c.downloads.last?.record.request.url.query?.hasSuffix("new") == true, cards()); closeAll()
+        await command(8); await command(9)
+        await check("and shows a list of several", cards().count == 1 && cards().first?.hasPrefix("links-") == true, cards()); closeAll()
+        Clipboard.put("nothing to see here"); await command(9)
+        await check("but nothing without a link", cards().isEmpty && !c.downloads.contains { $0.isProvisional }, cards())
+
+        await command(51)
+        await check("Command-Delete asks whether to remove them", state.removing.map(\.id) == [done[0].id, done[2].id], state.removing.count); state.removing = []; await wait(0.5)
+        await command(3)
+        await check("Command-F goes to the search field", window.firstResponder is NSText, window.firstResponder as Any)
+        await press("a", 0); await command(51)
+        await check("where Command-Delete removes no downloads", state.removing.isEmpty)
+        await press("a", 0)
+        await check("what is typed there filters", state.search.hasSuffix("a"), state.search)
+        state.search = "a.pdf"; await wait()
+        await check("nothing happens to what the search has hidden", state.chosen.map(\.id) == [done[0].id], state.chosen.count)
+        await press("\r", 36)
+        await check("Return goes back to the list", window.firstResponder === state.table, window.firstResponder as Any)
+        await command(3); await press("\u{1b}", 53)
+        await check("and so does Escape, which shows everything again", window.firstResponder === state.table && state.search.isEmpty, (window.firstResponder as Any, state.search))
+        await command(3)
+        await check("Command-F works again after that", window.firstResponder is NSText, window.firstResponder as Any)
+        await check("words are darker than bars", slow.ink == Palette.waterText && late.ink == Palette.rainText && Palette.ink(Palette.lightning) == Palette.lightningText, (slow.status, late.status))
+        await check("macOS keeps its own colour off the chosen ones", state.table?.selectionHighlightStyle == NSTableView.SelectionHighlightStyle.none, state.table?.selectionHighlightStyle.rawValue as Any)
+        w.showSettings(.general); await wait(0.4)
+        await check("the settings fit on a small screen", (w.open["settings"].map { $0.frame.height - SettingsPane.Tab.general.height() + SettingsPane.Tab.general.height(on: 640) } ?? .infinity) <= 640, w.open["settings"]?.frame as Any); w.close("settings")
+        w.close("main"); await wait(0.3); w.showMain(); await wait(0.6)
+        await check("a new window starts with everything", w.main !== state && w.main.selection.isEmpty && w.main.search.isEmpty)
+    }
+
+    /// The rows of the main window as macOS describes them to VoiceOver, if it does.
+    private struct Heard { var name = "", value = "", actions: [String] = [], more: [String] = [], parts = 0 }
+    private static func rows() -> [Heard]? {
+        func get(_ e: AXUIElement, _ what: String) -> AnyObject? { var v: AnyObject?; AXUIElementCopyAttributeValue(e, what as CFString, &v); return v }
+        func role(_ e: AXUIElement) -> String { get(e, "AXRole") as? String ?? "" }
+        func inside(_ e: AXUIElement) -> [AXUIElement] { get(e, "AXChildren") as? [AXUIElement] ?? [] }
+        /// Some things in a window can lead back to the app itself, and there would be no end.
+        func cells(_ e: AXUIElement) -> [AXUIElement] { role(e) == "AXCell" ? [e] : ["AXApplication", "AXWindow", "AXToolbar"].contains(role(e)) ? [] : inside(e).flatMap(cells) }
+        let windows = get(AXUIElementCreateApplication(getpid()), "AXWindows") as? [AXUIElement] ?? []
+        guard let window = windows.first(where: { role($0) == "AXWindow" && get($0, "AXTitle") as? String == "Downpour" }) else { return nil }
+        return inside(window).flatMap(cells).flatMap(inside).filter { role($0) == "AXButton" }.map { e in
+            var h = Heard(name: get(e, "AXDescription") as? String ?? "", value: get(e, "AXValue") as? String ?? "", parts: inside(e).count), names: CFArray?
+            AXUIElementCopyActionNames(e, &names)
+            h.actions = (names as? [String] ?? []).map { $0.split(separator: "\n")[0].replacingOccurrences(of: "Name:", with: "") }
+            h.more = (get(e, "AXCustomContent") as? Data).flatMap { try? NSKeyedUnarchiver.unarchivedObject(ofClasses: [NSArray.self, AXCustomContent.self], from: $0) as? [AXCustomContent] }?.map { "\($0.label): \($0.value)" } ?? []
+            return h
+        }
+    }
+
+    private static func use(_ window: NSWindow, _ model: FinderModel, _ search: Pretender, _ all: [ContentFinder.Found]) async {
+        func press(_ key: Character, _ code: UInt16 = 0, _ flags: NSEvent.ModifierFlags = []) async { await Self.press(key, code, flags, in: window) }
         func click(_ p: NSPoint, count: Int = 1, _ flags: NSEvent.ModifierFlags = []) async {
             for n in 1...count { for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
                 NSApp.postEvent(NSEvent.mouseEvent(with: type, location: p, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: n, pressure: 1)!, atStart: false)
@@ -271,6 +644,11 @@ enum Snapshots {
         await wait(0.6); await click(NSPoint(x: place(third).maxX - 24, y: place(third).midY))
         await check("so does the arrow", model.download(of: third)?.isRunning == true && !model.list.ticked.contains(third), model.downloads.count)
         await press("\r", 36)
+        var shown = 0
+        model.showInFinder = { _ in shown += 1 }
+        await check("it is finished", model.download(of: third)?.status == .finished, model.download(of: third)?.status as Any)
+        await wait(0.6); await click(NSPoint(x: place(third).maxX - 24, y: place(third).midY))
+        await check("then the check mark shows the file, and doesn't download it again", shown == 1 && model.downloads.count == 3, (shown, model.downloads.count))
         await check("no other window opens when something is finished", model.download(of: first)?.status == .finished && !Main.delegate.windows.open.keys.contains { $0.hasPrefix("card-") }, model.download(of: first)?.status as Any)
         await check("Return downloads what is ticked", model.list.ticked.isEmpty && model.downloads.count == 3, model.downloads.count)
 
@@ -372,7 +750,7 @@ enum Snapshots {
         print("     scrolling the grid: \(scrolling())")
     }
 
-    private static func find<T: NSView>(_ type: T.Type, in view: NSView) -> T? {
+    static func find<T: NSView>(_ type: T.Type, in view: NSView) -> T? {
         if let v = view as? T { return v }
         for v in view.subviews { if let found = find(type, in: v) { return found } }
         return nil
@@ -386,13 +764,14 @@ enum Snapshots {
     }
 
     /// The pictures are taken without a browser, but most people will have one.
-    private static func browserIsConnected(_ app: AppDelegate) {
-        guard let fd = SocketServer.connect(to: SocketServer.defaultPath) else { return }
-        _ = "{\"type\":\"hello\",\"browser\":\"Chrome\"}\n".withCString { write(fd, $0, strlen($0)) }
+    @discardableResult private static func browserIsConnected(_ app: AppDelegate, _ name: String = "Chrome") -> Int32? {
+        guard let fd = SocketServer.connect(to: SocketServer.defaultPath) else { return nil }
+        _ = "{\"type\":\"hello\",\"browser\":\"\(name)\"}\n".withCString { write(fd, $0, strlen($0)) }
+        return fd
     }
 
     /// With round corners and a shadow, as on screen.
-    private static func save(_ window: NSWindow, _ file: URL) {
+    static func save(_ window: NSWindow, _ file: URL) {
         guard let view = window.contentView?.superview, let shot = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
         view.cacheDisplay(in: view.bounds, to: shot)
         let margin: CGFloat = 32, size = NSSize(width: view.bounds.width + margin * 2, height: view.bounds.height + margin * 2)
@@ -415,11 +794,16 @@ enum Snapshots {
         try? rep.representation(using: .png, properties: [:])?.write(to: file)
     }
 
+    /// The window that keys are sent to, once there are any. Until then, all of them look as if they were in use.
+    private static weak var onlyActive: NSWindow?
+
     /// Draws every window as if it were the one in use, without taking the keyboard from anybody.
     private static func pretendToBeActive() {
-        let yes = imp_implementationWithBlock({ _ in true } as @convention(block) (AnyObject) -> Bool)
+        let yes = imp_implementationWithBlock({ w in MainActor.assumeIsolated { onlyActive == nil || onlyActive === w } } as @convention(block) (AnyObject) -> Bool)
         for name in ["isKeyWindow", "isMainWindow", "hasKeyAppearance", "hasMainAppearance", "_hasActiveControls"] {
             if let m = class_getInstanceMethod(NSWindow.self, NSSelectorFromString(name)) { method_setImplementation(m, yes) }
         }
+        let front = imp_implementationWithBlock({ _ in MainActor.assumeIsolated { onlyActive } } as @convention(block) (AnyObject) -> NSWindow?)
+        if let m = class_getInstanceMethod(NSApplication.self, #selector(getter: NSApplication.keyWindow)) { method_setImplementation(m, front) }
     }
 }
