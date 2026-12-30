@@ -86,7 +86,6 @@ enum Browsers {
     static func register() -> Set<String> {
         guard Bundle.main.bundleURL.pathExtension == "app" else { return [] }
         unpackExtension()
-        if mark?.isEmpty ?? true { leaveMark(UUID().uuidString) }
         placeHelper()
         // Tests run with their own home folder and must not touch the user's browsers.
         guard ProcessInfo.processInfo.environment["DOWNPOUR_HOME"] == nil else { return [] }
@@ -143,13 +142,14 @@ enum Browsers {
 
     static var bundledVersion: String? { Bundle.main.url(forResource: "Extension", withExtension: nil).flatMap(version) }
 
-    private static func version(of folder: URL) -> String? {
-        let manifest = (try? Data(contentsOf: folder.appendingPathComponent("manifest.json"))).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
-        return manifest?["version"] as? String
+    private static func version(of folder: URL) -> String? { said("version", in: folder) }
+    /// What an extension says about itself.
+    private static func said(_ name: String, in folder: URL, file: String = "manifest.json") -> String? {
+        (try? Data(contentsOf: folder.appendingPathComponent(file))).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?[name] as? String
     }
 
-    /// Only the folder that is kept up to date has this in it. The extension tells us what it has found, so that a copy from elsewhere is noticed.
-    static var mark: String? { (try? Data(contentsOf: extensionFolder.appendingPathComponent("folder.json"))).flatMap { try? JSONDecoder().decode([String: String].self, from: $0) }?["id"] }
+    /// Only folders that are kept up to date have this in them. The extension tells us what it has found, so that a copy from elsewhere is noticed.
+    static var mark: String? { said("id", in: extensionFolder, file: "folder.json") }
     private static func leaveMark(_ id: String) { try? JSONEncoder().encode(["id": id]).write(to: extensionFolder.appendingPathComponent("folder.json"), options: .atomic) }
 
     private static func unpackExtension() {
@@ -158,15 +158,37 @@ enum Browsers {
             try? fm.removeItem(at: addOn)
             try? fm.copyItem(at: bundled, to: addOn)
         }
-        guard let bundled = Bundle.main.url(forResource: "Extension", withExtension: nil), version(of: bundled) != version(of: extensionFolder) else { return }
-        let known = mark
-        defer { if let known { leaveMark(known) } }
-        try? fm.createDirectory(at: extensionFolder, withIntermediateDirectories: true)
-        // Replace the contents and keep the folder, since browsers remember the folder.
-        for old in (try? fm.contentsOfDirectory(at: extensionFolder, includingPropertiesForKeys: nil)) ?? [] { try? fm.removeItem(at: old) }
-        for new in (try? fm.contentsOfDirectory(at: bundled, includingPropertiesForKeys: nil)) ?? [] {
-            try? fm.copyItem(at: new, to: extensionFolder.appendingPathComponent(new.lastPathComponent))
+        guard let bundled = Bundle.main.url(forResource: "Extension", withExtension: nil) else { return }
+        if version(of: bundled) != version(of: extensionFolder) { try? renew(extensionFolder, from: bundled) }
+        if mark?.isEmpty ?? true { leaveMark(UUID().uuidString) }
+        for copy in copies(of: bundled) where version(of: copy) != version(of: bundled) || said("id", in: copy, file: "folder.json") != mark { try? renew(copy, from: bundled) }
+    }
+
+    /// Up to 1.2.1, whoever dragged the folder onto a browser gave it a copy, which macOS had made among the caches. The browser goes on with that one, and nobody
+    /// can tell it to take the real one. So these are kept up to date as well.
+    private static func copies(of bundled: URL) -> [URL] {
+        let fm = FileManager.default
+        // Not what a link leads to, which could be anywhere.
+        func inside(_ folder: URL) -> [URL] { ((try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []).filter { (try? fm.destinationOfSymbolicLink(atPath: $0.path)) == nil } }
+        guard let key = said("key", in: bundled) else { return [] }
+        // Tests have caches of their own. Those of the user are none of their business.
+        let isTest = ProcessInfo.processInfo.environment["DOWNPOUR_HOME"] != nil
+        let caches = isTest ? [DownloadCenter.defaultHome.appendingPathComponent("Caches")] : fm.urls(for: .cachesDirectory, in: .userDomainMask) + [fm.temporaryDirectory]
+        return caches.flatMap(inside).filter { $0.lastPathComponent.hasPrefix("com.apple.SwiftUI.") }.flatMap(inside).filter { said("key", in: $0) == key }
+    }
+
+    /// Replaces the contents and keeps the folder, since browsers remember the folder. The manifest comes last. If this is cut short, it still says the
+    /// old version, and the next start does it again.
+    private static func renew(_ folder: URL, from new: URL) throws {
+        let fm = FileManager.default, known = mark
+        func isFile(_ path: String) -> Bool { var isFolder: ObjCBool = false; return fm.fileExists(atPath: new.appendingPathComponent(path).path, isDirectory: &isFolder) && !isFolder.boolValue }
+        let files = try fm.subpathsOfDirectory(atPath: new.path).filter(isFile), last = "manifest.json"
+        for path in files.filter({ $0 != last }) + [last] {
+            let target = folder.appendingPathComponent(path), data = try known.flatMap { path == "folder.json" ? try JSONEncoder().encode(["id": $0]) : nil } ?? Data(contentsOf: new.appendingPathComponent(path))
+            try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: target, options: .atomic)
         }
+        for old in try fm.subpathsOfDirectory(atPath: folder.path) where !files.contains(where: { $0 == old || $0.hasPrefix(old + "/") }) { try? fm.removeItem(at: folder.appendingPathComponent(old)) }
     }
 }
 

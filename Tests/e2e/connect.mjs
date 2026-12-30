@@ -18,8 +18,8 @@ const world = { DOWNPOUR_HOME: home, DOWNPOUR_PASTEBOARD: 'downpour-connect-' + 
 
 let downpour; process.on('exit', () => downpour?.kill('SIGKILL'));
 /** Opened by hand, so with its windows. */
-async function open() {
-  downpour = spawn(path.join(app, 'Contents/MacOS/Downpour'), { env: { ...process.env, ...world, DOWNPOUR_TRACE: trace, DOWNPOUR_USUAL: binary.split('/Contents/')[0] }, stdio: 'ignore' });
+async function open(more) {
+  downpour = spawn(path.join(app, 'Contents/MacOS/Downpour'), { env: { ...process.env, ...world, DOWNPOUR_TRACE: trace, DOWNPOUR_USUAL: binary.split('/Contents/')[0], ...more }, stdio: 'ignore' });
   await until('the app', () => ask('test-browsers'));
 }
 const quit = () => new Promise(r => { downpour.on('exit', r); downpour.kill('SIGTERM'); });
@@ -65,9 +65,17 @@ const parts = {
     await page(`chrome.management.setEnabled('${id}', false)`); await until('it to be gone', async () => !await names());
     await page(`chrome.management.setEnabled('${id}', true)`); await until('it to be back', async () => await names() === me);
   },
+  // Up to 1.2.1, dragging the folder gave the browser a copy, which nobody kept up to date.
+  async 'a copy from an older version is renewed, and the browser takes it'() {
+    await quit(); await closeIt(); const copy = path.join(home, 'Caches/com.apple.SwiftUI.Drag-1/Downpour extension'), manifest = path.join(copy, 'manifest.json'), { version } = JSON.parse(fs.readFileSync(path.join(extension, 'manifest.json'), 'utf8'));
+    fs.cpSync(extension, copy, { recursive: true }); fs.writeFileSync(manifest, JSON.stringify({ ...JSON.parse(fs.readFileSync(manifest, 'utf8')), version: '1.0.0' }));
+    const has = () => page(`chrome.management.get('${id}').then(e => e.version)`); browser = await start(copy); id = await browser.load(copy); await until('the old one', async () => await has() === '1.0.0');
+    await open({ DOWNPOUR_QUIET: '2' }); await until('the new one', async () => await has() === version, 20); await until('the browser', async () => await names() === me);
+    await sleep(3000); const { strays, toDo } = await ask('test-browsers'); check(!strays.length && !toDo, JSON.stringify({ strays, toDo }));
+  },
 };
 // Firefox adds its extension anew each time, and has no page that could switch it off for a test.
-if (isFirefox) delete parts['the extension is switched off, and on again'];
+if (isFirefox) { delete parts['the extension is switched off, and on again']; delete parts['a copy from an older version is renewed, and the browser takes it']; }
 // A browser that has closed itself never answers any more.
 setTimeout(() => { console.log('  FAIL the browser is gone, or everything takes far too long'); process.exit(1); }, (away + 90) * 1000 * slack).unref();
 let failed = 0;

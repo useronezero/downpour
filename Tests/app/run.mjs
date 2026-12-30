@@ -343,6 +343,24 @@ Object.assign(tests, {
       heard.length = 0; say({ type: 'hello', browser: 'Chrome', version: bundled }); await until('a welcome', () => told().join() === bundled);
     } finally { line.destroy(); a.kill(); s.close(); }
   },
+  async 'the copies that browsers got from older versions are kept up to date as well'() {
+    const read = (folder, file = 'manifest.json') => JSON.parse(fs.readFileSync(path.join(folder, file), 'utf8')), all = folder => fs.readdirSync(folder, { recursive: true }).sort();
+    // As dragging the folder has left them, up to 1.2.1. In the last two, there is something that is none of the app's business.
+    const make = (home, place, change = {}) => { const to = path.join(home, 'Caches', place); fs.cpSync(path.join(process.argv[2], 'Contents/Resources/Extension'), to, { recursive: true });
+      fs.writeFileSync(path.join(to, 'manifest.json'), JSON.stringify({ ...read(to), version: '1.0.0', ...change })); fs.writeFileSync(path.join(to, 'gone.js'), 'old'); fs.rmSync(path.join(to, 'folder.json')); fs.rmSync(path.join(to, 'icons'), { recursive: true }); return to; };
+    let old, other, elsewhere; const a = await fresh(home => { old = ['com.apple.SwiftUI.Drag-1/Downpour extension', 'com.apple.SwiftUI.Drag-2/Downpour extension'].map(p => make(home, p)); other = make(home, 'com.apple.SwiftUI.Drag-3/Another', { key: 'x' }); elsewhere = make(home, 'com.example/Downpour extension'); fs.symlinkSync(path.dirname(elsewhere), path.join(home, 'Caches/com.apple.SwiftUI.Drag-4')); return quietly; });
+    try {
+      const real = path.join(a.home, 'Downpour extension'), { version } = read(path.join(process.argv[2], 'Contents/Resources/Extension')); await until('the real one', () => read(real).version === version && read(real, 'folder.json').id.length > 20);
+      for (const copy of old) {
+        await until('the copy to be renewed', () => read(copy).version === version); check(all(copy).join() === all(real).join(), all(copy).join());
+        for (const f of all(real).filter(f => /\./.test(f))) check(fs.readFileSync(path.join(copy, f)).equals(fs.readFileSync(path.join(real, f))), f);
+      }
+      for (const left of [other, elsewhere]) check(read(left).version === '1.0.0' && all(left).includes('gone.js'), 'touched ' + left);
+      // Cut short in the middle: the manifest is still the old one, and the next start finishes it.
+      a.kill(); await sleep(300); fs.writeFileSync(path.join(old[0], 'manifest.json'), JSON.stringify({ ...read(old[0]), version: '1.0.0' })); fs.rmSync(path.join(old[0], 'content.js')); const b = await again(a);
+      try { await until('it to be finished', () => read(old[0]).version === version); check(all(old[0]).join() === all(real).join(), 'not whole'); } finally { b.kill(); }
+    } finally { a.kill(); }
+  },
   async 'asks for a browser until there has been one, and not again'() {
     const a = await fresh(() => quietly, {}, []), asked = () => a.lines().filter(l => l.includes('Connect a browser')).length, toDo = async () => (await a.ask({ type: 'test-browsers' })).toDo; let b;
     try {
