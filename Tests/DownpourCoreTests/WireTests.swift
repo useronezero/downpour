@@ -382,12 +382,17 @@ final class WireTests: XCTestCase {
             return try XCTUnwrap(SecCertificateCreateWithData(nil, try XCTUnwrap(Data(base64Encoded: text)) as CFData))
         }
         func judge(_ c: SecCertificate, _ name: String, isKnown: Bool = true, _ pump: Pump = Pump()) throws -> Bool {
-            var trust: SecTrust?
-            XCTAssertEqual(SecTrustCreateWithCertificates(c, SecPolicyCreateBasicX509(), &trust), errSecSuccess)
-            if isKnown { SecTrustSetAnchorCertificates(trust!, [c] as CFArray) }
+            // Each connection asks about an object of its own. If several ask about the very same one, macOS starts over in the middle of the first
+            // answer, and says no.
+            let three = (0..<3).map { _ in
+                var trust: SecTrust?
+                XCTAssertEqual(SecTrustCreateWithCertificates(c, SecPolicyCreateBasicX509(), &trust), errSecSuccess)
+                if isKnown { SecTrustSetAnchorCertificates(trust!, [c] as CFArray) }
+                return trust!
+            }
             let done = expectation(description: name); done.expectedFulfillmentCount = 3
             nonisolated(unsafe) var said: [Bool] = []
-            pump.queue.sync { for _ in 0..<3 { pump.judge(trust!, of: name) { said.append($0); done.fulfill() } } }
+            pump.queue.sync { for trust in three { pump.judge(trust, of: name) { said.append($0); done.fulfill() } } }
             wait(for: [done], timeout: 20)
             XCTAssertEqual(Set(said).count, 1)
             return said[0]

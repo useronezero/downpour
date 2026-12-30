@@ -373,8 +373,8 @@ Object.assign(tests, {
       try { for (let n = 1; n <= 5; n++) { await until(`start ${n}`, () => c.lines().filter(l => l === 'window Downpour').length === n); await sleep(400); check(steps() === Math.min(n, 3), `${steps()} times after ${n} starts`); d.kill(); if (n < 5) d = await again(c, {}, []); } } finally { c.kill(); d.kill(); }
     } finally { a.kill(); b?.kill(); }
   },
-  async 'the steps go on with each browser, whatever that has been through'() {
-    const a = await fresh(() => quietly, {}, []), guide = (what, name) => a.ask({ type: 'test-setup', do: what, name }), at = (stage, browser) => until(`${browser} to be at “${stage}”`, async () => { const g = await guide(); return g.stage === stage && g.browser === browser && g; });
+  async 'the steps go on with each browser, whatever that has been through'(few = {}) {
+    const a = await fresh(() => quietly, few, []), guide = (what, name) => a.ask({ type: 'test-setup', do: what, name }), at = (stage, browser) => until(`${browser} to be at “${stage}”`, async () => { const g = await guide(); return g.stage === stage && g.browser === browser && g; });
     /** A browser that is open until somebody closes it. */
     const browser = name => { const s = net.connect(a.socket), say = m => s.write(JSON.stringify(m) + '\n'); s.on('data', () => {}).on('error', () => {}); return { hello: mark => { say({ type: 'hello', browser: name, version: now }); if (mark !== undefined) say({ type: 'folder', mark }); }, download: url => say({ type: 'download', id: 'x', url }), close: () => s.destroy() }; };
     const known = () => a.ask({ type: 'test-browsers' }), closed = () => until('all to be closed', async () => !(await known()).names.length);
@@ -396,9 +396,11 @@ Object.assign(tests, {
       }
       // Closed for the day. The next time, the window still knows them, and is at one that is new to it.
       chrome.close(); await closed(); check((await guide()).done.includes('Chrome'), 'forgets it'); await guide('close'); check(!(await guide()).isOpen, 'still there');
-      g = await guide('open'); check(g.done.includes('Chrome') && (g.browser !== 'Chrome' || all.length === 1), JSON.stringify(g));
+      g = await guide('open'); check(g.done.includes('Chrome') && (g.browser !== 'Chrome' || g.done.length === all.length), JSON.stringify(g));
     } finally { a.kill(); }
   },
+  // Then all of them are connected in the end.
+  async 'the steps go on where there are only two browsers'() { await tests['the steps go on with each browser, whatever that has been through']({ DOWNPOUR_BROWSERS: 'Chrome,Edge' }); },
   async 'whoever comes back to that page after hours gets a new one'() {
     const a = await fresh(() => quietly, { DOWNPOUR_TRY_OUT: '2' }, []), guide = (what, name) => a.ask({ type: 'test-setup', do: what, name }), isThere = url => new Promise(ok => http.get(url, r => { r.resume(); ok(r.statusCode === 200); }).on('error', () => ok(false)));
     try {

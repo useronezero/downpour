@@ -64,6 +64,10 @@ enum Browsers {
                 list.append(Browser(name: name, id: id, family: .chromium, data: [product, name, id].compactMap { $0 }, app: app))
             }
         }
+        #if DEBUG
+        // Other Macs have fewer, and tests have to know what happens there.
+        if let few = ProcessInfo.processInfo.environment["DOWNPOUR_BROWSERS"]?.components(separatedBy: ",") { list.removeAll { !few.contains($0.name) } }
+        #endif
         return list
     }
 
