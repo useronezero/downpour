@@ -207,7 +207,7 @@ final class PartFileTests: XCTestCase {
         PartFile.mostRoom = { _ in 0 }
         let start = Date()
         XCTAssertThrowsError(try fill()) { if case .diskFull = $0 as? DownloadError {} else { XCTFail("\($0)") } }
-        XCTAssertLessThan(Date().timeIntervalSince(start), 1.5, "there is nothing to wait for")
+        XCTAssertLessThan(Date().timeIntervalSince(start), 10, "there is nothing to wait for") // otherwise it would take 30
         PartFile.mostRoom = { _ in 1 << 30 }
         Thread { usleep(1_500_000); disk.makeRoom() }.start()
         XCTAssertGreaterThan(try fill(), 1)

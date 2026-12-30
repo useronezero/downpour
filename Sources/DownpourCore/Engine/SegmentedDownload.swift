@@ -1076,7 +1076,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         // more than going there and back a few times, to dial, to agree on a key, and to ask.
         // But not everybody is that quick to say no. So with eight on their way, some of them have to be let in before there are more.
         let patience = pump.trip.map { min(1, max(0.08, $0 * 4.5 + 0.03)) } ?? 1
-        if receiving >= cap { hasJumped = false } else if now - stepAt < (cap < 8 || receiving >= cap / 2 ? patience : 1) { return }
+        // And where nobody gets anything any more, it certainly isn't time for more of them.
+        if receiving >= cap { hasJumped = false } else if receiving == 0 || now - stepAt < (cap < 8 || receiving >= cap / 2 ? patience : 1) { return }
         cap = min(above(cap), options.connections)
         stepAt = now
         fill()

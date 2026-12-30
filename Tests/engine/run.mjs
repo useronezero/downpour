@@ -248,8 +248,9 @@ const tests = {
     const r = await run('deadslowly', [s.url + '/f.bin', '--stall', '4']);
     check(r.result.includes('linkExpired(403)'), r.result); // somebody always waits for an answer, and nobody may take that for a reason to go on for ever
     const b = await serve({ size: 60 * MB, perConn: 1 * MB, dieAfter: 1500, dieSlowly: 3000, dieStatus: 503, cutAt: 1 * MB });
-    await run('deadbusy', [b.url + '/f.bin', '--stall', '4', '--attempts', '5']);
-    check(b.stats.requests - b.stats.log.length < 200, `hammered: ${b.stats.requests - b.stats.log.length} times in vain`);
+    await run('deadbusy', [b.url + '/f.bin', '--stall', '4', '--attempts', '5', '--patience', '30']);
+    // Where everybody is turned away, there must not be more and more of them.
+    check(b.stats.requests - b.stats.log.length < 110, `hammered: ${b.stats.requests - b.stats.log.length} times in vain`);
     return `${r.seconds.toFixed(1)}s, then ${b.stats.requests - b.stats.log.length} requests in vain`;
   },
   async 'cookie from the browser'() {

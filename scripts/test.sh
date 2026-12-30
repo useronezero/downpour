@@ -25,7 +25,13 @@ together() {
 }
 problems() { grep -E "FAIL|error:|not ok|✖|Error:" "$T/$(($1 + 1)).txt" | head -8; }
 export T
-together "unit tests" 'swift test --skip-build --parallel'
+# There are hundreds, which take GitHub ten minutes. So only those that have failed get their second try.
+units() {
+  local again=; [ -n "$AT_ONCE" ] && again=$(grep -oE '\[DownpourCoreTests\.[A-Za-z0-9]+ [A-Za-z0-9]+\]' "$T/first.txt" | tr -d '[]' | tr ' ' / | sort -u | paste -sd, -)
+  if [ -n "$again" ]; then xcrun xctest -XCTest "$again" .build/debug/DownpourCoreTests.xctest; else swift test --skip-build --parallel; fi
+}
+export -f units
+together "unit tests" units
 together "full disks of the other kind" 'DOWNPOUR_TEST_VOLUME="$T/apfs" xcrun xctest -XCTest DownpourCoreTests.PartFileTests,DownpourCoreTests.CenterTests/testAnotherDiskAndAFullOne,DownpourCoreTests.StreamTests/testNoRoomForASecondCopy .build/debug/DownpourCoreTests.xctest'
 together "engine, part 1" 'node Tests/engine/run.mjs 1/2' "engine, part 2" 'node Tests/engine/run.mjs 2/2' "extension rules" 'node --test Tests/extension-*.test.mjs'
 together "engine with URLSession only, part 1" 'OWN=no node Tests/engine/run.mjs 1/2' "engine with URLSession only, part 2" 'OWN=no node Tests/engine/run.mjs 2/2'
