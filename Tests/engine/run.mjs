@@ -395,8 +395,10 @@ const tests = {
   async 'FTP: pause and resume'() {
     const s = await serveFTP({ size: 16 * MB, perConn: 1 * MB });
     const a = await run('ftppause', [s.url + '/f.bin', '--stop-after', String(8 * MB)]); check(a.result === 'stopped', a.result);
-    const before = s.stats.sent; same(await run('ftppause', [s.url + '/f.bin']), s.sha());
-    check(s.stats.sent - before < (slack > 1 ? 15.5 : 12) * MB, `fetched ${((s.stats.sent - before) / MB).toFixed(1)} MB again`);
+    // Nobody asks again for what is there. How much the server sends doesn't say that: when a busy Mac does nothing for seconds, it goes on all the same.
+    const had = JSON.parse(fs.readFileSync(path.join(dir, 'ftppause.state'))).map.segments.filter(([from, , to]) => to > from), n = s.stats.ranges.length, before = s.stats.sent;
+    same(await run('ftppause', [s.url + '/f.bin']), s.sha()); const asked = s.stats.ranges.slice(n), again = asked.filter(o => had.some(([from, , to]) => o >= from && o < to));
+    check(had.length && asked.length && !again.length, `asked again for ${again}, although it had ${JSON.stringify(had)}`);
     return `${((s.stats.sent - before) / MB).toFixed(1)} MB for the second half`;
   },
   async 'FTP: speed limit'() {
