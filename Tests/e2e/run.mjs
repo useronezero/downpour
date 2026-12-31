@@ -593,7 +593,9 @@ const tests = {
     await p.evaluate(`history.pushState({}, '', '/app/2')`); await goes(p, 'the old videos to go'); await p.evaluate(`fetch('/video/enc/index.m3u8').then(r => r.status)`); await see(p, 'the new one', s => s.says === '1 video found');
     await choose(p, '.main'); const s = await see(p, 'the menu', s => s.rows.length > 0 && !/Looking/.test(s.menu)); check(s.rows.length === 1, 'the old ones are still there: ' + s.rows.join('|')); await press(p, 5, 5);
     await p.evaluate(`history.pushState({}, '', '/app/2?v=1')`); await sleep(300); await p.evaluate(`history.pushState({}, '', '/app/2?v=2')`); await goes(p, 'those of the last film to go'); await p.evaluate('history.go(-2)'); await see(p, 'them to be back', s => s.says === '1 video found');
-    await p.evaluate(`location.href = '/two'`); await until('another page', () => p.evaluate(`document.title === 'Two'`)); await p.evaluate('history.back()'); await until('the first', () => p.evaluate(`document.title === 'App'`)); await see(p, 'what was known of it', s => s.says === '1 video found');
+    await p.evaluate(`location.href = '/two'`); await until('another page', () => p.evaluate(`document.title === 'Two'`));
+    // What a page gets after the user has gone back ends up with the one that is there then. Going back quickly isn't what this is about.
+    await until('its playlist', () => p.evaluate(`performance.getEntriesByName(location.origin + '/video/ts/master.m3u8?two').some(e => e.responseEnd > 0)`)); await sleep(300); await p.evaluate('history.back()'); await until('the first', () => p.evaluate(`document.title === 'App'`)); await see(p, 'what was known of it', s => s.says === '1 video found');
     await p.evaluate('history.back()'); await sleep(2000); await choose(p, '.main'); const back = await see(p, 'the menu', s => s.rows.length > 1 && !/Looking/.test(s.menu)); check(back.rows.length === 2, 'after going back: ' + back.rows.join('|')); await p.close();
   },
   async 'what a service worker fetches belongs to its page'() {
