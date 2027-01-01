@@ -378,13 +378,13 @@ function save() {
 }
 
 /**
- * tabId → the page that is there: { url, names: all addresses that it has had, isPosted, left }. Another page is another
- * object, and `left` resolves when that comes. During a search also { birth: when it was made, isTheirs: the user has
- * touched it since }.
+ * tabId → the page that is there: { url, names: all addresses that it has had, isPosted, left, since, last }. Another page is another
+ * object, and `left` resolves when that comes. `last` is what was known of the one before, and `since` is when that was left. During a search also
+ * { birth: when it was made, isTheirs: the user has touched it since }.
  */
 const pages = new Map();
 function newPage(tabId, url, isPosted) {
-  const page = { url, names: new Set([addressOf(url)]), isPosted };
+  const page = { url, names: new Set([addressOf(url)]), isPosted, since: Date.now() };
   page.left = new Promise(r => { page.leave = r; });
   pages.get(tabId)?.leave();
   pages.set(tabId, page);
@@ -403,12 +403,26 @@ function turn(tabId, url, next) {
   const known = caught.get(tabId);
   if (known) for (const n of pages.get(tabId)?.names ?? []) earlier.set(nameOfEarlier(tabId, n), known);
   while (earlier.size > 100) earlier.delete(earlier.keys().next().value);
-  newPage(tabId, url, next?.isPosted);
+  newPage(tabId, url, next?.isPosted).last = known;
   // With only another address, a page still has its frames and its players, and what those have loaded: often the next video already.
   const there = next?.known ?? earlier.get(nameOfEarlier(tabId, url)) ?? (known && { ...nothing(), frames: known.frames, keys: known.keys, before: [...known.before, ...known.finds].slice(-60) });
   if (there) caught.set(tabId, there);
   unhush(tabId); // nobody is searching this one
   if (known || there?.finds.length) changed(tabId);
+}
+
+/**
+ * What is known of the page that has asked for this. That isn't always the one on the tab: browsers keep a page for a while when the user goes on or
+ * back, and what it had asked for still arrives. Only Chrome says who has asked, also for a frame in the page.
+ */
+async function ownerOf(d, tabId) {
+  const its = at(tabId), page = pages.get(tabId), asked = d.parentFrameId < 0 ? d.documentId : d.parentFrameId === 0 ? d.parentDocumentId : undefined;
+  if (!page?.last || Date.now() - page.since > 10e3) return its;
+  if (d.documentLifecycle === 'cached') return page.last;
+  if (!asked) return its;
+  page.document ??= run({ id: tabId }, { frameIds: [0] }, () => 0, 1).then(([top]) => top?.documentId);
+  const here = await page.document;
+  return !here || here === asked ? its : coming.get(tabId)?.known ?? page.last;
 }
 
 const coming = new Map(); // tabId → { id, url, isPosted, known }: a page that has been asked for. If it is a file to be saved, the tab stays as it is
@@ -436,13 +450,13 @@ chrome.webRequest.onResponseStarted.addListener(async d => {
   // The page itself is frame 0, even if it has another number before it is shown.
   const tabId = d.tabId < 0 ? await tabOf(d.initiator ?? d.originUrl, d.incognito) : d.tabId, frame = d.parentFrameId < 0 ? 0 : Math.max(0, d.frameId);
   if (tabId < 0) return;
+  const tab = known ?? await ownerOf(d, tabId);
   if (found) {
     const item = { ...found, key: d.url.split('#')[0], url: d.url, headers: seen?.headers ?? {}, cookies: seen && [...seen.cookies, ...namesSet(d.responseHeaders)], by: d.type === 'main_frame' ? undefined : originOf(d.initiator ?? d.originUrl), posted: d.method !== 'GET', scripted: d.type === 'xmlhttprequest', frame, time: seen?.time ?? now(), heard: now() };
-    if (remember(known ?? at(tabId), item) && !known) changed(tabId);
+    if (remember(tab, item) && !known && tab === caught.get(tabId)) changed(tabId);
   }
-  if (isKey) { const tab = known ?? at(tabId); tab.keys = [...tab.keys.filter(k => k.url !== d.url), { url: d.url, headers: withoutPrivate(seen?.headers), frame }].slice(-20); }
+  if (isKey) { tab.keys = [...tab.keys.filter(k => k.url !== d.url), { url: d.url, headers: withoutPrivate(seen?.headers), frame }].slice(-20); }
   if (mayMention(answer)) {
-    const tab = known ?? at(tabId);
     tab.requests = [...tab.requests.filter(r => r.url !== d.url), { url: d.url, headers: withoutPrivate(seen?.headers), frame }].slice(-150);
   }
 }, { urls: WEB, types: TYPES }, ['responseHeaders', ...EXTRA]);

@@ -242,20 +242,30 @@ final class Reservation: @unchecked Sendable {
     /// APFS needs some for itself, and doesn't give out the very last of it.
     static let spare: Int64 = 64_000_000
     private static let count = 32
+    /// Parts that are larger than two of these come back bit by bit, see `split`.
+    static let step: Int64 = 64_000_000
 
-    private let lock = NSLock(), turn = NSLock(), share: Int64
-    private var parts: [Int32] = [], made = 0
+    private typealias Part = (file: Int32, size: Int64)
+    private let lock = NSLock(), turn = NSLock(), folder: URL
+    /// The smallest are at the end, and go first.
+    private var parts: [Part] = [], made = 0
 
     /// Nil if there isn't that much room, or the disk can't do that.
     init?(of size: Int64, in folder: URL) {
-        share = size / Int64(Self.count) + 1
-        while parts.count < Self.count {
+        self.folder = folder
+        guard let all = Self.parts(Self.count, of: size / Int64(Self.count) + 1, in: folder) else { return nil }
+        parts = all
+    }
+
+    private static func parts(_ count: Int, of size: Int64, in folder: URL) -> [Part]? {
+        var all: [Part] = []
+        while all.count < count {
             var name = Array((folder.path + "/.downpour-XXXXXX").utf8CString)
             let fd = mkostemp(&name, O_CLOEXEC)
-            guard fd >= 0 else { return nil }
-            parts.append(fd)
-            guard unlink(name) == 0, Self.keep(share, for: fd) else { return nil }
+            if fd >= 0 { all.append((fd, size)) }
+            guard fd >= 0, unlink(name) == 0, keep(size, for: fd) else { all.forEach { close($0.file) }; return nil }
         }
+        return all
     }
 
     /// Gives a file room behind its end.
@@ -264,12 +274,31 @@ final class Reservation: @unchecked Sendable {
         return fcntl(file, F_PREALLOCATE, &store) != -1
     }
 
-    deinit { parts.forEach { close($0) } }
+    deinit { parts.forEach { close($0.file) } }
 
-    var size: Int64 { lock.withLock { Int64(parts.count) * share } }
+    var size: Int64 { lock.withLock { parts.reduce(0) { $0 + $1.size } } }
 
     /// Keeps no more than that. - Parameter left: how much is still to come.
-    func shrink(to left: Int64) { while size > max(0, left), letGo() {} }
+    func shrink(to left: Int64) {
+        // Whoever is making room lets go of something as well, and that may take a while. There is always a next time.
+        guard turn.try() else { return }
+        defer { turn.unlock() }
+        while case let tooMuch = size - max(0, left), tooMuch > 0 { if !split(for: tooMuch), !letGo() { return } }
+    }
+
+    /// Changes the last part into smaller ones, if less than all of it is too much. A part of a large file has gigabytes. If they came back at once, the
+    /// free space of the disk would go down with everything that arrives, then jump up, and so on, and people would wonder what is filling their disk.
+    /// - Returns: false if there is nothing to be gained, or the disk is too full for having both for a moment.
+    private func split(for tooMuch: Int64) -> Bool {
+        guard let last = lock.withLock({ parts.last }), last.size > 2 * Self.step, last.size > tooMuch, Self.free(last.file) > last.size.plus(2_000_000_000) else { return false }
+        let count = min(Int64(Self.count), last.size / Self.step)
+        guard let small = Self.parts(Int(count), of: last.size / count + 1, in: folder) else { return false }
+        lock.withLock { parts.removeLast(); parts += small }
+        close(last.file)
+        return true
+    }
+
+    private static func free(_ file: Int32) -> Int64 { var disk = statfs(); return fstatfs(file, &disk) == 0 ? Int64(disk.f_bavail) * Int64(disk.f_bsize) : 0 }
 
     /// How often it has made room for somebody who found the disk full.
     var rounds: Int { lock.withLock { made } }
@@ -281,10 +310,9 @@ final class Reservation: @unchecked Sendable {
     func makeRoom(for file: Int32, since seen: Int) -> Bool {
         turn.lock(); defer { turn.unlock() }
         guard rounds == seen else { return true }
-        func free() -> Int64 { var disk = statfs(); return fstatfs(file, &disk) == 0 ? Int64(disk.f_bavail) * Int64(disk.f_bsize) : 0 }
-        let before = free(), until = monotonicNow() + 2
+        let before = Self.free(file), until = monotonicNow() + 2, had = size
         guard letGo() else { return false }
-        while free() < before + share / 2, monotonicNow() < until { usleep(2000) }
+        while Self.free(file) < before + (had - size) / 2, monotonicNow() < until { usleep(2000) }
         lock.withLock { made += 1 }
         return true
     }
@@ -292,7 +320,7 @@ final class Reservation: @unchecked Sendable {
     /// Gives a part of it back. - Returns: whether there was any.
     @discardableResult func letGo() -> Bool {
         guard let part = lock.withLock({ parts.popLast() }) else { return false }
-        close(part)
+        close(part.file)
         return true
     }
 }

@@ -144,12 +144,12 @@ final class PartFileTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), [])
     }
 
-    /// A disk of 3 GB that takes no more room on this Mac than what is written to it.
-    private func largeDisk() throws -> URL {
+    /// A disk that takes no more room on this Mac than what is written to it.
+    private func largeDisk(_ size: String = "3g") throws -> URL {
         let folder = try folder(), disk = folder.appendingPathComponent("disk"), image = folder.appendingPathComponent("image.sparseimage")
         try FileManager.default.createDirectory(at: disk, withIntermediateDirectories: true)
         func tool(_ words: String...) { let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil"); p.arguments = words; p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice; try? p.run(); p.waitUntilExit() }
-        tool("create", "-quiet", "-size", "3g", "-type", "SPARSE", "-fs", "APFS", "-volname", "Downpour tests", image.path)
+        tool("create", "-quiet", "-size", size, "-type", "SPARSE", "-fs", "APFS", "-volname", "Downpour tests", image.path)
         tool("attach", "-quiet", image.path, "-nobrowse", "-mountpoint", disk.path)
         addTeardownBlock { tool("detach", "-quiet", "-force", disk.path) }
         var a = stat(), b = stat()
@@ -168,6 +168,37 @@ final class PartFileTests: XCTestCase {
         while before - room(disk) > 610_000_000, Date() < end { usleep(20_000) }
         XCTAssertLessThan(before - room(disk), 610_000_000)
         withExtendedLifetime(file) {}
+    }
+
+    /// Whoever looks at how full the disk is sees the whole file from the beginning, and then nothing changes any more. It once went up by 4 GB and
+    /// down again, for hours, and somebody asked what was filling their Mac.
+    func testTheDiskStandsStillWhileTheFileGrows() throws {
+        let disk = try largeDisk("20g"), size: Int64 = 8_000_000_000, all = size + Reservation.spare
+        // All the way through, without writing anything.
+        let r = try XCTUnwrap(Reservation(of: all, in: disk))
+        for arrived in stride(from: Int64(0), through: size, by: 16 << 20) {
+            r.shrink(to: all - arrived)
+            XCTAssertLessThanOrEqual(r.size + arrived, all, "more than it needs, after \(arrived)")
+            XCTAssertGreaterThan(r.size + arrived, all - 2 * Reservation.step - 1000, "too much has come back, after \(arrived)")
+        }
+        r.shrink(to: 0); XCTAssertEqual(r.size, 0)
+        // And with a file, as far as that goes without wearing out anybody's disk. It goes past the end of the first part, which has 250 MB.
+        usleep(500_000)
+        let before = room(disk), file = try PartFile(url: disk.appendingPathComponent("a"), size: size, startOver: true), piece = Data(repeating: 7, count: 1 << 20)
+        var taken: [Int64] = []
+        for i in 0..<288 {
+            try file.write(piece, count: piece.count, at: Int64(i) << 20)
+            if i % 16 == 15 { file.barrier(); usleep(100_000); taken.append(before - room(disk)) } // macOS takes a moment
+        }
+        XCTAssertLessThan(try XCTUnwrap(taken.max()), all + 40_000_000, "\(taken)")
+        XCTAssertGreaterThan(try XCTUnwrap(taken.min()), all - 2 * Reservation.step - 40_000_000, "\(taken)")
+    }
+
+    /// There is no room for changing a part into smaller ones. Then all of it comes back, and nothing is kept that nobody needs.
+    func testLargePartsOnADiskThatIsAlmostFull() throws {
+        let disk = try largeDisk("8g"), r = try XCTUnwrap(Reservation(of: 6_400_000_000, in: disk))
+        r.shrink(to: 6_390_000_000)
+        XCTAssertEqual(Double(r.size), 6_200e6, accuracy: 100)
     }
 
     /// The room is kept for this very moment: something else has filled the disk.

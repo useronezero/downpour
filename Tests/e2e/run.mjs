@@ -210,6 +210,10 @@ const site = http.createServer(async (req, res) => {
     case '/many': return html(page(`<h2>Songs</h2><script>window.songs = ['Mist', 'Drizzle', 'Shower', 'Hail', 'Sleet', 'Snow', 'Thunder', 'Fog', 'Frost', 'Dew'].map((n, i) => { const a = new Audio('/song/' + (i + 1) + ' ' + n + '.m4a'); a.preload = 'metadata'; a.load(); return a; }); fetch('/odd?list=film.m3u8')</script>`, 'Songs'));
     case '/odd': res.writeHead(200, { 'content-type': 'text/plain' }); return res.end(`#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4200000,RESOLUTION=1280x720\n/video/ts/720.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=1200000,RESOLUTION=640x360\n/video/ts/360.m3u8\n`);
     case '/app': case '/app/2': return html(page(`<h2>An app</h2><a id=zip href=/files/app.zip>zip</a><script>fetch('/video/ts/master.m3u8')</script>`, 'App'));
+    // Its playlist takes a moment, and so does what a frame in it has asked for.
+    case '/hasty': return html(page(`<h2>Hasty</h2><iframe src=/hasty/frame></iframe><script>fetch('/hasty/late.m3u8')</script>`, 'Hasty'));
+    case '/hasty/frame': return html(page(`<script>fetch('/hasty/inner.m3u8')</script>`));
+    case '/hasty/late.m3u8': case '/hasty/inner.m3u8': await sleep(700); res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' }); return res.end(`#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4200000,RESOLUTION=1280x720\n/video/ts/720.m3u8?${u.pathname.slice(7, 11)}\n`);
     case '/worker/': return html(page(`<h2>Worker</h2><script>navigator.serviceWorker.register('/worker/sw.js'); navigator.serviceWorker.oncontrollerchange = () => fetch('/video/ts/master.m3u8')</script>`));
     case '/worker/sw.js': res.writeHead(200, { 'content-type': 'text/javascript' }); return res.end(`addEventListener('install', () => skipWaiting()); addEventListener('activate', e => e.waitUntil(clients.claim())); addEventListener('fetch', e => e.respondWith(fetch(e.request.url)))`);
     // A page that makes a file by itself, in a service worker, under an address that no server knows.
@@ -597,6 +601,19 @@ const tests = {
     // What a page gets after the user has gone back ends up with the one that is there then. Going back quickly isn't what this is about.
     await until('its playlist', () => p.evaluate(`performance.getEntriesByName(location.origin + '/video/ts/master.m3u8?two').some(e => e.responseEnd > 0)`)); await sleep(300); await p.evaluate('history.back()'); await until('the first', () => p.evaluate(`document.title === 'App'`)); await see(p, 'what was known of it', s => s.says === '1 video found');
     await p.evaluate('history.back()'); await sleep(2000); await choose(p, '.main'); const back = await see(p, 'the menu', s => s.rows.length > 1 && !/Looking/.test(s.menu)); check(back.rows.length === 2, 'after going back: ' + back.rows.join('|')); await p.close();
+  },
+  async 'what arrives late belongs to the page that has asked for it'() {
+    const p = await front(base + '/app'), titled = t => until(`the page “${t}”`, () => p.evaluate(`document.title === '${t}'`)), rows = async () => { await choose(p, '.main'); const s = await see(p, 'the menu', s => s.rows.length > 0 && !/Looking/.test(s.menu)); await press(p, 5, 5); await see(p, 'it to close', s => !s.menu); return s.rows; };
+    await see(p, 'the bar', s => s.says === '1 video found'); const mine = await rows(); check(mine.length === 2, mine.join('|'));
+    // Somebody goes back before the other page has got what it has asked for.
+    await p.evaluate(`location.href = '/hasty'`); await titled('Hasty'); await p.evaluate('history.back()'); await titled('App'); await sleep(2500); const back = await rows(); check(back.join() === mine.join(), 'from the other page: ' + back.join('|'));
+    await p.evaluate('history.forward()'); await titled('Hasty'); await see(p, 'its own', s => /found$/.test(s.says)); const its = await rows(); check(!its.some(r => /360p/.test(r)), 'from the first page: ' + its.join('|')); await p.close();
+  },
+  async 'a page that is loaded again and then goes back to an earlier address'() {
+    const p = await front(base + '/app'); await see(p, 'the bar', s => s.says === '1 video found'); await p.evaluate(`history.pushState({}, '', '/app/2')`); await goes(p, 'the old videos to go');
+    await p.evaluate(`(window.isOld = true, location.reload())`); await until('it to be loaded again', () => p.evaluate('!window.isOld && document.readyState === "complete"')); await see(p, 'what it has', s => s.says === '1 video found');
+    // It is still the same page, and what it asks for now belongs to this address.
+    await p.evaluate(`(addEventListener('popstate', () => fetch('/video/enc/index.m3u8')), history.back())`); await until('the address', () => p.evaluate(`location.pathname === '/app'`)); await see(p, 'both', s => s.says === '2 videos found'); await p.close();
   },
   async 'what a service worker fetches belongs to its page'() {
     const q = await front(`http://worker.localhost:${port}/worker/`); await see(q, 'what a service worker has fetched', s => s.says === '1 video found'); await q.close();
