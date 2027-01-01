@@ -333,6 +333,17 @@ test('a page that is loaded ahead brings along what it has found', async () => {
   assert.deepEqual(await listed(b), ['Download 0:06', 'Download 0:10']);
 });
 
+test('a player’s two playlists are one video, however long the browser takes to say whose they are', async () => {
+  const cdn = 'https://cdn.site.test/', app = m => m.type !== 'inspect' ? { taken: true } : { choices: m.url.includes('master') ? [720, 360].map(h => ({ label: `${h}p`, detail: '0:24', source: { hls: { playlist: `${cdn}first/${h}.m3u8` } } })) : m.kind === 'stream' ? [{ label: 'Video', detail: '0:24' }] : [] };
+  for (const ms of [0, 120]) {
+    const b = await start({ app, runs: async () => { await sleep(ms); return [{ frameId: 0, documentId: 'watch', result: 0 }]; } }), its = { documentId: 'watch', parentFrameId: -1 };
+    await b.load({ url: page, type: 'main_frame' }); await b.load({ url: film(1) }); await b.load({ url: 'https://site.test/next', type: 'main_frame' });
+    // The address of the second is a new one each time. Only that it was asked for right after the first says what it is.
+    await b.load({ url: cdn + 'master.m3u8', ...its }); await b.load({ url: cdn + 'second/720.m3u8', ...its }); await sleep(ms + 50);
+    assert.deepEqual(await listed(b, { duration: 24, age: 50 }), ['720p 0:24', '360p 0:24'], `after ${ms} ms`);
+  }
+});
+
 test('what a player’s own service worker fetches is for the page around it', async () => {
   const b = await start({ app: lasts({ 'https://player.test/a.m3u8': 6 }) }); await b.load({ url: 'https://player.test/embed', type: 'sub_frame', frameId: 7 }); await b.load({ url: 'https://player.test/a.m3u8', tabId: -1, frameId: -1, initiator: 'https://player.test' });
   assert.deepEqual(await listed(b), ['Download 0:06']);

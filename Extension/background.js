@@ -429,6 +429,7 @@ const coming = new Map(); // tabId → { id, url, isPosted, known }: a page that
 const ahead = new Map(); // frame → what is known of the page that it is in, which the browser has loaded in case the user goes there
 
 chrome.webRequest.onResponseStarted.addListener(async d => {
+  const heard = now(); // what the page asks for next counts from here, however long it takes to find out whose this is
   const header = name => d.responseHeaders?.find(h => h.name.toLowerCase() === name)?.value;
   const seen = sent.get(d.requestId), said = name => Object.entries(seen?.headers ?? {}).find(([k]) => k.toLowerCase() === name)?.[1];
   const answer = { url: d.url, type: d.type, method: d.method, statusCode: d.statusCode, header, dest: said('sec-fetch-dest') };
@@ -452,7 +453,7 @@ chrome.webRequest.onResponseStarted.addListener(async d => {
   if (tabId < 0) return;
   const tab = known ?? await ownerOf(d, tabId);
   if (found) {
-    const item = { ...found, key: d.url.split('#')[0], url: d.url, headers: seen?.headers ?? {}, cookies: seen && [...seen.cookies, ...namesSet(d.responseHeaders)], by: d.type === 'main_frame' ? undefined : originOf(d.initiator ?? d.originUrl), posted: d.method !== 'GET', scripted: d.type === 'xmlhttprequest', frame, time: seen?.time ?? now(), heard: now() };
+    const item = { ...found, key: d.url.split('#')[0], url: d.url, headers: seen?.headers ?? {}, cookies: seen && [...seen.cookies, ...namesSet(d.responseHeaders)], by: d.type === 'main_frame' ? undefined : originOf(d.initiator ?? d.originUrl), posted: d.method !== 'GET', scripted: d.type === 'xmlhttprequest', frame, time: seen?.time ?? heard, heard };
     if (remember(tab, item) && !known && tab === caught.get(tabId)) changed(tabId);
   }
   if (isKey) { tab.keys = [...tab.keys.filter(k => k.url !== d.url), { url: d.url, headers: withoutPrivate(seen?.headers), frame }].slice(-20); }
