@@ -145,7 +145,9 @@ enum Browsers {
         try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
     }
 
-    static var bundledVersion: String? { Bundle.main.url(forResource: "Extension", withExtension: nil).flatMap(version) }
+    /// The one that browsers load, which this app has put into their folder. What is inside the app can be a newer one already, if somebody has replaced
+    /// it while it is open. Browsers only get that once it has been opened again.
+    static var bundledVersion: String? { version(of: extensionFolder) ?? Bundle.main.url(forResource: "Extension", withExtension: nil).flatMap(version) }
 
     private static func version(of folder: URL) -> String? { said("version", in: folder) }
     /// What an extension says about itself.

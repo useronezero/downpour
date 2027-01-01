@@ -466,6 +466,18 @@ Object.assign(tests, {
       lines[1].destroy(); await until('it to be gone', async () => !(await one.ask()).strays.length);
     } finally { lines.forEach(l => l.destroy()); a.kill(); }
   },
+  async 'an app that is replaced while it is open goes on with the extension that it has given out'() {
+    let a = await fresh(() => quietly, { DOWNPOUR_QUIET: '1' }); const inside = path.join(a.app, 'Contents/Resources/Extension/manifest.json'), manifest = JSON.parse(fs.readFileSync(inside)), lines = [];
+    const browser = (name, version) => { const heard = [], l = net.connect(a.socket); let rest = ''; lines.push(l); l.on('data', d => { rest += d; for (let i; (i = rest.indexOf('\n')) >= 0; rest = rest.slice(i + 1)) heard.push(JSON.parse(rest.slice(0, i))); });
+      for (const m of [{ type: 'hello', browser: name, version }, { type: 'folder', mark }]) l.write(JSON.stringify(m) + '\n'); return () => heard.filter(m => m.type === 'welcome' && m.extensionVersion).map(m => m.extensionVersion).join(); };
+    const { mark } = await until('the mark in the folder', async () => { const b = await a.ask({ type: 'test-browsers' }); return b.mark && b; });
+    try {
+      // Somebody else who uses this Mac has installed a newer one. The browser can't get that here before this one is opened again.
+      fs.writeFileSync(inside, JSON.stringify({ ...manifest, version: '99.0.0' })); const same = browser('Chrome', manifest.version), other = browser('Brave', '0.9.0');
+      const { strays } = await until('another one to be noticed', async () => { const b = await a.ask({ type: 'test-browsers' }); return b.strays.includes('Brave') && b; }); check(strays.join() === 'Brave' && [same(), other()].every(v => v === manifest.version), `${strays}, told ${same()} and ${other()}`);
+      a.kill(); a = await again(a, { DOWNPOUR_QUIET: '1' }); const then = browser('Chrome', manifest.version); await until('it to hear of the newer one', () => then() === '99.0.0');
+    } finally { lines.forEach(l => l.destroy()); a.kill(); }
+  },
   async 'only the last one gives the lid back'() {
     const d = path.join(dir, 'lids'), trace = path.join(d, 'trace'); fs.mkdirSync(d); const lines = () => fs.readFileSync(trace, 'utf8').trim().split('\n').join();
     const start = () => spawn(path.join(process.argv[2], 'Contents/MacOS/downpour-host'), ['--ignore-lid'], { env: { ...process.env, DOWNPOUR_HOME: d, DOWNPOUR_TRACE: trace }, stdio: ['pipe', 'ignore', 'ignore'] });
