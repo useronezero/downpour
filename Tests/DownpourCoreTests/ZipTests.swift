@@ -49,6 +49,31 @@ final class ZipTests: XCTestCase {
         XCTAssertEqual(shifted.entries.map(\.offset), index.entries.map { $0.offset + 12_345 })
     }
 
+    /// A ZIP file says 2026 everywhere. But on a Mac in Thailand, that is a year in the days of Columbus.
+    func testDatesOnAMacWithAnotherCalendar() async throws {
+        let isThere = ProcessInfo.processInfo.environment["DOWNPOUR_IN_THAILAND"] != nil, day = Calendar(identifier: .gregorian).date(from: DateComponents(year: 2026, month: 5, day: 4, hour: 21, minute: 34, second: 56))!
+        XCTAssertEqual(Calendar.current.identifier == .buddhist, isThere)
+        let file = folder.appendingPathComponent("a.txt"), zip = folder.appendingPathComponent("a.zip")
+        try Data("a".utf8).write(to: file)
+        try FileManager.default.setAttributes([.modificationDate: day], ofItemAtPath: file.path)
+        try run("/usr/bin/zip", ["-q", "-X", "a.zip", "a.txt"])
+        let index = try await ZipIndex.read(zip)
+        var taken = Set<String>()
+        let places = try Unzip.unpack(index.entries, from: zip, base: 0, into: folder.appendingPathComponent("out"), taken: &taken)
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: places[0].path)[.modificationDate] as? Date, day)
+        // The calendar belongs to the whole process, so this takes another one.
+        guard !isThere else { return }
+        let p = Process(), said = Pipe()
+        p.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+        p.arguments = ["-AppleLocale", "th_TH", "-XCTest", "DownpourCoreTests.ZipTests/testDatesOnAMacWithAnotherCalendar", Bundle(for: Self.self).bundlePath]
+        p.environment = ProcessInfo.processInfo.environment.merging(["DOWNPOUR_IN_THAILAND": "yes"]) { $1 }
+        p.standardOutput = said; p.standardError = said
+        try p.run()
+        let text = String(decoding: said.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        p.waitUntilExit()
+        XCTAssertEqual(p.terminationStatus, 0, text.split(separator: "\n").filter { $0.contains("error:") }.joined(separator: "\n"))
+    }
+
     func testRefusesWhatIsNotAZip() async throws {
         let junk = folder.appendingPathComponent("junk")
         for data in [Data(), Data("PK".utf8), content(100_000, 4), Data([0x50, 0x4B, 5, 6] + Array(repeating: 0xFF, count: 18))] {

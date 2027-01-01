@@ -118,7 +118,10 @@ public struct ZipIndex: Equatable, Sendable {
 
     private static func date(_ day: UInt16, _ time: UInt16) -> Date? {
         guard day != 0 else { return nil }
-        return Calendar.current.date(from: DateComponents(year: 1980 + Int(day >> 9), month: Int(day >> 5 & 15), day: Int(day & 31), hour: Int(time >> 11), minute: Int(time >> 5 & 63), second: Int(time & 31) * 2))
+        // Always this calendar, whichever one the Mac goes by. But its time zone, because the archive doesn't say which one was meant.
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        return calendar.date(from: DateComponents(year: 1980 + Int(day >> 9), month: Int(day >> 5 & 15), day: Int(day & 31), hour: Int(time >> 11), minute: Int(time >> 5 & 63), second: Int(time & 31) * 2))
     }
 }
 
