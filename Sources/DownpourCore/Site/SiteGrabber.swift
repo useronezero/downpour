@@ -32,7 +32,9 @@ public struct GrabPlan: Codable, Equatable, Sendable {
         case .folder:
             let folder = start.hasDirectoryPath || start.path.isEmpty ? start.path : (start.path as NSString).deletingLastPathComponent
             func slashed(_ s: String) -> String { s.hasSuffix("/") ? s : s + "/" }
-            return host == home && slashed(url.path).hasPrefix(slashed(folder))
+            // If the name of a page isn't written in UTF-8, as on many old sites, there seems to be no path.
+            let path = url.path.isEmpty ? url.path(percentEncoded: true) : url.path
+            return host == home && slashed(path).hasPrefix(slashed(folder))
         case .site: return Self.bare(host) == Self.bare(home)
         case .domain: return Self.domain(host) == Self.domain(home)
         }

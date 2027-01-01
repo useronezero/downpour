@@ -103,11 +103,38 @@ final class SiteTests: XCTestCase {
         XCTAssertEqual(latin, "café")
     }
 
+    /// Pages give the name of an old character set, and use what Windows has added to it. That is how browsers read them.
+    func testOldCharacterSets() throws {
+        func text(_ bytes: [UInt8], _ set: String) -> String { PageScan.text(of: Data(bytes), contentType: "text/html; charset=" + set) }
+        for (name, set, words) in [("Shift_JIS", CFStringEncodings.dosJapanese, "会社案内 ㈱山田 ① Ⅱ ㎡ № 髙 /~name/ \\"), ("gb2312", .GB_18030_2000, "中文 囧喆堃镕體 € —"), ("Big5", .big5_HKSCS_1999, "中文 碁銹裏恒粧嫺 ①"), ("EUC-KR", .dosKorean, "한국 똠뷁펲 \\"), ("iso-8859-9", .windowsLatin5, "“ığş” €")] {
+            let encoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(set.rawValue)))
+            XCTAssertEqual(PageScan.text(of: try XCTUnwrap(words.data(using: encoding)), contentType: "text/html; charset=" + name), words)
+            let page = "<html><head><script charset=\"utf-8\" src=a.js></script><meta http-equiv=Content-Type content=\"text/html; charset=\(name)\"><title>" + words
+            XCTAssertEqual(PageScan.text(of: try XCTUnwrap(page.data(using: encoding)), contentType: "text/html"), page)
+        }
+        XCTAssertEqual(text([0xB2, 0xF1, 0xAD, 0xEA, 0x20, 0xAD, 0xA1, 0xA1, 0xC1, 0x8E, 0xB1, 0x7E, 0xFC, 0xE2], "EUC-JP"), "会㈱ ①～ｱ~髙")
+        XCTAssertEqual(text([0x93, 0xE9, 0x94, 0x20, 0x80], "us-ascii"), "“é” €")
+
+        // Half a character, where a title has been cut short, costs only itself, and so does one that nobody knows.
+        XCTAssertEqual(text([0xD6, 0xD0, 0xD6, 0x3C, 0x2F, 0x61, 0x3E, 0xD6, 0xD0, 0xD6], "gb2312"), "中\u{FFFD}</a>中\u{FFFD}")
+        XCTAssertEqual(text([0xD6, 0xD0, 0xFF, 0xD6, 0xD0], "gb2312"), "中\u{FFFD}中")
+        XCTAssertEqual(text([0xB0, 0xA1, 0xA2, 0xE6, 0xB0, 0xA1, 0xB0, 0xA1, 0x20, 0x65, 0x6E, 0x64], "euc-kr"), "가\u{FFFD}가가 end")
+        XCTAssertEqual(text([0xB2, 0xF1, 0x8F, 0xB0, 0xA1, 0xB2, 0xF1, 0xB2], "euc-jp"), "会\u{FFFD}会\u{FFFD}")
+        XCTAssertEqual(text([0x93, 0x63, 0x81, 0xE9, 0x94, 0x80], "iso-8859-1"), "“c\u{FFFD}é”€")
+
+        // What is really UTF-8 stays that, whatever the page says.
+        for name in ["gb2312", "euc-jp", "big5", "euc-kr", "us-ascii", "utf8", "nonsense"] { XCTAssertEqual(text(Array("Grüße, 日本語のページ".utf8), name), "Grüße, 日本語のページ", name) }
+        XCTAssertEqual(text(Array("Grüße \u{FFFD}".utf8.dropLast()) + Array(" 日本".utf8), "utf8"), "Grüße \u{FFFD} 日本")
+        XCTAssertEqual(PageScan.text(of: try XCTUnwrap("<title>Größe</title>".data(using: .utf16)), contentType: "text/html"), "<title>Größe</title>")
+        XCTAssertEqual(PageScan.text(of: Data("<meta charset=unicode><title>Größe</title>".utf8), contentType: "text/html"), "<meta charset=unicode><title>Größe</title>")
+    }
+
     func testHowFarItGoes() {
         var plan = GrabPlan(start: URL(string: "https://www.example.co.uk/photos/2026/index.html")!)
         func may(_ s: String) -> Bool { plan.mayRead(URL(string: s)!) }
         plan.reach = .folder
         XCTAssertTrue(may("https://www.example.co.uk/photos/2026/may/") && !may("https://www.example.co.uk/photos/") && !may("https://www.example.co.uk/photos/20267/"))
+        XCTAssertTrue(may("https://www.example.co.uk/photos/2026/%93%FA.html") && !may("https://www.example.co.uk/%93%FA.html"))
         plan.start = URL(string: "https://www.example.co.uk/photos/2026/")!
         XCTAssertTrue(may("https://www.example.co.uk/photos/2026/may.html") && !may("https://www.example.co.uk/photos/other.html"))
         func page(_ s: String) -> Bool { GrabPlan.isPage(URL(string: "https://x.com/" + s)!) }
