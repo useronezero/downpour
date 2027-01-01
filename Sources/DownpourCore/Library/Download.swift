@@ -107,6 +107,8 @@ public struct FileVersion: Codable, Equatable, Sendable {
     public var etag: String?
     public var lastModified: String?
     public var size: Int64?
+    /// What the server calls it, unless that was in doubt. One that calls everything a page does so again the next time.
+    public var type: String?
 
     /// False when there is nothing to compare, because fetching a file again for no reason is worse.
     func differs(from now: FileVersion) -> Bool {
@@ -143,6 +145,8 @@ public final class Download: Identifiable {
     func notePace() { pace = (live.speed, live.eta) }
     /// What the server says it is.
     public internal(set) var mime: String?
+    /// A web page is coming where a file should be, and nobody has said that they want it. If it is none after all, everything is fine.
+    @ObservationIgnored var isPageInstead = false
     /// Started in the background while the user is still being asked about it.
     public internal(set) var isProvisional = false
     @ObservationIgnored var job: (any DownloadJob)?

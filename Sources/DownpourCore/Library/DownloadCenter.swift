@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import UniformTypeIdentifiers
 
 /// Owns every download: starts, stops, queues and remembers them.
 @MainActor @Observable
@@ -465,14 +466,16 @@ public final class DownloadCenter {
             if d.record.source == nil, info.askedAs != nil || d.record.request.hasOwnName { d.record.request.userAgent = info.askedAs }
             d.mime = info.mime
             if d.record.source == nil {
-                d.record.version = FileVersion(etag: info.etag, lastModified: info.lastModified, size: info.total)
+                // The window of a new download says so, and whoever goes on there wants the page.
+                d.isPageInstead = !d.isProvisional && isPageInstead(info, of: d)
+                d.record.version = FileVersion(etag: info.etag, lastModified: info.lastModified, size: info.total, type: d.isPageInstead ? nil : info.mime)
                 if let total = info.total { d.record.total = total }
                 // The browser's name wins. Otherwise use the server's, now that it is known.
                 var name = (d.isProvisional || d.record.received == 0) && nameIsGuess(d) ? info.suggestedName : nil
                 // Somebody has typed one before that. Then only the ending is missing, if the server has one.
                 if let typed = d.typed, FileNaming.stem(of: info.suggestedName) != info.suggestedName { name = FileNaming.sanitize(FileNaming.renaming(info.suggestedName, to: typed, types: settings.categories)) }
                 d.typed = nil
-                if let name {
+                if let name, !d.isPageInstead {
                     // The user agreed to replace a file with the old name, not one with this.
                     if name != d.record.name { d.record.replaces = nil }
                     d.record.name = name
@@ -495,6 +498,42 @@ public final class DownloadCenter {
 
     private func nameIsGuess(_ d: Download) -> Bool {
         d.record.name == FileNaming.name(disposition: nil, url: d.record.request.url, mime: nil) || d.record.request.url.isMagnet && d.record.name == (d.record.request.url.magnetName.map(FileNaming.sanitize) ?? "Torrent")
+    }
+
+    /// Whether a web page is coming in place of a file. Whoever asks for a page gets one, and what the server itself has a name for is a file, whatever it
+    /// says besides.
+    private func isPageInstead(_ info: ResourceInfo, of d: Download) -> Bool {
+        func isPage(_ type: String?) -> Bool { ContentFinder.isPage(ContentFinder.bare(type)) }
+        guard isPage(info.mime), info.dispositionName == nil, !d.record.request.url.isPageItself, !isPage(d.record.version?.type) else { return false }
+        // The version that is there knows best what it should be. Otherwise there is only the name: "rain.zip", "rain.7z.002". "Node.js" can just as well be
+        // a page about that.
+        if let old = d.status == .finished ? d.record.file : d.record.replaces, FileManager.default.fileExists(atPath: old.path) { return !Muxer.isWebPage(old) }
+        let files = Set(settings.categories.flatMap(\.extensions)).union(["torrent"]).subtracting(["htm", "html"])
+        return d.record.name.dropFirst(FileNaming.stem(of: d.record.name).count).lowercased().split(separator: ".").contains { files.contains(String($0)) }
+    }
+
+    /// The same for what has arrived, now that it can be looked at. In place of a newer version of an archive, a few words are of no more use than a page.
+    private func isSomethingElse(_ file: URL, than d: Download) -> Bool {
+        guard d.record.source == nil, Self.isWords(file) else { return false }
+        if d.record.savedAs != nil, let old = d.record.replaces, FileManager.default.fileExists(atPath: old.path), !Self.isWords(old) { return true }
+        return d.isPageInstead && (Muxer.isWebPage(file) || UTType(filenameExtension: (d.record.name as NSString).pathExtension)?.conforms(to: .text) != true)
+    }
+    /// Whether there is nothing in it but words, or nothing at all.
+    private nonisolated static func isWords(_ file: URL) -> Bool {
+        let kind = Muxer.kind(of: file)
+        return kind == "text/html" || kind == "text/plain" || kind == nil && SavedFile(file)?.size == 0
+    }
+
+    /// Everything that it takes to try again stays, and so does the version that was to be replaced.
+    private func turnDown(_ d: Download, _ file: URL) {
+        try? FileManager.default.removeItem(at: file)
+        d.job = nil
+        d.record.received = 0
+        d.record.total = nil
+        d.record.version = nil
+        d.record.note = nil
+        d.live = JobSnapshot()
+        failed(d, .sentPage)
     }
 
     /// A .torrent file is of no use by itself. If the user has a link service, it goes there, and this download becomes that of
@@ -531,6 +570,8 @@ public final class DownloadCenter {
         count(last, for: d)
         absorb(last, into: d)
         if isForService(d, file) { return }
+        if !d.isProvisional, isSomethingElse(file, than: d) { return turnDown(d, file) }
+        if d.isPageInstead { d.record.version?.type = d.mime }
         d.job = nil
         d.record.status = .finished
         d.record.finished = Date()
@@ -582,10 +623,11 @@ public final class DownloadCenter {
             var target = replaces ? wanted : free, problem: String?
             do {
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                if replaces, FileManager.default.fileExists(atPath: target.path) {
-                    // An outdated copy that nobody has touched since isn't missed. Anything else can be fetched
-                    // back out of the Trash. Where there is no Trash, both stay.
-                    if staysCurrent, let old, SavedFile(target) == old { try FileManager.default.removeItem(at: target) }
+                // Without the new one, the old one stays.
+                if replaces, FileManager.default.fileExists(atPath: target.path), FileManager.default.fileExists(atPath: file.path) {
+                    // An outdated copy that nobody has touched since isn't missed, unless there was much more in it. Anything else can be
+                    // fetched back out of the Trash. Where there is no Trash, both stay.
+                    if staysCurrent, let old, SavedFile(target) == old, let new = SavedFile(file), new.size > old.size / 2 { try FileManager.default.removeItem(at: target) }
                     else { do { try trash(target) } catch { target = free } }
                 }
                 try Self.moveSafely(file, to: target, id: id)
@@ -1058,18 +1100,25 @@ public final class DownloadCenter {
 
     private func compare(_ download: UUID, _ now: ResourceInfo?, in id: String) {
         checking[id, default: 1] -= 1
-        if let now, let d = self[download], d.status == .finished, let known = d.record.version, known.differs(from: FileVersion(etag: now.etag, lastModified: now.lastModified, size: now.total)) {
-            d.record.replaces = d.record.file
-            d.record.part = freePart(d.record.name, in: d.record.folder)
-            d.record.received = 0
-            d.record.total = now.total
-            d.record.activeSeconds = 0
-            d.record.status = .queued
-            dirty = true
+        if let now, let d = self[download], d.status == .finished, let known = d.record.version {
+            // The file stays as it is then. Whoever wonders why there is never a newer one finds that next to it.
+            let isPage = isPageInstead(now, of: d)
+            if isPage, d.record.note == nil { d.record.note = Self.noNews } else if !isPage, d.record.note == Self.noNews { d.record.note = nil }
+            if !isPage, known.differs(from: FileVersion(etag: now.etag, lastModified: now.lastModified, size: now.total)) {
+                d.record.replaces = d.record.file
+                d.record.part = freePart(d.record.name, in: d.record.folder)
+                d.record.received = 0
+                d.record.total = now.total
+                d.record.activeSeconds = 0
+                d.record.status = .queued
+                dirty = true
+            }
         }
         if checking[id] == 0 { checking[id] = nil }
         advance(id)
     }
+
+    private static let noNews = "Couldn’t check for a newer version. The server sent a web page, so you may have to sign in there and download it again."
 
     // MARK: - Afterwards
 

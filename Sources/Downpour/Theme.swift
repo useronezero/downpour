@@ -109,7 +109,7 @@ enum Words {
     /// One sentence saying what is wrong, if anything is, and what helps.
     @MainActor static func problem(_ d: Download) -> String? {
         guard d.status == .failed, let error = d.record.error else { return nil }
-        if d.isRefused { return "The site doesn’t give this file to Downpour. You probably have to be signed in there." }
+        if d.isRefused { return "\(error == .sentPage ? "The site sent a web page instead of this file." : "The site doesn’t give this file to Downpour.") You probably have to be signed in there." }
         if let need = d.lacksRoom { return need == 0 ? "There is no room left for this file." : "This file needs \(size(need)), and there isn’t that much room for it." }
         guard case .linkExpired = error, d.received > 0 else { return error.message }
         return "This link has expired. Get a new one and it goes on" + (percent(d.progress).map { " at \($0)." } ?? " from here.")
@@ -143,7 +143,7 @@ extension Download {
     @MainActor var hasLink: Bool { switch record.source { case .tool, .site, .service: false; default: true } }
 
     /// The site has the file, but not for Downpour. A browser that is signed in there usually gets it.
-    @MainActor var isRefused: Bool { status == .failed && record.source == nil && record.error == .http(403) }
+    @MainActor var isRefused: Bool { status == .failed && record.source == nil && (record.error == .http(403) || record.error == .sentPage) }
 
     /// Somebody has to sign in first, or knows the password of the file. The window has fields for that.
     @MainActor var wantsPassword: Bool { switch record.error { case .authRequired?, .passwordRequired?: status == .failed; default: false } }

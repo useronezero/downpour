@@ -76,8 +76,10 @@ enum Muxer {
         return try? h.read(upToCount: 377)
     }
 
+    /// What its beginning says it is, see `ContentFinder.contents`.
+    static func kind(of file: URL) -> String? { beginning(of: file).flatMap(ContentFinder.contents) }
     /// Whether a site has sent a page instead of what was asked for: "please log in", say.
-    static func isWebPage(_ file: URL) -> Bool { beginning(of: file).flatMap(ContentFinder.contents) == "text/html" }
+    static func isWebPage(_ file: URL) -> Bool { kind(of: file) == "text/html" }
 
     /// What a file really is, judging by how it begins.
     static func container(of file: URL) -> String? {

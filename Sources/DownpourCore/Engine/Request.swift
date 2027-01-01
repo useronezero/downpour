@@ -192,6 +192,8 @@ public enum DownloadError: Error, Equatable, Codable, Sendable {
     case service(String)
     /// The file host wants a password for this very file.
     case passwordRequired
+    /// Instead of the file: that somebody has to sign in first, or that it isn't there any more. Many servers send that as if all were well.
+    case sentPage
 
     public var message: String {
         switch self {
@@ -216,6 +218,7 @@ public enum DownloadError: Error, Equatable, Codable, Sendable {
         case .protected: return "This video is protected by DRM and can’t be downloaded."
         case .unsupported(let why), .service(let why): return why
         case .passwordRequired: return "This file has a password."
+        case .sentPage: return "The server sent a web page instead of the file."
         }
     }
 

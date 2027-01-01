@@ -669,6 +669,112 @@ final class CenterTests: XCTestCase {
         XCTAssertEqual(thrownAway, ["list.txt"])
     }
 
+    /// The login has run out, or a hotel wants to be paid for its Wi-Fi. Many servers send such a page as if it were the file.
+    func testAWebPageIsNoNewerVersion() async throws {
+        func archive(_ size: Int) -> Data { Data("PK\u{3}\u{4}".utf8) + Data(repeating: 1, count: size) }
+        let signIn = PageServer.Reply(body: Data("<html>Please sign in</html>".utf8)), named = ["Content-Disposition": "attachment; filename=\"Report 2026.zip\""], paths = ["/data.zip", "/get.php?id=5", "/story.html", "/odd.7z"]
+        // The last one is from a server that calls everything a page.
+        func site(_ size: Int) throws -> PageServer { try PageServer([paths[0]: .init(type: "application/zip", body: archive(size)), paths[1]: .init(type: "application/zip", body: archive(size), headers: named), paths[2]: .init(body: Data("<html>\(size)</html>".utf8)), paths[3]: .init(body: archive(size))]) }
+        let old = try site(50_000), newer = try site(160_000), closed = try PageServer([paths[0]: signIn, paths[1]: .init(body: Data(), headers: ["Location": "/login"], status: 302), "/login": signIn, paths[2]: signIn])
+        let c = center()
+        c.settings.queues[0].keepsUpToDate = true
+        func address(_ path: String, at server: PageServer) -> URL { URL(string: path, relativeTo: server.base)!.absoluteURL }
+        let list = paths.map { c.add(.init(request: RequestSpec(url: address($0, at: old)))) }
+        func look(at server: PageServer) async throws {
+            for (d, path) in zip(list, paths) { d.record.request.url = address(path, at: server) }
+            c.startQueue()
+            try await wait { !c.isRunning(queue: Queue.main) && list.allSatisfy { $0.record.ready == nil } }
+            XCTAssertEqual(list.map(\.status), [.finished, .finished, .finished, .finished])
+            XCTAssertEqual(list.map(\.record.name), ["data.zip", "Report 2026.zip", "story.html", "odd.7z"])
+        }
+        c.enqueue(list)
+        try await look(at: old)
+        try await look(at: closed)
+        for d in list.prefix(2) { XCTAssertEqual(try Data(contentsOf: d.record.file).count, 50_004); XCTAssertNotNil(d.record.note, "nobody knows that it isn't kept up to date any more") }
+        XCTAssertEqual(try Data(contentsOf: list[2].record.file), signIn.body, "a page is a newer version of a page"); XCTAssertNil(list[2].record.note)
+        XCTAssertEqual(thrownAway, [])
+        // Once the server has the file again, it goes on.
+        try await look(at: newer)
+        for d in [list[0], list[1], list[3]] { XCTAssertEqual(try Data(contentsOf: d.record.file).count, 160_004); XCTAssertNil(d.record.note) }
+        XCTAssertEqual(thrownAway, [])
+    }
+
+    /// The server can say something else when it is asked for the file, and not everything that isn't the file is a page.
+    func testAFewWordsDoNotReplaceAFile() async throws {
+        let archive = Data("PK\u{3}\u{4}".utf8) + Data(repeating: 1, count: 50_000), url = "/data.zip"
+        let old = try PageServer([url: .init(type: "application/zip", body: archive)]), newer = try PageServer([url: .init(type: "application/zip", body: archive + archive)]), small = try PageServer([url: .init(type: "application/zip", body: archive.prefix(900))])
+        let page = try PageServer([url: .init(body: Data("<html>Please sign in</html>".utf8))]), words = try PageServer([url: .init(type: "application/json", body: Data("{\"error\":\"expired\"}".utf8))])
+        let c = center(), d = c.add(.init(request: RequestSpec(url: old.base.appendingPathComponent("data.zip"), headers: ["X-Token": "1"])))
+        c.settings.queues[0].keepsUpToDate = true
+        c.enqueue([d])
+        c.startQueue()
+        try await wait { d.status == .finished && d.record.ready == nil && !c.isRunning(queue: Queue.main) }
+        for other in [page, words] {
+            // It knows of a newer version, and waits for its turn.
+            c.settings.queues[0].maxActive = 0
+            d.record.request.url = newer.base.appendingPathComponent("data.zip")
+            c.startQueue()
+            try await wait { d.status == .queued }
+            d.record.request.url = other.base.appendingPathComponent("data.zip")
+            c.settings.queues[0].maxActive = 1
+            try await wait { !c.isRunning(queue: Queue.main) && d.record.ready == nil && !d.isRunning }
+            XCTAssertEqual(d.status, .failed)
+            XCTAssertEqual(try Data(contentsOf: d.record.file), archive); XCTAssertEqual(thrownAway, [])
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: d.record.folder.path), ["data.zip"])
+            XCTAssertEqual(d.record.request.headers, ["X-Token": "1"], "there is no other way to try it again")
+            // Try again, with the server as it should be.
+            d.record.request.url = old.base.appendingPathComponent("data.zip")
+            c.enqueue([d])
+            c.startQueue()
+            try await wait { d.status == .finished && d.record.ready == nil && !c.isRunning(queue: Queue.main) }
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: d.record.folder.path), ["data.zip"]); XCTAssertEqual(thrownAway, [])
+        }
+        // Much less than before may be all right. But if it isn't, the old one is in the Trash.
+        d.record.request.url = small.base.appendingPathComponent("data.zip")
+        c.startQueue()
+        try await wait { !c.isRunning(queue: Queue.main) && d.record.ready == nil && d.status == .finished }
+        XCTAssertEqual(try Data(contentsOf: d.record.file).count, 900)
+        XCTAssertEqual(thrownAway, ["data.zip"])
+    }
+
+    /// Whoever downloads many links at once wouldn't see before they need the files that all of them are the same page.
+    func testAWebPageIsNotTheFile() async throws {
+        let page = PageServer.Reply(body: Data("<!doctype html><html><body>Please sign in".utf8)), words = PageServer.Reply(body: Data("No such file".utf8)), archive = Data("PK\u{3}\u{4}".utf8) + Data(repeating: 1, count: 9000)
+        let site = try PageServer(["/part1.zip": page, "/big.7z.002": page, "/long.dmg": .init(body: Data("<title>Please sign in</title>".utf8) + Data(repeating: 65, count: 20_000)), "/gone.rar": words, "/nothing.pdf": .init(body: Data()), "/get?id=8": page, "/moved.mkv": .init(body: Data(), headers: ["Location": "/login"], status: 302), "/login": page,
+                                   "/odd.7z": .init(body: archive), "/list.txt": words, "/notes.md": words, "/table": .init(body: Data("<html><table>".utf8), headers: ["Content-Disposition": "attachment; filename=\"table.xls\""]), "/story.html": page, "/get.php?id=7": page, "/wiki/Node.js": page])
+        let good = try PageServer(["/part1.zip": .init(type: "application/zip", body: archive), "/moved.mkv": .init(type: "video/x-matroska", body: archive)])
+        func url(_ path: String, at server: PageServer) -> URL { URL(string: path, relativeTo: server.base)!.absoluteURL }
+        func offer(_ path: String, _ name: String? = nil) -> DownloadCenter.Offer { .init(request: RequestSpec(url: url(path, at: site), cookies: [.init(name: "s", value: "v", domain: "127.0.0.1")]), name: name) }
+        let c = center()
+        var ended: ([String], [String])?
+        c.onBatchDone = { arrived, failed, _ in ended = (arrived.map(\.record.name), failed.map(\.record.name)) }
+        let bad = c.add([offer("/part1.zip"), offer("/big.7z.002"), offer("/long.dmg"), offer("/gone.rar"), offer("/nothing.pdf"), offer("/get?id=8", "part8.zip"), offer("/moved.mkv")])
+        // Some servers call everything a page, and some have pages for those who want them.
+        let fine = c.add([offer("/odd.7z"), offer("/list.txt"), offer("/notes.md"), offer("/table"), offer("/story.html"), offer("/get.php?id=7"), offer("/wiki/Node.js")])
+        c.download(bad + fine)
+        try await wait { ended != nil }
+        XCTAssertEqual(ended?.0, ["odd.7z", "list.txt", "notes.md", "table.xls", "story.html", "get.html", "Node.js"])
+        XCTAssertEqual(ended?.1, ["part1.zip", "big.7z.002", "long.dmg", "gone.rar", "nothing.pdf", "part8.zip", "moved.mkv"])
+        for d in bad { XCTAssertFalse(FileManager.default.fileExists(atPath: d.record.file.path)); XCTAssertFalse(FileManager.default.fileExists(atPath: d.record.part.path)); XCTAssertEqual(d.record.request.cookies.count, 1, "needed for another try"); XCTAssertEqual(d.received, 0); XCTAssertNil(d.total) }
+        // Once they are signed in, they try again.
+        for d in [bad[0], bad[6]] { d.record.request.url = url(d.record.request.url.path, at: good); c.begin(d) }
+        try await wait { [bad[0], bad[6]].allSatisfy { $0.status == .finished && $0.record.ready == nil } }
+        for (d, place) in [(bad[0], "Compressed/part1.zip"), (bad[6], "Video/moved.mkv")] { XCTAssertEqual(d.record.file.path, home.appendingPathComponent("Downloads/" + place).path); XCTAssertEqual(try Data(contentsOf: d.record.file), archive) }
+
+        // The window of a new download says that this is a page. Whoever wants it all the same gets it, now and later.
+        let wanted = c.add(offer("/part1.zip"), provisional: true)
+        c.begin(wanted)
+        try await wait { wanted.status == .finished }
+        c.confirm(wanted, name: "page.zip", folder: wanted.record.folder, later: false)
+        try await wait { wanted.record.ready == nil }
+        XCTAssertEqual(try Data(contentsOf: wanted.record.file), page.body)
+        c.save()
+        let again = DownloadCenter(home: home.appendingPathComponent("support")), same = try XCTUnwrap(again[wanted.id])
+        again.startOver(same)
+        try await wait { same.status == .finished && same.record.ready == nil }
+        XCTAssertEqual(try Data(contentsOf: same.record.file), page.body)
+    }
+
     func testGoodbyeWaitsForEverything() async throws {
         let server = try MiniServer(size: 1_000_000)
         server.speed = 60_000
@@ -1171,7 +1277,7 @@ final class CenterTests: XCTestCase {
         // As version 1.0 wrote it, plus something a later version might add.
         let old = """
         [{"id":"6B1F3B0E-5B5C-4B1D-9C39-1D5A1F6C0001","request":{"url":"https://example.com/a.zip","headers":{},"cookies":[]},"name":"a.zip","folder":"file:///tmp/x/","category":"compressed",
-          "status":"paused","received":12,"added":0,"activeSeconds":1,"limit":0,"part":"file:///tmp/x/a.zip.downpour","inQueue":true,"sparkles":true}]
+          "status":"paused","received":12,"added":0,"activeSeconds":1,"limit":0,"part":"file:///tmp/x/a.zip.downpour","inQueue":true,"version":{"etag":"1","size":12},"sparkles":true}]
         """
         try old.write(to: support.appendingPathComponent("downloads.json"), atomically: true, encoding: .utf8)
         try #"{"connections":8,"folder":"/tmp/x","maxActive":2,"schedule":{"isOn":true},"queues":[{"id":"other","name":"Other","schedule":{"isOn":true,"stop":null}}]}"#
@@ -1179,6 +1285,7 @@ final class CenterTests: XCTestCase {
         let c = DownloadCenter(home: support)
         XCTAssertEqual(c.downloads.map(\.record.name), ["a.zip"])
         XCTAssertEqual(c.downloads[0].record.queue, Queue.main)
+        XCTAssertEqual(c.downloads[0].record.version, FileVersion(etag: "1", size: 12), "nothing could be kept up to date any more")
         XCTAssertEqual(c.settings.connections, 8)
         XCTAssertEqual(c.settings.queues.map(\.id), ["main", "other"], "the main queue always exists")
         XCTAssertNil(c.settings.queues[1].schedule.stop)
