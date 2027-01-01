@@ -182,6 +182,19 @@ test('in Firefox, a script is stopped before its request is sent', async () => {
   await go('/typed.zip', { originUrl: undefined }); assert.deepEqual([asked[0], b.told.findLast(m => m.type === 'download')].map(m => [m.page, m.referrer]), [[page, page], ['', '']]);
 });
 
+test('in Firefox, the app is asked once for each click, also if it says no', async () => {
+  const url = 'https://files.test/get/setup.zip', shape = 'files.test/get/setup.zip';
+  for (const kind of ['page', 'refused', 'other']) {
+    const b = await start({ isFirefox: true, saved: { firsts: { [shape]: 0 } }, app: m => m.type === 'download' ? { taken: false, kind } : {} }), sofar = async () => { await sleep(10); return [b.told.filter(m => m.type === 'download').length, b.saved.firsts[shape]]; };
+    const click = () => b.ask({ type: 'catch', url, isClick: true }), go = () => b.heard.onBeforeRequest[0]({ url, method: 'GET', type: 'main_frame', tabId: 1, originUrl: page });
+    assert.equal(await click(), false); assert.deepEqual([await go(), await sofar()], [{}, [1, 1]], `${kind}: the same once more`);
+    // The next time, it may have the file. That goes for a script as well, which is only heard of on the way there.
+    await go(); assert.deepEqual(await sofar(), [2, 2], `${kind}: a script`); await click(); assert.deepEqual(await sofar(), [3, 3], `${kind}: another click`);
+    // If it is a file after all, the app gets to ask for it exactly as the browser has.
+    await go(); await b.heard.onHeadersReceived[0]({ requestId: '1', url, method: 'GET', type: 'main_frame', tabId: 1, statusCode: 200, originUrl: page, responseHeaders: [{ name: 'Content-Type', value: 'application/zip' }] }); assert.equal((await sofar())[0], 4, `${kind}: a file`);
+  }
+});
+
 test('without the app, a private window’s download stays private', async () => {
   const tab = { id: 1, url: page, windowId: 5, incognito: true, cookieStoreId: 'firefox-private' }, link = { menuItemId: 'link', linkUrl: 'https://files.test/a.zip' };
   const chrome = await start({ app: null }); await chrome.fire('menu', link, tab);

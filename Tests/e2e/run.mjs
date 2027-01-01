@@ -362,6 +362,7 @@ const tests = {
   async 'a page with the name of a file opens as usual'() {
     const p = await browser.page(base + '/buttons?page'); await p.click('#tab'); await until('the new tab', async () => (await tabs()).includes(base + '/pages/tab.exe'));
     await p.click('#page'); await until('the page', () => p.evaluate(`location.pathname === '/pages/setup.exe' && /All about it/.test(document.body.innerText)`)); check(!fs.readdirSync(ours).some(n => /\.exe/.test(n)), 'saved a page');
+    for (const n of ['setup', 'tab']) { const asked = told('download').filter(m => m.url === `${base}/pages/${n}.exe`).length; check(asked === 1, `the app was asked ${asked} times about ${n}.exe`); }
   },
   async 'what the page does with a click itself is up to the page'() {
     const e = await browser.page(base + '/leave?text'); await e.click('#text'); // the cursor goes there, and that is all

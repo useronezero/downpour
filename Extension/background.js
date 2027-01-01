@@ -221,6 +221,8 @@ function isBypassed(tabId, time = now()) {
 /** What the app has waited for in vain after a click. The browser is on its way to it now, and nobody has to wait once more. */
 const declined = new Map(); // address → until when
 const isDeclined = (...urls) => urls.some(u => declined.get(u) > Date.now());
+/** What the app has just said no to. catch.js then clicks on it again, which Firefox hears of as well, and nobody has to wait twice for the same answer. */
+const refused = new Map(); // address → until when
 
 /**
  * Some sites give a file only to the first who asks, or to one at a time, and nothing says beforehand that it is one. What their addresses look like
@@ -253,8 +255,9 @@ const eager = new Set();
 /**
  * A click on a file, which the browser hasn't asked for yet, see catch.js. Resolves with whether that is taken care of.
  * @param isFar it would have opened in a window of its own, so it doesn't belong to the frame it was in
+ * @param isGoing the browser is on its way there already, so nobody clicks again
  */
-async function catchFirst({ url, name, isQuiet, isFar, isClick, isHosted }, tab, sender) {
+async function catchFirst({ url, name, isQuiet, isFar, isClick, isHosted, isGoing }, tab, sender) {
   if (/^magnet:/i.test(url)) return settings.takesTorrents && deliver({ type: 'magnet', url, page: tab.url, title: tab.title });
   // Where Downpour only asks first because of what happened there before, it may be a page as well.
   const frame = frameOf(sender), page = pages.get(tab.id), mayBePage = isHosted || globalThis.downpourFiles.isForFirst(url, settings, firsts);
@@ -268,8 +271,8 @@ async function catchFirst({ url, name, isQuiet, isFar, isClick, isHosted }, tab,
   if (answer && !tab.incognito) noteFirst(url, answer.taken === true);
   if (answer?.taken === true) return true;
   // If it was refused, it may still get the file when it asks exactly as the browser does, see `takeOver`.
-  if (!answer || answer.kind === 'late') declined.set(url, Date.now() + 60000);
-  if (declined.size > 100) declined.delete(declined.keys().next().value);
+  if (!answer || answer.kind === 'late') declined.set(url, Date.now() + 60000); else if (isFirefox && !isGoing) refused.set(url, Date.now() + 5000);
+  for (const map of [declined, refused]) if (map.size > 100) map.delete(map.keys().next().value);
   // Many pages go on to say thank you, and then there is nobody left to send the browser to the file.
   // One that has only changed its address is still there, and mustn't do it as well.
   return !!page && pages.get(tab.id) !== page && answer?.kind !== 'page' && (!mayBePage || globalThis.downpourFiles.isFile(url, settings, name)) && saveHere(url, tab).then(() => true, () => false);
@@ -334,9 +337,10 @@ if (isFirefox) chrome.webRequest.onHeadersReceived.addListener(async d => {
 // versions. Only for what the browser would save anyway: an address of a film could also have been opened to watch it.
 if (isFirefox) chrome.webRequest.onBeforeRequest.addListener(async d => {
   if (d.method !== 'GET' || !globalThis.downpourFiles.isSaved(d.url, settings) && !globalThis.downpourFiles.isForFirst(d.url, settings, firsts) || isDeclined(d.url) || bypass?.tabId === d.tabId && now() < bypass.time + 4000) return {};
+  if (refused.get(d.url) > Date.now()) { refused.delete(d.url); return {}; }
   // An address that somebody has typed has nothing to do with the page that is there.
   const tab = await chrome.tabs.get(d.tabId).catch(() => null), page = isWeb(d.originUrl) ? await pageOf(d.tabId) : { url: '', title: '' };
-  if (!tab || !await catchFirst({ url: d.url, isFar: d.type === 'main_frame', isClick: true }, { ...tab, ...page }, { frameId: d.type === 'main_frame' ? 0 : 1, url: d.originUrl }).catch(() => false)) return {};
+  if (!tab || !await catchFirst({ url: d.url, isFar: d.type === 'main_frame', isClick: true, isGoing: true }, { ...tab, ...page }, { frameId: d.type === 'main_frame' ? 0 : 1, url: d.originUrl }).catch(() => false)) return {};
   closeEmpty(d.tabId);
   return { cancel: true };
 }, { urls: WEB, types: ['main_frame', 'sub_frame'] }, ['blocking']);
