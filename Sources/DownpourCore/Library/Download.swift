@@ -111,7 +111,8 @@ public struct FileVersion: Codable, Equatable, Sendable {
     /// False when there is nothing to compare, because fetching a file again for no reason is worse.
     func differs(from now: FileVersion) -> Bool {
         if let size, let other = now.size, size != other { return true }
-        if let lastModified, let other = now.lastModified { return lastModified != other }
+        // Some servers always say "just now", and mirrors can disagree about the date or the ETag of the very same file.
+        if let lastModified, let other = now.lastModified { return lastModified != other && (etag == nil || now.etag == nil || etag != now.etag) }
         if let etag, let other = now.etag { return etag != other }
         return false
     }
