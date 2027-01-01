@@ -35,6 +35,8 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
     private var places: [URL: Int] = [:]
     /// Lowercase, because Mac disks don't tell "A" from "a".
     private var taken = Set<String>()
+    /// All the folders that those are in.
+    private var folders = Set<String>()
     /// What is still to be fetched, in this order.
     private var waiting: [Int] = []
     private var active = 0
@@ -128,8 +130,12 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
         let saved = (try? Data(contentsOf: note)).flatMap { try? JSONDecoder().decode([Item].self, from: $0) }
         lock.withLock {
             items = saved ?? [Item(url: plan.start, kind: .page, depth: 0)]
+            // Nothing can be below a file. Older versions of the app didn't see to that, so this is fetched once more, and gets another place.
+            let files = Set(items.compactMap { $0.path?.lowercased() })
+            for i in items.indices { if let path = items[i].path, Self.folders(of: path).contains(where: files.contains) { (items[i].path, items[i].size, items[i].isDone) = (nil, 0, false) } }
             places = Dictionary(items.enumerated().map { ($1.url, $0) }, uniquingKeysWith: { a, _ in a })
             taken = Set(items.compactMap { $0.path?.lowercased() })
+            folders = Set(taken.flatMap(Self.folders))
             received = items.reduce(0) { $0 + $1.size }
             waiting = items.indices.filter { !items[$0].isDone }
         }
@@ -324,21 +330,45 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
         if let query = url.query, !query.isEmpty {
             name += "-" + SHA256.hash(data: Data(query.utf8)).prefix(4).map { String(format: "%02x", $0) }.joined()
         }
-        let folder = ([FileNaming.sanitize(url.host ?? "site")] + parts).joined(separator: "/")
         return lock.withLock {
+            // "/docs/report.pdf" can be a file, and "/docs/report.pdf/view" the page about it. On a disk, only one of them gets the name.
+            var folder = FileNaming.sanitize(url.host ?? "site")
+            for part in parts {
+                var name = part
+                while taken.contains((folder + "/" + name).lowercased()) { name += "_" }
+                folder += "/" + name
+            }
             for n in 0... {
                 let path = folder + "/" + name + (n == 0 ? "" : "-\(n)") + (ext.isEmpty ? "" : "." + ext)
-                if taken.insert(path.lowercased()).inserted { return path }
+                if !folders.contains(path.lowercased()), taken.insert(path.lowercased()).inserted { folders.formUnion(Self.folders(of: path)); return path }
             }
             return folder
         }
     }
 
+    /// Everything that a file is in, in small letters: "A/b/c.html" → "a", "a/b".
+    private static func folders(of path: String) -> [String] {
+        let steps = path.lowercased().split(separator: "/")
+        return steps.indices.dropFirst().map { steps[..<$0].joined(separator: "/") }
+    }
+
     // MARK: - Links
 
     private func link() throws {
-        let (items, places) = lock.withLock { (self.items, self.places) }
-        for item in items where item.isDone && item.kind != .other {
+        var (items, places) = lock.withLock { (self.items, self.places) }
+        /// Something can be in the way that nobody knows of, if the app was ended before it could write that down. That costs one page, to which the links
+        /// then lead on the web. It is only the end if the disk is full or locked.
+        func orDoWithout(_ i: Int, _ body: () throws -> Void) throws {
+            do { try body() } catch {
+                if i == 0 || [.fileWriteOutOfSpace, .fileWriteNoPermission, .fileWriteVolumeReadOnly].contains((error as? CocoaError)?.code) { throw error }
+                items[i].path = nil
+            }
+        }
+        for (i, item) in items.enumerated() where item.isDone && item.kind != .other {
+            guard let path = item.path else { continue }
+            try orDoWithout(i) { try FileManager.default.createDirectory(at: folder.appendingPathComponent(path).deletingLastPathComponent(), withIntermediateDirectories: true) }
+        }
+        for (i, item) in items.enumerated() where item.isDone && item.kind != .other {
             try Task.checkCancellation()
             guard let path = item.path, let address = item.from else { continue }
             guard let text = try? String(contentsOf: originals.appendingPathComponent(path), encoding: .utf8) else { continue }
@@ -362,9 +392,7 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
             // The original may have named another character set, but the copy is UTF-8. The first one counts.
             var data = Data(out)
             if isPage { data = Data([0xEF, 0xBB, 0xBF]) + data }
-            let file = folder.appendingPathComponent(path)
-            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try data.write(to: file, options: .atomic)
+            try orDoWithout(i) { try data.write(to: folder.appendingPathComponent(path), options: .atomic) }
         }
     }
 

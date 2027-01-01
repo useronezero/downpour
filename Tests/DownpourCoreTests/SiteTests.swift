@@ -233,6 +233,73 @@ final class SiteTests: XCTestCase {
         XCTAssertEqual(site.requests.count, asked, "nothing had to be fetched again")
     }
 
+    private func workFolder() -> URL {
+        let work = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: work) }
+        return work
+    }
+
+    /// Saves a site, and says how that ended.
+    private func save(_ plan: GrabPlan, in work: URL) async -> (site: URL?, error: DownloadError?, job: SiteCopy) {
+        let job = SiteCopy(spec: RequestSpec(url: plan.start), plan: plan, work: work, options: .init(), limiters: [])
+        do { return (try await job.run(), nil, job) } catch { return (nil, DownloadError(error), job) }
+    }
+
+    /// Where the pages of a copy lead to in the copy itself, although nothing is there.
+    private func deadEnds(in site: URL) throws -> [String] {
+        let home = URL(string: "https://copy.invalid/")!
+        return try FileManager.default.subpathsOfDirectory(atPath: site.path).filter { $0.hasSuffix(".html") }.flatMap { page in
+            PageScan.html(try String(contentsOf: site.appendingPathComponent(page), encoding: .utf8), at: home.appendingPathComponent(page)).references.map(\.url).filter { url in
+                var isFolder: ObjCBool = false
+                return url.host == home.host && !(FileManager.default.fileExists(atPath: site.path + url.path, isDirectory: &isFolder) && !isFolder.boolValue)
+            }.map { page + " → " + $0.path }
+        }
+    }
+
+    /// Writes down what an earlier version of the app has left behind: what it has noted about each address, and the pages as they came.
+    private func leave(_ items: [(url: URL, from: URL, kind: String, saved: String?)], in work: URL, pages: [String: String], files: [String] = []) throws {
+        func write(_ data: Data, _ path: String) throws {
+            let file = work.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: file)
+        }
+        for (path, text) in pages { try write(Data(text.utf8), "originals/" + path) }
+        for path in files { try write(Data(repeating: 7, count: 500), "site/" + path) }
+        let notes = items.map { i in "{\"url\":\"\(i.url)\",\"kind\":\"\(i.kind)\",\"depth\":0,\"from\":\"\(i.from)\",\"size\":9,\"isDone\":\(i.saved != nil)" + (i.saved.map { ",\"path\":\"\($0)\"" } ?? "") + "}" }
+        try write(Data("[\(notes.joined(separator: ","))]".utf8), "site.json")
+    }
+
+    /// On some sites, "/docs/report.pdf" is a file and "/docs/report.pdf/view" the page about it. On a disk, only one of them can have the name.
+    func testAFileWithPagesBelowIt() async throws {
+        let home = "<a href=/docs/report.pdf/view>Report</a><img src=/photo.jpg/images/small.jpeg><a href=/photo.jpg>Photo</a><a href=/docs/report.pdf>PDF</a><a href=/docs/a/b>B</a>"
+        let site = try PageServer([
+            "/": html(home), "/docs/report.pdf/view": html("<a href=/docs/report.pdf>PDF</a><a href=/>Home</a><a href=/docs/report.pdf/more>More</a>"), "/docs/report.pdf/more": html("More"), "/docs/a/b": html("B"),
+            "/docs/report.pdf": file(500, "application/pdf"), "/photo.jpg": file(900, "image/jpeg"), "/photo.jpg/images/small.jpeg": file(90, "image/jpeg"),
+        ])
+        var plan = GrabPlan(start: site.base.appendingPathComponent("/"))
+        plan.depth = 2
+        let (first, error, _) = await save(plan, in: workFolder())
+        XCTAssertNil(error)
+        let copy = try XCTUnwrap(first)
+        XCTAssertEqual(try deadEnds(in: copy), [])
+        let sizes = try FileManager.default.subpathsOfDirectory(atPath: copy.path).filter { !$0.hasSuffix(".html") }.compactMap { try copy.appendingPathComponent($0).resourceValues(forKeys: [.fileSizeKey]).fileSize }
+        XCTAssertEqual(sizes.sorted(), [90, 500, 900], "one of them has taken the place of another")
+        XCTAssertEqual(try String(contentsOf: copy.appendingPathComponent("127.0.0.1/index.html"), encoding: .utf8).components(separatedBy: "http://").count, 1, "nothing leads to the web")
+
+        // Everything had been fetched, and then it failed for good. And a file that nobody knows of is where the folder "a" should be.
+        let work = workFolder(), asked = site.requests.count
+        try leave([("/", "page", "/index.html"), ("/docs/report.pdf/view", "page", "/docs/report.pdf/view.html"), ("/docs/report.pdf", "other", "/docs/report.pdf"), ("/docs/a/b", "page", "/docs/a/b.html")].map { path, kind, saved in
+            let url = URL(string: site.base.absoluteString + path)!
+            return (url, url, kind, "127.0.0.1" + saved)
+        }, in: work, pages: ["127.0.0.1/index.html": home, "127.0.0.1/docs/report.pdf/view.html": "old", "127.0.0.1/docs/a/b.html": "B"], files: ["127.0.0.1/docs/report.pdf", "127.0.0.1/docs/a"])
+        plan.depth = 0
+        let (second, trouble, _) = await save(plan, in: work)
+        XCTAssertNil(trouble)
+        XCTAssertEqual(try deadEnds(in: XCTUnwrap(second)), [])
+        XCTAssertEqual(Array(site.requests.dropFirst(asked)), ["/docs/report.pdf/view"], "only what was in the way is fetched again")
+        XCTAssertTrue(try String(contentsOf: XCTUnwrap(second).appendingPathComponent("127.0.0.1/index.html"), encoding: .utf8).contains("href=\(site.base)/docs/a/b>"))
+    }
+
     func testNastyPagesDoNotTakeForEver() {
         let token = String(repeating: "aGVsbG8/d29ybGQ/", count: 400)
         let nasty = ["<script>x=\"https://cdn.example/\(token)\"</script>", "<style>" + String(repeating: "url(", count: 100_000), "<script>" + String(repeating: "http", count: 200_000) + "</script>",
