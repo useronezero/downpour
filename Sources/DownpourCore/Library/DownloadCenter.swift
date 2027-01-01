@@ -1331,11 +1331,14 @@ public final class DownloadCenter {
 /// show where a file came from.
 enum Provenance {
     static func mark(_ file: URL, source: URL, page: URL?) {
-        if (try? file.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
-            let inside = FileManager.default.enumerator(at: file, includingPropertiesForKeys: [.isRegularFileKey])
-            while let next = inside?.nextObject() as? URL { if (try? next.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true { mark(next, source: source, page: page) } }
-            return
-        }
+        put(on: file, source, page)
+        guard (try? file.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return }
+        let inside = FileManager.default.enumerator(at: file, includingPropertiesForKeys: [.isSymbolicLinkKey])
+        // The folders as well, because an app is one, and that is where macOS looks. But nothing that a link leads to.
+        while let next = inside?.nextObject() as? URL { if (try? next.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false { put(on: next, source, page) } }
+    }
+
+    private static func put(on file: URL, _ source: URL, _ page: URL?) {
         var url = file
         var values = URLResourceValues()
         var info: [String: Any] = [kLSQuarantineTypeKey as String: kLSQuarantineTypeWebDownload, kLSQuarantineAgentNameKey as String: "Downpour",

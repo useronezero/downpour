@@ -155,6 +155,36 @@ final class ZipTests: XCTestCase {
         }
     }
 
+    /// With a link to another folder, and a file that is to be put “into” it, an archive could write anywhere.
+    func testLinksCannotLeadOutOfTheirFolder() throws {
+        let out = folder.appendingPathComponent("out"), fm = FileManager.default
+        func link(_ path: String, _ goal: String) -> ZipIndex.Entry { .init(path: path, size: Int64(goal.utf8.count), packedSize: 0, offset: 0, end: 0, method: 0, crc: 0, isEncrypted: false, mode: S_IFLNK | 0o777) }
+        let good = ["a/b/beside": "c", "a/b/up": "../../x/y", "a/b/top": "../..", "here": "./a//b/", "dots": "...", "a/itself": "."], odd = String(repeating: "x/", count: 600)
+        let bad = ["a/b/far": "../../../x", "up": "..", "whole": "/etc/hosts", "a/back": "b/../../x", "a/through": "b/top/..", "a/cut": "..\0/x", "a/b/joined": "\u{600}/..", "a/nothing": "", "a/long": odd]
+        let entries = (good.merging(bad) { a, _ in a }).sorted { $0.key < $1.key }, files = entries.map { Unzip.safePath($0.key, below: out) }
+        for (file, entry) in Swift.zip(files, entries) { try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true); try Data(entry.value.utf8).write(to: file) }
+        let left = Unzip.makeLinks(entries.map { link($0.key, $0.value) }, at: files, below: out)
+        XCTAssertEqual(Set(left.map(\.path)), Set(bad.keys))
+        for (path, goal) in good { XCTAssertEqual(try fm.destinationOfSymbolicLink(atPath: out.appendingPathComponent(path).path), goal) }
+        for path in bad.keys { XCTAssertThrowsError(try fm.attributesOfItem(atPath: out.appendingPathComponent(path).path), path) }
+
+        // While files are being unpacked, nothing is a link yet, whichever comes first.
+        let secret = folder.appendingPathComponent("secret"), goal = Data(secret.path.utf8)
+        try fm.createDirectory(at: secret, withIntermediateDirectories: true)
+        for paths in [["x", "x/evil"], ["x/evil", "x"]] {
+            var stretch = Data(), all: [ZipIndex.Entry] = [], taken = Set<String>(), crc = CRC32()
+            crc.add(goal)
+            for path in paths {
+                all.append(.init(path: path, size: Int64(goal.count), packedSize: Int64(goal.count), offset: Int64(stretch.count), end: 0, method: 0, crc: crc.value, isEncrypted: false, mode: path == "x" ? S_IFLNK | 0o777 : nil))
+                stretch += Data([0x50, 0x4B, 3, 4]) + Data(count: 26) + goal
+            }
+            let file = folder.appendingPathComponent("stretch"), place = folder.appendingPathComponent("trap-\(paths[0].count)")
+            try stretch.write(to: file)
+            if let places = try? Unzip.unpack(all, from: file, base: 0, into: place, taken: &taken) { XCTAssertEqual(Unzip.makeLinks(all, at: places, below: place).map(\.path), ["x"]) }
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath: secret.path), [])
+        }
+    }
+
     @MainActor
     func testPickingFilesOutOfAnArchiveOnAServer() async throws {
         let files = try archive()
@@ -182,5 +212,57 @@ final class ZipTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: some.appendingPathComponent("photos/größe.bin").path))
         // Marked as downloaded, so macOS checks a program that came out of an archive too.
         XCTAssertNotNil(try some.appendingPathComponent("readme.txt").resourceValues(forKeys: [.quarantinePropertiesKey]).quarantineProperties)
+    }
+
+    /// Serves an archive, picks some of it as the window does, and waits for the end.
+    @MainActor
+    private func pick(from site: PageServer, with c: DownloadCenter, _ isWanted: (ZipIndex.Entry) -> Bool) async throws -> Download {
+        c.settings.folder = folder.appendingPathComponent("Downloads").path
+        c.settings.sortByCategory = false
+        let spec = RequestSpec(url: site.base.appendingPathComponent("all.zip")), index = try await ZipIndex.read(spec), d = c.add(.init(request: spec), provisional: true)
+        c.begin(d)
+        c.confirm(d, picking: index.entries.filter(isWanted), folder: URL(fileURLWithPath: c.settings.folder), later: false)
+        try await end(of: d)
+        return d
+    }
+    @MainActor
+    private func end(of d: Download) async throws {
+        let late = Date().addingTimeInterval(40)
+        while d.status != .failed, d.status != .finished || d.record.ready != nil { guard Date() < late else { return XCTFail("timed out, \(d.status)") }; try await Task.sleep(for: .milliseconds(20)) }
+    }
+
+    /// An app that nobody can start, with small text files where its links were, isn't what was in the archive.
+    @MainActor
+    func testAnAppStaysAnApp() async throws {
+        let app = folder.appendingPathComponent("Tool.app/Contents"), frame = app.appendingPathComponent("Frameworks/Rain.framework"), fm = FileManager.default
+        for (file, text) in [app.appendingPathComponent("MacOS/Tool"): "#!/bin/sh\necho hello\n", frame.appendingPathComponent("Versions/A/Rain"): "rain", folder.appendingPathComponent("readme.txt"): "read me"] {
+            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try text.write(to: file, atomically: true, encoding: .utf8)
+        }
+        // More than anybody should get from an archive: the rights of its owner for whoever starts it, and that everybody may change it.
+        try fm.setAttributes([.posixPermissions: 0o4777], ofItemAtPath: app.appendingPathComponent("MacOS/Tool").path)
+        for (link, goal) in [frame.appendingPathComponent("Versions/Current"): "A", frame.appendingPathComponent("Rain"): "Versions/Current/Rain", app.appendingPathComponent("Hosts"): "/etc/hosts", app.appendingPathComponent("Up"): "../../../hosts"] {
+            try fm.createSymbolicLink(atPath: link.path, withDestinationPath: goal)
+        }
+        try run("/usr/bin/zip", ["-q", "-r", "-y", "all.zip", "Tool.app", "readme.txt"])
+        let site = try PageServer(["/all.zip": .init(type: "application/zip", body: try Data(contentsOf: folder.appendingPathComponent("all.zip")))]), c = DownloadCenter(home: folder.appendingPathComponent("support"))
+
+        let d = try await pick(from: site, with: c) { $0.path != "readme.txt" }, place = d.record.file.appendingPathComponent("Tool.app"), inside = place.appendingPathComponent("Contents/Frameworks/Rain.framework")
+        XCTAssertNil(d.record.error)
+        func mode(_ file: URL) throws -> Int? { try fm.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int }
+        XCTAssertEqual(try mode(place.appendingPathComponent("Contents/MacOS/Tool")), 0o755)
+        XCTAssertEqual(try mode(inside.appendingPathComponent("Versions/A/Rain")), 0o644)
+        XCTAssertEqual(try? fm.destinationOfSymbolicLink(atPath: inside.appendingPathComponent("Versions/Current").path), "A")
+        XCTAssertEqual(try? fm.destinationOfSymbolicLink(atPath: inside.appendingPathComponent("Rain").path), "Versions/Current/Rain")
+        XCTAssertEqual(try? String(contentsOf: inside.appendingPathComponent("Rain"), encoding: .utf8), "rain")
+        // What leads somewhere else on this Mac doesn't come along, and somebody has to say so.
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: place.appendingPathComponent("Contents").path).sorted(), ["Frameworks", "MacOS"])
+        XCTAssertEqual(d.record.note, "2 links lead out of this ZIP, so they were left out.")
+        // macOS looks for the mark of a download on the app itself, and that is a folder.
+        for marked in [place, place.appendingPathComponent("Contents/MacOS/Tool")] { XCTAssertNotNil(try marked.resourceValues(forKeys: [.quarantinePropertiesKey]).quarantineProperties, marked.lastPathComponent) }
+
+        // By itself, a link leads to nothing.
+        let alone = try await pick(from: site, with: c) { $0.name == "Rain" && $0.folder.hasSuffix(".framework") }
+        XCTAssertEqual(alone.record.error, .unsupported("“Rain” is only a link to “Versions/Current/Rain”. Pick that one instead, or take the whole file."))
     }
 }

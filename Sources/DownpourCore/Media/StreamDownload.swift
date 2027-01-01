@@ -233,7 +233,14 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
         for (stretch, track) in zip(stretches, plan.tracks) {
             files += try Unzip.unpack(track.entries, from: stretch, base: track.entries[0].offset, into: folder, taken: &taken)
         }
-        return entries.count == 1 ? files[0] : folder
+        if entries.count == 1 {
+            guard entries[0].isLink else { return files[0] }
+            let goal = Unzip.goal(of: files[0]).map { "“\(FileNaming.visible($0))”" } ?? "another file"
+            throw DownloadError.unsupported("“\(entries[0].name)” is only a link to \(goal). Pick that one instead, or take the whole file.")
+        }
+        let left = Unzip.makeLinks(plan.tracks.flatMap(\.entries), at: files, below: folder)
+        if let one = left.first { lock.withLock { note = left.count == 1 ? "“\(one.name)” is a link that leads out of this ZIP, so it was left out." : "\(left.count) links lead out of this ZIP, so they were left out." } }
+        return folder
     }
 
     // MARK: - Progress

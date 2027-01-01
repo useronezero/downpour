@@ -16,11 +16,15 @@ public struct ZipIndex: Equatable, Sendable {
         var crc: UInt32
         var isEncrypted: Bool
         public var modified: Date?
+        /// What kind of file it is, and who may do what with it, as Unix and the Mac say it. Nil if it was packed elsewhere.
+        var mode: UInt16?
 
         public var id: Int64 { offset }
         public var name: String { path.split(separator: "/").last.map(String.init) ?? path }
         public var folder: String { path.split(separator: "/").dropLast().joined(separator: "/") }
         public var isFolder: Bool { path.hasSuffix("/") }
+        /// There is nothing in a link but the path that it leads to.
+        var isLink: Bool { (mode ?? 0) & S_IFMT == S_IFLNK }
         /// Whether it can be fetched on its own: not encrypted, and packed in the usual way.
         public var canBePicked: Bool { !isEncrypted && (method == 0 || method == 8) }
     }
@@ -97,8 +101,10 @@ public struct ZipIndex: Equatable, Sendable {
             // Larger than any disk, or than the archive it is in: then it isn't a size.
             guard position >= 0, position < start - shift, packed >= 0, packed <= total, real >= 0, real <= 1 << 50 else { throw notZip }
             position += shift
+            // Others have something else there.
+            let mode = [3, 19].contains(index.u8(at + 5)) ? index.u16(at + 40) : nil
             entries.append(Entry(path: name.replacingOccurrences(of: "\\", with: "/"), size: real, packedSize: packed, offset: position, end: start,
-                                 method: index.u16(at + 10), crc: index.u32(at + 16), isEncrypted: flags & 1 != 0, modified: Self.date(index.u16(at + 14), index.u16(at + 12))))
+                                 method: index.u16(at + 10), crc: index.u32(at + 16), isEncrypted: flags & 1 != 0, modified: Self.date(index.u16(at + 14), index.u16(at + 12)), mode: mode))
             at += 46 + nameLength + extraLength + commentLength
         }
         guard Int64(entries.count) == count || count == 0xFFFF else { throw notZip }
