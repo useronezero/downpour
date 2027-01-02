@@ -74,6 +74,17 @@ final class StreamTests: XCTestCase {
         }
     }
 
+    /// Since it was begun, Downpour may have learned to pick the better sound. That is no reason to fetch gigabytes of pictures again.
+    func testAFilmGoesOnWithAnotherSound() {
+        let c = center(), here = URL(string: "http://127.0.0.1:9/film.mpd")!
+        func offer(_ video: String?, _ audio: String) -> DownloadCenter.Offer { .init(request: RequestSpec(url: here), name: video == nil ? "Film.m4a" : "Film.mp4", source: .dash(manifest: here, video: video, audio: audio), page: page) }
+        let film = c.add(offer("1080p", "surround")), song = c.add(offer(nil, "surround"))
+        XCTAssertNil(c.claimStream(offer("720p", "surround")))
+        XCTAssertNil(c.claimStream(offer(nil, "stereo")))
+        XCTAssertTrue(c.claimStream(offer("1080p", "stereo")) === film)
+        XCTAssertTrue(c.claimStream(offer(nil, "surround")) === song)
+    }
+
     func testAnExpiredVideoGoesOnFromTheBrowser() async throws {
         let film = Clip(seed: 1), other = Clip(seed: 2)
         let server = try PageServer(film.replies(at: "old", until: 8).merging(film.replies(at: "new")) { a, _ in a }.merging(other.replies(at: "other")) { a, _ in a }.merging(["/gone/list.m3u8": .init(body: Data(), status: 410)]) { a, _ in a })

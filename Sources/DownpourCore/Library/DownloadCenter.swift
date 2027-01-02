@@ -1216,8 +1216,8 @@ public final class DownloadCenter {
             guard d.record.page == page, d.record.name == name, !d.isProvisional, [.paused, .failed].contains(d.status), let old = d.record.source else { return false }
             switch (old, source) {
             case (.hls, .hls): return true
-            // A manifest has names for the qualities.
-            case (.dash(_, let video, let audio), .dash(_, let newVideo, let newAudio)): return video == newVideo && audio == newAudio
+            // A manifest has names for the qualities. Another version of Downpour may have picked another sound, which is soon there again.
+            case (.dash(_, let video, let audio), .dash(_, let newVideo, let newAudio)): return video == newVideo && (video != nil || audio == newAudio)
             default: return false
             }
         }
