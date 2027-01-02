@@ -55,6 +55,11 @@ http.createServer((q, r) => {
   const u = new URL(q.url, 'http://x');
   if (u.pathname.startsWith('/landscape/')) { const b = landscape(parseInt(u.pathname.slice(11)) || 0); r.writeHead(200, { 'content-type': 'image/png', 'content-length': b.length }); return r.end(b); }
   if (pages[u.pathname]) { r.writeHead(200, { 'content-type': 'text/html' }); return r.end(pages[u.pathname]); }
+  // A website that has had enough after a few pages.
+  if (u.pathname.startsWith('/closed/')) {
+    if ((globalThis.guests = (globalThis.guests ?? 0) + 1) > 8) { r.writeHead(429, { 'retry-after': '3600' }); return r.end(); }
+    r.writeHead(200, { 'content-type': 'text/html' }); return r.end([...Array(24).keys()].map(n => `<a href=/closed/${n}>${n}</a>`).join(''));
+  }
   if (u.pathname === '/gone.m3u8') { r.writeHead(403); return r.end(); }
   if (u.pathname === '/dies' && (globalThis.t0 ??= Date.now()) + 3500 < Date.now()) { r.writeHead(403); return r.end(); }
   if (u.pathname === '/members') { r.writeHead(403); return r.end(); }

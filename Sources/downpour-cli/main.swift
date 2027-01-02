@@ -51,6 +51,7 @@ if let depth = option("--grab").flatMap(Int.init) {
         let (progress, news) = grabber.news()
         news.forEach { files[$0.id] = $0 }
         if progress.isDone {
+            files = files.filter { !$0.value.isPage }
             files.values.sorted { $0.id < $1.id }.forEach { print("\($0.name) | \($0.size ?? -1) | \($0.text ?? "-") | \($0.url)") }
             print("\(progress.pagesRead) pages, \(files.count) files, title: \(progress.title ?? "-")" + (progress.problem.map { ", problem: \($0)" } ?? ""))
             exit(0)

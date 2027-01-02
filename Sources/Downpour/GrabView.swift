@@ -4,24 +4,26 @@ import SwiftUI
 /// What a search through a website has turned up so far.
 @MainActor @Observable
 final class GrabModel {
-    struct Row: Identifiable { let id: Int; var found: SiteGrabber.Found }
+    struct Row: Identifiable { let id: Int; var found: SiteGrabber.Found; var isHidden = false }
 
     private(set) var progress: SiteGrabber.Progress?
     private(set) var rows: [Row] = []
     var chosen = Set<Int>()
     @ObservationIgnored private var grabber: SiteGrabber?
     @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var desk: ServiceDesk?
 
     var isLooking: Bool { progress.map { !$0.isDone } ?? false }
 
-    func start(_ plan: GrabPlan, spec: RequestSpec?, proxy: ProxySettings?) {
+    func start(_ plan: GrabPlan, spec: RequestSpec?, center: DownloadCenter) {
         stop()
         rows = []
         chosen = []
         progress = SiteGrabber.Progress()
-        let g = SiteGrabber(plan: plan, spec: spec, proxy: proxy)
+        let g = SiteGrabber(plan: plan, spec: spec, proxy: center.settings.proxy)
         grabber = g
         g.start()
+        desk = center.desk
         timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.update(plan.minimum) } }
     }
 
@@ -30,6 +32,7 @@ final class GrabModel {
         for f in news {
             if f.id < rows.count { rows[f.id].found = f } else { rows.append(Row(id: f.id, found: f)); chosen.insert(f.id) }
             if let size = f.size, size < minimum { chosen.remove(f.id) }
+            if f.isPage, desk?.order(for: f.url) == nil { rows[f.id].isHidden = true; chosen.remove(f.id) }
         }
         if progress != now { progress = now }
         if now.isDone { timer?.invalidate() }
@@ -69,13 +72,15 @@ struct GrabView: View {
     }
 
     private var url: URL? { Links.typed(address) }
+    /// In bytes. Somebody can type any number, and it is still there the next time.
+    private var smallest: Int64 { Int64(min(max(minimum, 0), 1_000_000_000)) * 1000 }
 
     private var plan: GrabPlan? {
         guard let url else { return nil }
         var p = GrabPlan(start: url)
         p.depth = depth
         p.reach = reach
-        p.minimum = Int64(minimum) * 1000
+        p.minimum = smallest
         p.types = Set(center.settings.categories.filter { types.contains($0.id) }.flatMap(\.extensions))
         if depth > 3 { p.mostPages = 5000 }
         return p
@@ -155,13 +160,13 @@ struct GrabView: View {
         // The keyboard is for the list now. The window may have given it to the field by itself, which `isTyping` knows nothing of.
         isTyping = false
         NSApp.keyWindow?.makeFirstResponder(nil)
-        model.start(plan, spec: spec?.aimed(at: plan.start), proxy: center.settings.proxy)
+        model.start(plan, spec: spec?.aimed(at: plan.start), center: center)
     }
 
     // MARK: Files
 
-    /// Files that turned out to be too small aren't shown at all.
-    private var shown: [GrabModel.Row] { minimum == 0 ? model.rows : model.rows.filter { $0.found.size.map { $0 >= Int64(minimum) * 1000 } ?? true } }
+    /// Files that turned out to be too small, or no files, aren't shown at all.
+    private var shown: [GrabModel.Row] { let smallest = smallest; return model.rows.filter { !$0.isHidden && $0.found.size.map { $0 >= smallest } ?? true } }
     private var picked: [GrabModel.Row] { shown.filter { model.chosen.contains($0.id) } }
 
     @ViewBuilder private var results: some View {
