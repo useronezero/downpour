@@ -204,6 +204,9 @@ const site = http.createServer(async (req, res) => {
         window.find?.('Download', false, false, true); let root = inner(getSelection().anchorNode); const button = [...document.documentElement.children].find(e => e.localName === 'div');
         for (let y = 0; !root && y < innerHeight; y += 6) for (let x = 0; !root && x < innerWidth; x += 6) if (document.elementFromPoint(x, y) === button) root = inner(document.caretPositionFromPoint?.(x, y)?.offsetNode);
         press(root?.querySelector('.main')); await wait(1500); const hasMenu = !!root?.querySelector('.menu'); press(root?.querySelector('.row')); await wait(800); return hasMenu; }</script><video id=v width=640 height=360 autoplay muted controls src=/video/src720.mp4?trap></video>`, 'Trap'));
+    // A film that nobody can have, and a page with nothing but words.
+    case '/locked-film': return html(page(`<h2>Not for you</h2><script>fetch('/video/fmp4/drm.m3u8')</script>`, 'Not for you'));
+    case '/words': return html(page(`<h2>Only words</h2>`, 'Only words'));
     // An encrypted film, whose key is only for those who ask like the page.
     case '/keyed': return html(page(`<h2>Behind a door</h2><script>fetch('/keyed/index.m3u8').then(() => fetch('/keyed/key.bin', { headers: { 'X-Token': '7' } }))</script>`, 'Behind a door'));
     case '/more': case '/same': return html(page(`<video id=v width=640 height=360 autoplay muted controls src=/video/src720.mp4?key=1></video><script>fetch('/video/ts/master.m3u8')</script>`));
@@ -706,6 +709,13 @@ const tests = {
     await until('the same from the right-click menu', async () => { if (keys() === 1) await worker.evaluate(`chrome.tabs.get(${tab}).then(t => chrome.contextMenus.onClicked.dispatch({ menuItemId: 'find' }, t))`); return finds().length === 4 && keys() === 2; });
     await p.close();
   },
+  async 'the popup says why there is nothing, once it has looked'() {
+    for (const [name, first, then] of [['locked-film', /1 video found/, /protected by DRM/], ['words', /Nothing found yet/, /Start playing it, then try again/]]) {
+      const p = await front(`${base}/${name}`); await sleep(900); const popup = await browser.page(`chrome-extension://${id}/popup.html?tab=${await worker.evaluate(`chrome.tabs.query({}).then(l => l.find(t => t.url === '${base}/${name}').id)`)}`), says = () => popup.evaluate(`document.getElementById('found').innerText`);
+      await until('what is known already', async () => first.test(await says())); await sleep(500); // a list that has just changed doesn't take clicks
+      await popup.evaluate(`document.querySelector('.further').click()`); await until('the reason', async () => then.test(await says())).catch(async e => { throw new Error(`${e.message} ${await says()}`); }); check(!first.test(await says()), 'says both: ' + await says()); await popup.close(); await p.close();
+    }
+  },
   async 'the popup says which video is which, and the page shows it'() {
     const p = await front(base + '/wall'); await until('the videos', () => p.evaluate('window.isReady && c.readyState > 2 && b.readyState > 2')); await sleep(1200);
     const tab = await worker.evaluate(`chrome.tabs.query({}).then(l => l.find(t => t.url?.endsWith('/wall')).id)`), popup = await browser.page(`chrome-extension://${id}/popup.html?tab=${tab}`);
@@ -796,7 +806,7 @@ const tests = {
 };
 
 // These look inside the extension, which only works in Chrome.
-if (isFirefox) for (const n of ['popup lists what a page has', 'the popup says which video is which, and the page shows it', 'links on a page open the chooser', 'a whole website, from the popup', 'switching off in the popup reaches the app and back']) delete tests[n];
+if (isFirefox) for (const n of ['popup lists what a page has', 'the popup says why there is nothing, once it has looked', 'the popup says which video is which, and the page shows it', 'links on a page open the chooser', 'a whole website, from the popup', 'switching off in the popup reaches the app and back']) delete tests[n];
 
 // A browser that has closed itself never answers any more.
 setTimeout(() => { console.log('  FAIL the browser is gone, or everything takes far too long'); process.exit(1); }, 150e3 * slack).unref();
