@@ -1003,7 +1003,11 @@ public final class DownloadCenter {
         d.writeDown()
         if let old = d.record.previousRequest {
             // The updated link was no good. Go back to the old one, so nothing has been lost.
-            if d.record.received > 0 { d.record.request = old; d.record.source = d.record.previousSource ?? d.record.source }
+            if d.record.received > 0 {
+                d.record.request = old; d.record.source = d.record.previousSource ?? d.record.source
+                // What is there belongs to that one, in the version that it was.
+                if d.record.source == nil, let v = d.record.version { SegmentedDownload.edit(state(d)) { ($0.finalURL, $0.etag, $0.lastModified) = (old.url, v.etag, v.lastModified) } }
+            }
             d.record.previousRequest = nil
             d.record.previousSource = nil
             if reason == .fileChanged || reason == .cannotResume { error = .differentFile }
@@ -1568,8 +1572,13 @@ public final class DownloadCenter {
             if let source { d.record.previousSource = d.record.source; d.record.source = source }
             d.record.request = request
             d.record.request.separateLogin()
-            // The old redirect target is what expired.
-            SegmentedDownload.edit(state(d)) { $0.finalURL = request.url }
+            // The old redirect target is what expired. Another server has its own idea of how old the file is, and FTP writes that down in its own way. So then its
+            // size counts, and what is in it.
+            func isWeb(_ u: URL) -> Bool { u.scheme?.lowercased().hasPrefix("http") == true }
+            SegmentedDownload.edit(state(d)) {
+                if $0.finalURL.host != request.url.host || isWeb($0.finalURL) != isWeb(request.url) { ($0.etag, $0.lastModified) = (nil, nil) }
+                $0.finalURL = request.url
+            }
             begin(d)
         }
     }
