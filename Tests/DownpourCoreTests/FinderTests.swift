@@ -387,6 +387,23 @@ final class FinderTests: XCTestCase {
         }
     }
 
+    /// To an ad blocker for a whole network, everything on its list is at 0.0.0.0. That is no reason to give up a page with a video on it.
+    func testFramesThatABlockerHasTakenOut() async throws {
+        func frame(_ address: String) -> PageServer.Reply { html("<title>Blog</title><noscript><iframe src='\(address)'></iframe></noscript>") }
+        let site = try PageServer(["/tags": frame("https://www.googletagmanager.com/ns.html?id=GTM-1"), "/banner": frame("https://banner.example/1"), "/router": frame("https://router.example/1"), "/ads": frame("https://ads.router.example/1"), "/number": frame("http://0.0.0.0:8080/1"),
+                                   "/video": html("<iframe src='https://banner.example/1'></iframe><video src='https://banner.example/v'></video>")])
+        for (path, isFine) in [("/tags", true), ("/banner", true), ("/router", false), ("/ads", false), ("/number", false), ("/video", false)] {
+            let page = site.base.appendingPathComponent(path), engine = Engine { _, _ in Self.film("7", "Rain", heights: [720], at: "https://tube.example/7") }
+            func border() -> Border { Border(around: page, isLocal: { $0 != "127.0.0.1" && ContentFinder.isLocal($0) }, leadsHome: { !["127.0.0.1", "tube.example", "img.example"].contains($0) }, leadsNowhere: { ["www.googletagmanager.com", "banner.example"].contains($0) }) }
+            let isShown = await MediaInspector.isForEngine(page, as: RequestSpec(url: page), proxy: nil, border())
+            XCTAssertEqual(isShown, isFine, path)
+            let (_, left, _) = try await finish(ContentFinder(page: page, border: border()) { p, _, o in try await engine.read(p, o) })
+            XCTAssertEqual(left.map(\.name), isFine ? ["Rain.mp4"] : [], path)
+            let mayFetch = await border().mayPass(URL(string: "https://banner.example/1")!)
+            XCTAssertFalse(mayFetch, "macOS takes 0.0.0.0 for this Mac")
+        }
+    }
+
     func testManyPictures() async throws {
         var files: [String: PageServer.Reply] = ["/film.mp4": file("video/mp4")]
         for n in 1...300 { files["/p/\(n).jpg"] = file("image/jpeg", 2000 + n) }
@@ -869,6 +886,7 @@ final class FinderTests: XCTestCase {
         for s in ["example.com", "localhost.example.com", "local.example.com", "8.8.8.8", "172.32.0.1", "192.169.0.1", "100.128.0.1", "2606:4700::1111", "::ffff:8.8.8.8", "10.example.com", "xn--bcher-kva.example"] { XCTAssertFalse(ContentFinder.isLocal(s), s) }
         let localhost = await ContentFinder.leadsHome("localhost")
         XCTAssertTrue(localhost, "by asking for its address")
+        for (host, isNowhere) in [("0.0.0.0", true), ("::", true), ("localhost", false), ("127.0.0.1", false), ("192.168.1.1", false)] { let answer = await ContentFinder.leadsNowhere(host); XCTAssertEqual(answer, isNowhere, host) }
 
         // A name on the internet that leads to the user's router.
         let border = Border(around: URL(string: "https://example.com/")!, leadsHome: { $0 == "router.example.net" })

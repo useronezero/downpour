@@ -7,7 +7,7 @@ final class Border: @unchecked Sendable {
     /// Google's store doesn't accept extensions that have to do with YouTube. What comes from that one must leave it alone.
     let leavesOutYouTube: Bool
     private let isLocal: @Sendable (String) -> Bool
-    private let leadsHome: @Sendable (String) async -> Bool
+    private let leadsHome: @Sendable (String) async -> Bool, leadsNowhere: @Sendable (String) async -> Bool
     private let lock = NSLock()
     private var isHomeInside: Bool?
     private var lookups: [String: Task<Bool, Never>] = [:]
@@ -18,8 +18,10 @@ final class Border: @unchecked Sendable {
     ///   - page: nil if nobody knows. Then it could be anywhere.
     ///   - isLocal: whether a name or number belongs to the user's own network. Tests see that differently.
     ///   - leadsHome: the same for what a name stands for.
-    init(around page: URL?, leavesOutYouTube: Bool = false, isLocal: @escaping @Sendable (String) -> Bool = { ContentFinder.isLocal($0) }, leadsHome: @escaping @Sendable (String) async -> Bool = { await ContentFinder.leadsHome($0) }) {
-        home = page?.host?.lowercased(); self.leavesOutYouTube = leavesOutYouTube; self.isLocal = isLocal; self.leadsHome = leadsHome
+    ///   - leadsNowhere: whether an ad blocker on the user's network has taken a name out.
+    init(around page: URL?, leavesOutYouTube: Bool = false, isLocal: @escaping @Sendable (String) -> Bool = { ContentFinder.isLocal($0) }, leadsHome: @escaping @Sendable (String) async -> Bool = { await ContentFinder.leadsHome($0) },
+         leadsNowhere: @escaping @Sendable (String) async -> Bool = { await ContentFinder.leadsNowhere($0) }) {
+        home = page?.host?.lowercased(); self.leavesOutYouTube = leavesOutYouTube; self.isLocal = isLocal; self.leadsHome = leadsHome; self.leadsNowhere = leadsNowhere
     }
 
     /// Behind a proxy, names are looked up there, and must not leak out here.
@@ -64,11 +66,14 @@ final class Border: @unchecked Sendable {
         let most = 30_000, scan = PageScan.html(text, at: page, most: most), named = PageScan.addresses(in: text, at: page, most: most).map(\.url)
         // With as many as that, there is no telling what else is there.
         guard !Task.isCancelled, max(scan.references.count, scan.extras.count, named.count) < most else { return false }
-        let built = (scan.references + scan.extras).filter { [.media, .frame].contains($0.kind) }.map(\.url) + named.filter { ContentFinder.isPlaylist($0) || [.video, .audio].contains(ContentFinder.kind(of: $0)) }
-        let servers = Dictionary(built.map { ($0.host?.lowercased() ?? "", $0) }) { first, _ in first }
-        guard servers.count <= 50 else { return false }
+        func servers(_ list: [URL]) -> [String: URL] { Dictionary(list.map { ($0.host?.lowercased() ?? "", $0) }) { first, _ in first }.filter { !ContentFinder.isKnownNoise($0.key) } }
+        let built = scan.references + scan.extras, media = servers(built.filter { $0.kind == .media }.map(\.url) + named.filter { ContentFinder.isPlaylist($0) || [.video, .audio].contains(ContentFinder.kind(of: $0)) })
+        let frames = servers(built.filter { $0.kind == .frame }.map(\.url)).filter { media[$0.key] == nil }
+        guard media.count + frames.count <= 50 else { return false }
         return await withTaskGroup(of: Bool.self) { group in
-            for url in servers.values { group.addTask { await self.mayPass(url) } }
+            for url in media.values { group.addTask { await self.mayPass(url) } }
+            // Nobody gets to see a frame that a blocker has taken out, and the video is somewhere else.
+            for (host, url) in frames { group.addTask { if await self.mayPass(url) { true } else if self.isOpen(url) { await self.leadsNowhere(host) } else { false } } }
             return await group.allSatisfy { $0 }
         }
     }
