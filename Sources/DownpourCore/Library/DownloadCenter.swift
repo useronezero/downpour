@@ -50,11 +50,17 @@ public final class DownloadCenter {
     /// Something has arrived since the list was last saved.
     @ObservationIgnored private var isMoving = false
     @ObservationIgnored private var ticks = 0
-    /// The queues that "Pause all" stopped.
-    @ObservationIgnored private var pausedQueues = Set<String>()
+    /// The queues that "Pause all" stopped. The buttons depend on it.
+    private var pausedQueues = Set<String>()
+    /// What ran outside of a queue when "Pause all" stopped it.
+    @ObservationIgnored private var pausedTogether = Set<UUID>()
+    /// What is there for later, in queues that are only at work for others.
+    @ObservationIgnored private var parked = Set<UUID>()
     /// How many finished files each queue is checking for changes.
     @ObservationIgnored private var checking: [String: Int] = [:]
     @ObservationIgnored private var farewell: WhenDone?
+    /// Which queue wanted that, if it was one.
+    @ObservationIgnored private var farewellQueue: String?
     /// Something has come to its end since there was last nothing to do, and not because somebody stopped it.
     @ObservationIgnored private var hasEnded = false
     /// Queues that have downloaded something since they were started.
@@ -130,22 +136,22 @@ public final class DownloadCenter {
         // The limit that they were waiting for is over.
         if dataLimitUntil == nil { for d in list where d.record.waitsForData { d.record.waitsForData = false } }
         // What was due while Downpour was closed counts as if the Mac had been asleep.
-        if let notes { lastScheduleCheck = min(notes.checked, clock()) }
+        if let notes { (lastScheduleCheck, pausedQueues, parked) = (min(notes.checked, clock()), notes.paused, notes.parked.intersection(downloads.map(\.id))) }
         let over = Set(settings.queues.filter { isDue($0) == false }.map(\.id))
         checkSchedules()
         // Older versions haven't noted down which queues were at work.
         let atWork = notes?.running ?? Set(list.filter(\.record.inQueue).map(\.record.queue)), goOn = atWork.subtracting(over)
-        guard settings.resumeAtLaunch else { return }
+        guard settings.resumeAtLaunch else { return pausedQueues.formUnion(goOn.subtracting(runningQueues)) }
         // Somebody can have started one by hand whose queue wasn't at work. But what has to begin again does that with its queue.
         list.filter { !$0.record.inQueue || !atWork.union(over).contains($0.record.queue) && $0.resumable != false }.forEach(begin)
-        goOn.forEach { startQueue($0) }
+        goOn.forEach(run)
     }
 
     /// What the queues were doing when the list was last saved.
     private struct QueueNotes: Codable {
         /// Up to when everything has been done that was due.
         var checked: Date
-        var running: Set<String>
+        var running, paused: Set<String>, parked: Set<UUID>
     }
 
     /// Videos arrive in folders that nobody gets to see. After a crash, some of them belong to nothing in the list, such as a
@@ -719,27 +725,77 @@ public final class DownloadCenter {
         if let note = s.note, note != d.record.note { d.record.note = note }
     }
 
-    public func pause(_ d: Download) {
-        d.record.inQueue = false
-        leaveBatch([d])
-        d.record.waitsForData = false
-        if d.status == .queued { if runningQueues.contains(d.record.queue) { hasEnded = false }; d.record.status = .paused; dirty = true; return }
-        halt(d) {}
-        advance(d.record.queue)
+    public func pause(_ d: Download) { pause([d]) }
+    /// All at once. One after the other, each would give its place to the next, only for that to be stopped as well.
+    public func pause(_ list: [Download]) {
+        guard !list.isEmpty else { return }
+        leaveBatch(list)
+        for d in list {
+            d.record.inQueue = false
+            d.record.waitsForData = false
+            if d.status == .queued { if runningQueues.contains(d.record.queue) { hasEnded = false }; d.record.status = .paused; dirty = true } else { halt(d) {} }
+        }
+        callOff()
+        Set(list.map(\.record.queue)).forEach(advance)
+    }
+
+    /// Whether there is something for `resumeAll` to do.
+    public var canResumeAll: Bool { downloads.contains(where: isLeftOff) || pausedQueues.contains { !turns(in: $0).isEmpty } }
+
+    /// Whether it was stopped, and can simply go on. Some need something from the user first, and others go on by themselves.
+    private func isLeftOff(_ d: Download) -> Bool {
+        !d.isProvisional && (d.status == .paused && !d.record.waitsForData || d.status == .failed && d.record.error?.needsFreshLink != true && !isTooLarge(d))
     }
 
     /// Undoes `pauseAll`. Downloads parked for later stay parked, unless their queue was running.
     public func resumeAll() {
-        for d in downloads where d.status == .paused || d.status == .failed && d.record.error?.needsFreshLink != true { begin(d) }
-        pausedQueues.forEach { startQueue($0) }
+        pausedQueues.forEach(run)
+        let list = downloads.filter(isLeftOff), others = list.filter { !pausedTogether.contains($0.id) }
+        list.filter { pausedTogether.contains($0.id) }.forEach(begin)
+        pausedTogether = []
+        if others.count > settings.queue(Queue.main).maxActive { takeTurns(others) } else { others.forEach(begin) }
+    }
+
+    /// Goes on with those that somebody has chosen. A few simply start. More than run at a time take turns, before whatever else is waiting.
+    public func resume(_ list: [Download]) {
+        guard list.count > settings.queue(Queue.main).maxActive else { return list.forEach(startNow) }
+        let ids = Set(list.map(\.id)), chosen = downloads.filter { ids.contains($0.id) }
+        downloads.removeAll { ids.contains($0.id) }
+        downloads.insert(contentsOf: chosen, at: downloads.firstIndex { $0.status == .queued } ?? downloads.endIndex)
+        takeTurns(chosen)
+    }
+
+    /// Each has its turn in the queue that it is from. What is only there for later stays where it is.
+    private func takeTurns(_ list: [Download]) {
+        for (id, some) in Dictionary(grouping: list, by: \.record.queue) {
+            if !runningQueues.contains(id), !pausedQueues.contains(id) { parked.formUnion(waiting(in: id).map(\.id)) }
+            enqueue(some, to: id)
+            run(id)
+        }
     }
 
     /// What would have to begin again goes on. Whoever wants to end that can remove it.
     public func pauseAll() {
-        pausedQueues = runningQueues
+        // Not only those of this time. It can be pressed again before anybody has resumed the others.
+        pausedQueues.formUnion(runningQueues)
+        for d in downloads where d.isRunning && !d.isProvisional && !d.isAllOrNothing {
+            let isTurn = d.record.inQueue && runningQueues.contains(d.record.queue)
+            if !isTurn { pausedTogether.insert(d.id) }
+            halt(d, leaving: isTurn ? .queued : .paused) {}
+        }
         runningQueues = []
         batches = []
-        for d in downloads where d.isRunning && !d.isProvisional && !d.isAllOrNothing { halt(d, leaving: d.record.inQueue ? .queued : .paused) {} }
+        callOff()
+    }
+
+    /// Somebody has stopped or removed something that was still to come. That isn't the end of it, so nothing follows: a queue that has nothing left now
+    /// isn't through because of that, and if the Mac was only waiting for this one before it shuts down, it stays on.
+    private func callOff() {
+        for id in runningQueues where checking[id] == nil && !queuesToAdvance.contains(id) && turns(in: id).isEmpty && !downloads.contains(where: { isAtWork($0, in: id) }) {
+            runningQueues.remove(id)
+            busyQueues.remove(id)
+        }
+        if !isBusy, !isAwaited { farewell = nil }
     }
 
     /// What would be lost by quitting now. Hardly anything isn't worth a question, and neither is what nobody can finish anyway.
@@ -776,8 +832,13 @@ public final class DownloadCenter {
         if goesOn, d.job == nil, d.status == .running { d.record.status = .paused; begin(d) }
     }
 
-    /// Throws away what has been downloaded and starts again.
-    public func startOver(_ d: Download) {
+    /// Throws away what has been downloaded and starts again. More than run at a time take turns.
+    public func startOver(_ list: [Download]) {
+        let isMany = list.count > settings.queue(Queue.main).maxActive
+        list.forEach { startOver($0, inTurn: isMany) }
+    }
+    public func startOver(_ d: Download) { startOver(d, inTurn: false) }
+    private func startOver(_ d: Download, inTurn: Bool) {
         halt(d) { [self] in
             let torrent = try? Data(contentsOf: ServiceDownload.torrentFile(in: d.record.part))
             try? FileManager.default.removeItem(at: d.record.part)
@@ -790,11 +851,12 @@ public final class DownloadCenter {
             d.record.activeSeconds = 0
             d.record.note = nil
             d.live = JobSnapshot()
-            begin(d)
+            if inTurn { takeTurns([d]) } else { begin(d) }
         }
     }
 
     public func remove(_ list: [Download], deleteFiles: Bool) {
+        let wasToCome = list.contains { !$0.isProvisional && ($0.isRunning || $0.status == .queued || $0.record.waitsForData) }
         for d in list {
             let wasFinished = d.status == .finished && d.record.ready == nil
             awaitingLink[d.id] = nil
@@ -809,6 +871,7 @@ public final class DownloadCenter {
         let ids = Set(list.map(\.id))
         downloads.removeAll { ids.contains($0.id) }
         dirty = true
+        if wasToCome { callOff() }
         runningQueues.forEach(advance)
     }
 
@@ -976,8 +1039,13 @@ public final class DownloadCenter {
     public func isRunning(queue id: String) -> Bool { runningQueues.contains(id) }
     /// What a queue still has to do, in the order it will do it.
     public func waiting(in id: String) -> [Download] { downloads.filter { $0.status == .queued && $0.record.queue == id } }
+    /// The same without what is only there for later.
+    private func turns(in id: String) -> [Download] { waiting(in: id).filter { !parked.contains($0.id) } }
+    /// The others don't have to wait for one that gets nowhere.
+    private func isAtWork(_ d: Download, in id: String) -> Bool { d.isRunning && !d.isStuck && d.record.inQueue && d.record.queue == id }
 
     public func enqueue(_ list: [Download], to id: String = Queue.main) {
+        parked.subtract(list.map(\.id))
         for d in list where d.status != .running && d.status != .finished {
             d.record.status = .queued
             d.record.inQueue = true
@@ -1016,6 +1084,11 @@ public final class DownloadCenter {
     }
 
     public func startQueue(_ id: String = Queue.main) {
+        parked.subtract(waiting(in: id).map(\.id))
+        run(id)
+    }
+
+    private func run(_ id: String) {
         pausedQueues.remove(id)
         if runningQueues.insert(id).inserted { busyQueues.remove(id) }
         for d in waiting(in: id) { d.record.notBefore = nil; d.record.tries = 0 }
@@ -1023,8 +1096,11 @@ public final class DownloadCenter {
         advance(id)
     }
 
+    public func stopQueue(_ id: String = Queue.main) { stop(id); callOff() }
+
     /// Nothing new begins. What would have to begin again runs to its end, or a file that takes longer than the queue has time would never arrive.
-    public func stopQueue(_ id: String = Queue.main) {
+    private func stop(_ id: String) {
+        pausedQueues.remove(id)
         if runningQueues.remove(id) != nil { hasEnded = false }
         batches.removeAll { $0.queue == id }
         for d in downloads where d.isRunning && d.record.inQueue && d.record.queue == id {
@@ -1037,10 +1113,9 @@ public final class DownloadCenter {
     private func advance(_ id: String) {
         guard runningQueues.contains(id) else { return }
         let queue = settings.queue(id), now = Date()
-        // The others don't have to wait for one that gets nowhere.
-        var running = downloads.filter { $0.isRunning && !$0.isStuck && $0.record.inQueue && $0.record.queue == id }.count
+        var running = downloads.count { isAtWork($0, in: id) }
         var isWaiting = checking[id, default: 0] > 0
-        for d in waiting(in: id) where d.job == nil && d.status == .queued {
+        for d in turns(in: id) where d.job == nil && d.status == .queued {
             if dataLimitUntil != nil || d.record.notBefore ?? .distantPast > now { isWaiting = true; continue }
             guard running < queue.maxActive else { return }
             busyQueues.insert(id)
@@ -1052,8 +1127,8 @@ public final class DownloadCenter {
         guard running == 0, !isWaiting, !queuesToAdvance.contains(id) else { return }
         runningQueues.remove(id)
         onQueueDone?(queue)
-        // A queue that had nothing to do is no reason to shut the Mac down.
-        if busyQueues.remove(id) != nil { carryOn(with: queue.after, open: queue.opens.map { URL(fileURLWithPath: $0) }) }
+        // A queue that had nothing to do is no reason to shut the Mac down, and neither is one in which something is left for later.
+        if busyQueues.remove(id) != nil, waiting(in: id).isEmpty { carryOn(with: queue.after, open: queue.opens.map { URL(fileURLWithPath: $0) }, of: id) }
     }
 
     /// Asks the servers about every finished file in a queue, a few at a time, and downloads those that are out
@@ -1097,11 +1172,11 @@ public final class DownloadCenter {
 
     // MARK: - Afterwards
 
-    private func carryOn(with action: WhenDone, open file: URL?) {
+    private func carryOn(with action: WhenDone, open file: URL?, of queue: String? = nil) {
         switch action {
         case .nothing: break
         case .open: if let file { onOpen?(file) }
-        case .quit, .sleep, .shutDown: farewell = action
+        case .quit, .sleep, .shutDown: (farewell, farewellQueue) = (action, queue)
         }
     }
 
@@ -1198,7 +1273,7 @@ public final class DownloadCenter {
     private func checkSchedules() {
         let now = clock()
         defer { lastScheduleCheck = now }
-        for q in settings.queues { if let begins = isDue(q) { if begins { startQueue(q.id) } else { stopQueue(q.id) } } }
+        for q in settings.queues { if let begins = isDue(q) { if begins { startQueue(q.id) } else { stop(q.id) } } }
     }
 
     /// Whether a queue should have begun since the last look, or stopped. Nil if neither.
@@ -1294,7 +1369,7 @@ public final class DownloadCenter {
         downloads.forEach { $0.isUnsaved = false }
         lastSave = Date()
         write(downloads.filter { !$0.isProvisional }.map(\.upToDate), to: "downloads.json")
-        write(QueueNotes(checked: lastScheduleCheck, running: runningQueues), to: "queues.json")
+        write(QueueNotes(checked: lastScheduleCheck, running: runningQueues, paused: pausedQueues, parked: parked), to: "queues.json")
         if settings.quota.isOn { write(data, to: "data-use.json") }
     }
 
@@ -1325,6 +1400,11 @@ public final class DownloadCenter {
             for d in downloads where !known.contains(d.record.queue) { d.record.queue = Queue.main; dirty = true }
             runningQueues.formIntersection(known)
             runningQueues.forEach(advance)
+            // What the queue wanted once it was through can still be waiting for something else.
+            if farewell != nil, let id = farewellQueue {
+                let wish = known.contains(id) ? settings.queue(id).after : .nothing
+                if wish != old.queue(id).after { farewell = [.quit, .sleep, .shutDown].contains(wish) ? wish : nil }
+            }
         }
         if settings.quota != old.quota, dataLimitUntil != nil {
             if !settings.quota.isOn || data.used < settings.quota.bytes || data.ends(settings.quota) <= Date() { liftDataLimit(startingAgain: false) }

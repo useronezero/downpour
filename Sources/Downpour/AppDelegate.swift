@@ -279,7 +279,7 @@ extension AppDelegate: NSMenuItemValidation {
             item.state = center.settings.showDropTarget ? .on : .off
             return true
         case #selector(pauseAll): return center.active.contains(where: \.canPause)
-        case #selector(resumeAll): return center.visible.contains { $0.status == .paused || $0.status == .failed }
+        case #selector(resumeAll): return center.canResumeAll
         case #selector(exportList): return !center.visible.isEmpty
         case #selector(openChosen):
             let chosen = main?.chosen ?? []

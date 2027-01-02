@@ -94,12 +94,15 @@ final class QueueTests: XCTestCase {
         try await wait("the end of the queue") { !c.isRunning(queue: Queue.main) }
         c.liftDataLimit()
         XCTAssertEqual([large, little, other].map(\.status), [.failed, .running, .running])
+        c.resumeAll()
+        XCTAssertEqual(large.status, .failed, "it would only use up the limit once more")
         XCTAssertNil(goodbye, "others were only held back")
         c.settings.quota.bytes = 100_000_000
         (small.speed, steady.speed) = (0, 0)
         try await wait("the others") { goodbye == .shutDown }
         XCTAssertTrue([little, other].allSatisfy { $0.status == .finished })
         // With a higher limit, it can get through.
+        XCTAssertTrue(c.canResumeAll)
         whole.speed = 0
         c.resumeAll()
         try await wait("the large one") { large.status == .finished && large.record.ready == nil }
@@ -113,6 +116,85 @@ final class QueueTests: XCTestCase {
         c.begin(d)
         try await wait("the limit") { d.status == .failed }
         XCTAssertTrue(d.record.error?.message.contains("larger than your data limit") == true, "\(String(describing: d.record.error))")
+    }
+
+    // MARK: Whoever stops something hasn't waited for the end
+
+    func testNothingFollowsFromWhatSomebodyStops() async throws {
+        let server = try serving(3_000_000, speed: 50_000)
+        let ways: [(String, (DownloadCenter, [Download]) -> Void)] = [
+            ("pause", { $0.pause($1) }), ("pause one by one", { c, list in list.forEach { c.pause($0) } }), ("remove", { $0.remove($1, deleteFiles: false) }), ("stop", { c, _ in c.stopQueue() }), ("pause all", { c, _ in c.pauseAll() }),
+        ]
+        var goodbyes: [String] = [], done: [String] = []
+        let all = ways.map { name, _ in center(name) { $0.queues[0].after = .shutDown; $0.queues[0].maxActive = 2 } }, lists = all.map { add($0, server, 3) }
+        for (c, (name, _)) in zip(all, ways) { c.onAllDone = { _ in goodbyes.append(name) }; c.onQueueDone = { _ in done.append(name) } }
+        for (c, list) in zip(all, lists) { c.enqueue(list); c.startQueue() }
+        try await wait("all of them") { all.allSatisfy { $0.active.count == 2 && $0.active.allSatisfy { $0.received > 0 } } }
+        for (n, way) in ways.enumerated() { way.1(all[n], lists[n]) }
+        try await moment()
+        XCTAssertEqual(goodbyes, [])
+        XCTAssertEqual(done, [])
+        XCTAssertTrue(all.allSatisfy { $0.active.isEmpty && $0.runningQueues.isEmpty })
+        // It is only put off: the next time, they come to their end by themselves.
+        server.speed = 0
+        all[0].enqueue(lists[0]); all[0].startQueue()
+        try await wait("the end") { goodbyes == ["pause"] }
+        XCTAssertTrue(lists[0].allSatisfy { $0.status == .finished })
+    }
+
+    /// One is done, and the Mac is to shut down, but it waits for another one. Somebody stops that.
+    func testAGoodbyeIsForgottenWithWhatItWaitedFor() async throws {
+        let server = try serving(3_000_000, speed: 50_000), quick = try serving(50_000)
+        // What is to happen, and whether the Mac still shuts down after that.
+        let ways: [(String, Bool, (DownloadCenter, [Download], Download) -> Void)] = [
+            ("pause", false, { c, list, _ in c.pause(list) }), ("pause all", false, { c, _, _ in c.pauseAll() }), ("remove", false, { c, list, _ in c.remove(list, deleteFiles: false) }), ("stop", false, { c, _, _ in c.stopQueue() }),
+            ("no to a question", true, { c, _, question in c.remove([question], deleteFiles: false) }),
+        ]
+        var goodbyes: [String] = []
+        var all: [(c: DownloadCenter, list: [Download], question: Download)] = []
+        for (name, _, _) in ways {
+            let c = center(name), first = add(c, quick)[0], isQuestion = name.hasPrefix("no")
+            c.onAllDone = { _ in goodbyes.append(name) }
+            let list = isQuestion ? [] : add(c, server, 2), question = c.add(.init(request: RequestSpec(url: server.url)), provisional: true)
+            if isQuestion { c.begin(question) } else if name == "stop" { c.enqueue(list); c.startQueue() } else { list.forEach(c.begin) }
+            c.setAfter(.shutDown, for: first); c.begin(first)
+            all.append((c, list, question))
+        }
+        try await wait("the quick ones") { all.allSatisfy { $0.c.downloads[0].status == .finished && $0.c.downloads[0].record.ready == nil } }
+        try await moment()
+        XCTAssertEqual(goodbyes, [], "something is still on its way")
+        for (n, way) in ways.enumerated() { way.2(all[n].c, all[n].list, all[n].question) }
+        try await wait("the goodbye") { !goodbyes.isEmpty }
+        try await moment()
+        XCTAssertEqual(goodbyes, ways.filter(\.1).map(\.0))
+
+        // One of two is paused. The other one still comes to its end.
+        let c = all[0].c, first = add(c, quick)[0], pair = all[0].list
+        pair.forEach(c.begin); c.setAfter(.shutDown, for: first); c.begin(first)
+        try await wait("the first") { first.status == .finished && first.record.ready == nil && pair.allSatisfy { $0.received > 0 } }
+        try await Task.sleep(for: .milliseconds(400))
+        c.pause(pair[0])
+        server.speed = 0
+        try await wait("the other") { goodbyes.last == "pause" }
+        XCTAssertEqual(pair.map(\.status), [.paused, .finished])
+    }
+
+    /// A queue is through, and waits for something else with what it wanted to do after that. Until then, somebody can change their mind.
+    func testAQueueThatIsToldOtherwise() async throws {
+        let server = try serving(3_000_000, speed: 50_000), quick = try serving(50_000)
+        var goodbyes: [WhenDone] = []
+        let wishes: [WhenDone] = [.nothing, .sleep], all = wishes.map { w in center("\(w)") { $0.queues[0].after = .shutDown } }
+        for c in all {
+            c.onAllDone = { goodbyes.append($0) }
+            add(c, server).forEach(c.begin)
+            c.enqueue(add(c, quick)); c.startQueue()
+        }
+        try await wait("the queues") { all.allSatisfy { c in !c.isRunning(queue: Queue.main) && c.downloads[1].record.ready == nil && c.downloads[0].received > 0 } }
+        for (c, wish) in zip(all, wishes) { c.settings.queues[0].after = wish }
+        server.speed = 0
+        try await wait("the rest") { !goodbyes.isEmpty && all.allSatisfy { $0.downloads[0].status == .finished && $0.downloads[0].record.ready == nil } }
+        try await moment()
+        XCTAssertEqual(goodbyes, [.sleep])
     }
 
     // MARK: The order
@@ -204,6 +286,9 @@ final class QueueTests: XCTestCase {
         XCTAssertTrue(isAtWork(c) && c.active.count == 2)
         c = await reopened(c, at: at(6, 8, 10)) { $0.resumeAtLaunch = false }
         XCTAssertTrue(!isAtWork(c) && c.active.isEmpty, "nothing goes on by itself")
+        XCTAssertTrue(c.canResumeAll)
+        c.resumeAll()
+        XCTAssertTrue(isAtWork(c))
 
         // It only works on one day of the week, and nothing stops it. On the evening of that day, it still begins, but not the day after.
         c.stopQueue()
@@ -232,6 +317,114 @@ final class QueueTests: XCTestCase {
         await withCheckedContinuation { done in c.shutDown { done.resume() } }
         try Data("nonsense".utf8).write(to: support.appendingPathComponent("settings.json"))
         XCTAssertEqual(DownloadCenter(home: support, startsWorking: false)[later[0].id]?.record.queue, Queue.main)
+    }
+
+    /// After a restart, only that goes on by itself which was running, and not everything else in the same queue.
+    func testARestartStartsNothingNew() async throws {
+        let server = try serving(200_000, speed: 20_000)
+        var c = center { $0.queues[0].maxActive = 1 }
+        let list = add(c, server, 2), mine = add(c, server, 2)
+        func states(_ of: [Download]) -> [Record.Status?] { of.map { c[$0.id]?.status } }
+        c.enqueue(list)
+        c.begin(list[0]) // “Try again”
+        c = await reopened(c)
+        XCTAssertEqual(states(list), [.running, .queued])
+        XCTAssertTrue(c.runningQueues.isEmpty)
+        // The queue is only at work for two others.
+        c.stopQueue()
+        c.resume(mine.compactMap { c[$0.id] })
+        XCTAssertEqual(states(list + mine), [.queued, .queued, .running, .queued])
+        c = await reopened(c)
+        XCTAssertEqual(states(list + mine), [.queued, .queued, .running, .queued])
+        server.speed = 0
+        try await wait("its end") { !c.isRunning(queue: Queue.main) }
+        XCTAssertEqual(states(list + mine), [.queued, .queued, .finished, .finished])
+    }
+
+    // MARK: Pausing and resuming many
+
+    func testManyTakeTurns() async throws {
+        let server = try serving(40_000, speed: 80_000), c = center { $0.queues[0].maxActive = 2; $0.queues.append(Queue(id: "night", name: "Night")); $0.queues[1].maxActive = 1 }
+        func isMost(_ n: Int, _ list: [Download], _ what: String) async throws {
+            var most = 0
+            try await wait(what) { most = max(most, c.active.count); return list.allSatisfy { $0.status == .finished && $0.record.ready == nil } }
+            XCTAssertEqual(most, n, what)
+        }
+        let list = add(c, server, 6), later = add(c, server)
+        // They are from the same queue as one that is there for later.
+        c.enqueue(list + later)
+        c.pause(list)
+        XCTAssertTrue(list.allSatisfy { $0.status == .paused && !$0.record.inQueue })
+        c.resumeAll()
+        try await isMost(2, list, "“Resume all”")
+        XCTAssertEqual(later[0].status, .queued, "this one is for later")
+        XCTAssertFalse(c.isRunning(queue: Queue.main))
+
+        // All of them have failed in a queue of their own, which has other limits.
+        let lost = add(c, server, 3)
+        for d in lost { (d.record.status, d.record.error, d.record.inQueue, d.record.queue) = (.failed, .network("No answer."), true, "night") }
+        c.resumeAll()
+        try await isMost(1, lost, "what has failed")
+        // “Download again”
+        c.startOver(list)
+        try await isMost(2, list, "“Download again”")
+        XCTAssertEqual(later[0].status, .queued)
+    }
+
+    /// A few simply start, and so does what has been running before.
+    func testAFewDoNotTakeTurns() async throws {
+        let server = try serving(3_000_000, speed: 20_000), c = center { $0.queues[0].maxActive = 2 }
+        let mine = add(c, server, 4)
+        mine.forEach(c.begin)
+        c.pauseAll()
+        XCTAssertTrue(mine.allSatisfy { $0.status == .paused })
+        c.resumeAll()
+        XCTAssertTrue(mine.allSatisfy { $0.isRunning && !$0.record.inQueue }, "these were not in a queue")
+        c.pause(mine)
+        // More than that of a queue are wanted before the others.
+        let list = add(c, server, 8)
+        c.enqueue(list); c.startQueue()
+        XCTAssertEqual(list.map(\.isRunning), [true, true] + Array(repeating: false, count: 6))
+        c.resume(list.suffix(3))
+        XCTAssertEqual(c.waiting(in: Queue.main).map(\.id), (list.suffix(3) + list[2..<5]).map(\.id))
+        XCTAssertEqual(c.active.count, 2)
+        c.resume([list[2]])
+        XCTAssertTrue(list[2].isRunning && !list[2].record.inQueue, "one alone jumps the queue")
+        c.pause(list)
+        XCTAssertTrue(c.active.isEmpty && list.allSatisfy { $0.status == .paused && $0.job == nil })
+    }
+
+    /// “Pause all” can be undone, whatever was running.
+    func testPauseAllCanBeUndone() async throws {
+        let server = try serving(3_000_000, speed: 20_000)
+        var c = center { $0.queues[0].maxActive = 2; $0.queues.append(Queue(id: "night", name: "Night")) }
+        c.enqueue(add(c, server), to: "night")
+        let expired = add(c, server)[0]
+        (expired.record.status, expired.record.error) = (.failed, .linkExpired(403))
+        XCTAssertFalse(c.canResumeAll, "one is for later, and the other one needs a new link")
+        let list = add(c, server, 4)
+        c.download(list)
+        XCTAssertEqual(c.active.count, 2)
+        XCTAssertFalse(c.canResumeAll)
+        c.pauseAll()
+        XCTAssertTrue(c.active.isEmpty && list.allSatisfy { $0.status == .queued })
+        XCTAssertTrue(c.canResumeAll)
+        // Something else is paused after that. The queue isn't forgotten, nor after a restart.
+        let other = add(c, server)[0]
+        c.begin(other); c.pauseAll()
+        c = await reopened(c)
+        XCTAssertTrue(c.canResumeAll && c.active.isEmpty)
+        c.resumeAll()
+        XCTAssertEqual(c.active.count, 3)
+        XCTAssertTrue(c.isRunning(queue: Queue.main) && !c.isRunning(queue: "night"))
+        XCTAssertEqual(c[expired.id]?.status, .failed)
+        // Whoever stops the queue doesn't want it back with the rest. The button has to hear of that.
+        c.remove(c.downloads.filter { $0.id == other.id }, deleteFiles: false)
+        c.pauseAll()
+        var changed = false
+        withObservationTracking { XCTAssertTrue(c.canResumeAll) } onChange: { changed = true }
+        c.stopQueue()
+        XCTAssertTrue(changed && !c.canResumeAll)
     }
 
     // MARK: Waiting for better times

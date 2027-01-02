@@ -568,6 +568,9 @@ enum Snapshots {
         await check("Pause", slow.status == .paused && entry(#selector(AppDelegate.pauseOrResumeChosen)) == "Resume", slow.status)
         await wait(0.5); app.pauseOrResumeChosen()
         await check("Resume", slow.isRunning && !late.isRunning, slow.status)
+        c.pause(slow); c.enqueue([slow]); c.startQueue(); app.pauseAll()
+        let again = entry(#selector(AppDelegate.resumeAll)), isQuiet = !slow.isRunning && !late.isRunning && entry(#selector(AppDelegate.pauseAll)) == nil; app.resumeAll()
+        await check("Resume all after Pause all, also if everything was in a queue", isQuiet && again == "Resume all" && slow.isRunning && late.isRunning, (isQuiet, again as Any, slow.status, late.status)); c.stopQueue(); c.startNow(slow)
         for _ in 0..<60 where slow.speed == 0 || slow.progress ?? 0 < 0.01 { await wait(0.1) }
         await check("VoiceOver says how far each one is", Words.spoken(slow).hasSuffix("%, Downloading") && Words.spoken(late) == "In queue" && Words.spoken(done[0]) == "Finished", [slow, late, done[0]].map(Words.spoken))
         if let heard = rows() {

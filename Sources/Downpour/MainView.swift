@@ -59,8 +59,8 @@ final class MainState {
     var isPausing: Bool { let chosen = chosen; return chosen.isEmpty || chosen.contains(where: \.isRunning) }
     var canPauseOrResume: Bool { isPausing ? chosen.contains(where: \.canPause) : chosen.contains(where: \.canResume) }
     func pauseOrResume() { if isPausing { pause(chosen) } else { resume(chosen) } }
-    func pause(_ list: [Download]) { list.filter(\.canPause).forEach(center.pause) }
-    func resume(_ list: [Download]) { list.filter(\.canResume).forEach(center.startNow) }
+    func pause(_ list: [Download]) { center.pause(list.filter(\.canPause)) }
+    func resume(_ list: [Download]) { center.resume(list.filter(\.canResume)) }
     /// What that is called for each of them, or if they differ, what fits all.
     func resumeTitle(for list: [Download]) -> String { let titles = Set(list.filter(\.canResume).map(\.resumeTitle)); return titles.count == 1 ? titles.first! : "Resume" }
     func copyLinks(of list: [Download]) { Clipboard.put(list.map(\.record.request.url.absoluteString).joined(separator: "\n")) }
@@ -342,9 +342,8 @@ struct MainView: View {
                 Button("Grab a website…") { windows.showGrab() }
                 Button("Import a list…") { windows.importList() }
             } label: { Label("Add", systemImage: "plus") } primaryAction: { windows.showAdd() }.help("Add a link. Hold for more")
-            let resumable = center.visible.filter { $0.status == .paused || $0.status == .failed && $0.record.error?.needsFreshLink != true }
             if !center.active.contains(where: \.canPause) {
-                Button { center.resumeAll() } label: { Label("Resume all", systemImage: "play") }.disabled(resumable.isEmpty).help("Resume everything")
+                Button { center.resumeAll() } label: { Label("Resume all", systemImage: "play") }.disabled(!center.canResumeAll).help("Resume everything")
             } else {
                 Button { center.pauseAll() } label: { Label("Pause all", systemImage: "pause") }.help("Pause everything")
             }

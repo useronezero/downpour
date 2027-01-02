@@ -343,7 +343,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
         let done = list.filter { $0.status == .finished && $0.record.ready == nil }, files = done.map(\.record.file).filter { FileManager.default.fileExists(atPath: $0.path) }
         if let d = done.first, files.isEmpty {
             let isOne = done.count == 1
-            if asks(isOne ? "“\(d.record.name)” isn’t in \(Words.folder(d.record.folder)) any more." : "None of these \(done.count) files is where it was saved.", isOne ? "It was moved or deleted." : "They were moved or deleted.", yes: "Download again", no: "OK") { done.forEach(center.startOver) }
+            if asks(isOne ? "“\(d.record.name)” isn’t in \(Words.folder(d.record.folder)) any more." : "None of these \(done.count) files is where it was saved.", isOne ? "It was moved or deleted." : "They were moved or deleted.", yes: "Download again", no: "OK") { center.startOver(done) }
         }
         return files
     }
@@ -384,7 +384,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
     func startOver(_ list: [Download]) {
         let lost = list.filter { $0.status != .finished }.reduce(Int64(0)) { $0 + $1.received }
         if lost > 1_000_000, !asks(Words.startingOver, Words.startingOverCosts(lost), yes: "Start over", isLoss: true) { return }
-        list.forEach(center.startOver)
+        center.startOver(list)
     }
 
     /// What can go on later is no reason to ask. But some servers only send a file from the beginning, and then everything that has come is lost.
