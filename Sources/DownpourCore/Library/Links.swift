@@ -164,6 +164,15 @@ public enum Links {
         return read(text, isTyped: true).flatMap { $0.urls }.filter { seen.insert($0).inserted }
     }
 
+    /// The address in "downpour://add?url=…", which is how scripts hand one over. Many write it there as it is, and then all that follows is a part of it.
+    public static func handedOver(_ link: URL) -> URL? {
+        let text = link.absoluteString
+        guard let start = text.range(of: #"[?&]url=(?=[A-Za-z][A-Za-z\d+.-]*://)"#, options: .regularExpression)?.upperBound else { return URLComponents(url: link, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "url" }?.value.flatMap { url($0) } }
+        // Some encode nothing but the signs that would be misread, and leave "://" alone. Then none of those is left, or every "%" was one before.
+        let address = String(text[start...]), isEncoded = address.range(of: "%(?!25)", options: .regularExpression) == nil || !address.contains { "=&#".contains($0) } && address.range(of: "%(?:25|26|3D|23)", options: [.regularExpression, .caseInsensitive]) != nil
+        return url(isEncoded ? address.removingPercentEncoding ?? address : address)
+    }
+
     /// "example.com/rain.zip". In a text, it takes more than a dot in a word.
     private static func isBare(_ word: String, isAlone: Bool) -> Bool {
         guard let host = word.range(of: #"^(?:[\p{L}\d](?:[\p{L}\d-]*[\p{L}\d])?\.)+\p{L}{2,}(?=[:/?#]|$)|^localhost(?=[:/])|^\d{1,3}(?:\.\d{1,3}){3}(?=[:/])"#, options: .regularExpression) else { return false }
