@@ -15,7 +15,9 @@
   // What the user does with the button is between the two of them. This script runs before any of the page's, so it is
   // the first to hear of everything: it keeps what is meant for the button, and passes it on in there.
   const handlers = { __proto__: null };
-  const POINTER = 'pointerover pointerout pointerenter pointerleave pointermove pointerrawupdate pointerdown pointerup pointercancel gotpointercapture lostpointercapture mouseover mouseout mouseenter mouseleave mousemove mousedown mouseup click dblclick auxclick contextmenu wheel mousewheel touchstart touchmove touchend touchcancel dragstart selectstart';
+  // "pointerrawupdate" isn't among them: as soon as anybody listens for that, browsers send every little movement of the mouse through the page, wherever
+  // it is. All that a page hears by it is that the pointer is on the button, which it can see anyway.
+  const POINTER = 'pointerover pointerout pointerenter pointerleave pointermove pointerdown pointerup pointercancel gotpointercapture lostpointercapture mouseover mouseout mouseenter mouseleave mousemove mousedown mouseup click dblclick auxclick contextmenu wheel mousewheel touchstart touchmove touchend touchcancel dragstart selectstart';
   for (const type of `${POINTER} keydown keypress keyup focus blur focusin focusout`.split(' ')) addEventListener(type, e => {
     // Inside another element that keeps its parts to itself, that one is the target.
     if (!host || e.target !== host && (!host.isConnected || host.getRootNode() === document || e.composedPath()[0] !== host)) return;

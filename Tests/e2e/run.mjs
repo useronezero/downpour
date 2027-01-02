@@ -576,7 +576,13 @@ const tests = {
   },
   async 'the page hears nothing of what the user does with the button'() {
     const p = await front(base + '/spy'), s = await see(p, 'the button', s => s.kind === 'button'); await p.move(s.at.left + 20, s.at.top + 16); await choose(p, '.main'); await see(p, 'the menu', s => s.rows.length && !/Looking/.test(s.menu));
-    const heard = await p.evaluate('window.heard'); check(!heard.length, 'heard ' + heard.join()); await p.close();
+    const heard = await p.evaluate('window.heard'); check(!heard.length, 'heard ' + heard.join());
+    // Nor does the page have to put up with every little movement of the mouse, which browsers only send if somebody listens for that.
+    if (!isFirefox) {
+      let ours; browser.onEvent(m => { if (m.sessionId === p.sessionId && m.method === 'Runtime.executionContextCreated' && m.params.context.auxData.type === 'isolated') ours = m.params.context.id; }); await p.run('Runtime.enable'); await until('the extension’s side of the page', () => ours);
+      const { result } = await p.run('Runtime.evaluate', { expression: 'window', contextId: ours }), { listeners } = await p.run('DOMDebugger.getEventListeners', { objectId: result.objectId }), types = new Set(listeners.map(l => l.type)); check(types.has('pointermove') && !types.has('pointerrawupdate'), 'listens for ' + [...types].join());
+    }
+    await p.close();
   },
   async 'a feed without end lets go of its videos'() {
     if (isFirefox) return 'only in Chrome: Firefox can’t be told to clean up';
