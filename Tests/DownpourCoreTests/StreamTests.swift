@@ -207,6 +207,13 @@ final class StreamTests: XCTestCase {
         }
     }
 
+    /// The manifest doesn't list the pieces, and the last one isn't there. But it says how long the film is, so there has to be one.
+    func testTheEndOfAFilmIsMissing() async throws {
+        let film = Clip(seed: 15), server = try PageServer(film.replies(at: "film").merging(["/film/m.mpd": manifest("1.6"), "/film/11.m4s": .init(body: Data("no".utf8), status: 404)]) { $1 }), url = server.base.appendingPathComponent("film/m.mpd")
+        let job = StreamDownload(spec: RequestSpec(url: url), source: .dash(manifest: url, video: "v", audio: nil), work: home.appendingPathComponent("work")), file = try await job.run()
+        XCTAssertEqual(try Data(contentsOf: file), try joined(film, without: 11)); XCTAssertNotNil(job.snapshot().note)
+    }
+
     /// A site can pack a video anew, with other names for everything. A film without its sound is worth less than a word about that.
     func testAManifestWithOtherNames() async throws {
         let server = try PageServer(Clip(seed: 12).replies(at: "film").merging(["/film/m.mpd": manifest("1.6")]) { $1 }), url = server.base.appendingPathComponent("film/m.mpd")

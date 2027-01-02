@@ -146,7 +146,7 @@ final class PieceDownload: PartJob, @unchecked Sendable {
             let layout = layout(t), noted = (try? String(contentsOf: ledger(t), encoding: .utf8)) ?? ""
             // Without its end, a line may be cut off.
             var lines = noted.split(separator: "\n", omittingEmptySubsequences: false).dropLast().map(String.init)
-            if lines.first != layout, parts[t].last?.isGuess != true || lines.first != self.layout(t, isOld: true) {
+            if lines.first != layout, lines.first != self.layout(t, isOld: true) {
                 if !noted.isEmpty || Self.size(file(t)) != nil { try clear(t) }
                 lines = []
             }

@@ -206,7 +206,9 @@ final class ParsingTests: XCTestCase {
         // The last one may not exist, unless somebody says so: a complete timeline, or the next period, which begins with it.
         func guesses(_ periods: (String, String, String)...) throws -> [String] { try read(periods.map { ($0.0, $0.1, $0.2) }).filter(\.isGuess).map(\.url.lastPathComponent) }
         XCTAssertEqual(try guesses(("10.5", "duration='2'", "")), ["6"]); XCTAssertEqual(try guesses(("10.5", "", "<SegmentTimeline><S t='0' d='2' r='-1'/></SegmentTimeline>")), ["6"]); XCTAssertEqual(try guesses(("10.5", "", "<SegmentTimeline><S t='0' d='2' r='5'/></SegmentTimeline>")), [])
-        XCTAssertEqual(try guesses(("7", "duration='2'", ""), ("6", "duration='2' startNumber='4' presentationTimeOffset='7'", "")), ["6"])
+        XCTAssertEqual(try guesses(("6.3", "timescale='10' duration='20'", ""), ("4.3", "timescale='10' duration='20' startNumber='4' presentationTimeOffset='63'", "")), ["6"])
+        // If there has to be film in it, it is missed.
+        for seconds in ["24", "24.7"] { XCTAssertEqual(try guesses((seconds, "duration='2'", "")), [], seconds); XCTAssertEqual(try guesses((seconds, "timescale='10' presentationTimeOffset='50'", "<SegmentTimeline><S t='50' d='20' r='-1'/></SegmentTimeline>")), [], seconds) }
     }
 
     /// What a DRM system protects is left out, wherever the manifest says so.
