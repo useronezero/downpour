@@ -16,6 +16,8 @@ enum Lid {
     private static let system = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
     /// For the tests: notes what would have happened, so that nobody's Mac is kept awake for them.
     private static let trace = ProcessInfo.processInfo.environment["DOWNPOUR_TRACE"]
+    /// They also run on Macs with another screen. This is how many of those there are for them.
+    private static let madeUp = trace == nil ? nil : ProcessInfo.processInfo.environment["DOWNPOUR_OTHER_SCREENS"].flatMap(Int32.init)
     nonisolated(unsafe) private static var isOver: sig_atomic_t = 0
     nonisolated(unsafe) private static var isIgnored: Bool?
     /// For finding out afterwards why a Mac has gone to sleep, or hasn't: log show --predicate 'process == "downpour-host"'
@@ -62,7 +64,7 @@ enum Lid {
         // turns it off when the screen or the cable is gone, and would not notice that it is off already. A screen that is
         // just waking up may be missing for a moment, so one look isn't enough.
         var looks = 0
-        while trace == nil, isPluggedIn, looks < 3 {
+        while trace == nil || madeUp != nil, isPluggedIn, looks < 3 {
             if otherScreens == 0 { looks += 1 } else { looks = 0 }
             if looks == 0, isOver != 0 { exit(0) }
             sleep(looks == 0 ? 5 : 1)
@@ -118,17 +120,20 @@ enum Lid {
         if trace == nil, otherScreens == 0 { _ = run(URL(fileURLWithPath: "/usr/bin/pmset"), "displaysleepnow") }
     }
 
-    /// Asks a new process every time. One without windows only knows the screens that there were when it first looked. Nil if
-    /// there was no answer.
-    private static var otherScreens: Int32? { me.flatMap { run($0, countScreens) } }
+    /// Asks a new process every time. One without windows only knows the screens that there were when it first looked. If the app is
+    /// somewhere else by now, there is nothing to start, and this one takes its first look.
+    private static var otherScreens: Int32 { me.flatMap { run($0, countScreens) } ?? countedScreens }
 
-    static func answerWithScreens() -> Never {
+    static func answerWithScreens() -> Never { exit(countedScreens) }
+
+    private static var countedScreens: Int32 {
+        if let madeUp { return madeUp }
         var screens = [CGDirectDisplayID](repeating: 0, count: 16), count: UInt32 = 0
         CGGetOnlineDisplayList(16, &screens, &count)
         // Without any screen, macOS makes one up, by an unknown maker.
         let others = screens.prefix(Int(count)).filter { CGDisplayIsBuiltin($0) == 0 && CGDisplayVendorNumber($0) != kDisplayVendorIDUnknown }
         log.notice("Screens: \(screens.prefix(Int(count)).map { "\($0) by \(CGDisplayVendorNumber($0))\(CGDisplayIsBuiltin($0) != 0 ? ", built in" : "")" }.formatted(), privacy: .public)")
-        exit(Int32(others.count))
+        return Int32(others.count)
     }
 
     private static func run(_ program: URL, _ argument: String) -> Int32? {

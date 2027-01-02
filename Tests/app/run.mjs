@@ -645,6 +645,11 @@ Object.assign(tests, {
     await until('both', () => fs.existsSync(trace) && lines() === 'lid ignored,lid ignored'); await end(a); check(lines() === 'lid ignored,lid ignored', 'taken away from the other: ' + lines());
     await end(b); check(lines().endsWith(',lid as usual'), lines());
   },
+  async 'the lid works again, even if Downpour has been moved meanwhile'() {
+    const d = path.join(dir, 'moved'), trace = path.join(d, 'trace'), at = path.join(d, 'downpour-host'), lines = () => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').trim().split('\n').join() : ''; fs.mkdirSync(d); fs.copyFileSync(path.join(process.argv[2], 'Contents/MacOS/downpour-host'), at);
+    const p = spawn(at, ['--ignore-lid'], { env: { ...process.env, DOWNPOUR_HOME: d, DOWNPOUR_TRACE: trace, DOWNPOUR_OTHER_SCREENS: '0' }, stdio: ['pipe', 'ignore', 'ignore'] });
+    try { await until('the lid to be ignored', () => lines() === 'lid ignored'); fs.renameSync(at, path.join(d, 'elsewhere')); p.stdin.end(); await until('the lid to work again', () => lines() === 'lid ignored,lid as usual', 15); } finally { p.kill('SIGKILL'); }
+  },
   async 'a link that was copied is there when somebody adds one'() {
     const s = await files(), board = 'downpour-add-' + process.pid, zip = s.url('rain.zip'), secret = 'org.nspasteboard.ConcealedType', magnet = 'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Rain+songs';
     const a = await fresh(() => ({ ...quietly, askBeforeDownload: true }), { DOWNPOUR_PASTEBOARD: board }), { ask, end } = adder(a), open = async () => { await ask({ do: 'close' }); return ask({ do: 'open' }); };
