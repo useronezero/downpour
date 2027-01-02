@@ -1,5 +1,52 @@
+import Network
 import XCTest
 @testable import DownpourCore
+
+/// Serves one file slowly, and only over so many connections at a time. Everybody else is turned away.
+private final class NarrowServer: @unchecked Sendable {
+    private let listener: NWListener, queue = DispatchQueue(label: "narrow"), body: Data, most: Int
+    private var served = Set<ObjectIdentifier>()
+    /// Bytes per second for each.
+    var speed = 50_000
+    var url: URL { URL(string: "http://127.0.0.1:\(listener.port!.rawValue)/all.zip")! }
+
+    init(_ body: Data, most: Int) throws {
+        self.body = body; self.most = most
+        listener = try NWListener(using: .tcp, on: .any)
+        let ready = DispatchSemaphore(value: 0)
+        listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
+        listener.newConnectionHandler = { [weak self] c in
+            guard let self else { return c.cancel() }
+            c.stateUpdateHandler = { [weak self, id = ObjectIdentifier(c)] in if case .cancelled = $0 { self?.served.remove(id) } }
+            c.start(queue: queue); read(c, Data())
+        }
+        listener.start(queue: queue)
+        ready.wait()
+    }
+    deinit { listener.cancel() }
+
+    private func read(_ c: NWConnection, _ soFar: Data) {
+        c.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, _, _ in
+            guard let self, let data else { return c.cancel() }
+            let all = soFar + data
+            guard all.range(of: Data("\r\n\r\n".utf8)) != nil else { return self.read(c, all) }
+            guard self.served.count < self.most else { return c.send(content: Data("HTTP/1.1 503 X\r\nContent-Length: 0\r\n\r\n".utf8), completion: .contentProcessed { _ in self.read(c, Data()) }) }
+            let head = String(decoding: all, as: UTF8.self), range = head.range(of: #"bytes=\d+-\d*"#, options: .regularExpression).map { head[$0].dropFirst(6).split(separator: "-").compactMap { Int($0) } } ?? [0]
+            let a = range[0], b = min(self.body.count - 1, range.count > 1 ? range[1] : .max)
+            self.served.insert(ObjectIdentifier(c))
+            c.send(content: Data("HTTP/1.1 206 X\r\nContent-Length: \(b - a + 1)\r\nContent-Range: bytes \(a)-\(b)/\(self.body.count)\r\nETag: \"1\"\r\n\r\n".utf8), completion: .contentProcessed { _ in self.send(c, a, b + 1) })
+        }
+    }
+
+    private func send(_ c: NWConnection, _ from: Int, _ to: Int) {
+        guard from < to else { served.remove(ObjectIdentifier(c)); return read(c, Data()) }
+        let n = min(to - from, max(1024, speed / 50))
+        c.send(content: body.subdata(in: from..<from + n), completion: .contentProcessed { [weak self] e in
+            guard e == nil, let self else { return c.cancel() }
+            queue.asyncAfter(deadline: .now() + 0.02) { self.send(c, from + n, to) }
+        })
+    }
+}
 
 final class ZipTests: XCTestCase {
     private var folder: URL!
@@ -72,6 +119,38 @@ final class ZipTests: XCTestCase {
         let text = String(decoding: said.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
         p.waitUntilExit()
         XCTAssertEqual(p.terminationStatus, 0, text.split(separator: "\n").filter { $0.contains("error:") }.joined(separator: "\n"))
+    }
+
+    /// Nobody else tells the server to wait for a moment, and a connection can break off at any time.
+    func testABusyServerIsAskedAgain() async throws {
+        let files = try archive(), zip = try Data(contentsOf: folder.appendingPathComponent("all.zip"))
+        let site = try PageServer(["/all.zip": .init(type: "application/zip", body: zip), "/notes.zip": .init(type: "application/zip", body: Data(repeating: 7, count: 5000))], busyFor: 2)
+        let index = try await ZipIndex.read(RequestSpec(url: site.base.appendingPathComponent("all.zip")))
+        XCTAssertEqual(index.entries.count, files.count)
+        // What isn't a ZIP won't be one a second later.
+        do { _ = try await ZipIndex.read(RequestSpec(url: site.base.appendingPathComponent("notes.zip"))); XCTFail("read nonsense") } catch {}
+        XCTAssertEqual(site.requests.filter { $0 == "/notes.zip" }.count, 2, "one for its size, and one for its end")
+    }
+
+    /// The download has all the connections that this server gives to anybody. Without one of them, nobody could look inside before everything is there.
+    @MainActor
+    func testLookingInsideWhereConnectionsAreCounted() async throws {
+        let files = try archive(), zip = try Data(contentsOf: folder.appendingPathComponent("all.zip")), server = try NarrowServer(zip, most: 3), c = DownloadCenter(home: folder.appendingPathComponent("support"))
+        c.settings.folder = folder.appendingPathComponent("Downloads").path
+        let d = c.add(.init(request: RequestSpec(url: server.url)), provisional: true)
+        func see(_ what: String, _ done: () -> Bool) async throws { let late = Date().addingTimeInterval(40); while !done() { guard Date() < late else { return XCTFail("timed out waiting for \(what)") }; try await Task.sleep(for: .milliseconds(20)) } }
+        var all: Bool { d.live.connections.count { $0.status == .receiving } == 3 }
+        c.begin(d)
+        try await see("the limit") { d.live.allowed == 3 && all }
+        let index = try await c.lookInside(d)
+        XCTAssertEqual(index.entries.count, files.count)
+        XCTAssertTrue(d.isRunning && d.received < zip.count, "was over before that")
+        // After that, it is as before.
+        try await see("all three") { all || d.status == .finished }
+        server.speed = 100_000_000
+        c.confirm(d, name: "all.zip", folder: URL(fileURLWithPath: c.settings.folder), later: false)
+        try await end(of: d)
+        XCTAssertEqual(try Data(contentsOf: d.record.file), zip)
     }
 
     func testRefusesWhatIsNotAZip() async throws {

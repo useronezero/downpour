@@ -372,6 +372,15 @@ public final class DownloadCenter {
         return new.allSatisfy { ". ".contains($0) } ? folder : FileNaming.sanitize(new.replacingOccurrences(of: "/", with: "-"))
     }
 
+    /// What is in an archive that is on its way. Some servers count the connections, and the download usually has all that there are. So for as long as this takes,
+    /// it makes do with one less.
+    public func lookInside(_ d: Download) async throws -> ZipIndex {
+        let most = d.live.allowed ?? 1
+        if most > 1 { d.job?.setConnections(most - 1) }
+        defer { if most > 1 { d.job?.setConnections(d.record.connections ?? settings.connections(for: d.record.request.url.host)) } }
+        return try await ZipIndex.read(d.record.request, proxy: settings.proxy)
+    }
+
     /// Which disk something is on, or will be on once it exists.
     private nonisolated static func volume(_ url: URL) -> dev_t? {
         var u = url, info = stat()

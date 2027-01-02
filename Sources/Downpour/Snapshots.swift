@@ -255,6 +255,16 @@ enum Snapshots {
         await press("\r", 36, in: form); await wait(0.5)
         await check("with one click", form.status == .finished && form.record.ready == nil && FileManager.default.fileExists(atPath: form.record.file.path) && window(form) == nil, form.status)
 
+        // Some of the files in a ZIP, by a name of one's own. The server has no time for that at first.
+        let photos = await ask("/bundle.zip?busy=3", "Holiday photos.zip")
+        for _ in 0..<60 where !titles(photos).contains("Try again") { await wait(0.1) }
+        await check("where looking inside has failed, there is another try", titles(photos) == "Try again, Choose…, Cancel, Download later, Download", titles(photos))
+        await type("Lisbon with Eva", in: photos); await click("Try again", in: photos)
+        for _ in 0..<60 where !titles(photos).contains("Take the whole file") { await wait(0.1) }
+        await check("which shows what is inside", titles(photos).hasSuffix("Choose…, Cancel, Download later, Download 3 files"), titles(photos))
+        await press("\r", 36, in: photos)
+        await check("and the files that are chosen go by the name that was typed", !photos.isProvisional && photos.record.name == "Lisbon with Eva", photos.record.name); c.remove([photos], deleteFiles: false); w.closeCard(photos)
+
         let whole = await ask("/whole?size=90000000&pace=0.1", "source.zip")
         await press("\r", 36, in: whole); for _ in 0..<40 where !whole.isAllOrNothing { await wait(0.1) }
         await wait(0.3)

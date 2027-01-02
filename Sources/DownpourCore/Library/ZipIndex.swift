@@ -34,14 +34,24 @@ public struct ZipIndex: Equatable, Sendable {
 
     /// Looks inside an archive on a server.
     public static func read(_ spec: RequestSpec, proxy: ProxySettings? = nil) async throws -> ZipIndex {
-        let info = try await Probe.look(spec, proxy: proxy)
+        let info = try await patiently { try await Probe.look(spec, proxy: proxy) }
         guard let total = info.total else { throw DownloadError.unsupported("This server doesn’t say how large the file is, so Downpour can’t look inside.") }
         let fetcher = Fetcher(spec, proxy: proxy)
         return try await read(total: total) { range in
-            let (data, http) = try await fetcher.piece(of: info.finalURL, range)
+            let (data, http) = try await patiently { try await fetcher.piece(of: info.finalURL, range) }
             guard http.statusCode == 206, data.count == range.count else { throw DownloadError.unsupported("This server only sends whole files, so Downpour can’t look inside.") }
             return data
         }
+    }
+
+    /// The server is usually busy with the download itself at the same time. So if it says no, or a connection breaks off, it is asked again. But not if it took
+    /// long to say so, because somebody is waiting for this.
+    private static func patiently<T>(_ ask: () async throws -> T) async throws -> T {
+        let began = monotonicNow()
+        for pause in [0.5, 1.5] {
+            do { return try await ask() } catch where !DownloadError(error).isPermanent && monotonicNow() - began < 8 { try await Task.sleep(for: .seconds(pause)) }
+        }
+        return try await ask()
     }
 
     public static func read(_ file: URL) async throws -> ZipIndex {

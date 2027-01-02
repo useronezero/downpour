@@ -51,8 +51,11 @@ const pages = {
   '/site/birds.html': ['heron', 'kingfisher', 'reed-warbler', 'lapwing'].map(n => `<a href=/site/audio/${n}.mp3>${n.replace('-', ' ')}</a><img src=/site/img/${n}.jpg alt="${n.replace('-', ' ')}">`).join(''),
 };
 
+const looks = {};
 http.createServer((q, r) => {
   const u = new URL(q.url, 'http://x');
+  // So often, it has no time for somebody who only wants to know how large the file is.
+  if (q.headers.range === 'bytes=0-0' && (looks[q.url] = (looks[q.url] ?? 0) + 1) <= +(u.searchParams.get('busy') ?? 0)) { r.writeHead(503); return r.end(); }
   if (u.pathname.startsWith('/landscape/')) { const b = landscape(parseInt(u.pathname.slice(11)) || 0); r.writeHead(200, { 'content-type': 'image/png', 'content-length': b.length }); return r.end(b); }
   if (pages[u.pathname]) { r.writeHead(200, { 'content-type': 'text/html' }); return r.end(pages[u.pathname]); }
   if (u.pathname === '/gone.m3u8') { r.writeHead(403); return r.end(); }

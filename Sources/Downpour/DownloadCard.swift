@@ -35,7 +35,7 @@ struct DownloadCard: View {
     @State private var folderIsMine = false
     @State private var showsConnections = false
 
-    private enum Inside { case closed, looking, open(ZipIndex), failed(String) }
+    private enum Inside { case closed, looking, open(ZipIndex), failed(String, isFinal: Bool) }
     @State private var inside = Inside.closed
     /// Which files of the ZIP to take.
     @State private var picked = Set<Int64>()
@@ -262,7 +262,9 @@ struct DownloadCard: View {
                 switch inside {
                 case .closed: Button("Look inside", action: look).buttonStyle(.plain).foregroundStyle(Palette.waterText).fontWeight(.medium).help("Shows the files in this ZIP, so you can take only the ones you need")
                 case .looking: Text("Looking inside")
-                case .failed(let why): Text(why).lineLimit(1).help(why)
+                case .failed(let why, let isFinal):
+                    Text(isFinal ? why : "Couldn’t look inside").lineLimit(1).help(why)
+                    if !isFinal { Button("Try again", action: look).buttonStyle(.plain).foregroundStyle(Palette.waterText).fontWeight(.medium).fixedSize() }
                 case .open: Button("Take the whole file") { inside = .closed }.buttonStyle(.plain).foregroundStyle(Palette.waterText).fontWeight(.medium)
                 }
             }
@@ -271,17 +273,20 @@ struct DownloadCard: View {
         .font(.callout).foregroundStyle(.secondary)
     }
 
-    private var isZip: Bool { d.record.source == nil && (fullName as NSString).pathExtension.lowercased() == "zip" && d.status != .failed && d.resumable != false }
+    private var isZip: Bool { d.record.source == nil && (fullName as NSString).pathExtension.lowercased() == "zip" && d.status != .failed && d.resumable != false && d.record.request.url.scheme?.lowercased().hasPrefix("http") == true }
 
     private func look() {
         inside = .looking
-        let request = d.record.request, proxy = center.settings.proxy
         Task {
             do {
-                let index = try await ZipIndex.read(request, proxy: proxy)
+                let index = try await center.lookInside(d)
                 picked = Set(index.entries.filter(\.canBePicked).prefix(Snapshots.isRunning ? 3 : .max).map(\.id))
-                inside = index.entries.isEmpty ? .failed("This ZIP is empty") : .open(index)
-            } catch { inside = .failed((error as? DownloadError)?.message ?? "Downpour can’t look inside this file.") }
+                inside = index.entries.isEmpty ? .failed("This ZIP is empty", isFinal: true) : .open(index)
+            } catch {
+                // A server that is busy has time later. But one that only sends whole files goes on doing that, and what isn't a ZIP never will be one.
+                let why = DownloadError(error), isFinal = if case .unsupported = why { true } else { false }
+                inside = .failed(why.message, isFinal: isFinal)
+            }
         }
     }
 
