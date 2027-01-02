@@ -482,10 +482,11 @@ test('what is switched while the app is closed holds when it is back', async () 
 
 test('a frame that isn’t there yet doesn’t keep the links of the others', async () => {
   const link = name => ({ url: `https://files.test/${name}.zip`, text: name }), never = new Promise(() => {}), real = globalThis.setTimeout;
-  const found = async hangs => {
+  const found = async (hangs, busy = 0) => {
     // The browser waits until every frame has loaded, unless it is told not to. One that hangs says nothing even then.
     const b = await start({ runs: async ({ target, injectImmediately, func }) => {
       const id = target.frameIds?.[0] ?? +target.documentIds?.[0]; if (!injectImmediately || hangs && id !== 0) return never;
+      if (id === 0 && func.name === 'collect') await sleep(busy * 50);
       return (target.allFrames ? [0, 7] : [id]).map(frameId => ({ frameId, documentId: `${frameId}`, result: func.name === 'collect' ? [link(frameId ? 'inner' : 'own')] : [page, 5] }));
     } });
     await b.load({ url: 'https://player.test/embed', type: 'sub_frame', frameId: 7 });
@@ -493,7 +494,16 @@ test('a frame that isn’t there yet doesn’t keep the links of the others', as
     await b.fire('menu', { menuItemId: 'page' }, { id: 1, url: page, title: 'A film' });
     for (let n = 0; n < 200 && !b.told.some(m => m.type === 'links'); n++) await sleep(10); globalThis.setTimeout = real; return b.told.find(m => m.type === 'links')?.links.map(l => l.text);
   };
-  try { assert.deepEqual(await found(false), ['own', 'inner']); assert.deepEqual(await found(true), ['own']); } finally { globalThis.setTimeout = real; }
+  // The page itself is what the user has asked about, and gets more time than any frame.
+  try { assert.deepEqual(await found(false), ['own', 'inner']); assert.deepEqual(await found(true), ['own']); assert.deepEqual(await found(false, 8), ['own', 'inner']); } finally { globalThis.setTimeout = real; }
+});
+
+test('only the links of a page have to wait for the rest of it, not those that are selected', async () => {
+  let come; Object.assign(globalThis, { document: { readyState: 'loading', addEventListener(_, f) { come = f; }, querySelectorAll: q => /^a\[/.test(q) ? [{ href: 'https://files.test/a.zip', textContent: 'a' }] : [] }, getSelection: () => ({ containsNode: () => true }) });
+  try {
+    const b = await start({ runs: async ({ func, args }) => [{ frameId: 0, documentId: 'a', result: func.name === 'collect' ? await func(...args) : [page, 5] }] }), isTold = async item => { b.told.length = 0; await b.fire('menu', { menuItemId: item }, { id: 1, url: page, title: 'A film' }); await sleep(50); return b.told.some(m => m.type === 'links'); };
+    assert.deepEqual([await isTold('selection'), await isTold('page')], [true, false]); come(); await sleep(20); assert.ok(b.told.some(m => m.type === 'links'));
+  } finally { delete globalThis.document; delete globalThis.getSelection; }
 });
 
 test('a page isn’t one of its own links, wherever in it the user is', async () => {

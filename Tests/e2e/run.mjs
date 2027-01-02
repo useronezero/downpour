@@ -59,7 +59,7 @@ const MB = 1e6, sha = b => crypto.createHash('sha256').update(b).digest('hex');
 const files = {}; // name → content
 const file = (name, size, seed) => (files[name] ??= new Content(size, seed ?? name.length * 7919 + size));
 const words = Buffer.alloc(0.3 * MB, 'It rained all day.\n');
-const seen = []; const used = new Set(), hosted = { tokens: 0, given: 0 };
+const seen = []; const used = new Set(), hosted = { tokens: 0, given: 0 }, slowly = {}; slowly.rest = new Promise(r => { slowly.goOn = r; });
 
 function sendFile(req, res, content, name, extra = {}) {
   let a = 0, b = content.size - 1; const m = /bytes=(\d+)-(\d*)/.exec(req.headers.range ?? '');
@@ -246,6 +246,8 @@ const site = http.createServer(async (req, res) => {
     case '/unfinished': return html(page(`<a href=/files/near.zip>near</a><iframe src="http://localhost:${port}/inner" width=300 height=100></iframe><div style="height:4000px"></div><iframe loading=lazy src="http://localhost:${port}/lazy" width=300 height=100></iframe>
       <script>onload = () => document.body.append(Object.assign(document.createElement('iframe'), { src: '/never' }))</script>`, 'Unfinished'));
     case '/never': return;
+    // A long list from a server that needs a while for it.
+    case '/slowly': { const part = (...l) => l.map(n => `<p><a href=/files/part-${n}.zip>part ${n}</a></p>`).join(''); res.writeHead(200, { 'content-type': 'text/html' }); res.write('<!doctype html><title>Slowly</title>' + part(1, 2, 3)); await slowly.rest; return res.end(part(4, 5, 6)); }
     case '/embeds': return html(page(`<a href=/files/fine.zip>fine</a><a href="http://youtube.localhost:${port}/watch?v=1">theirs</a><iframe src="http://youtube.localhost:${port}/closed" width=700 height=420></iframe><script>fetch('/video/ts/master.m3u8')</script>`, 'Embeds'));
     // A playlist that comes with a pass, without which there are no pieces. And one that is dressed up as a style sheet.
     case '/guard': return html(page(`<video id=v width=640 height=360 autoplay muted controls src=/video/src360.mp4?guard${u.search.slice(1)}></video><script>fetch('${u.search ? '/dressed/style.css' : '/guarded/720.m3u8'}')</script>`, 'Guarded'));
@@ -801,6 +803,10 @@ const tests = {
       await until('the window', () => fs.readFileSync(trace, 'utf8').includes(`window Downloads on “${title}”`));
     }
     const { links } = told('links').find(m => m.title === 'Unfinished'); check(links.map(l => l.url).join() === `${base}/files/near.zip,http://localhost:${port}/files/inner.zip`, JSON.stringify(links));
+    // Only the beginning of a list is of no use, so a page that is still coming in gets some time.
+    const tab = await worker.evaluate(`chrome.tabs.create({ url: '${base}/slowly' }).then(t => t.id)`); await until('its beginning', () => worker.evaluate(`chrome.tabs.get(${tab}).then(t => t.title === 'Slowly')`));
+    const popup = await browser.page(`chrome-extension://${id}/popup.html?tab=${tab}`); await sleep(700); await popup.evaluate(`document.getElementById('links').click()`); await sleep(3500); slowly.goOn();
+    const list = await until('its links', () => told('links').find(m => m.title === 'Slowly')?.links); check(list.length === 6, `only ${list.length} of 6`);
   },
   async 'a whole website, from the popup'() {
     const p = await browser.page(base + '/');

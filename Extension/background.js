@@ -719,8 +719,9 @@ async function grab(ref) {
 // ---------------------------------------------------------------- Links on a page
 
 /** Runs in a frame. If its page is still coming in, the rest of that gets a moment to arrive. */
-async function collect(selectedOnly) {
-  if (document.readyState === 'loading') await Promise.race([new Promise(r => document.addEventListener('DOMContentLoaded', r)), new Promise(r => setTimeout(r, 2000))]);
+async function collect(selectedOnly, patience) {
+  // What is selected is there already, and may not be selected any more later.
+  if (document.readyState === 'loading' && !selectedOnly) await Promise.race([new Promise(r => document.addEventListener('DOMContentLoaded', r)), new Promise(r => setTimeout(r, patience))]);
   const selection = getSelection();
   const out = [];
   const push = (url, text) => { if (/^https?:/.test(url)) out.push({ url: url.split('#')[0], text: (text ?? '').replace(/\s+/g, ' ').trim().slice(0, 200) }); };
@@ -732,7 +733,8 @@ async function collect(selectedOnly) {
 async function chooseLinks(tab, selectedOnly) {
   if (isFromStore && storeForbids(tab.url)) return false;
   // Each frame is asked by itself, and nobody waits until it has loaded: one further down may not do that before somebody scrolls there.
-  const frames = await Promise.all([...await framesOf(tab)].map(([, { target }]) => run(tab, target, collect, 4, 'ISOLATED', [selectedOnly])));
+  // The page around them is what the user wants the links of, and not only those at the beginning, so it gets more time.
+  const frames = await Promise.all([...await framesOf(tab)].map(([id, { target }]) => run(tab, target, collect, id ? 4 : 17, 'ISOLATED', [selectedOnly, id ? 2000 : 15000])));
   const links = new Map();
   for (const l of frames.flat().flatMap(f => f.result ?? [])) if (l.url !== tab.url.split('#')[0] && !links.has(l.url) && !(isFromStore && storeForbids(l.url))) links.set(l.url, l);
   if (!links.size) return false;
