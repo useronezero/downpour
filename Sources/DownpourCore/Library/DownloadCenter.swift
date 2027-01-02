@@ -1713,6 +1713,14 @@ public final class DownloadCenter {
     /// Something new has begun before that could happen, so it has to wait once more.
     /// - Parameter action: nil if the user hasn't asked for anything in particular.
     public func postpone(_ action: WhenDone?) { if let action { farewell = farewell ?? action } else { hasEnded = true } }
+    /// Whether the queue that has asked for this wants something else by now. If that is anything of the kind, it comes next.
+    @discardableResult public func takeBack(_ action: WhenDone) -> Bool {
+        guard let id = farewellQueue else { return false }
+        let wish = settings.queues.first { $0.id == id }?.after ?? .nothing
+        guard wish != action else { return false }
+        farewell = [.quit, .sleep, .shutDown].contains(wish) ? wish : nil
+        return true
+    }
     /// What the user has asked for happens within a minute.
     public var isLeaving = false { didSet { if isLeaving != oldValue { updateActivity() } } }
 
@@ -1952,10 +1960,7 @@ public final class DownloadCenter {
             runningQueues.formIntersection(known)
             runningQueues.forEach(advance)
             // What the queue wanted once it was through can still be waiting for something else.
-            if farewell != nil, let id = farewellQueue {
-                let wish = known.contains(id) ? settings.queue(id).after : .nothing
-                if wish != old.queue(id).after { farewell = [.quit, .sleep, .shutDown].contains(wish) ? wish : nil }
-            }
+            if let action = farewell { takeBack(action) }
         }
         if settings.quota != old.quota, dataLimitUntil != nil {
             if !settings.quota.isOn || data.used < settings.quota.bytes || data.ends(settings.quota) <= Date() { liftDataLimit(startingAgain: false) }

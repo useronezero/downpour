@@ -45,8 +45,8 @@ final class Goodbye {
             guard !center.isBusy, !center.isExpecting else { callOff(); return center.postpone(nil) }
             if !Power.isUnused { windows.stopCountdown() } else if windows.countdown == nil { countDown(to: .sleep) }
         case .soon(let action):
-            // Something new has begun, so it has to wait for that.
-            if center.isBusy { callOff(); center.postpone(action) }
+            // Something new has begun, so it has to wait for that. Or the queue has been told otherwise.
+            if center.isBusy { callOff(); center.postpone(action) } else if center.takeBack(action) { callOff() }
         // Another app has prevented it, and the user goes on.
         case .leaving: if center.isBusy { state = .nothing }
         }

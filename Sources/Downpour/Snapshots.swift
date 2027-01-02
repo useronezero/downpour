@@ -725,6 +725,13 @@ enum Snapshots {
         await check("the settings fit on a small screen", (w.open["settings"].map { $0.frame.height - SettingsPane.Tab.general.height() + SettingsPane.Tab.general.height(on: 640) } ?? .infinity) <= 640, w.open["settings"]?.frame as Any); w.close("settings")
         w.close("main"); await wait(0.3); w.showMain(); await wait(0.6)
         await check("a new window starts with everything", w.main !== state && w.main.selection.isEmpty && w.main.search.isEmpty)
+
+        // The queue wants Downpour to quit after that. While this is counted down, somebody changes their mind.
+        c.remove(c.downloads, deleteFiles: false); c.settings.queues[0].after = .quit
+        c.enqueue([c.add(offer("/quick?size=10000&name=g.pdf", "g.pdf"))]); c.startQueue()
+        for _ in 0..<80 where w.open["power"] == nil { await wait(0.1) }
+        let isLeaving = w.open["power"] != nil; c.settings.queues[0].after = .nothing
+        await check("and a queue that is told to do nothing calls off what it wanted", isLeaving && w.open["power"] == nil, isLeaving)
     }
 
     /// The rows of the main window as macOS describes them to VoiceOver, if it does.
