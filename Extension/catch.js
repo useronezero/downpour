@@ -3,7 +3,7 @@
 // later, see "Taking over downloads" in background.js.
 (() => {
   if (window.__downpourCatches) return;
-  window.__downpourCatches = true;
+  const heard = window.__downpourCatches = [], hear = (type, f, options) => { heard.push([type, f, options]); addEventListener(type, f, options); }; // for a page that writes itself anew, see content.js
   const chrome = typeof globalThis.browser?.runtime?.connect === 'function' ? globalThis.browser : globalThis.chrome;
   const { isFile, isForFirst, isHosted, isWithin } = downpourFiles;
   const send = message => { try { return chrome.runtime.sendMessage(message).catch(() => null); } catch { return Promise.resolve(null); } };
@@ -26,7 +26,7 @@
   const asked = new Map(), passing = new Map(); // address → until when
   const isStill = (map, url) => performance.now() < map.get(url);
 
-  addEventListener('click', e => {
+  hear('click', e => {
     if (!e.isTrusted) return;
     const link = e.composedPath().find(n => /^(a|area)$/.test(n.localName) && typeof n.href === 'string' && n.href);
     clicked = { link, time: performance.now(), x: e.clientX, y: e.clientY, isPlain: !e.button && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey };
@@ -90,7 +90,7 @@
   }
 
   // Browsers put a page aside when the user leaves, and an answer that was on its way never gets there.
-  addEventListener('pageshow', e => {
+  hear('pageshow', e => {
     if (!e.persisted) return;
     visit++;
     asked.clear();

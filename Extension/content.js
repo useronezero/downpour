@@ -8,7 +8,21 @@
 
   const send = message => { try { return chrome.runtime.sendMessage(message).catch(() => null); } catch { return Promise.resolve(null); } };
 
-  addEventListener('click', e => { if (e.altKey && e.isTrusted) send({ type: 'bypass', at: Date.now(), url: e.composedPath().find(n => n.localName === 'a')?.href }); }, true);
+  // A page can write itself anew, with document.open(). The window stays the same, and so does this script, but nobody who has listened there hears of
+  // anything any more, and a button that is still there is dead. Then everything in this list is listened to once more.
+  const heard = [], hear = (type, f, options) => { heard.push([type, f, options]); addEventListener(type, f, options); };
+  let html = document.documentElement;
+  new MutationObserver(() => {
+    if (!document.documentElement || document.documentElement === html) return;
+    html = document.documentElement;
+    for (const all of [...window.__downpourCatches ?? [], ...heard]) addEventListener(...all);
+    if (menu) close();
+    carry(null);
+    host?.remove(); host = null; isShown = false; explored = new WeakSet();
+    clearTimeout(again); again = setTimeout(choose, 500);
+  }).observe(document, { childList: true });
+
+  hear('click', e => { if (e.altKey && e.isTrusted) send({ type: 'bypass', at: Date.now(), url: e.composedPath().find(n => n.localName === 'a')?.href }); }, true);
 
   let host, root, wrap, pill, main, words, count, menu;
 
@@ -18,7 +32,7 @@
   // "pointerrawupdate" isn't among them: as soon as anybody listens for that, browsers send every little movement of the mouse through the page, wherever
   // it is. All that a page hears by it is that the pointer is on the button, which it can see anyway.
   const POINTER = 'pointerover pointerout pointerenter pointerleave pointermove pointerdown pointerup pointercancel gotpointercapture lostpointercapture mouseover mouseout mouseenter mouseleave mousemove mousedown mouseup click dblclick auxclick contextmenu wheel mousewheel touchstart touchmove touchend touchcancel dragstart selectstart';
-  for (const type of `${POINTER} keydown keypress keyup focus blur focusin focusout`.split(' ')) addEventListener(type, e => {
+  for (const type of `${POINTER} keydown keypress keyup focus blur focusin focusout`.split(' ')) hear(type, e => {
     // Inside another element that keeps its parts to itself, that one is the target.
     if (!host || e.target !== host && (!host.isConnected || host.getRootNode() === document || e.composedPath()[0] !== host)) return;
     e.stopImmediatePropagation();
@@ -259,11 +273,11 @@
       choose();
     }, true);
   }
-  listen(document);
+  listen({ addEventListener: hear }); // in all of the page, except in what some elements keep to themselves
 
   /** The inside of an element that keeps it to itself. Events of players in there don't get out. */
   const inside = n => { try { return n instanceof HTMLElement ? n.openOrClosedShadowRoot ?? chrome.dom?.openOrClosedShadowRoot(n) ?? n.shadowRoot : null; } catch { return null; } };
-  const explored = new WeakSet();
+  let explored = new WeakSet();
   let looked = -1e9;
   function explore(place = document) {
     if (place === document) { if (performance.now() - looked < 2000) return; looked = performance.now(); }
@@ -289,7 +303,7 @@
   }
 
   let last = 0, later;
-  addEventListener('pointermove', e => {
+  hear('pointermove', e => {
     // Only the user's own mouse counts.
     if (!e.isTrusted || document.fullscreenElement) return;
     clearTimeout(later);
@@ -313,11 +327,11 @@
     if (x > b.left - near && x < b.right + near && y > b.top - near && y < b.bottom + near) shrinkSoon();
   }
 
-  for (const type of ['scroll', 'resize', 'load']) addEventListener(type, () => { if (host?.isConnected) place(); }, { capture: true, passive: true });
-  document.addEventListener('fullscreenchange', () => { if (document.fullscreenElement) hide(); else choose(); });
-  addEventListener('pagehide', () => { if (player) send({ type: 'moved', on: false }); });
+  for (const type of ['scroll', 'resize', 'load']) hear(type, () => { if (host?.isConnected) place(); }, { capture: true, passive: true });
+  hear('fullscreenchange', () => { if (document.fullscreenElement) hide(); else choose(); });
+  hear('pagehide', () => { if (player) send({ type: 'moved', on: false }); });
   let rightClicked = null; // the player that the browser's menu was opened on
-  addEventListener('contextmenu', e => { if (e.isTrusted) { const m = playerAt(e.clientX, e.clientY, e.composedPath(), () => true); rightClicked = m && new WeakRef(m); } }, { capture: true, passive: true });
+  hear('contextmenu', e => { if (e.isTrusted) { const m = playerAt(e.clientX, e.clientY, e.composedPath(), () => true); rightClicked = m && new WeakRef(m); } }, { capture: true, passive: true });
 
   // ------------------------------------------------------------ Where the button goes
 
@@ -454,7 +468,7 @@
     if (!host) return;
     if (menu) close();
     wrap.classList.remove('on');
-    setTimeout(() => { if (!isShown) host.remove(); }, 200);
+    setTimeout(() => { if (!isShown) host?.remove(); }, 200);
   }
 
   // ------------------------------------------------------------ Choosing a quality
@@ -550,8 +564,8 @@
   }
 
   // What is meant for the menu itself never gets here, see above.
-  addEventListener('pointerdown', () => { if (menu) { close(); choose(); } }, true);
-  addEventListener('keydown', e => { if (menu && e.key === 'Escape') { close(); choose(); } }, true);
+  hear('pointerdown', () => { if (menu) { close(); choose(); } }, true);
+  hear('keydown', e => { if (menu && e.key === 'Escape') { close(); choose(); } }, true);
 
   // ------------------------------------------------------------ Which video is which
 

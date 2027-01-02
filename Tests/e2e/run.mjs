@@ -191,6 +191,7 @@ const site = http.createServer(async (req, res) => {
       '?dialog': page(`<dialog id=d><my-player></my-player></dialog><script>customElements.define('my-player', class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = '${film}'; } }); d.showModal()</script>`),
       '?cover': page(`<div id=box style="position:relative;width:600px;height:340px">${film}<div id=cover style="position:absolute;inset:0"><div style="height:100%;background:#000"></div></div></div>`),
       '?zoom': page(`<style>html{zoom:1.5}</style>${film}`), '?box': page(`<style>#box{position:fixed;inset:0;background:#eee;transition:opacity .3s,visibility .3s}.closed{opacity:0;visibility:hidden}</style>Words<div id=box>${film}</div>`) }[u.search]); }
+    case '/written': return html(page(`<iframe id=f width=640 height=400 frameborder=0></iframe><script>{ const d = f.contentDocument; d.open(); d.write('<body style="margin:0"><video width=600 height=338 autoplay muted controls src="/video/src360.mp4?written"></video>'); d.close(); }</script>`));
     case '/closed': return html(page(`<div id=corner></div><script>corner.attachShadow({ mode: 'closed' }).innerHTML = '<video width=640 height=360 autoplay muted controls src=/video/src720.mp4?closed></video>'</script>`));
     case '/radio': return html(page(`<h2>Radio</h2><script>const a = new Audio('/video/sound.m4a?radio'); a.play()</script>`, 'Radio'));
     case '/podcast': return html(page(`<audio id=a controls src=/video/sound.m4a></audio>`, 'Podcast'));
@@ -517,6 +518,15 @@ const tests = {
     await sleep(500); check((await look(c))?.kind !== 'button', 'on top of a black box'); await c.evaluate(`cover.style.opacity = 0`); await button(c); await c.close();
     check(isOn((await button(z)).at, await boxOf(z, 'v')), 'not on the video'); await z.close();
     await button(b); await b.evaluate(`(() => { v.pause(); box.className = 'closed'; })()`); await until('it to go', async () => (await look(b))?.kind !== 'button', 5); await b.close();
+  },
+  async 'a page that writes itself anew gets a button that works, and its links are caught'() {
+    const p = await front(base + '/share?anew'), names = ['anew-1.zip', 'anew-2.zip'], body = `<video id=v width=640 height=360 autoplay muted controls src=/video/src720.mp4?anew></video>${names.map((n, i) => `<a id=link${i} href=/files/${n}>${n}</a>`).join('')}`;
+    await see(p, 'the button', s => s.kind === 'button'); await choose(p, '.main'); await see(p, 'the menu', s => s.menu); await p.evaluate(`void (document.open(), document.write('${body}'), document.close())`); await until('the new film', () => p.evaluate('v.currentTime > 0'));
+    const s = await see(p, 'the button on that', s => s.kind === 'button' && !s.menu); check(isOn(s.at, await boxOf(p, 'v')), 'somewhere else: ' + JSON.stringify(s.at)); await choose(p, '.main'); await see(p, 'its menu', s => s.rows.some(r => /^src720\.mp4/.test(r))); await press(p, 5, 5);
+    for (const [i, n] of names.entries()) { await p.click('#link' + i); await goesToDownpour(n, file(n, 3 * MB)); check(!byBrowser('/files/' + n), 'the browser was first'); } await p.close();
+    // Old embeds are written into a frame that was empty.
+    const q = await front(base + '/written'), f = await boxOf(q, 'f'), isThere = (x, y) => q.evaluate(`f.contentDocument.elementFromPoint(${x}, ${y})?.localName === 'downpour-button'`);
+    await until('the button in the frame', () => isThere(572, 28)); await sleep(300); await press(q, f.left + 572, f.top + 28); await until('its menu', () => isThere(450, 100), 4); await q.close();
   },
   async 'a player in a closed corner gets the button too'() {
     const p = await front(base + '/closed'), s = await see(p, 'the button', s => s.kind === 'button'); check(isOn(s.at, await boxOf(p, 'corner')), JSON.stringify(s.at)); await p.close();
