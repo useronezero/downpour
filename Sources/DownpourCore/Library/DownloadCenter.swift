@@ -1081,8 +1081,9 @@ public final class DownloadCenter {
 
     /// Nobody else is to blame for it.
     private func giveUp(_ d: Download, _ error: DownloadError) {
-        let queue = settings.queue(d.record.queue)
-        if d.record.inQueue, runningQueues.contains(queue.id), !error.isPermanent, d.record.tries < queue.retries || queue.retries > 0 && isCutOff(d, error, in: queue.id) {
+        // In a hotel or on a train, somebody else answers in place of every server until one has signed in there. Nobody trusts them, but that passes.
+        let queue = settings.queue(d.record.queue), isStranger = if case .insecure = error { true } else { false }
+        if d.record.inQueue, runningQueues.contains(queue.id), !error.isPermanent || isStranger, d.record.tries < queue.retries || queue.retries > 0 && isCutOff(d, error, in: queue.id) {
             // Perhaps the server is only having a bad moment. Let the others go first.
             d.record.tries += 1
             d.record.status = .queued
@@ -1114,7 +1115,8 @@ public final class DownloadCenter {
     /// while. Both are worth waiting for.
     private func isCutOff(_ d: Download, _ error: DownloadError, in id: String) -> Bool {
         let last = answers.values.max() ?? 0, start = starts[id] ?? 0, silence = monotonicNow() - max(last, start)
-        guard case .network = error, last < d.begun, !downloads.contains(where: { $0 !== d && $0.isRunning && $0.live.speed > 0 }) else { return false }
+        switch error { case .network, .insecure: break; default: return false }
+        guard last < d.begun, !downloads.contains(where: { $0 !== d && $0.isRunning && $0.live.speed > 0 }) else { return false }
         if d.record.version != nil || d.record.received > 0 { return silence < longestCut }
         // A server that has never answered this one may not exist, and nobody should have to wait for that. It takes others that fail as well.
         guard downloads.contains(where: { $0 !== d && $0.record.tries > 0 && $0.record.inQueue && $0.record.queue == id && ($0.isRunning || $0.status == .queued) }) else { return false }

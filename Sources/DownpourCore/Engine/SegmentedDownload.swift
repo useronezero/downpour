@@ -1449,7 +1449,9 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             nextTry = nil
             return fill()
         }
-        if error.isPermanent {
+        // In a hotel or on a train, somebody else answers in place of every server until one has signed in there. Nobody trusts them, and nothing is said to them, but that passes.
+        let isStranger = if case .insecure = error { everAnswered } else { false }
+        if error.isPermanent, !isStranger {
             if case .http(let code) = error, Self.meansExpired.contains(code), lock.withLock({ (map?.received ?? 0) > 0 }) {
                 return fatal(.linkExpired(code))
             }
@@ -1460,7 +1462,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         // Don't make someone wait minutes to learn that a server doesn't exist.
         // A server that is busy, or has been asked too often, will have time again, and has shown that it has the file.
         isBusy = if case .http(let code) = error { [429, 500, 502, 503, 504, 509].contains(code) && lock.withLock { (map?.received ?? 0) > 0 } } else { false }
-        let isKnown = everAnswered || saved != nil || options.hasWorked, passes = if case .network = error { true } else { isBusy }
+        let isKnown = everAnswered || saved != nil || options.hasWorked, passes = if case .network = error { true } else { isBusy || isStranger }
         guard attempts < (isKnown ? options.maxAttempts : 4) || isKnown && passes && now - lastNews < options.patience else { return fatal(error) }
         // Come back at the level that worked, or lower if the server is turning everything away.
         cap = max(1, min(proven, options.connections))
