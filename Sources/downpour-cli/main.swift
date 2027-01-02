@@ -56,7 +56,7 @@ if let depth = option("--grab").flatMap(Int.init) {
         if progress.isDone {
             files = files.filter { !$0.value.isPage }
             files.values.sorted { $0.id < $1.id }.forEach { print("\($0.name) | \($0.size ?? -1) | \($0.text ?? "-") | \($0.url)") }
-            print("\(progress.pagesRead) pages, \(files.count) files, title: \(progress.title ?? "-")" + (progress.problem.map { ", problem: \($0)" } ?? ""))
+            print("\(progress.pagesRead) pages, \(files.count) files, title: \(progress.title ?? "-")" + (progress.pagesMissing > 0 ? ", \(progress.pagesMissing) pages didn’t answer" : "") + (progress.problem.map { ", problem: \($0)" } ?? ""))
             exit(0)
         }
         if timeline { FileHandle.standardError.write(Data(String(format: "%5.1fs %d of %d pages, %d files, %d sizes\n", Date().timeIntervalSince(begun), progress.pagesRead, progress.pagesKnown, files.count, files.values.filter { $0.size != nil }.count).utf8)) }

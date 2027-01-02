@@ -145,12 +145,17 @@ public final class SiteGrabber: @unchecked Sendable {
         public var title: String?
         /// Why nothing at all could be read.
         public var problem: String?
+        /// The website or the network is away, and nobody asks for anything until it is back.
+        public var isWaiting = false
+        /// Pages that weren't to be had because of that, not even later.
+        public var pagesMissing = 0
         public init() {}
     }
 
     private let plan: GrabPlan
     private let spec: RequestSpec
     private let session: URLSession
+    private let patience: Double
     private var task: Task<Void, Never>?
     private let lock = NSLock()
 
@@ -159,9 +164,12 @@ public final class SiteGrabber: @unchecked Sendable {
     private var found: [Found] = []
     private var changed = Set<Int>()
 
-    /// - Parameter spec: who to be: the browser's cookies, for sites that need a login.
-    public init(plan: GrabPlan, spec: RequestSpec? = nil, proxy: ProxySettings? = nil) {
+    /// - Parameters:
+    ///   - spec: who to be: the browser's cookies, for sites that need a login.
+    ///   - patience: for how many seconds the website may be away in the middle of it.
+    public init(plan: GrabPlan, spec: RequestSpec? = nil, proxy: ProxySettings? = nil, patience: Double = 60) {
         self.plan = plan
+        self.patience = patience
         self.spec = spec ?? RequestSpec(url: plan.start)
         let jar = URLSessionConfiguration.ephemeral.httpCookieStorage
         self.spec.fill(jar)
@@ -190,7 +198,7 @@ public final class SiteGrabber: @unchecked Sendable {
 
     // MARK: - Reading
 
-    private struct Stop: Sendable { var url: URL; var from: URL?; var depth: Int; var text: String?; var isUnsure = false }
+    private struct Stop: Sendable { var url: URL; var from: URL?; var depth: Int; var text: String?; var isUnsure = false; var tries = 0 }
     private struct Read: Sendable { var stop: Stop; var page: PageScan.Page?; var address: URL; var file: ResourceInfo?; var problem: DownloadError? }
 
     private func run() async {
@@ -201,7 +209,7 @@ public final class SiteGrabber: @unchecked Sendable {
         var seen = Lookalikes()
         /// What is better left alone, going by what a page says about it.
         var spared = Set<URL>()
-        var read = 0, skipped = 0
+        var read = 0, skipped = 0, missing = 0, isGone = false
 
         func list(_ url: URL, on page: URL, text: String?) {
             let name = FileNaming.name(disposition: nil, url: url, mime: nil)
@@ -211,7 +219,7 @@ public final class SiteGrabber: @unchecked Sendable {
         await withTaskGroup(of: Read?.self) { group in
             var active = 0
             while !Task.isCancelled {
-                while active < 6, next < waiting.count, read + active < plan.mostPages {
+                while !isGone, active < 6, next < waiting.count, read + missing + active < plan.mostPages {
                     let stop = waiting[next]
                     next += 1
                     if stop.isUnsure, seen.isFile(stop.url) { skipped += 1; list(stop.url, on: stop.from ?? plan.start, text: stop.text); continue }
@@ -221,7 +229,18 @@ public final class SiteGrabber: @unchecked Sendable {
                 guard active > 0, let result = await group.next() else { break }
                 active -= 1
                 guard let r = result else { continue }
-                read += 1
+                // Nobody asks for more while the website is away. What was due then comes once more at the end, but the first page has to be there.
+                if r.stop.from != nil, let problem = r.problem, Self.isPassing(problem) {
+                    let wasAway = isGone ? nil : await waitUntilBack()
+                    isGone = wasAway == nil
+                    if isGone || r.stop.tries < (wasAway == true ? 4 : 1) {
+                        var late = r.stop
+                        late.tries += 1; skipped += 1
+                        waiting.append(late)
+                        continue
+                    }
+                    missing += 1
+                } else { read += 1 }
                 // Only the first page decides where the website is. A later one can lead anywhere.
                 if r.stop.from == nil { plan.arrival = r.address; known.insert(r.address) }
 
@@ -244,7 +263,7 @@ public final class SiteGrabber: @unchecked Sendable {
                     } else if !reference.isMinor, reference.instead == nil, ![.style, .script].contains(reference.kind), guess == .file || !seen.isPage(url), plan.filesFromElsewhere || plan.mayRead(url) { list(url, on: r.address, text: reference.text) }
                 }
                 lock.withLock {
-                    progress.pagesRead = read
+                    (progress.pagesRead, progress.pagesMissing) = (read, missing)
                     progress.pagesKnown = min(waiting.count - skipped, plan.mostPages)
                     progress.hitLimit = waiting.count - skipped > plan.mostPages
                     if r.stop.from == nil { progress.title = r.page?.title; progress.problem = r.problem?.message }
@@ -254,8 +273,35 @@ public final class SiteGrabber: @unchecked Sendable {
         }
         // There was no time to find out about these.
         for stop in waiting[next...] where stop.isUnsure && !seen.isPage(stop.url) { list(stop.url, on: stop.from ?? plan.start, text: stop.text) }
-        if !Task.isCancelled { await measure(except: spared) }
+        if !Task.isCancelled { if isGone { lock.withLock { progress.pagesMissing = progress.pagesKnown - read } } else { await measure(except: spared) } }
         lock.withLock { progress.isDone = true }
+    }
+
+    /// Something that has to do with the network, or with too many visitors, and not with this page.
+    private static func isPassing(_ e: DownloadError) -> Bool {
+        switch e { case .network, .http(429), .http(502), .http(503), .http(504): true; default: false }
+    }
+
+    /// - Returns: whether the website was away, or nil if it still is.
+    private func waitUntilBack() async -> Bool? {
+        var end = monotonicNow() + patience, pause = 0.5, wasAway = false
+        defer { lock.withLock { progress.isWaiting = false } }
+        while !Task.isCancelled {
+            if !Reachability.shared.isOnline { (end, pause) = (monotonicNow() + patience, 0.5) } else {
+                var request = spec.urlRequest(to: plan.start)
+                request.timeoutInterval = 12
+                if let (body, response) = try? await session.bytes(for: request) {
+                    body.task.cancel()
+                    if let http = response as? HTTPURLResponse, !Self.isPassing(.http(http.statusCode)) { return wasAway }
+                }
+                if monotonicNow() > end { return nil }
+            }
+            wasAway = true
+            lock.withLock { progress.isWaiting = true }
+            try? await Task.sleep(for: .seconds(pause))
+            pause = min(8, pause * 2)
+        }
+        return nil
     }
 
     private func add(_ url: URL, on page: URL, text: String?, name: String, size: Int64?) {
