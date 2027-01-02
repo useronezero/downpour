@@ -348,6 +348,9 @@ const tests = {
     const text = Buffer.from(Array.from({ length: 60000 }, (_, i) => `line ${i}, ${(i * 7919) % 10007}\n`).join('')), packed = zlib.gzipSync(text), want = crypto.createHash('sha256').update(text).digest('hex');
     check(packed.length < text.length * 0.6 && packed.length > 200000, 'no good');
     for (const [name, ...args] of [['export.csv'], ['export.csv.gz', '-n', '1'], ['data.json', '-l', String(2 * MB)]]) { const s = await serve({ packed, type: 'text/csv' }), r = await run(name, [`${s.url}/${name}`, ...args]); same(r, want); check(r.note === '', r.note); }
+    // Many small ones at once keep the Mac so busy that it has unpacked them before anybody has looked at the answer.
+    const small = text.subarray(0, 100000), m = await serve({ packed: zlib.gzipSync(small), type: 'text/csv' }), sum = crypto.createHash('sha256').update(small).digest('hex');
+    (await Promise.all(Array.from({ length: 16 }, (_, i) => run(`small${i}.csv`, [m.url + '/small.csv'])))).forEach(r => same(r, sum));
     // Many servers say that of archives as well, and macOS leaves those as they are. They still come in parts.
     const t = await serve({ packed, type: 'application/x-gzip', encoding: 'x-gzip' }), u = await run('archive.tar.gz', [t.url + '/archive.tar.gz']);
     same(u, crypto.createHash('sha256').update(packed).digest('hex')); check(u.resumable === true && u.total === packed.length, `${u.resumable}, ${u.total}`);

@@ -755,10 +755,11 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         return http.statusCode == 416 || lastTime?.said?.mime?.lowercased() != http.value(forHTTPHeaderField: "Content-Type")?.lowercased() || size.map { $0 < kept } ?? false
     }
 
-    /// Whether the server counts in packed bytes, and macOS unpacks them before anybody gets to see them. It does so even if nobody has asked for it. Only then
-    /// it can't say how many there will be. Many a server calls an archive packed, and macOS leaves that as it is.
+    /// Whether the server counts in packed bytes, and macOS unpacks them before anybody gets to see them. It does so even if nobody has asked for it. Then it
+    /// expects another number than the server has named: none at first, and that of the unpacked ones as soon as it has got them. Many a server calls an archive
+    /// packed, and macOS leaves that as it is.
     private static func isPacked(_ http: HTTPURLResponse) -> Bool {
-        http.expectedContentLength < 0 && !["", "identity"].contains(http.value(forHTTPHeaderField: "Content-Encoding")?.lowercased() ?? "")
+        !["", "identity"].contains(http.value(forHTTPHeaderField: "Content-Encoding")?.lowercased() ?? "") && http.expectedContentLength != http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init)
     }
 
     private func acceptWhole(_ http: HTTPURLResponse, on c: Connection) -> Bool {
