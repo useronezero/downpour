@@ -10,7 +10,7 @@ permissions:
 jobs:
   release:
     runs-on: xcode-27
-    timeout-minutes: 60
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@v7
       - name: Check that the tag and the app agree
