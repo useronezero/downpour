@@ -246,7 +246,7 @@ Object.assign(tests, {
       const a = await fresh(settings, { DOWNPOUR_UNUSED: 'yes', DOWNPOUR_COUNTDOWN: '4' }), b = await fresh(settings, { DOWNPOUR_UNUSED: 'no', DOWNPOUR_COUNTDOWN: '1' }), c = await fresh(() => quietly, { DOWNPOUR_UNUSED: 'yes', DOWNPOUR_COUNTDOWN: '1' });
       await sleep(1500); check(!a.lines().length, 'without a download: ' + a.lines());
       for (const x of [a, b, c]) await x.tell({ type: 'download', id: '1', url: s.url('quick.zip') });
-      await a.said(asks);
+      await a.said(asks); const t = talk(a), { keyboard } = await t.card('quick.zip'); t.end(); check(keyboard === '', 'takes the keyboard from somebody who types elsewhere: ' + keyboard);
       // Something new during the countdown: the Mac has to wait for that as well.
       s.shut(); await a.tell({ type: 'download', id: '2', url: s.url('another.zip') }); await sleep(5000); check(!count(a, 'sleep'), 'fell asleep under a download');
       s.open(); await until('it to go to sleep', () => count(a, 'sleep') === 1, 15); check(count(a, asks) === 2, a.lines().join());
