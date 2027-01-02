@@ -15,20 +15,31 @@ case Lid.countScreens: Lid.answerWithScreens()
 default: break
 }
 
-let socketPath = home + "/bridge.sock"
+/// Where the app listens: in its own folder, or in one that macOS keeps for this user, if that one can't have a socket. `SocketServer` in the app says more about that,
+/// and has to work out the same.
+func places() -> [String] {
+    let first = home + "/bridge.sock"
+    var folder = [CChar](repeating: 0, count: Int(PATH_MAX))
+    guard confstr(_CS_DARWIN_USER_CACHE_DIR, &folder, folder.count) > 0, let real = realpath(home, nil) else { return [first] }
+    defer { free(real) }
+    let name = String(cString: real).utf8.reduce(0xcbf2_9ce4_8422_2325 as UInt64) { ($0 ^ UInt64($1)) &* 0x100_0000_01b3 }
+    return [first, String(cString: folder) + "downpour-\(String(name, radix: 16)).sock"]
+}
 
 func connectToApp() -> Int32? {
-    var address = sockaddr_un()
-    address.sun_family = sa_family_t(AF_UNIX)
-    let bytes = Array(socketPath.utf8)
-    guard bytes.count < MemoryLayout.size(ofValue: address.sun_path) else { return nil }
-    withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: bytes) }
-    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-    let ok = withUnsafePointer(to: &address) { p in
-        p.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+    for path in places() {
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8)
+        guard bytes.count < MemoryLayout.size(ofValue: address.sun_path) else { continue }
+        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: bytes) }
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        let ok = withUnsafePointer(to: &address) { p in
+            p.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+        }
+        if ok == 0 { return fd }
+        close(fd)
     }
-    if ok == 0 { return fd }
-    close(fd)
     return nil
 }
 

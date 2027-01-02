@@ -42,10 +42,10 @@ async function fresh(fill, env, args) {
   fs.writeFileSync(path.join(d, 'home/settings.json'), JSON.stringify({ folder: d, showMenuBarIcon: false, ...fill?.(path.join(d, 'home'), d) }));
   return again({ app: path.join(d, 'Downpour.app') }, env, args);
 }
-async function again({ app }, env, args = ['--background']) {
-  const d = path.dirname(app), home = env?.DOWNPOUR_HOME ?? path.join(d, 'home'), trace = path.join(d, 'trace.txt'); fs.rmSync(path.join(home, 'bridge.sock'), { force: true });
+async function again({ app, home: there, socket: at }, env, args = ['--background']) {
+  const d = path.dirname(app), home = env?.DOWNPOUR_HOME ?? there ?? path.join(d, 'home'), trace = path.join(d, 'trace.txt'), socket = at ?? path.join(home, 'bridge.sock'); fs.rmSync(socket, { force: true });
   const p = spawn(path.join(app, 'Contents/MacOS/Downpour'), args, { env: { ...process.env, DOWNPOUR_HOME: home, DOWNPOUR_TRACE: trace, DOWNPOUR_GITHUB: `http://127.0.0.1:${github.address().port}`, DOWNPOUR_NO_TOOLS: '1', DOWNPOUR_FENCE_ALSO: '/bin', ...env }, stdio: 'ignore' });
-  const socket = path.join(home, 'bridge.sock'); await until('the app', () => fs.existsSync(socket));
+  await until('the app', () => fs.existsSync(socket));
   const kill = () => { try { execFileSync('pkill', ['-KILL', '-f', path.join(app, 'Contents/MacOS/Downpour')]); } catch {} }; process.on('exit', kill);
   const tell = m => new Promise((ok, no) => { const s = net.connect(socket, () => { s.write(JSON.stringify(m) + '\n'); setTimeout(() => { s.end(); ok(); }, 200); }); s.on('error', no); });
   const ask = m => new Promise((ok, no) => { let rest = ''; const s = net.connect(socket, () => s.write(JSON.stringify({ ...m, id: '1' }) + '\n')); s.on('error', no); s.on('data', d => { rest += d; const l = rest.split('\n').slice(0, -1).find(l => l.includes('"answer"')); if (l) { s.destroy(); ok(JSON.parse(l)); } }); });
@@ -522,8 +522,8 @@ Object.assign(tests, {
       await at('kept'); await guide('close'); check((await get(file)).body.length === size, 'gone too soon'); await until('it to be gone', async () => !await reach('127.0.0.1')); check(a.lines().filter(l => l.startsWith('panel')).length === 1, `${a.lines()}`);
     } finally { a.kill(); }
   },
-  async 'a browser is known as soon as the app is back'() {
-    let a = await fresh(() => quietly); const host = path.join(a.home, 'downpour-host'), all = []; await until('the helper', () => { fs.accessSync(host, fs.constants.X_OK); return true; });
+  async 'a browser is known as soon as the app is back'(one) {
+    let a = one ? await again(one) : await fresh(() => quietly); const host = path.join(a.home, 'downpour-host'), all = []; await until('the helper', () => { fs.accessSync(host, fs.constants.X_OK); return true; });
     /** A browser, as far as its helper can tell: that hears the length of each message, and then the message. */
     const browser = (name, mark) => {
       const p = spawn(host, { env: { ...process.env, DOWNPOUR_HOME: a.home }, stdio: ['pipe', 'pipe', 'ignore'] }), heard = []; let rest = Buffer.alloc(0); all.push(p);
@@ -540,6 +540,21 @@ Object.assign(tests, {
       a.kill(); await until('the app to be gone', () => chrome.heard.at(-1).type === 'offline'); fs.renameSync(a.app, a.app + '.gone'); chrome.hello(); await until('the browser to hear that there is none any more', () => chrome.heard.at(-1).isGone);
       chrome.p.stdin.end(); await until('the helper to end with its browser', () => chrome.p.exitCode === 0);
     } finally { a.kill(); all.forEach(p => p.kill('SIGKILL')); }
+  },
+  async 'opens where the home folder can’t have a socket, and can be reached all the same'() {
+    // One is at a path that is longer than macOS allows, and one on a disk that only knows files and folders. Then the socket is in a folder that macOS keeps for the user.
+    const stick = path.join(dir, 'stick'), homes = [path.join(dir, 'long '.repeat(25).trim())], open = []; fs.mkdirSync(stick);
+    try { sh('hdiutil', 'create', '-quiet', '-size', '20m', '-fs', 'ExFAT', '-volname', 'Stick', stick + '.dmg'); sh('hdiutil', 'attach', '-quiet', stick + '.dmg', '-nobrowse', '-mountpoint', stick); homes.push(path.join(stick, 'home')); } catch {}
+    try {
+      for (const home of homes) {
+        const app = path.join(dir, `far${homes.indexOf(home)}`, 'Downpour.app'); fs.cpSync(process.argv[2], app, { recursive: true, verbatimSymlinks: true }); fs.mkdirSync(home); fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({ ...quietly, showMenuBarIcon: false }));
+        const name = Buffer.from(fs.realpathSync.native(home)).reduce((n, b) => BigInt.asUintN(64, (n ^ BigInt(b)) * 0x100000001b3n), 0xcbf29ce484222325n).toString(16), socket = path.join(sh('getconf', 'DARWIN_USER_CACHE_DIR').trim(), `downpour-${name}.sock`); open.push(socket);
+        // A second copy brings the first one forward, and ends.
+        const a = await again({ app, home, socket }), b = spawn(path.join(app, 'Contents/MacOS/Downpour'), [], { env: { ...process.env, DOWNPOUR_HOME: home, DOWNPOUR_TRACE: path.join(dir, 'second.txt'), DOWNPOUR_NO_TOOLS: '1' }, stdio: 'ignore' });
+        try { await until('the second copy to end', () => b.exitCode === 0); await a.said('window Downpour'); check(!fs.existsSync(path.join(dir, 'second.txt')) && !fs.readdirSync(home).some(f => f.startsWith('bridge')), 'it has opened something'); } finally { b.kill('SIGKILL'); a.kill(); }
+        await sleep(300); await tests['a browser is known as soon as the app is back']({ app, home, socket });
+      }
+    } finally { open.forEach(f => fs.rmSync(f, { force: true })); if (homes.length > 1) try { sh('hdiutil', 'detach', '-quiet', '-force', stick); } catch {} }
   },
   async 'a browser with a copy that gets no updates is noticed'() {
     const a = await fresh(() => quietly, { DOWNPOUR_QUIET: '1' }), folder = path.join(a.home, 'Downpour extension'), bundled = JSON.parse(fs.readFileSync(path.join(a.app, 'Contents/Resources/Extension/manifest.json'))).version, lines = [];

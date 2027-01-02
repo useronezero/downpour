@@ -64,6 +64,29 @@ final class LinkTests: XCTestCase {
         for f in files { XCTAssertEqual(try String(contentsOf: f, encoding: .utf8), "") }
     }
 
+    /// macOS only takes paths of up to 103 bytes for a socket, and some home folders need most of that by themselves. The app took that for another copy of itself, and
+    /// closed without a word every time it was opened.
+    func testAHomeFolderWithALongPath() throws {
+        let top = FileManager.default.temporaryDirectory.appendingPathComponent("homes-\(getpid())"), before = ProcessInfo.processInfo.environment["DOWNPOUR_HOME"], fm = FileManager.default
+        defer { if let before { setenv("DOWNPOUR_HOME", before, 1) } else { unsetenv("DOWNPOUR_HOME") }; try? fm.removeItem(at: top) }
+        for (name, isInside) in [("short", true), (String(repeating: "long ", count: 25), false)] {
+            let home = top.appendingPathComponent(name), socket = home.appendingPathComponent("bridge.sock").path, heard = expectation(description: name)
+            try fm.createDirectory(at: home, withIntermediateDirectories: true)
+            setenv("DOWNPOUR_HOME", home.path, 1)
+            XCTAssertNil(SocketServer.connect(), name)
+            let server = try XCTUnwrap(SocketServer(onMessage: { _, m in if m["type"] as? String == "show" { heard.fulfill() } }, onClose: { _ in }), name)
+            XCTAssertEqual(fm.fileExists(atPath: socket), isInside, name)
+            let other = try XCTUnwrap(SocketServer.connect(), name), text = "{\"type\":\"show\"}\n"
+            XCTAssertEqual(write(other, text, text.utf8.count), text.utf8.count)
+            wait(for: [heard], timeout: 10)
+            XCTAssertNil(SocketServer(onMessage: { _, _ in }, onClose: { _ in }), "\(name): a second copy")
+            close(other)
+            server.stop()
+            XCTAssertNil(SocketServer.connect(), name)
+            XCTAssertEqual(try fm.contentsOfDirectory(atPath: home.path), [], name)
+        }
+    }
+
     func testLongMessagesArriveQuickly() throws {
         let path = FileManager.default.temporaryDirectory.appendingPathComponent("link-\(getpid()).sock").path, both = expectation(description: "both messages")
         var got: [Int] = [] // only on the server's own queue
