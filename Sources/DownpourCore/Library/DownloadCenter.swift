@@ -883,7 +883,7 @@ public final class DownloadCenter {
                     // If they want its files to go as well, they are thrown away from wherever they are by now.
                     if isUnwanted ? (try? trash(problem == nil ? target : file)) != nil : problem == nil {
                         if let work { try? FileManager.default.removeItem(at: work) }
-                        if !isUnwanted, let script = settings.script { Task.detached { await Tool.handOver(target, to: script) } }
+                        if !isUnwanted, let script = settings.script { Tool.handOver(target, to: script) }
                         return
                     }
                     // It is still somewhere, and something has to lead to it.
@@ -895,7 +895,7 @@ public final class DownloadCenter {
                 dirty = true
                 hasEnded = true
                 onFinished?(d)
-                if let script = settings.script { Task.detached { await Tool.handOver(target, to: script) } }
+                if let script = settings.script { Tool.handOver(target, to: script) }
                 let next = d.record.after
                 d.record.after = .nothing
                 carryOn(with: next, open: target)
@@ -1718,7 +1718,7 @@ public final class DownloadCenter {
 
     /// Nobody wants their Mac to go to sleep under a download that has nothing to do with it.
     private func sayGoodbyeIfIdle() {
-        guard farewell != nil || hasEnded, runningQueues.isEmpty, destinations.isEmpty, !downloads.contains(where: isUnderWay) else { return }
+        guard farewell != nil || hasEnded, runningQueues.isEmpty, destinations.isEmpty, !Tool.isHandingOver, !downloads.contains(where: isUnderWay) else { return }
         if let action = farewell {
             guard !isAwaited else { return }
             farewell = nil
