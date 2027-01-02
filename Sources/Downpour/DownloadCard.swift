@@ -225,7 +225,7 @@ struct DownloadCard: View {
                 .buttonStyle(.plain).help(d.live.allowed == nil ? "Show what each connection is doing" : "The server turns away all others. Downpour asks again now and then")
             }
             // What went wrong is explained below.
-            else if d.status == .paused { Text("Paused") } else if d.status != .failed { StatusText(d: d) }
+            else if d.status == .paused, !d.record.waitsForData { Text("Paused") } else if d.status != .failed { StatusText(d: d) }
         }
 
         private var text: String? {
@@ -305,7 +305,11 @@ struct DownloadCard: View {
 
     // MARK: Problems and their fixes
 
+    /// Until when the data limit holds it back. Before that, resuming it does nothing.
+    private var heldUntil: Date? { stage == .running && d.record.waitsForData ? center.dataLimitUntil : nil }
+
     @ViewBuilder private var trouble: some View {
+        if let heldUntil { DataLimitNote(center: center, until: heldUntil) }
         if stage == .asking, d.record.source == nil, d.mime?.lowercased().hasPrefix("text/html") == true { webPage }
         else if stage == .asking, let twin = center.twin(of: d) { known(twin) }
         if case .authRequired(let text)? = d.record.error {
@@ -551,7 +555,7 @@ struct DownloadCard: View {
             // By now, somebody may have put it back.
             if case .partGone? = d.record.error { primary("Try again") { center.begin(d) } }
         }
-        else if d.canResume {
+        else if d.canResume, heldUntil == nil {
             let title = d.status == .failed ? "Try again" : "Resume"
             // The same link won't do, or the user wants another one. Then the way on is further up.
             if d.record.error?.needsFreshLink == true || d.isRefused || d.wantsPassword || d.lacksRoom != nil && !isWorthATry || state.isUpdatingLink { Button(title) { state.isUpdatingLink = false; center.begin(d) } } else { primary(title) { center.begin(d) } }

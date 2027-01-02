@@ -182,6 +182,9 @@ enum Snapshots {
         await wait(0.6); shoot("card-\(running.id)", "card-cancel-\(end)"); shoot("card-\(whole.id)", "card-startover-\(end)"); w.card(running)?.question = nil
         await wait(0.6); shoot("card-\(running.id)", "card-paused-\(end)")
         w.showMain(); await wait(0.6); shoot("main", "main-card-\(end)")
+        c.settings.quota.isOn = true; c.settings.quota.bytes = 1_000_000; c.begin(running)
+        for _ in 0..<200 where !running.record.waitsForData { await wait(0.05) }
+        await wait(0.6); shoot("card-\(running.id)", "card-held-\(end)"); c.settings.quota.isOn = false; c.pause(running)
         let done = c.add(offer("/quick?size=13000000", "One window, three states.dmg")); c.begin(done); w.showProgress(done)
         while done.status != .finished || done.record.ready != nil { await wait(0.05) }
         await wait(0.8); shoot("card-\(done.id)", "card-done-\(end)")
@@ -261,6 +264,19 @@ enum Snapshots {
         await check("Pause pauses", zip.status == .paused, zip.status)
         await press("\r", 36, in: zip)
         await check("and Return resumes", zip.isRunning, zip.status)
+        c.settings.quota.isOn = true; c.settings.quota.bytes = 1_000_000
+        for _ in 0..<100 where !zip.record.waitsForData { await wait(0.1) }
+        await wait(0.5)
+        await check("the data limit says what holds it back, and until when", says(zip).contains("Held back by your data limit") && says(zip).contains("is used up. Downloads continue"), says(zip))
+        await check("and there is no Resume that does nothing", !titles(zip).contains("Resume") && titles(zip).contains("Continue now"), titles(zip))
+        c.pause(zip); await wait(0.3)
+        await check("whoever pauses it can resume it", says(zip).contains("Paused") && !says(zip).contains("data limit") && titles(zip).hasSuffix("Hide, Resume"), (says(zip), titles(zip)))
+        await press("\r", 36, in: zip)
+        await check("and then hears of the limit again", says(zip).contains("Held back by your data limit") && !titles(zip).contains("Resume"), (says(zip), titles(zip)))
+        buttons(zip).first { $0.title == "Continue now" }?.press()
+        for _ in 0..<40 where !zip.isRunning { await wait(0.05) }
+        let goesOn = zip.isRunning; c.settings.quota.isOn = false; await wait(0.3)
+        await check("Continue now continues", goesOn && zip.isRunning && titles(zip).hasSuffix("Hide, Pause"), titles(zip))
         let part = zip.record.part
         await click("Cancel", in: zip); await click("Remove from list", in: zip)
         await check("then it is gone, and nothing is left behind", window(zip) == nil && !c.downloads.contains { $0 === zip } && !FileManager.default.fileExists(atPath: part.path), titles(zip))
