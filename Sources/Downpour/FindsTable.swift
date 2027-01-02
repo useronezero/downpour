@@ -189,7 +189,7 @@ private struct FindRow: View {
         let isTicked = model.list.ticked.contains(f.id), choice = model.list.choice(for: f.id), d = model.download(of: f.id), caption = d?.record.note ?? FinderList.caption(of: f)
         HStack(spacing: 12) {
             Tick(name: f.name, isOn: Binding { isTicked } set: { model.setTicked(f.id, $0) })
-            Thumbnail(f: f, model: model).id(f.id).frame(width: 64, height: 40)
+            Thumbnail(f: f, model: model).id(Thumbnails.address(for: f)).frame(width: 64, height: 40)
             VStack(alignment: .leading, spacing: 3) {
                 // Its download knows what it is really called.
                 Text(f.needsTitle ? d?.record.name ?? f.name : f.name).font(.body.weight(.medium)).foregroundStyle(.primary).lineLimit(1).truncationMode(.middle)
@@ -236,7 +236,7 @@ private struct FindTile: View {
     var body: some View {
         let isTicked = model.list.ticked.contains(f.id), d = model.download(of: f.id)
         VStack(alignment: .leading, spacing: 5) {
-            Thumbnail(f: f, model: model).id(f.id)
+            Thumbnail(f: f, model: model).id(Thumbnails.address(for: f))
                 .overlay { RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Palette.water, lineWidth: isTicked ? 3 : 0) }
                 .overlay(alignment: .topLeading) { Tick(name: f.name, isOn: Binding { isTicked } set: { model.setTicked(f.id, $0) }, isOnPicture: true).padding(7) }
                 .overlay(alignment: .bottomTrailing) { if d.map({ $0.status == .finished }) ?? (hovered == f.id) { FindButton(f: f, model: model, d: d).background(.regularMaterial, in: Circle()).padding(5) } }
@@ -344,7 +344,8 @@ private struct Tick: View {
     }
 }
 
-/// A small picture of it, or else the icon it will have in Finder.
+/// A small picture of it, or else the icon it will have in Finder. It goes by its address: in another search, the same number is
+/// another find.
 private struct Thumbnail: View {
     let f: ContentFinder.Found
     let model: FinderModel

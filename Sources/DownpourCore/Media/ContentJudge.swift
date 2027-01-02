@@ -272,8 +272,13 @@ extension ContentFinder {
             return parts.url
         }
         if host == "drive.google.com" {
-            let id = steps.count > 3 && steps[1] == "file" ? steps[3] : ["/open", "/uc"].contains(path) ? parts.queryItems?.first { $0.name == "id" }?.value : nil
-            return id.flatMap { URL(string: "https://drive.usercontent.google.com/download?id=\($0)&export=download&confirm=t") }
+            func value(_ name: String) -> String? { parts.percentEncodedQueryItems?.first { $0.name == name }?.value.flatMap { $0.isEmpty ? nil : $0 } }
+            // "/file/d/<its number>/view". With several accounts, the number of one is in there as well: "/file/u/1/d/…", "/u/1/uc?id=…".
+            var way = steps
+            if let u = way.firstIndex(of: "u"), way.count > u + 1 { way.removeSubrange(u...u + 1) }
+            let id = way.count > 3 && way[1] == "file" && way[2] == "d" && !way[3].isEmpty ? way[3] : ["/open", "/uc"].contains(way.joined(separator: "/")) ? value("id") : nil
+            // Files that were shared long ago only open with the key that is in the link.
+            return id.flatMap { URL(string: "https://drive.usercontent.google.com/download?id=\($0)&export=download&confirm=t" + (value("resourcekey").map { "&resourcekey=" + $0 } ?? "")) }
         }
         // Wikipedia and its sisters: "/wiki/File:Cat.jpg", in any language.
         if ["wikimedia.org", "wikipedia.org"].contains(where: on), steps.count == 3, steps[1] == "wiki", let colon = steps[2].firstIndex(of: ":") {
