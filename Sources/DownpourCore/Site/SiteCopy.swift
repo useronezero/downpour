@@ -10,13 +10,14 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
     private let work: URL
     private let limiters: [RateLimiter]
     private let session: URLSession
+    private let patience: Double
     /// Seconds without anything new until a request is given up.
     private let silence: Double
     /// Requests at a time. With more than there are connections to a server, some would only wait for one, which looks just like silence.
     private static let most = 6
     private static let mostItems = 20_000
     /// Bytes. Nothing that belongs to a page is larger, but a radio station never ends.
-    private static let largest: Int64 = 200 << 20
+    private static let largest: Int64 = 200 << 20, tooLarge = DownloadError.unsupported("Too large for a page.")
 
     enum Kind: String, Codable {
         case page, style, other
@@ -52,14 +53,31 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
     private var phase = JobPhase.idle
     private var received: Int64 = 0
     private var speeds = SpeedMeter()
-    /// Goes up when there is no point in waiting any longer, because there is another speed limit.
+    /// Goes up when there is no point in waiting any longer, because there is another speed limit or another network.
     private var news = 0
+    /// What the website has turned away since it last gave out a page. It may be us that it doesn't want any more, and not these.
+    private var refused: [Refusal] = []
+    private struct Refusal { var index: Int, at: Double, isFirm: Bool }
+    /// How many of those it takes to find out which of the two it is. Some sites have hundreds of pages that only their members may see.
+    private var mostRefused = few
+    private static let few = 5
+    /// Somebody is finding out, and the others wait for that.
+    private var isHeld = false
+    /// Why nothing comes in the meantime.
+    private var trouble: DownloadError?
+    /// How often it has let us in again and then not given out a single page.
+    private var returns = 0
+    /// Seconds between two requests, once it has been asked too quickly, and how often that was.
+    private var pause = 0.0, warnings = 0
+    /// What the user should know about the finished copy.
+    private var remark: String?
     private var task: Task<Void, Never>?
     private var stopping: [() -> Void] = []
 
     init(spec: RequestSpec, plan: GrabPlan, work: URL, options: EngineOptions, limiters: [RateLimiter]) {
         self.spec = spec; self.plan = plan; self.work = work; self.limiters = limiters
         connections = min(Self.most, options.connections)
+        patience = options.patience
         silence = options.stallTimeout * 3
         let jar = URLSessionConfiguration.ephemeral.httpCookieStorage
         spec.fill(jar)
@@ -109,22 +127,24 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
 
     func setConnections(_ count: Int) { lock.withLock { connections = max(1, min(Self.most, count)) } }
     func limitChanged() { lock.withLock { news += 1 } }
-    func reconnect() {}
+    func reconnect() { lock.withLock { news += 1 } }
 
     func snapshot() -> JobSnapshot {
         lock.withLock {
             var s = JobSnapshot()
-            s.phase = phase
+            s.phase = trouble == nil || phase == .offline ? phase : .retrying
+            if case .http = trouble { s.isBusy = true }
+            s.note = remark
             s.received = received
             s.resumable = true
             s.totalIsExact = false
             speeds.sample(received)
-            s.speed = phase == .downloading ? speeds.rate : 0
+            s.speed = s.phase == .downloading ? speeds.rate : 0
             guard !items.isEmpty else { return s }
             let done = items.lazy.filter(\.isDone).count
             s.fraction = Double(done) / Double(items.count)
             s.total = done == 0 ? nil : max(received, received * Int64(items.count) / Int64(done))
-            s.spans = [Stretch(start: 0, filled: s.fraction ?? 0, end: 1, active: phase == .downloading)]
+            s.spans = [Stretch(start: 0, filled: s.fraction ?? 0, end: 1, active: s.phase == .downloading)]
             return s
         }
     }
@@ -134,11 +154,19 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
     private var folder: URL { work.appendingPathComponent("site", isDirectory: true) }
     /// Pages and style sheets as they came, so that their links can be worked out again after an interruption.
     private var originals: URL { work.appendingPathComponent("originals", isDirectory: true) }
-    private var note: URL { work.appendingPathComponent("site.json") }
+    private static func note(in work: URL) -> URL { work.appendingPathComponent("site.json") }
+    private static func items(in work: URL) -> [Item]? { (try? Data(contentsOf: note(in: work))).flatMap { try? JSONDecoder().decode([Item].self, from: $0) }.flatMap { $0.isEmpty ? nil : $0 } }
+
+    /// The user makes do with what is there. So all that is left for the next run is to link the pages.
+    static func makeDo(in work: URL) {
+        guard var items = items(in: work) else { return }
+        for i in items.indices where !items[i].isDone { (items[i].isDone, items[i].tries) = (true, 1) }
+        if let data = try? JSONEncoder().encode(items) { try? data.write(to: note(in: work), options: .atomic) }
+    }
 
     private func run() async throws -> URL {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let saved = (try? Data(contentsOf: note)).flatMap { try? JSONDecoder().decode([Item].self, from: $0) }
+        let saved = Self.items(in: work)
         lock.withLock {
             items = saved ?? [Item(url: plan.start, kind: .page, depth: 0)]
             // Nothing can be below a file. Older versions of the app didn't see to that, so this is fetched once more, and gets another place.
@@ -149,6 +177,8 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
             folders = Set(taken.flatMap(Self.folders))
             received = items.reduce(0) { $0 + $1.size }
             waiting = items.indices.filter { !items[$0].isDone }
+            // Whatever was wrong the last time, today is another day.
+            for i in waiting { items[i].tries = nil }
             if items[0].path != nil, let address = items[0].from { arrive(at: address) }
         }
 
@@ -159,7 +189,7 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
         }
 
         save()
-        lock.withLock { phase = .processing("Linking pages") }
+        lock.withLock { phase = .processing("Linking pages"); remark = whatIsMissing }
         guard let first = lock.withLock({ items[0].path }) else { throw DownloadError.unsupported("The first page couldn’t be saved.") }
         try link()
         let start = folder.appendingPathComponent("index.html")
@@ -177,46 +207,150 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
     }
 
     private func keepFetching(_ worker: Int) async throws {
+        enum Step { case fetch(Int), findOut, wait, end }
         while true {
             try Task.checkCancellation()
-            // Nil means wait: another worker may still find something new.
-            let job: Int?? = lock.withLock {
-                if waiting.isEmpty { return active == 0 ? .some(nil) : nil }
-                guard worker < connections else { return nil }
+            let step: Step = lock.withLock {
+                if isHeld { return .wait }
+                let isLast = waiting.isEmpty && active == 0
+                if refused.count >= (isLast ? Self.few : mostRefused) { isHeld = true; return .findOut }
+                if isLast { settle(isClear: false) { _ in true } }
+                // Another worker may still find something new.
+                guard !waiting.isEmpty, worker < (pause > 0 ? 1 : connections) else { return isLast && waiting.isEmpty ? .end : .wait }
                 active += 1
-                return .some(waiting.removeFirst())
+                return .fetch(waiting.removeFirst())
             }
-            guard let job else { try await Task.sleep(for: .milliseconds(100)); continue }
-            guard let index = job else { return }
-            defer { lock.withLock { active -= 1 } }
-            do { try await fetch(index) } catch {
-                if error is CancellationError || Task.isCancelled { throw CancellationError() }
-                // A missing picture is no reason to give up on the site. A missing first page is.
-                if index == 0 { throw error }
-                if case .diskFull = DownloadError(error) { throw error }
-                if case .cannotWrite = DownloadError(error) { throw error }
-                lock.withLock {
-                    let tries = (items[index].tries ?? 0) + 1
-                    items[index].tries = tries
-                    // Once more when everything else is done. After that, its links lead to the web.
-                    if DownloadError(error).isPermanent || tries > 1 { items[index].isDone = true } else { waiting.append(index) }
+            switch step {
+            case .end: return
+            case .wait: try await Task.sleep(for: .milliseconds(100))
+            case .findOut: try await findOut()
+            case .fetch(let index):
+                defer { lock.withLock { active -= 1 } }
+                do { try await fetch(index) } catch {
+                    if error is CancellationError || Task.isCancelled { throw CancellationError() }
+                    // A missing picture is no reason to give up on the site. A missing first page is.
+                    if index == 0 { throw error }
+                    if case .diskFull = DownloadError(error) { throw error }
+                    if case .cannotWrite = DownloadError(error) { throw error }
+                    lock.withLock { miss(index, DownloadError(error)) }
                 }
+                if index % 50 == 49 { save() }
+                try await rest(lock.withLock { pause })
             }
-            if index % 50 == 49 { save() }
         }
+    }
+
+    /// With the lock.
+    private func miss(_ index: Int, _ e: DownloadError) {
+        // What is gone isn't on the website either, so nobody misses it in the copy.
+        if [.http(404), .http(410)].contains(e) { (items[index].isDone, items[index].tries) = (true, nil); return }
+        items[index].tries = (items[index].tries ?? 0) + 1
+        refused.append(Refusal(index: index, at: monotonicNow(), isFirm: e.isPermanent))
+        // Other websites have reasons of their own.
+        if e == Self.tooLarge || !plan.isHome(items[index].url) { settle(isClear: true) { $0.index == index } }
+    }
+
+    /// Something else has come since these were turned away, so it isn't us. With the lock.
+    /// - Parameter isClear: somebody has made sure of that, and a firm no is the last word.
+    private func settle(isClear: Bool, _ isMeant: (Refusal) -> Bool) {
+        for r in refused where isMeant(r) {
+            // Once more when everything else is done. After that, its links lead to the web.
+            if items[r.index].tries ?? 0 > 1 || isClear && r.isFirm { items[r.index].isDone = true } else { waiting.append(r.index) }
+        }
+        refused.removeAll(where: isMeant)
+    }
+
+    /// So much has been turned away in a row that it may be us. Then the first page can't be had any more either, although we already have it. In that case, nothing
+    /// that was turned away counts, and the website gets a break.
+    private func findOut() async throws {
+        let began = monotonicNow()
+        var tries = 0
+        defer { lock.withLock { isHeld = false; trouble = nil } }
+        while true {
+            let asked = monotonicNow()
+            var wish = 0.0
+            func knock(_ url: URL, from page: URL?) async throws {
+                var request = request(url, from: page)
+                request.timeoutInterval = silence
+                let (body, response) = try await session.bytes(for: request)
+                body.task.cancel()
+                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode), ![404, 410].contains(http.statusCode) { wish = Self.wish(http); throw DownloadError.http(http.statusCode) }
+            }
+            do {
+                let (first, last) = lock.withLock { (items[0], refused.last(where: \.isFirm).map { items[$0.index] }) }
+                try await knock(first.url, from: nil)
+                // It may have been over before anybody could ask. Then what has just been turned away can be had as well.
+                var wasUs = tries > 0
+                if !wasUs, let last { wasUs = (try? await knock(last.url, from: last.from)) != nil }
+                try Task.checkCancellation()
+                return lock.withLock {
+                    guard wasUs, returns < 3 else { mostRefused *= 2; return settle(isClear: true) { $0.at < asked } }
+                    returns += 1
+                    for r in refused { items[r.index].tries = nil }
+                    waiting.insert(contentsOf: refused.map(\.index), at: 0)
+                    refused = []
+                    if case .network = trouble { return }
+                    pause = min(4, max(0.25, pause * 2)); warnings += 1
+                }
+            } catch {
+                try Task.checkCancellation()
+                if try await waitForNetwork() { continue }
+                // As long as the other engines would.
+                let e = DownloadError(error), most = switch e { case .network, .http(429), .http(503): patience; default: min(180, patience) }
+                let wait = max(wish, min(max(30, patience / 12), pow(2, Double(tries))))
+                if monotonicNow() - began + wait > most { throw giveUp(e) }
+                lock.withLock { trouble = e }
+                try await rest(wait)
+                tries += 1
+            }
+        }
+    }
+
+    /// How long the server wants to be left alone, if it says so.
+    private static func wish(_ http: HTTPURLResponse) -> Double { http.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init)?.within(0...3600) ?? 0 }
+
+    /// - Returns: whether there was anything to wait for.
+    private func waitForNetwork() async throws -> Bool {
+        if Reachability.shared.isOnline { return false }
+        lock.withLock { phase = .offline }
+        while !Reachability.shared.isOnline { try await Task.sleep(for: .milliseconds(500)) }
+        lock.withLock { phase = items[0].path == nil ? .connecting : .downloading }
+        return true
+    }
+
+    /// All but those that are gone from the website, and how many of them are here. With the lock.
+    private var pages: (here: Int, all: Int) { let all = items.filter { $0.kind == .page && ($0.path != nil || !$0.isDone || $0.tries != nil) }; return (all.count { $0.path != nil }, all.count) }
+
+    /// What has come stays, and the next try goes on from there.
+    private func giveUp(_ e: DownloadError) -> DownloadError {
+        let (here, all) = lock.withLock { pages }
+        let why = if case .http = e { "The website doesn’t give out any more for now." } else { "The website can’t be reached any more." }
+        let what = here < all ? "\(here) of \(all) pages are here." : all == 1 ? "The page is here, but not everything on it." : "All \(all) pages are here, but not everything on them."
+        return .network("\(why) \(what) Try again later, and it goes on from there.")
+    }
+
+    /// With the lock.
+    private var whatIsMissing: String? {
+        let (here, all) = pages, missing = all - here
+        if items.count(where: { $0.kind == .page }) >= plan.mostPages { return "Stopped after \(all) pages" + (missing > 0 ? ", \(missing) of which couldn’t be saved" : "") + ". Links to others lead to the web." }
+        return missing == 0 ? nil : "\(missing) of \(all) pages couldn’t be saved. Links to \(missing == 1 ? "it" : "them") lead to the web."
     }
 
     private func save() {
         let list = lock.withLock { items }
-        if let data = try? JSONEncoder().encode(list) { try? data.write(to: note, options: .atomic) }
+        if let data = try? JSONEncoder().encode(list) { try? data.write(to: Self.note(in: work), options: .atomic) }
+    }
+
+    private func request(_ url: URL, from page: URL?) -> URLRequest {
+        var request = spec.urlRequest(to: url)
+        request.setValue("gzip, deflate, br", forHTTPHeaderField: "Accept-Encoding")
+        request.setValue(page.flatMap { RequestSpec.referrer(from: $0, to: url) }, forHTTPHeaderField: "Referer")
+        return request
     }
 
     private func fetch(_ index: Int) async throws {
         let item = lock.withLock { items[index] }, file = work.appendingPathComponent("\(index).part")
         defer { try? FileManager.default.removeItem(at: file) }
-        var request = spec.urlRequest(to: item.url)
-        request.setValue("gzip, deflate, br", forHTTPHeaderField: "Accept-Encoding")
-        request.setValue(item.from.flatMap { RequestSpec.referrer(from: $0, to: item.url) }, forHTTPHeaderField: "Referer")
 
         var attempt = 0
         while true {
@@ -228,34 +362,31 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
                 }
             }
             defer { timer.cancel() }
-            var count: Int64 = 0
+            let asked = monotonicNow()
+            var count: Int64 = 0, wish = 0.0
             do {
-                let (body, response) = try await session.bytes(for: request, delegate: watch)
+                let (body, response) = try await session.bytes(for: request(item.url, from: item.from), delegate: watch)
                 watch.forgive(0) // it has said something
                 guard let http = response as? HTTPURLResponse else { throw DownloadError.network("Unexpected answer.") }
-                guard (200..<300).contains(http.statusCode) else { body.task.cancel(); throw DownloadError.http(http.statusCode) }
+                guard (200..<300).contains(http.statusCode) else { body.task.cancel(); wish = Self.wish(http); throw DownloadError.http(http.statusCode) }
                 // It is a file after all, of a kind that nobody has heard of, or a way to another website. That doesn't belong in a copy, and can be large.
                 if item.kind == .unsure, http.value(forHTTPHeaderField: "Content-Type")?.lowercased().contains("html") != true || lock.withLock({ !plan.mayRead(http.url ?? item.url) }) {
                     body.task.cancel()
                     return lock.withLock { items[index].isDone = true }
                 }
                 try await take(body, into: file, watch, &count)
-                try keep(file, http, index)
+                try keep(file, http, index, asked)
                 return
             } catch {
                 lock.withLock { received -= count }
                 try Task.checkCancellation()
                 if let problem = watch.problem, problem.isPermanent { throw problem }
-                if !Reachability.shared.isOnline {
-                    lock.withLock { phase = .offline }
-                    while !Reachability.shared.isOnline { try await Task.sleep(for: .milliseconds(500)) }
-                    lock.withLock { phase = .downloading }
-                    continue
-                }
+                if try await waitForNetwork() { continue }
                 let e = watch.problem ?? DownloadError(error)
                 attempt += 1
-                if e.isPermanent || attempt >= 4 { throw e }
-                try await Task.sleep(for: .seconds(pow(2, Double(attempt - 1))))
+                // Whoever wants to be left alone for longer than that is asked again when everything else is done.
+                if e.isPermanent || attempt >= 4 || wish > 30 { throw e }
+                try await rest(max(wish, pow(2, Double(attempt - 1))))
             }
         }
     }
@@ -304,7 +435,7 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
                 guard let task, reason == nil else { return nil }
                 let now = monotonicNow(), expected = task.countOfBytesExpectedToReceive
                 if task.countOfBytesReceived != count { (count, heard) = (task.countOfBytesReceived, max(heard, now)) }
-                if count > most || expected > most || expected < 0 && now - began > 90 { reason = .unsupported("Too large for a page.") }
+                if count > most || expected > most || expected < 0 && now - began > 90 { reason = SiteCopy.tooLarge }
                 else if now - heard > silence { reason = .network("The connection was lost.") }
                 return reason == nil ? nil : task
             }
@@ -312,7 +443,8 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
         }
     }
 
-    private func keep(_ file: URL, _ http: HTTPURLResponse, _ index: Int) throws {
+    /// - Parameter asked: when it was asked for.
+    private func keep(_ file: URL, _ http: HTTPURLResponse, _ index: Int, _ asked: Double) throws {
         let item = lock.withLock { items[index] }
         let type = http.value(forHTTPHeaderField: "Content-Type"), address = http.url ?? item.url
         let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int64) ?? 0
@@ -340,6 +472,10 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
             items[index].isDone = true
             // Links are relative to where the server sent us, not to where we asked.
             items[index].from = address
+            // Here is a page that it has given out. So it isn't us.
+            if isPage { settle(isClear: false) { $0.at < asked }; (mostRefused, returns) = (Self.few, 0) }
+            // Once, it may only have had a bad moment. Whoever says it twice means it.
+            if warnings < 2 { pause = pause < 0.05 ? 0 : pause * 0.9 }
             defer { phase = .downloading }
             return phase == .connecting
         }

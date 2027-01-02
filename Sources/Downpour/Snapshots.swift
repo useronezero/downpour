@@ -163,6 +163,12 @@ enum Snapshots {
         await wait(3.5)
         for (d, name) in [(coming, "asking"), (small, "here"), (little, "small"), (later, "here-later"), (linked, "linked"), (linkedZip, "linked-zip"), (running, "running"), (whole, "whole"), (gone, "expired"), (refused, "refused"), (turnedAway, "refused-asking"), (pasted, "refused-pasted"), (changed, "changed")] { shoot("card-\(d.id)", "card-\(name)-\(end)") }
         print("while asking: \(first), and once it is here: \(size(later))")
+        // A website that has had enough, and what there is of it.
+        let site = URL(string: base + "/closed/")!, closed = c.add(.init(request: RequestSpec(url: site), name: "fieldguide.example", source: .site(plan: GrabPlan(start: site)), page: site)); c.begin(closed); w.showProgress(closed)
+        for _ in 0..<200 where closed.status != .failed { await wait(0.05) }
+        await wait(0.8); shoot("card-\(closed.id)", "card-closed-\(end)"); c.makeDo(closed)
+        for _ in 0..<200 where closed.status != .finished || closed.record.ready != nil { await wait(0.05) }
+        await wait(0.8); shoot("card-\(closed.id)", "card-closed-taken-\(end)")
         c.pause(running); w.card(running)?.question = .remove; w.card(whole)?.question = .startOver
         await wait(0.6); shoot("card-\(running.id)", "card-cancel-\(end)"); shoot("card-\(whole.id)", "card-startover-\(end)"); w.card(running)?.question = nil
         await wait(0.6); shoot("card-\(running.id)", "card-paused-\(end)")

@@ -868,6 +868,15 @@ public final class DownloadCenter {
     /// Goes on although the server gives the file a new date.
     public func continueAnyway(_ d: Download) { d.record.ignoresDates = true; begin(d) }
 
+    /// A website doesn't give out the rest. What there is of it can still be read, and links to what is missing lead to the web.
+    public func makeDo(_ d: Download) {
+        halt(d) { [self] in
+            SiteCopy.makeDo(in: d.record.part)
+            d.record.status = .paused
+            begin(d)
+        }
+    }
+
     /// Supplies the password that a server asked for, and tries again.
     public func signIn(_ d: Download, user: String, password: String, at site: Site?) {
         if let site = site ?? Site(d.record.request.url) { d.record.request.use(Login(site: site, user: user, password: password)) }

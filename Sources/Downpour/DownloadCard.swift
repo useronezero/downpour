@@ -348,7 +348,16 @@ struct DownloadCard: View {
                 }
             }
         } else if let problem = Words.problem(d) {
-            Panel { Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(d.ink).fixedSize(horizontal: false, vertical: true) }
+            Panel {
+                Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(d.ink).fixedSize(horizontal: false, vertical: true)
+                if case .site? = d.record.source, case .network? = d.record.error, d.received > 0 {
+                    HStack {
+                        Text("If that’s enough, you can have these pages now.").foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Take these pages") { center.makeDo(d) }
+                    }
+                }
+            }
         } else if let note = d.record.note { Text(note).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
     }
 

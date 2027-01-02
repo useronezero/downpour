@@ -250,8 +250,10 @@ final class SiteTests: XCTestCase {
     }
 
     /// Saves a site, and says how that ended.
-    private func save(_ plan: GrabPlan, in work: URL) async -> (site: URL?, error: DownloadError?, job: SiteCopy) {
-        let job = SiteCopy(spec: RequestSpec(url: plan.start), plan: plan, work: work, options: .init(), limiters: [])
+    private func save(_ plan: GrabPlan, in work: URL, patience: Double = 30) async -> (site: URL?, error: DownloadError?, job: SiteCopy) {
+        var options = EngineOptions()
+        options.patience = patience
+        let job = SiteCopy(spec: RequestSpec(url: plan.start), plan: plan, work: work, options: options, limiters: [])
         do { return (try await job.run(), nil, job) } catch { return (nil, DownloadError(error), job) }
     }
 
@@ -391,6 +393,88 @@ final class SiteTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: copy.appendingPathComponent("127.0.0.1/film.mp4")).count, size)
         XCTAssertFalse(FileManager.default.fileExists(atPath: copy.appendingPathComponent("127.0.0.1/radio").path), "far too large for a page")
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: work.path).sorted(), ["originals", "site", "site.json"], "nothing is left over")
+    }
+
+    /// A home page with links to others, and a picture on each of those.
+    private func manyPages(_ count: Int, _ more: String = "") -> [String: PageServer.Reply] {
+        var all = ["/": html((1...count).map { "<a href=/p\($0)>\($0)</a>" }.joined() + more)]
+        for i in 1...count { all["/p\(i)"] = html("<a href=/>Home</a><img src=/i\(i).png>"); all["/i\(i).png"] = file(50, "image/png") }
+        return all
+    }
+    private static let no = PageServer.Reply(body: Data("no".utf8), status: 403)
+
+    /// A firewall has had enough after a few pages. What comes after that isn't missing, and can be fetched later.
+    func testASiteThatHasHadEnough() async throws {
+        let site = try PageServer(manyPages(20)), plan = GrabPlan(start: site.base.appendingPathComponent("/")), work = workFolder()
+        site.instead = { _, before in before >= 8 ? Self.no : nil }
+        let (none, error, _) = await save(plan, in: work, patience: 1)
+        XCTAssertNil(none)
+        XCTAssertLessThan(site.requests.count, 30, "went on asking")
+        guard case .network(let why)? = error else { return XCTFail("\(String(describing: error))") }
+        XCTAssertNotNil(why.range(of: #"^The website doesn’t give out any more for now\. \d+ of 21 pages are here\. Try again later"#, options: .regularExpression), why)
+        XCTAssertFalse(DownloadError.network(why).isPermanent, "a queue tries it again by itself")
+
+        site.instead = nil
+        let asked = site.requests.count, (copy, trouble, job) = await save(plan, in: work)
+        XCTAssertNil(trouble)
+        XCTAssertNil(job.snapshot().note)
+        XCTAssertFalse(site.requests.dropFirst(asked).contains("/"), "began again")
+        XCTAssertEqual(try deadEnds(in: XCTUnwrap(copy)), [])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: XCTUnwrap(copy).appendingPathComponent("127.0.0.1").path).count, 41)
+        XCTAssertFalse(try String(contentsOf: XCTUnwrap(copy).appendingPathComponent("127.0.0.1/index.html"), encoding: .utf8).contains("http://"), "a page is missing")
+    }
+
+    /// It only takes offence for a while. Then the copy waits, goes on more slowly, and is complete.
+    func testASiteThatNeedsABreak() async throws {
+        let site = try PageServer(manyPages(6)), plan = GrabPlan(start: site.base.appendingPathComponent("/"))
+        site.instead = { _, before in (2..<8).contains(before) ? Self.no : nil }
+        let (copy, error, job) = await save(plan, in: workFolder())
+        XCTAssertNil(error)
+        XCTAssertNil(job.snapshot().note)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: XCTUnwrap(copy).appendingPathComponent("127.0.0.1").path).count, 13)
+    }
+
+    /// Pages for members only, dead links and a picture that is missing are no reason to stop. What can't be read offline is said, and what isn't there at all isn't.
+    func testPagesThatNobodyGets() async throws {
+        let closed = (1...30).map { "<a href=/members/\($0)>\($0)</a><a href=/dead/\($0)>x</a>" }.joined() + "<img src=/members/me.png>"
+        let site = try PageServer(manyPages(5, closed)), plan = GrabPlan(start: site.base.appendingPathComponent("/"))
+        site.instead = { path, _ in path.hasPrefix("/members/") ? Self.no : nil }
+        let (copy, error, job) = await save(plan, in: workFolder(), patience: 1)
+        XCTAssertNil(error)
+        XCTAssertNotNil(copy)
+        XCTAssertEqual(job.snapshot().note, "30 of 36 pages couldn’t be saved. Links to them lead to the web.")
+        XCTAssertLessThan(site.requests.filter { $0 == "/" }.count, 8)
+        XCTAssertLessThan(site.requests.filter { $0.hasPrefix("/members/") }.count, 40)
+
+        // With a few of them, nobody has to find out anything.
+        let small = try PageServer(manyPages(3, "<a href=/members/1>1</a><a href=/dead>x</a>"))
+        small.instead = { path, before in path.hasPrefix("/members/") || before > 7 && path == "/" ? Self.no : nil }
+        let (_, trouble, other) = await save(GrabPlan(start: small.base.appendingPathComponent("/")), in: workFolder(), patience: 1)
+        XCTAssertNil(trouble)
+        XCTAssertEqual(other.snapshot().note, "1 of 5 pages couldn’t be saved. Links to it lead to the web.")
+    }
+
+    /// In the list, such a copy can be tried again, or the user makes do with what there is.
+    @MainActor func testMakingDoWithPartOfASite() async throws {
+        let site = try PageServer(manyPages(20)), home = workFolder(), center = DownloadCenter(home: home.appendingPathComponent("support"))
+        center.settings.folder = home.appendingPathComponent("Downloads").path
+        center.settings.queues[0].retries = 0
+        site.instead = { _, before in before >= 8 ? .init(body: Data(), headers: ["Retry-After": "900"], status: 429) : nil }
+        let plan = GrabPlan(start: site.base.appendingPathComponent("/")), d = center.add(.init(request: RequestSpec(url: plan.start), name: "Site", source: .site(plan: plan)))
+        func wait(_ done: () -> Bool) async throws { for _ in 0..<3000 where !done() { try await Task.sleep(for: .milliseconds(10)) } }
+        // In a queue, nobody waits for a quarter of an hour.
+        center.enqueue([d])
+        center.startQueue()
+        try await wait { d.status == .failed }
+        XCTAssertEqual(d.status, .failed)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: d.record.part.appendingPathComponent("site.json").path))
+        let asked = site.requests.count
+        center.makeDo(d)
+        try await wait { d.status == .finished && d.record.ready == nil }
+        XCTAssertEqual(d.status, .finished)
+        XCTAssertEqual(site.requests.count, asked)
+        XCTAssertTrue(d.record.note?.hasSuffix(" of 21 pages couldn’t be saved. Links to them lead to the web.") == true, d.record.note ?? "-")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: d.record.file.appendingPathComponent("127.0.0.1/index.html").path))
     }
 
     func testNastyPagesDoNotTakeForEver() {

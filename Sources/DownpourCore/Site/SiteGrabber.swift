@@ -35,6 +35,9 @@ public struct GrabPlan: Codable, Equatable, Sendable {
         return isWithin(url, arrival)
     }
 
+    /// Whether it belongs to the website, or to a neighbour that has its pictures, such as "static.example.com".
+    func isHome(_ url: URL) -> Bool { [start, arrival].contains { $0.map { Self.domain($0.host?.lowercased() ?? "") } == Self.domain(url.host?.lowercased() ?? "") } }
+
     private func isWithin(_ url: URL, _ first: URL) -> Bool {
         let host = url.host?.lowercased() ?? "", home = first.host?.lowercased() ?? ""
         switch reach {
