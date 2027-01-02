@@ -739,7 +739,9 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
                 } else { c.failure = .http(416) }
             } else { c.failure = .fileChanged }
         case 401:
-            c.failure = .authRequired(Site(http.url)?.text)
+            // Where a password helps, the server says so. Otherwise it is a link or a token that has run out, if it has been good for something before.
+            let asks = http.value(forHTTPHeaderField: "WWW-Authenticate")?.lowercased() ?? "", helps = !spec.logins.isEmpty || ["basic", "digest", "ntlm", "negotiate"].contains(where: asks.contains)
+            c.failure = helps || lock.withLock({ (map?.received ?? 0) == 0 }) ? .authRequired(Site(http.url)?.text) : .http(401)
         case 407:
             c.failure = .unsupported("Your proxy server wants a user name and password. You can enter them in this Mac’s network settings.")
         case 400, 405, 501:
@@ -1375,6 +1377,9 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
 
     // MARK: - Trouble
 
+    /// What servers say when a link that was good before no longer is.
+    private static let meansExpired = [400, 401, 403, 404, 410]
+
     private func failed(_ c: Connection, _ error: DownloadError, beforeAnswer: Bool, gotSomething: Bool) {
         let now = monotonicNow()
         c.failures += 1
@@ -1445,7 +1450,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             return fill()
         }
         if error.isPermanent {
-            if case .http(let code) = error, [401, 403, 404, 410].contains(code), lock.withLock({ (map?.received ?? 0) > 0 }) {
+            if case .http(let code) = error, Self.meansExpired.contains(code), lock.withLock({ (map?.received ?? 0) > 0 }) {
                 return fatal(.linkExpired(code))
             }
             if error == .fileChanged { return look() }
@@ -1475,7 +1480,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             do { mime = try await Probe.look(visitor, proxy: proxy, timeout: 10).mime } catch DownloadError.http(let status) { code = status } catch {}
             self?.queue.async { [weak self, mime, code] in
                 guard let self, running, looks == self.looks, nextTry == .infinity else { return } // or something has come up meanwhile
-                fatal(isPageInstead(mime) ? .linkExpired(403) : [401, 403, 404, 410].contains(code) ? .linkExpired(code) : .fileChanged)
+                fatal(isPageInstead(mime) ? .linkExpired(403) : Self.meansExpired.contains(code) ? .linkExpired(code) : .fileChanged)
             }
         }
     }

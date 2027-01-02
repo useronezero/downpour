@@ -17,9 +17,9 @@ final class OneGoTests: XCTestCase {
     final class Run: @unchecked Sendable {
         let job: SegmentedDownload
         private let answer = Answer<String>()
-        init(_ url: URL, _ part: URL, _ state: URL, _ change: (inout EngineOptions) -> Void = { _ in }) {
+        init(_ url: URL, _ part: URL, _ state: URL, user: String? = nil, _ change: (inout EngineOptions) -> Void = { _ in }) {
             var options = EngineOptions(); change(&options)
-            job = SegmentedDownload(spec: RequestSpec(url: url, userAgent: "Mozilla/5.0 (Test)"), part: part, state: state, options: options)
+            job = SegmentedDownload(spec: RequestSpec(url: url, userAgent: "Mozilla/5.0 (Test)", username: user), part: part, state: state, options: options)
             job.onEvent = { [answer] in switch $0 { case .ready: break; case .finished: answer.give(.success("finished")); case .failed(let e): answer.give(.success("\(e)")) } }
             job.start()
         }
