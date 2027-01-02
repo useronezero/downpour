@@ -125,6 +125,17 @@ final class CrowdedServerTests: XCTestCase {
         XCTAssertEqual(pair.map(isDone), [true, true])
     }
 
+    /// The next one asks as soon as one is done, and the server still counts that for a moment.
+    func testOneAfterTheOther() async throws {
+        let crowded = try Crowded(1, speed: 800_000), c = center(), list = (1...4).map { add(c, crowded.server.url("/\($0)"), "\($0).bin") }
+        crowded.lag = 0.6
+        c.settings.queues[0].maxActive = 1
+        c.enqueue(list); c.startQueue()
+        try await wait("all of them") { list.allSatisfy { isDone($0) || $0.status == .failed } }
+        XCTAssertEqual(list.map(isDone), [true, true, true, true])
+        XCTAssertEqual(problems, [])
+    }
+
     // MARK: What is meant as it is said
 
     func testARefusalIsSaidWhenNobodyElseIsThere() async throws {

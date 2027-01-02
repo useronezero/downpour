@@ -93,7 +93,7 @@ public final class DownloadCenter {
     @ObservationIgnored private var crowds: [Site: Crowd] = [:]
     /// Servers that have turned away some of the connections that one of ours wanted. So these count them.
     @ObservationIgnored private var counting = Set<Site>()
-    /// Who was last let in by each server, and when.
+    /// Who was last let in by each server, or has last left it, and when.
     @ObservationIgnored private var entries: [Site: (id: UUID, at: Double)] = [:]
     /// Those that were turned away, perhaps only because of others, and what the server said. They have no job until they ask again.
     @ObservationIgnored private var turnedAway: [UUID: DownloadError] = [:]
@@ -847,6 +847,7 @@ public final class DownloadCenter {
         heard(from: d)
         count(last, for: d)
         absorb(last, into: d)
+        leaves(d)
         if isForService(d, file) { return }
         if !d.isProvisional, isSomethingElse(file, than: d) { return turnDown(d, file) }
         if d.isPageInstead { d.record.version?.type = d.mime }
@@ -1133,8 +1134,11 @@ public final class DownloadCenter {
         guard let site = site(of: d), !d.isLetIn || d.record.received > had else { return false }
         // Where a connection breaks off, some servers go on counting it for a while.
         if d.isLetIn, d.live.allowed != nil, crowds[site] == nil { crowds[site] = Crowd(seen: monotonicNow()) }
-        return crowds[site] != nil || !d.isAlone
+        return crowds[site] != nil || !d.isAlone || wereThere(site, before: d)
     }
+    /// Whether another one has been there since it began to ask, or only just before. Small files are soon gone again, and some servers count them for a little longer.
+    private func wereThere(_ site: Site, before d: Download) -> Bool { entries[site].map { $0.id != d.id && $0.at > d.begun - 0.5 } ?? false }
+    private func leaves(_ d: Download) { if d.isLetIn, let site = site(of: d) { entries[site] = (d.id, monotonicNow()) } }
     /// Whether it shouldn't ask there for the moment. Whoever hasn't done that yet only waits while somebody has to ask alone. Otherwise a few bad ones would be in
     /// the way of all the good ones behind them.
     private func isFull(_ d: Download) -> Bool {
@@ -1161,8 +1165,7 @@ public final class DownloadCenter {
             for d in all where d.isRunning && turnedAway[d.id] != nil && d.record.notBefore == nil {
                 let error = turnedAway[d.id]!, isMeant = error.isPermanent && isRoomy
                 var c = crowds[site] ?? Crowd(count: inside.count)
-                // Small files are soon gone again.
-                if !inside.isEmpty || entries[site].map({ $0.id != d.id && $0.at > d.begun }) == true { c.seen = now }
+                if !inside.isEmpty || wereThere(site, before: d) { c.seen = now }
                 // Somebody else may still get in.
                 else if isAsked, crowds[site] == nil { continue }
                 let isCrowd = now - c.seen < grace
@@ -1332,6 +1335,7 @@ public final class DownloadCenter {
         }
         if turnedAway.removeValue(forKey: d.id) != nil || unsaved.removeValue(forKey: d.id) != nil { (d.record.status, d.record.notBefore, hasEnded, dirty) = (status, nil, false, true) }
         guard let job = d.job else { return next() }
+        leaves(d)
         if !d.isProvisional { hasEnded = false }
         d.job = nil
         d.isStuck = false
