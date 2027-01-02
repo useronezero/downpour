@@ -128,22 +128,27 @@ connect();
 
 const sent = new Map();   // requestId → how the browser asked
 const recent = new Map(); // address → the same, for matching downloads to requests
-const relayed = new Set(); // addresses that a service worker has asked for, on behalf of its page
+const relayed = new Map(); // and for what a service worker has asked for, on behalf of its page
+/** What could become a download. What comes last counts: a page can ask for the same address in several ways. */
+function note(d, seen) {
+  const asked = /^(main_frame|sub_frame|other)$/.test(d.type) ? recent : d.type === 'xmlhttprequest' && d.tabId < 0 ? relayed : undefined;
+  if (!asked) return;
+  for (const map of [recent, relayed]) map.delete(d.url);
+  asked.set(d.url, seen);
+  if (asked.size > 300) asked.delete(asked.keys().next().value);
+}
+/** Whether it is the user who has asked, and no page: with an address that was typed or pasted, or with a bookmark. */
+const isTyped = d => d.type === 'main_frame' && !(d.initiator ?? d.originUrl);
 
 chrome.webRequest.onSendHeaders.addListener(d => {
   // One that is sent on to another address is still the same.
-  const headers = {}, seen = { method: d.method, headers, cookies: [], tabId: d.tabId, type: d.type, time: sent.get(d.requestId)?.time ?? now(), first: sent.get(d.requestId)?.first ?? d.url };
+  const headers = {}, seen = { method: d.method, headers, cookies: [], tabId: d.tabId, type: d.type, isTyped: isTyped(d), time: sent.get(d.requestId)?.time ?? now(), first: sent.get(d.requestId)?.first ?? d.url };
   // Of the cookies, only a mark of each is kept, to tell later which ones the browser has sent.
   for (const h of d.requestHeaders ?? []) if (h.name.toLowerCase() === 'cookie') seen.cookies = marksIn(h.value ?? new TextDecoder().decode(new Uint8Array(h.binaryValue ?? []))); else headers[h.name] = h.value;
   sent.set(d.requestId, seen);
   if (d.type === 'main_frame' && headers['Sec-Fetch-User']) eager.delete(d.tabId); // the user has clicked to get there
   if (d.type === 'main_frame' && d.documentLifecycle !== 'prerender' && !isPrefetch(headers)) coming.set(d.tabId, { id: d.requestId, url: d.url, isPosted: d.method !== 'GET', known: nothing() });
-  if (d.type === 'main_frame' || d.type === 'sub_frame' || d.type === 'other') {
-    recent.delete(d.url);
-    recent.set(d.url, seen);
-    if (recent.size > 300) recent.delete(recent.keys().next().value);
-  }
-  if (d.type === 'xmlhttprequest' && d.tabId < 0) { relayed.add(d.url); if (relayed.size > 300) relayed.delete(relayed.values().next().value); }
+  note(d, seen);
 }, { urls: WEB, types: TYPES }, ['requestHeaders', ...EXTRA]);
 
 for (const event of [chrome.webRequest.onCompleted, chrome.webRequest.onErrorOccurred]) event.addListener(d => sent.delete(d.requestId), { urls: WEB, types: TYPES });
@@ -200,12 +205,13 @@ async function cookiesFor(urls, sent, { pages, tabId, isLink, store }) {
   return [...found.values()];
 }
 
-async function pageOf(tabId) {
+/** The page that a download is from. Without one if nobody has asked but the user, but then it is still known where something can be said about it. */
+async function pageOf(tabId, isTyped) {
   let tab = tabId >= 0 ? await chrome.tabs.get(tabId).catch(() => null) : null;
   // A link that opens in a new tab leaves that tab empty. The page is the one it was opened from.
   if (tab && !isWeb(tab.url) && tab.openerTabId) tab = await chrome.tabs.get(tab.openerTabId).catch(() => tab);
   if (!tab || !isWeb(tab.url)) [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
-  return { url: isWeb(tab?.url) ? tab.url : '', title: tab?.title ?? '', shownIn: tab?.id };
+  return { url: isWeb(tab?.url) && !isTyped ? tab.url : '', title: !isTyped && tab?.title || '', shownIn: tab?.id };
 }
 
 // ---------------------------------------------------------------- Taking over downloads
@@ -298,17 +304,18 @@ if (!isFirefox) chrome.downloads.onDeterminingFilename.addListener((item, sugges
 async function takeOver(item) {
   await ready;
   const url = item.finalUrl || item.url;
-  if (!isWeb(url) || item.byExtensionId === chrome.runtime.id || isDeclined(item.url, item.finalUrl)) return false;
-  const seen = recent.get(url) ?? recent.get(item.url);
-  if (isBypassed(seen?.tabId ?? -1, seen?.time)) return false;
-  const page = await pageOf(seen?.tabId ?? -1);
+  // Only another extension knows what it has sent along with its question, and what it wants the file to be called.
+  if (!isWeb(url) || item.byExtensionId || isDeclined(item.url, item.finalUrl)) return false;
+  const seen = recent.get(url) ?? recent.get(item.url) ?? relayed.get(url) ?? relayed.get(item.url);
+  // Then the page has made it by itself, in a service worker. No server knows of it, or has to hear what it is called.
+  if (!seen || isBypassed(seen.tabId, seen.time)) return false;
+  const page = await pageOf(seen.tabId, seen.isTyped);
   if (!shouldTake(item, seen, page.url, settings)) return false;
   const answer = await ask({
     type: 'download', open: true, url, name: item.filename.split(/[\\/]/).pop(), mime: item.mime, page: page.url, title: page.title,
-    size: Math.max(item.totalBytes ?? 0, item.fileSize ?? 0), ...await asBrowser([url, item.url], seen, { page: item.referrer, pages: [page.url].filter(isWeb), incognito: item.incognito, tabId: seen?.tabId, isLink: true }),
+    size: Math.max(item.totalBytes ?? 0, item.fileSize ?? 0), ...await asBrowser([url, item.url], seen, { page: item.referrer, pages: [page.url].filter(isWeb), incognito: item.incognito, tabId: seen.tabId, isLink: true }),
   }, 14);
-  // A page can also make a file by itself, in a service worker, under an address that no server knows. Then there is nothing to say about one, or to remember.
-  if (answer && answer.taken !== true && (seen || relayed.has(url))) stays(item.url, answer, page.shownIn, item.incognito);
+  if (answer && answer.taken !== true) stays(item.url, answer, page.shownIn, item.incognito);
   return answer?.taken === true;
 }
 
@@ -320,7 +327,7 @@ if (isFirefox) chrome.webRequest.onHeadersReceived.addListener(async d => {
   await ready;
   const seen = sent.get(d.requestId) ?? { method: d.method, headers: {}, tabId: d.tabId };
   if (isBypassed(d.tabId, seen.time)) return {};
-  const page = await pageOf(d.tabId), size = +(header('content-length') ?? 0), mime = header('content-type') ?? '';
+  const page = await pageOf(d.tabId, isTyped(d)), size = +(header('content-length') ?? 0), mime = header('content-type') ?? '';
   const source = isWeb(d.originUrl) ? d.originUrl : page.url;
   if (!shouldTake({ url: d.url, filename: nameOf(header('content-disposition'), d.url), totalBytes: size }, seen, source, settings)) return {};
   const answer = await ask({
@@ -437,6 +444,8 @@ chrome.webRequest.onResponseStarted.addListener(async d => {
   const header = name => d.responseHeaders?.find(h => h.name.toLowerCase() === name)?.value;
   const seen = sent.get(d.requestId), said = name => Object.entries(seen?.headers ?? {}).find(([k]) => k.toLowerCase() === name)?.[1];
   const answer = { url: d.url, type: d.type, method: d.method, statusCode: d.statusCode, header, dest: said('sec-fetch-dest') };
+  // What the browser still has from earlier is sent by nobody.
+  if (!seen) note(d, { method: d.method, headers: {}, cookies: [], tabId: d.tabId, type: d.type, isTyped: isTyped(d), time: heard });
   await restored;
   const isAhead = d.documentLifecycle === 'prerender'; let known; // of a page that isn't there yet
   if (d.type === 'main_frame') {

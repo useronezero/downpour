@@ -225,6 +225,12 @@ const site = http.createServer(async (req, res) => {
     case '/hasty/late.m3u8': case '/hasty/inner.m3u8': await sleep(700); res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' }); return res.end(`#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4200000,RESOLUTION=1280x720\n/video/ts/720.m3u8?${u.pathname.slice(7, 11)}\n`);
     case '/worker/': return html(page(`<h2>Worker</h2><script>navigator.serviceWorker.register('/worker/sw.js'); navigator.serviceWorker.oncontrollerchange = () => fetch('/video/ts/master.m3u8')</script>`));
     case '/worker/sw.js': res.writeHead(200, { 'content-type': 'text/javascript' }); return res.end(`addEventListener('install', () => skipWaiting()); addEventListener('activate', e => e.waitUntil(clients.claim())); addEventListener('fetch', e => e.respondWith(fetch(e.request.url)))`);
+    // A shop with a service worker as so many have it, which only steps in when there is no network. It gives out one file for a form, and another without.
+    case '/shop/': return html(page(`<form method=post action=/shop/export><input name=month value=12><button id=export>export</button></form><script>navigator.serviceWorker.register('/shop/sw.js')</script>`, 'Shop'));
+    case '/shop/sw.js': res.writeHead(200, { 'content-type': 'text/javascript' }); return res.end(`addEventListener('install', () => skipWaiting()); addEventListener('activate', e => e.waitUntil(clients.claim())); addEventListener('fetch', e => { if (e.request.mode === 'navigate') e.respondWith(fetch(e.request).catch(() => new Response('offline'))); })`);
+    case '/shop/export': { const c = file(req.method === 'POST' ? 'december.zip' : 'everything.zip', 1 * MB); res.writeHead(200, { 'content-type': 'application/zip', 'content-disposition': 'attachment; filename="orders.zip"' }); return res.end(c.slice(0, c.size)); }
+    // A file under an address that doesn't say so.
+    case '/say': { const name = u.search.slice(1); return sendFile(req, res, file(name, 1 * MB), name); }
     // A page that makes a file by itself, in a service worker, under an address that no server knows.
     case '/maker/': return html(page(`<button id=make onclick="document.body.append(Object.assign(document.createElement('iframe'), { hidden: true, src: '/maker/4711/made.zip' }))">make</button><script>navigator.serviceWorker.register('/maker/sw.js')</script>`, 'Maker'));
     case '/maker/sw.js': res.writeHead(200, { 'content-type': 'text/javascript' }); return res.end(`addEventListener('install', () => skipWaiting()); addEventListener('activate', e => e.waitUntil(clients.claim()));
@@ -431,7 +437,16 @@ const tests = {
   async 'a file that the page makes by itself isn’t blamed on a server'() {
     const p = await browser.page(base + '/maker/'); await until('the service worker', () => p.evaluate('!!navigator.serviceWorker.controller')); await p.click('#make'); await staysInBrowser('made.zip'); await sleep(700);
     check(!await p.evaluate(`document.querySelectorAll('downpour-note').length`), 'the page has something to say about it'); if (isFirefox) return;
-    check(!/maker/.test(await worker.evaluate(`chrome.storage.local.get('firsts').then(s => JSON.stringify(s))`)), 'wants to be the first next time');
+    check(!seen.some(s => s.path === '/maker/4711/made.zip'), 'the server has heard of it'); check(!/maker/.test(await worker.evaluate(`chrome.storage.local.get('firsts').then(s => JSON.stringify(s))`)), 'wants to be the first next time');
+  },
+  async 'a form that a service worker passes on stays in the browser'() {
+    const p = await browser.page(base + '/shop/'); await until('the service worker', () => p.evaluate('!!navigator.serviceWorker.controller')); await p.click('#export'); await staysInBrowser('orders.zip', file('december.zip', 1 * MB)); await sleep(700);
+    check(seen.filter(s => s.path === '/shop/export').map(s => s.method).join() === 'POST', 'asked for it once more, without the form'); check(!await p.evaluate(`document.querySelectorAll('downpour-note').length`), 'the page has something to say about it');
+  },
+  async 'an address that somebody types has nothing to do with the page that is there'() {
+    const p = await browser.page(base + '/two?private=4711'), typed = isFirefox ? browser.call('browsingContext.navigate', { context: p.context, url: base + '/say?typed.bin', wait: 'none' }) : p.run('Page.navigate', { url: base + '/say?typed.bin' });
+    await typed.catch(() => {}); await goesToDownpour('typed.bin', file('typed.bin', 1 * MB)); await p.evaluate(`void (mine.onclick = () => { location.href = '/say?clicked.bin'; })`); await p.click('#mine'); await goesToDownpour('clicked.bin', file('clicked.bin', 1 * MB));
+    const from = n => JSON.parse(fs.readFileSync(path.join(home, 'downloads.json'))).find(d => d.name === n)?.page; await until('both to be on the list', () => from('clicked.bin')); check(from('clicked.bin').endsWith('/two?private=4711') && !from('typed.bin'), `from ${from('typed.bin')} and ${from('clicked.bin')}`);
   },
   async 'a file that doesn’t fit on the disk is not left to the browser'() {
     const p = await browser.page(base + '/host?large'); await p.click('#get');
