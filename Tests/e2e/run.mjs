@@ -419,6 +419,13 @@ const tests = {
     const p = spawn(path.join(home, 'downpour-host'), [], { env: { ...process.env, DOWNPOUR_HOME: home } }), text = Buffer.from('{"type":"find","title":"half of \\ud83d","id":"17-3"}'), size = Buffer.alloc(4); size.writeUInt32LE(text.length);
     let said = ''; p.stdout.on('data', d => said += d); p.stdin.write(Buffer.concat([size, text])); await until('an answer', () => /"id":"17-3"/.test(said) && /"taken":false/.test(said), 4).finally(() => p.kill());
   },
+  async 'the helper gives back the memory that a message has taken, and goes when the browser does'() {
+    const nobody = path.join(dir, 'nobody'); fs.mkdirSync(nobody); // there is no app, so it answers everything itself
+    const p = spawn(path.join(home, 'downpour-host'), [], { env: { ...process.env, ...world, DOWNPOUR_HOME: nobody, DOWNPOUR_TRACE: trace } }), text = Buffer.from(JSON.stringify({ type: 'inspect', cookies: Array.from({ length: 100 }, (_, i) => ({ name: 'c' + i, value: 'x'.repeat(200) })), id: '17-4' })), size = Buffer.alloc(4); size.writeUInt32LE(text.length);
+    let said = ''; p.stdout.on('data', d => said += d); const answers = () => said.split('17-4').length - 1;
+    const pass = async n => { const all = answers() + n; p.stdin.write(Buffer.concat(Array(n).fill([size, text]).flat())); await until('the answers', () => answers() === all); return +execFileSync('ps', ['-o', 'rss=', '-p', `${p.pid}`]) / 1000; };
+    try { const first = await pass(200), later = await pass(1000); check(later - first < 15, `${first} MB after 200 messages, and ${later} MB after 1200`); p.stdin.end(); await until('it to go', () => p.exitCode === 0, 4); return `${later.toFixed()} MB`; } finally { p.kill(); }
+  },
   async 'a new link from the browser continues an old download'() {
     await tellApp({ type: 'add', url: `${base}/dying/big.zip` }); const saved = () => JSON.parse(fs.readFileSync(path.join(home, 'downloads.json'))).find(d => d.name === 'big.zip');
     await until('the link to expire', () => saved()?.status === 'failed' && saved().received > 1e6, 25); await sleep(300); const had = saved().received;
