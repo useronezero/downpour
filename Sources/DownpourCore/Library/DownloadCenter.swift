@@ -131,14 +131,14 @@ public final class DownloadCenter {
         Set(list.filter(\.record.inQueue).map(\.record.queue)).forEach { startQueue($0) }
     }
 
-    /// Videos arrive in folders that nobody gets to see. After a crash, some of them belong to nothing in the list, such as a
-    /// video that the user was still being asked about.
+    /// Videos arrive in folders that nobody gets to see, and what has arrived of each file is noted down, with its address. Some of
+    /// that can belong to nothing in the list, such as a video that the user was still being asked about when the app crashed.
     private func clearStreams() {
-        let folder = home.appendingPathComponent("Streams"), known = Set(downloads.map(\.record.part.lastPathComponent))
+        let known = Set(downloads.flatMap { [$0.record.part.lastPathComponent, state($0).lastPathComponent] })
         // What was in a list that couldn't be read may still be wanted.
         guard !FileManager.default.fileExists(atPath: home.appendingPathComponent("downloads-unreadable.json").path) else { return }
-        let lost = ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { !known.contains($0) }
-        DispatchQueue.global(qos: .utility).async { lost.forEach { try? FileManager.default.removeItem(at: folder.appendingPathComponent($0)) } }
+        let lost = ["Streams", "State"].map(home.appendingPathComponent).flatMap { folder in ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { !known.contains($0) }.map(folder.appendingPathComponent) }
+        DispatchQueue.global(qos: .utility).async { lost.forEach { try? FileManager.default.removeItem(at: $0) } }
     }
 
     /// Every connection and every unfinished file counts as an open file, and macOS allows an app only 256 of
@@ -1303,8 +1303,24 @@ public final class DownloadCenter {
         isMoving = false
         downloads.forEach { $0.isUnsaved = false }
         lastSave = Date()
-        write(downloads.filter { !$0.isProvisional }.map(\.upToDate), to: "downloads.json")
+        write(written, to: "downloads.json")
         if settings.quota.isOn { write(data, to: "data-use.json") }
+    }
+
+    /// The list as it is saved. Nobody has agreed yet to those that a window still asks about. But if the app ends without a word now, they would be
+    /// nowhere: the browser has given up its own copy, and what has arrived would stay on the disk for ever. So the next start finds them as well, paused.
+    private var written: [Record] {
+        downloads.filter { !$0.isProvisional || isWorthKeeping($0) }.map { d in
+            var r = d.upToDate
+            if d.isProvisional, r.status == .running { r.status = .paused }
+            return r
+        }
+    }
+
+    /// Whether there is something that would be lost without an answer. A torrent whose files have still to be chosen is only at the link service.
+    private func isWorthKeeping(_ d: Download) -> Bool {
+        let isTorrent = if case .service(let order) = d.record.source { order.isTorrent } else { false }
+        return d.status == .finished || d.received > 0 || d.job != nil && !isTorrent
     }
 
     private func write(_ value: some Encodable, to name: String) {
@@ -1343,14 +1359,23 @@ public final class DownloadCenter {
     }
 
     /// Saves everything and stops cleanly. Calls back when it is safe to quit.
-    public func shutDown(_ done: @escaping () -> Void) {
+    /// - Parameter isAlone: the Mac shuts down by itself, so nobody is there to say where the downloads should go that a window still asks about.
+    public func shutDown(isAlone: Bool = false, _ done: @escaping () -> Void) {
         // One that never started working has nothing to save, and must not write down that everything is paused.
         guard let timer else { return done() }
         timer.invalidate()
+        let kept = downloads.filter { isAlone && $0.isProvisional && isWorthKeeping($0) }, unwanted = downloads.filter { d in d.isProvisional && !kept.contains { $0 === d } }
+        // What is here goes where it would by itself. The others are in the list the next time.
+        for d in kept where d.status == .finished {
+            d.isProvisional = false
+            d.record.replaces = nil
+            d.record.note = d.record.note ?? "Saved here because this Mac shut down before you chose a folder."
+            settle(d)
+        }
         let group = DispatchGroup()
         for d in downloads {
             guard let job = d.job else { continue }
-            if d.isProvisional {
+            if unwanted.contains(where: { $0 === d }) {
                 d.record.status = .paused
                 // Without an answer until now, it is a no.
                 if let job = job as? ServiceDownload { group.enter(); job.takeBack { group.leave() } }
@@ -1359,7 +1384,9 @@ public final class DownloadCenter {
             job.stop { DispatchQueue.main.async { MainActor.assumeIsolated { self.absorb(job.snapshot(), into: d); group.leave() } } }
         }
         group.notify(queue: .main) { MainActor.assumeIsolated {
-            for d in self.downloads where d.isProvisional { try? FileManager.default.removeItem(at: d.record.part) }
+            for d in unwanted { for file in [d.record.part, self.state(d)] { try? FileManager.default.removeItem(at: file) } }
+            self.downloads.removeAll { d in unwanted.contains { $0 === d } }
+            self.save()
             // Files that are being copied to another disk get a while to arrive. The next launch would do it
             // again, from the beginning.
             self.whenMoved(by: Date().addingTimeInterval(30)) {

@@ -20,6 +20,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     lazy var browser = BrowserLink(center: center, windows: windows)
     private var statusItem: StatusItem?
     private var clipboard: Clipboard?
+    private var goodbye: Goodbye?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if Installer.offerToMove() { return }
@@ -45,7 +46,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         center.onBatchDone = { [unowned self] arrived, failed, queue in sumUp(arrived, failed, queue) }
         // Before the app is up: a click on a message can be what has opened it.
         if speaks { UNUserNotificationCenter.current().delegate = self }
-        let goodbye = Goodbye(center: center, windows: windows)
+        goodbye = Goodbye(center: center, windows: windows)
         center.onOpen = { WindowManager.launch($0) }
         center.onSettings = { [unowned self] _ in applySettings() }
         applySettings()
@@ -59,7 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { MainActor.assumeIsolated { self?.center.reconnectAll() } }
         }
         // Also while a menu or a dialog is open.
-        RunLoop.main.add(Timer(timeInterval: 1, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.updateDock(); goodbye.look() } }, forMode: .common)
+        RunLoop.main.add(Timer(timeInterval: 1, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.updateDock(); self?.goodbye?.look() } }, forMode: .common)
 
         updater.start(center)
         browser.problems = Browsers.register()
@@ -164,9 +165,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         // Before anything is stopped. An update has asked already, and nobody is there to answer when the Mac shuts down by itself.
-        guard Installer.isRestarting || center.isLeaving || windows.mayQuit() else { return .terminateCancel }
+        let isAlone = goodbye?.isShuttingDown == true
+        guard Installer.isRestarting || isAlone || windows.mayQuit() else { return .terminateCancel }
         browser.stop()
-        center.shutDown { VideoEngine.stop(); NSApp.reply(toApplicationShouldTerminate: true) }
+        // Nor is there anybody to hear or see that something has been saved.
+        if isAlone { center.onFinished = nil }
+        center.shutDown(isAlone: isAlone) { VideoEngine.stop(); NSApp.reply(toApplicationShouldTerminate: true) }
         return .terminateLater
     }
 

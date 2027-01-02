@@ -290,6 +290,29 @@ Object.assign(tests, {
       await t.card('b.zip', 'close'); s.vanish(); await until('it to fail', async () => (await t.card('b.zip')).status === 'failed', 20); check((await t.card('b.zip')).isOpen && await holder() === '', 'taken from somebody who types elsewhere');
     } finally { t.end(); a.kill(); s.close(); }
   },
+  async 'what a window still asks about is there when the Mac has shut down by itself'() {
+    const s = await site(), p = await patient(), id = crypto.randomUUID().toUpperCase(), a = await fresh((home, d) => {
+      fs.writeFileSync(path.join(home, 'downloads.json'), JSON.stringify([{ id, status: 'running', inQueue: true, queue: 'main', name: 'last.zip', folder: `file://${d}/`, part: `file://${d}/last.zip.downpour`, request: { url: p.url('last.zip') } }]));
+      return { ...noSound, queues: [{ id: 'main', name: 'Main queue', after: 'shutDown' }] };
+    }, { DOWNPOUR_COUNTDOWN: '8' }), t = talk(a), at = path.join(a.app, '../Compressed'), asked = () => a.lines().filter(l => l.startsWith('asks')).length;
+    try {
+      t.ask({ type: 'download', url: s.url('quick/film.zip') }); await until('all of it', async () => { const c = await t.card('film.zip'); return c.status === 'finished' && c.asks; });
+      // In the last minute, somebody can still be there. If they quit, they are asked as always.
+      p.open(); await a.said('panel Downloads finished'); await a.tell({ type: 'test-quit' }); await until('the question', () => asked() === 1); check(alive(a.pid), 'has quit all the same');
+      // Then macOS quits every app.
+      await a.said('shut down'); await a.tell({ type: 'test-quit' }); await until('it to quit', () => !alive(a.pid)); check(asked() === 1, 'asks although nobody is there');
+      check(fs.readdirSync(at).sort().join() === 'film.zip,last.zip' && fs.readFileSync(path.join(at, 'film.zip')).equals(s.file), `in its folder: ${fs.readdirSync(at)}`);
+      const list = JSON.parse(fs.readFileSync(path.join(a.home, 'downloads.json'))).map(d => `${d.name} ${d.status}`); check(list.sort().join() === 'film.zip finished,last.zip finished', `in the list: ${list}`);
+    } finally { t.end(); a.kill(); s.close(); p.close(); }
+  },
+  async 'after a crash, what a window still asked about is in the list'() {
+    const s = await site(), a = await fresh(() => noSound), part = path.join(a.app, '../Compressed/film.zip.downpour'); let t = talk(a), b;
+    try {
+      t.ask({ type: 'download', url: s.url('slow/film.zip') }); await until('the question', async () => (await t.card('film.zip')).asks);
+      await until('it to be noted down', () => fs.existsSync(part) && fs.readFileSync(path.join(a.home, 'downloads.json'), 'utf8').includes('film.zip'));
+      process.kill(a.pid, 'SIGKILL'); t.end(); await sleep(300); b = await again(a); t = talk(b); const c = await t.card('film.zip'); check(c.status === 'paused' && !c.asks && c.count === 1 && fs.existsSync(part), JSON.stringify(c));
+    } finally { t.end(); a.kill(); b?.kill(); s.close(); }
+  },
   async 'what is clicked on the page goes on with a download whose link is dead'() {
     const s = await site(), a = await fresh(() => ({ ...noSound, askBeforeDownload: false, showCompleteWindow: false })), t = talk(a), page = 'https://video.example/1';
     try {

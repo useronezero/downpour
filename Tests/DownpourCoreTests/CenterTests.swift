@@ -328,6 +328,94 @@ final class CenterTests: XCTestCase {
         XCTAssertTrue(c.downloads.isEmpty && isThere(mine))
     }
 
+    /// What has arrived of each file is noted down in a place of its own, with the address, which can have a secret in it.
+    private var notes: Set<String> { Set((try? FileManager.default.contentsOfDirectory(atPath: home.appendingPathComponent("support/State").path)) ?? []) }
+    private func note(_ d: Download) -> String { d.id.uuidString + ".json" }
+    private func noted(_ d: Download) -> Int64 { SegmentedDownload.received(home.appendingPathComponent("support/State/" + note(d))) }
+    private func quit(_ c: DownloadCenter, isAlone: Bool = false) async {
+        let quit = expectation(description: "quit")
+        c.shutDown(isAlone: isAlone) { quit.fulfill() }
+        await fulfillment(of: [quit], timeout: 30)
+    }
+
+    /// Without an answer, it is a no. Then nothing of it stays behind, and after a crash it is at least in the list.
+    func testNothingIsLeftOfWhatNobodyHasAnswered() async throws {
+        let server = try MiniServer(size: 6_000_000), quick = try MiniServer(size: 200_000)
+        server.speed = 100_000
+        var c = center()
+        c.settings.connections = 2
+        func add(_ s: MiniServer, _ name: String, provisional: Bool = true) -> Download { let d = c.add(.init(request: RequestSpec(url: s.url), name: name), provisional: provisional); c.begin(d); return d }
+        let mine = add(server, "mine.zip", provisional: false), asked = add(server, "asked.zip"), here = add(quick, "here.zip")
+        try await wait { [mine, asked].allSatisfy { self.noted($0) > 300_000 } && here.status == .finished }
+        c.pause(mine)
+        // As the disk is when the app crashes now, or the Mac has no power any more.
+        try await wait { mine.live.phase == .stopped && (try? String(contentsOf: self.home.appendingPathComponent("support/downloads.json"), encoding: .utf8))?.contains("asked.zip") == true }
+        let crashed = home.appendingPathComponent("crashed"), stray = UUID().uuidString + ".json"
+        try FileManager.default.copyItem(at: home.appendingPathComponent("support"), to: crashed)
+        try Data("{}".utf8).write(to: home.appendingPathComponent("support/State/" + stray))
+
+        await quit(c)
+        let folder = mine.record.folder
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["mine.zip.downpour"]); XCTAssertEqual(notes, [note(mine), stray])
+        c = DownloadCenter(home: home.appendingPathComponent("support"))
+        XCTAssertEqual(c.downloads.map(\.id), [mine.id])
+        try await wait { self.notes == [self.note(mine)] } // what older versions have left
+        await quit(c)
+        XCTAssertEqual(notes, [note(mine)], "the one that is only paused can't go on without it")
+
+        // After a crash, both files are still there.
+        for name in ["asked.zip.downpour", "here.zip.downpour"] { try server.body.prefix(name.hasPrefix("here") ? 200_000 : 6_000_000).write(to: folder.appendingPathComponent(name)) }
+        try? FileManager.default.removeItem(at: home.appendingPathComponent("support"))
+        try FileManager.default.moveItem(at: crashed, to: home.appendingPathComponent("support"))
+        c = DownloadCenter(home: home.appendingPathComponent("support"))
+        XCTAssertEqual(c.visible.map(\.record.name), ["mine.zip", "asked.zip", "here.zip"])
+        try await wait { c[here.id]?.status == .finished && c[here.id]?.record.ready == nil }
+        XCTAssertEqual(try Set(FileManager.default.contentsOfDirectory(atPath: folder.path)), ["mine.zip.downpour", "asked.zip.downpour", "here.zip"])
+        XCTAssertEqual(c[asked.id]?.status, .paused, "nobody has said that it should go on")
+        XCTAssertGreaterThan(noted(asked), 300_000)
+        server.speed = 0
+        c.begin(c[asked.id]!)
+        try await wait { c[asked.id]?.status == .finished && c[asked.id]?.record.ready == nil }
+        XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("asked.zip")), server.body)
+    }
+
+    /// Somebody has asked for the Mac to be shut down when everything is done, and has gone while a window still asked where to save something. The browser has given up its own copy of that.
+    func testNothingIsLostWhenTheMacShutsDownByItself() async throws {
+        let quick = try MiniServer(size: 200_000), slow = try MiniServer(size: 6_000_000)
+        slow.speed = 100_000
+        var c = center(), goodbye: WhenDone?
+        c.settings.connections = 4
+        c.onAllDone = { goodbye = $0 }
+        func add(_ s: MiniServer, _ name: String, provisional: Bool = true) -> Download { c.add(.init(request: RequestSpec(url: s.url), name: name), provisional: provisional) }
+        let here = add(quick, "here.zip"), twin = add(quick, "twin.zip"), dying = add(slow, "dying.zip"), never = add(quick, "never.zip"), last = add(quick, "last.zip", provisional: false), folder = last.record.folder
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("mine".utf8).write(to: folder.appendingPathComponent("twin.zip"))
+        c.setReplaces(folder.appendingPathComponent("twin.zip"), for: twin) // chosen in the window, but never confirmed
+        [here, twin, dying].forEach(c.begin)
+        try await wait { here.status == .finished && twin.status == .finished && dying.received > 1_000_000 }
+        c.pause(dying)
+        try await wait { dying.live.phase == .stopped }
+        slow.status = 403
+        c.begin(dying)
+        try await wait { dying.status == .failed }
+        c.setAfter(.shutDown, for: last)
+        c.begin(last)
+        try await wait { goodbye == .shutDown }
+        await quit(c, isAlone: true)
+
+        XCTAssertEqual(try Set(FileManager.default.contentsOfDirectory(atPath: folder.path)), ["last.zip", "here.zip", "twin.zip", "twin (1).zip", "dying.zip.downpour"])
+        for d in [here, twin] { XCTAssertEqual(try Data(contentsOf: d.record.file), quick.body) }
+        XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("twin.zip"), encoding: .utf8), "mine"); XCTAssertEqual(thrownAway, [])
+        c = DownloadCenter(home: home.appendingPathComponent("support"))
+        XCTAssertEqual(Set(c.visible.map(\.id)), [here.id, twin.id, dying.id, last.id]); XCTAssertNil(c[never.id])
+        XCTAssertNotNil(c[here.id]?.record.note, "nobody knows why it is there"); XCTAssertNil(c[last.id]?.record.note)
+        // The other one goes on once there is a link for it.
+        (slow.status, slow.speed) = (200, 0)
+        c.begin(c[dying.id]!)
+        try await wait { c[dying.id]?.status == .finished && c[dying.id]?.record.ready == nil }
+        XCTAssertEqual(try Data(contentsOf: c[dying.id]!.record.file), slow.body)
+    }
+
     func testSameNameFinishingTogether() async throws {
         let server = try MiniServer(size: 300_000)
         let c = center()
