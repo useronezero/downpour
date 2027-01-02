@@ -342,7 +342,7 @@ const within = async (p, tag, f, ...args) => {
 };
 /** Evaluates something on the extension's own side of a page, of which the page knows nothing. Only in Chrome. */
 async function ourSide(p, expression) {
-  let contextId; browser.onEvent(m => { if (m.sessionId === p.sessionId && m.method === 'Runtime.executionContextCreated' && m.params.context.auxData.type === 'isolated') contextId = m.params.context.id; });
+  let contextId; browser.onEvent(m => { if (m.sessionId === p.sessionId && m.method === 'Runtime.executionContextCreated' && m.params.context.auxData.type === 'isolated' && /^chrome-extension:/.test(m.params.context.origin)) contextId = m.params.context.id; }); // Brave has one of its own there
   await p.run('Runtime.disable'); await p.run('Runtime.enable'); await until('the extension’s side of the page', () => contextId); return p.run('Runtime.evaluate', { expression, contextId });
 }
 /** What the user sees of it: { kind: 'button' | 'bar', small, says, rows, menu, at }, or null. */
