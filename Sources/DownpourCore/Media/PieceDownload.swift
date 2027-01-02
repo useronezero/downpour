@@ -111,11 +111,11 @@ final class PieceDownload: PartJob, @unchecked Sendable {
 
     private func tick() {
         lock.withLock {
-            let now = monotonicNow()
+            let now = monotonicNow(), isDiskBusy = workers.contains(where: \.isDiskBusy)
             if Reachability.shared.isOnline { silence += now - tickedAt }
             tickedAt = now
             meter.sample(received, at: now)
-            workers.forEach { $0.meter.sample($0.bytes, at: now); $0.look(at: now) }
+            workers.forEach { $0.meter.sample($0.bytes, at: now); $0.look(at: now, isDiskBusy: isDiskBusy) }
             proven = max(proven, workers.count { $0.isReceiving })
             // After a refusal, test now and then whether the server will allow one more.
             if allowed < Self.most, now > growAt, alive != nil { allowed += 1; growAt = now + 8 }
@@ -254,10 +254,8 @@ final class PieceDownload: PartJob, @unchecked Sendable {
         }
         // The bytes must reach the disk before the note that says they did.
         output.barrier()
-        let notes = try FileHandle(forWritingTo: ledger(t))
-        defer { try? notes.close() }
-        try notes.seekToEnd()
-        do { try notes.write(contentsOf: Data(new.map { Self.line($0) + "\n" }.joined().utf8)) } catch { throw DownloadError.diskFull(needed: 0) }
+        let notes = try PartFile(url: ledger(t), size: nil, startOver: false), lines = Data(new.map { Self.line($0) + "\n" }.joined().utf8)
+        try notes.write(lines, count: lines.count, at: Self.size(ledger(t)) ?? 0)
         lock.withLock {
             pieces[t].replaceSubrange(next.indices, with: new)
             added[t] += new.count
@@ -516,7 +514,7 @@ private final class Worker: SessionGuard, URLSessionDataDelegate, WireUser, @unc
     /// A wire has been cut off in the middle of a piece, so the next one is for URLSession.
     private var avoidsWire = false
     private var waiter: CheckedContinuation<Void, Error>?
-    private var handle: FileHandle?
+    private var output: PartFile?, written: Int64 = 0
     private var failure: DownloadError?
     private var onBytes: ((Int) -> Void)?
     private var answered = false
@@ -562,8 +560,15 @@ private final class Worker: SessionGuard, URLSessionDataDelegate, WireUser, @unc
 
     func close() { session?.invalidateAndCancel(); wire?.close(); interrupt.signal() }
     func abort() { lock.withLock { request = nil; return task }?.cancel(); interrupt.signal() }
+    var isDiskBusy: Bool { lock.withLock { output }?.isBusy == true }
     /// URLSession notices by itself when nothing comes any more. As long as no wire has got a piece from this server, it may be that none ever will.
-    func look(at now: Double) { lock.withLock { request != nil && now - lastAt > (answered || site.map(Wire.isTrusted) == true ? 25 : 5) ? task : nil }?.cancel() }
+    /// - Parameter isDiskBusy: somebody waits for the disk, and all wires for him. That silence isn't the server's.
+    func look(at now: Double, isDiskBusy: Bool) {
+        lock.withLock {
+            if isDiskBusy { lastAt = now }
+            return request != nil && now - lastAt > (answered || site.map(Wire.isTrusted) == true ? 25 : 5) ? task : nil
+        }?.cancel()
+    }
     /// Ends a pause that the speed limit has asked for.
     func goOn() { interrupt.signal() }
 
@@ -571,9 +576,7 @@ private final class Worker: SessionGuard, URLSessionDataDelegate, WireUser, @unc
     ///   - range: what was asked for, if that isn't all of it.
     ///   - isKnown: the server has given out a piece before.
     func fetch(_ request: URLRequest, to file: URL, range: Range<Int64>?, most: Int64, isKnown: Bool, onBytes: @escaping (Int) -> Void) async throws {
-        guard FileManager.default.createFile(atPath: file.path, contents: nil) else { throw DownloadError.cannotWrite("the folder isn’t writable") }
-        let handle = try FileHandle(forWritingTo: file)
-        defer { try? handle.close() }
+        let output = try PartFile(url: file, size: nil, startOver: true)
         var request = request
         request.timeoutInterval = 25
         try await withTaskCancellationHandler {
@@ -581,7 +584,7 @@ private final class Worker: SessionGuard, URLSessionDataDelegate, WireUser, @unc
                 let isInstead = lock.withLock { avoidsWire }, w = isKnown && !isInstead ? overWire(request, range) : nil, t = w ?? overSession(request)
                 let cancelled: Bool = lock.withLock {
                     if Task.isCancelled { return true }
-                    task = t; waiter = c; self.handle = handle; failure = nil; self.onBytes = onBytes; answered = false; self.range = range; room = range.map { Int64($0.count) } ?? most
+                    task = t; waiter = c; self.output = output; written = 0; failure = nil; self.onBytes = onBytes; answered = false; self.range = range; room = range.map { Int64($0.count) } ?? most
                     self.request = w == nil ? nil : request; hasFailed = isInstead; isFirst = true; lastAt = monotonicNow(); site = w == nil && !isInstead ? nil : Site(request.url)
                     return false
                 }
@@ -593,7 +596,7 @@ private final class Worker: SessionGuard, URLSessionDataDelegate, WireUser, @unc
 
     private func settle(_ error: Error?, cancel: Bool = false) {
         let (c, t): (CheckedContinuation<Void, Error>?, (any Errand)?) = lock.withLock {
-            defer { waiter = nil; task = nil; handle = nil; onBytes = nil; request = nil }
+            defer { waiter = nil; task = nil; output = nil; onBytes = nil; request = nil }
             return (waiter, task)
         }
         if cancel { t?.cancel(); interrupt.signal() }
@@ -619,18 +622,19 @@ private final class Worker: SessionGuard, URLSessionDataDelegate, WireUser, @unc
     }
 
     private func take(_ data: Data, of errand: any Errand) {
-        let (h, report) = lock.withLock { () -> (FileHandle?, ((Int) -> Void)?) in
-            guard errand === task else { return (nil, nil) }
+        let (output, at, report) = lock.withLock { () -> (PartFile?, Int64, ((Int) -> Void)?) in
+            guard errand === task else { return (nil, 0, nil) }
             isFirst = false
             lastAt = monotonicNow()
             room -= Int64(data.count)
             if room < 0 { failure = .network("The server sent more than it was asked for.") }
-            return (handle, onBytes)
+            defer { written += Int64(data.count) }
+            return (self.output, written, onBytes)
         }
-        guard let h else { return }
+        guard let output else { return }
         guard lock.withLock({ failure == nil }) else { return errand.cancel() }
-        do { try h.write(contentsOf: data) } catch {
-            lock.withLock { failure = .diskFull(needed: Int64(data.count)) }
+        do { try output.write(data, count: data.count, at: at) } catch {
+            lock.withLock { failure = DownloadError(error) }
             errand.cancel()
             return
         }

@@ -245,6 +245,31 @@ final class PartFileTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: url), Data((0..<36).flatMap { _ in piece }))
     }
 
+    /// The pieces of a video come side by side. Whoever waits for the disk holds up the others, and that is no reason to hang up on anybody.
+    func testPiecesWaitUntilTheDiskIsCleared() async throws {
+        nonisolated(unsafe) let disk = try SmallDisk(); let ask = PartFile.mostRoom, folder = disk.url.appendingPathComponent(UUID().uuidString); defer { PartFile.mostRoom = ask; try? FileManager.default.removeItem(at: folder); disk.giveBack() }
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let pieces = (0..<12).map { Data(repeating: UInt8(200 + $0), count: 1 << 20) }, server = try PageServer(Dictionary(uniqueKeysWithValues: pieces.enumerated().map { ("/\($0.offset).ts", .init(type: "video/mp2t", body: $0.element)) }))
+        func job() -> PieceDownload { PieceDownload([.init(isVideo: true, request: RequestSpec(url: server.base), parts: pieces.indices.map { .init(url: server.base.appendingPathComponent("\($0).ts"), duration: 1) }, container: "ts", id: "x")], work: folder, connections: 4, proxy: nil, limiters: []) }
+        // If macOS has nothing to clear away, it is over at once.
+        try disk.leave(3_000_000)
+        PartFile.mostRoom = { _ in 0 }
+        let start = Date()
+        do { _ = try await job().run {}; XCTFail("there is no room") } catch { if case .diskFull = error as? DownloadError {} else { XCTFail("\(error)") } }
+        XCTAssertLessThan(Date().timeIntervalSince(start), 10)
+        // Nobody who pauses has to wait for that either.
+        PartFile.mostRoom = { _ in 1 << 30 }
+        let paused = Task { try await job().run {} }, late = Date()
+        try await Task.sleep(for: .seconds(1))
+        paused.cancel()
+        _ = await paused.result
+        XCTAssertLessThan(Date().timeIntervalSince(late), 10)
+
+        Thread { usleep(1_500_000); disk.makeRoom() }.start()
+        let files = try await job().run {}
+        XCTAssertEqual(try Data(contentsOf: files[0]), pieces.reduce(Data(), +))
+    }
+
     func testNoRoom() throws {
         let folder = try folder(), url = URL(fileURLWithPath: folder.path)
         let free = Int64(try XCTUnwrap(url.resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage))

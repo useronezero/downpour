@@ -139,7 +139,8 @@ final class PartFile {
     /// - Returns: whether there is still a point in waiting, after a while.
     private func waitsForRoom() -> Bool {
         let now = monotonicNow(), since = fullSince.withLock { since in since ?? { since = now; return now }() }
-        guard now - since < Self.patience, Self.mostRoom(url.deletingLastPathComponent()) >= max(left, 50_000_000) else { return false }
+        // Nobody who pauses has to wait for that.
+        guard now - since < Self.patience, !Task.isCancelled, Self.mostRoom(url.deletingLastPathComponent()) >= max(left, 50_000_000) else { return false }
         usleep(250_000)
         return true
     }
