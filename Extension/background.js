@@ -571,9 +571,12 @@ const keysFor = (item, tab) => { const keys = item ? (caught.get(tab.id)?.keys ?
 const playerOn = tabId => Promise.race([chrome.tabs.sendMessage(tabId, { type: 'has-player' }).catch(() => null), sleep(300)]);
 const START = 'No video found yet. Start playing it, then try again.';
 
-/** The players on a tab, also in the frames, and what each says about itself. `finds` are what they could be showing. */
+/**
+ * The players on a tab, also in the frames, and what each says about itself. `finds` are what they could be showing. A page can have had any number of
+ * frames, most of them for adverts, so those that have loaded one of the finds come first.
+ */
 async function castOf(tab, finds) {
-  const marks = [...new Set(finds.flatMap(f => marksOf(f.url)))].slice(0, 800), frames = [...new Set([0, ...(caught.get(tab.id)?.frames ?? []).map(([id]) => id)])].slice(0, 40);
+  const marks = [...new Set(finds.flatMap(f => marksOf(f.url)))].slice(0, 800), frames = [...new Set([0, ...finds.map(f => f.frame ?? 0), ...(caught.get(tab.id)?.frames ?? []).map(([id]) => id)])].slice(0, 40);
   const ask = frame => Promise.race([chrome.tabs.sendMessage(tab.id, { type: 'who-plays', marks }, { frameId: frame }).catch(() => null), sleep(2500)]);
   return (await Promise.all(frames.map(async frame => { const all = await ask(frame); return Array.isArray(all) ? all.map(p => ({ ...p, frame })) : []; }))).flat().slice(0, 300);
 }

@@ -503,6 +503,15 @@ test('a film in a frame is called like the page that the frame is in', async () 
   assert.deepEqual([await from({ on: 'video', duration: 10, age: 100 }, frame), await from({ tabId: 1 }, popup)], ['A film', 'A film']);
 });
 
+test('a player in a frame is found, however many frames come before or after it', async () => {
+  const player = 'https://player.test/a.m3u8', hears = (m, _, o) => m.type === 'who-plays' && o.frameId === 7 ? [{ n: 1, on: 'video', duration: 6, title: 'Player', marks: [] }] : undefined;
+  for (const [before, after] of [[5, 0], [45, 0], [0, 45], [120, 120]]) {
+    const b = await start({ app: lasts({ [player]: 6, [film(2)]: 10 }), hears }), adverts = (from, n) => { for (let i = 0; i < n; i++) b.heard.onResponseStarted[0]({ requestId: `${from + i}`, url: `https://ads.test/${i}`, method: 'GET', type: 'sub_frame', tabId: 1, frameId: from + i, parentFrameId: 0, statusCode: 200, responseHeaders: [] }); };
+    await b.load({ url: film(2) }); adverts(100, before); await b.load({ url: 'https://player.test/embed', type: 'sub_frame', frameId: 7, parentFrameId: 0 }); await b.load({ url: player, frameId: 7, parentFrameId: 0 }); adverts(300, after); await sleep(20);
+    const { groups } = (await b.connect({ tabId: 1 }, popup)).at(-1); assert.deepEqual(groups.map(g => [g.who.lasts, g.who.title, g.who.place?.frame]).sort(), [['0:06', 'A film', 7], ['0:10', 'Another video on this page', undefined]], `${before} before, ${after} after`);
+  }
+});
+
 test('a page never hears of a picture in a frame, and the popup loads nothing for a private window', async () => {
   const player = 'https://player.test/a.m3u8', poster = 'https://player.test/poster.jpg?key=1', hears = (m, _, o) => m.type === 'who-plays' && o.frameId === 7 ? [{ n: 1, on: 'video', duration: 6, title: 'Holiday', picture: poster, marks: ['nothing'] }] : undefined;
   const open = async (tab, message, sender) => { const b = await start({ app: lasts({ [player]: 6, [film(2)]: 10 }), hears, tabs: [{ id: 1, url: page, title: 'A film', windowId: 1, ...tab }] }); await b.load({ url: 'https://player.test/embed', type: 'sub_frame', frameId: 7 }); await b.load({ url: film(2) }); await b.load({ url: player, frameId: 7 }); return (await b.connect(message, sender)).at(-1).groups.map(g => g.who?.picture).filter(Boolean); };
