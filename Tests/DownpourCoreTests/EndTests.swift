@@ -142,7 +142,7 @@ final class EndTests: XCTestCase {
             return [.say(Data("HTTP/1.1 200 OK\r\nContent-Length: \(body.count)\r\n\r\n".utf8) + body)]
         }
         let parts = (0..<15).map { StreamPlan.Part(url: server.url.deletingLastPathComponent().appendingPathComponent("\($0).ts"), duration: 1) }
-        let job = PieceDownload([.init(isVideo: true, request: RequestSpec(url: server.url), parts: parts, container: "ts", id: "x")], work: folder, connections: 16, proxy: nil, limiters: [], pause: 0.005)
+        let job = PieceDownload([.init(isVideo: true, request: RequestSpec(url: server.url), parts: parts, container: "ts", id: "x")], work: folder, connections: 16, proxy: nil, limiters: [], pause: 0.005, lull: 30)
         let task = Task { do { _ = try await job.run {} } catch { why = error } }, end = Date().addingTimeInterval(60)
         while why == nil, job.snapshot().received < all, Date() < end { try await Task.sleep(for: .milliseconds(20)) }
         XCTAssertNil(why); XCTAssertEqual(job.snapshot().received, all); XCTAssertGreaterThan(asked, 8)

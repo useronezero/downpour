@@ -26,7 +26,7 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     private let keys: KeyCache
     /// The tracks of which some pieces are only encrypted inside. In those, every piece is looked at.
     private let isInside: [Bool]
-    private let patience: Double, isRenewed: Bool, pause: Double
+    private let patience: Double, isRenewed: Bool, pause: Double, lull: Double
 
     private let lock = NSLock()
     // Guarded by `lock`.
@@ -59,8 +59,9 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     ///   - patience: see `EngineOptions`.
     ///   - isRenewed: see `StreamPlan`.
     ///   - pause: half of what a piece has to wait after it has failed for the first time. It is twice as long every time. Tests are in a hurry.
-    init(_ tracks: [StreamPlan.Track], work: URL, connections: Int, proxy: ProxySettings?, limiters: [RateLimiter], patience: Double = 180, isRenewed: Bool = false, pause: Double = 0.25) {
-        self.tracks = tracks; self.work = work; self.connections = connections; self.proxy = proxy; self.limiters = limiters; self.patience = patience; self.isRenewed = isRenewed; self.pause = pause
+    ///   - lull: for how long nothing may come before nobody counts as getting through any more.
+    init(_ tracks: [StreamPlan.Track], work: URL, connections: Int, proxy: ProxySettings?, limiters: [RateLimiter], patience: Double = 180, isRenewed: Bool = false, pause: Double = 0.25, lull: Double = 3) {
+        self.tracks = tracks; self.work = work; self.connections = connections; self.proxy = proxy; self.limiters = limiters; self.patience = patience; self.isRenewed = isRenewed; self.pause = pause; self.lull = lull
         parts = tracks.map { $0.parts ?? [] }
         isInside = parts.map { $0.contains { $0.key?.method.isInside == true } }
         keys = KeyCache(Fetcher(tracks[0].request, proxy: proxy))
@@ -347,7 +348,7 @@ final class PieceDownload: PartJob, @unchecked Sendable {
             if inVain >= max(4, min(connections, allowed)) { inVain = 0; breakUntil = now + min(30, 0.5 * pow(2, Double(breaks))); breaks += 1 }
         }
         // Others are getting through, so it isn't the address, and the server just has a limit.
-        let othersWork = alive.map { now - $0 < 3 } ?? false
+        let othersWork = alive.map { now - $0 < lull } ?? false
         switch e {
         case .http(404) where canDoWithout(place): return t.tries > 3
         case .http(let code):
