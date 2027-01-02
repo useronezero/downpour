@@ -269,8 +269,8 @@ public enum Links {
             if isAsked, plain.isEmpty, text.utf8.count < 20_000 { entered(text).filter { isWebsite($0.host ?? "") }.forEach { add($0, nil, isLoose: true) } }
         }
         if let html, let base = URL(string: "https://nowhere.invalid/") {
-            let page = Links.text(of: html)
-            for r in PageScan.html(page, at: base).references where (r.kind == .link || r.kind == .media) && r.url.host != base.host {
+            let page = Links.text(of: html), scan = PageScan.html(page, at: base)
+            for r in scan.references.filter({ $0.kind == .link || $0.kind == .media }) + scan.extras.filter({ $0.kind == .link }) where r.url.host != base.host {
                 // Some file hosts keep the key to a file behind the "#".
                 add(r.fragment.flatMap { url(r.url.absoluteString + "#" + $0) } ?? r.url, r.text?.trimmingCharacters(in: .whitespacesAndNewlines), isLoose: false)
             }
@@ -314,7 +314,8 @@ public enum Links {
         guard text.range(of: #"<(a|img|html|body)[\s>]"#, options: [.regularExpression, .caseInsensitive]) != nil else { return find(in: text).map { .init(request: RequestSpec(url: $0)) } }
         // A saved web page. Addresses that only make sense on the original site can't be used.
         var seen = Set<URL>()
-        return PageScan.html(text, at: URL(string: "https://nowhere.invalid/")!).references.map(\.url).filter { $0.host != "nowhere.invalid" && seen.insert($0).inserted }.map { .init(request: RequestSpec(url: $0)) }
+        let page = PageScan.html(text, at: URL(string: "https://nowhere.invalid/")!)
+        return (page.references + page.extras.filter { $0.kind == .link }).map(\.url).filter { $0.host != "nowhere.invalid" && seen.insert($0).inserted }.map { .init(request: RequestSpec(url: $0)) }
     }
 
     /// Each download is an address between a line with "<" and one with ">", followed by what the browser
@@ -328,7 +329,8 @@ public enum Links {
             if line == ">" { if let current { result.append(current) }; isInside = false; current = nil; continue }
             guard isInside else { continue }
             guard current != nil else {
-                if let url = find(in: line).first { current = .init(request: RequestSpec(url: url)) }
+                // Exactly this one, so "[01-12]" belongs to its name.
+                if let url = url(line), isOurs(url) { current = .init(request: RequestSpec(url: url)) }
                 continue
             }
             guard let colon = line.firstIndex(of: ":") else { continue }

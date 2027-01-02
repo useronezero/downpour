@@ -586,6 +586,13 @@ final class ParsingTests: XCTestCase {
         let record = Record(request: offer.request, page: offer.page, name: "one.zip", folder: URL(fileURLWithPath: "/tmp"), category: "other", part: URL(fileURLWithPath: "/tmp/x"))
         XCTAssertEqual(String(decoding: Links.export([record], forIDM: false), as: UTF8.self), "https://example.com/one.zip\n")
         XCTAssertEqual(Links.offers(in: Links.export([record], forIDM: true)).first?.request.referrer, "https://example.com/page?a=1")
+        // In such a list, every address is exactly what it says. Nobody has written a pattern there.
+        let named = "<\r\nhttps://example.com/Show%20[01-12].rar\r\n>\r\n<\r\nmagnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Rain\r\n>\r\n<\r\nfile:///etc/passwd\r\n>\r\n"
+        XCTAssertEqual(Links.offers(in: Data(named.utf8)).map(\.request.url.absoluteString), ["https://example.com/Show%20%5B01-12%5D.rar", "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Rain"])
+        // Links to FTP servers on a saved page, and in a piece of one that was copied.
+        let old = "<html><a href='ftp://example.com/pub/one.zip'>One</a> <a href='https://example.com/two.zip'>two</a> <a href='/three.zip'>three</a> <a href='mailto:a@example.com'>mail</a></html>"
+        XCTAssertEqual(Set(Links.offers(in: Data(old.utf8)).map(\.request.url.absoluteString)), ["ftp://example.com/pub/one.zip", "https://example.com/two.zip"])
+        XCTAssertEqual(Set(Links.copied(text: nil, html: Data(old.utf8), settings: Settings(), desk: ServiceDesk()).map(\.url.absoluteString)), ["ftp://example.com/pub/one.zip", "https://example.com/two.zip"])
     }
 
     func testPagesWithVideos() {
