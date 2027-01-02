@@ -1219,6 +1219,36 @@ final class CenterTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: other.appendingPathComponent("file.zip")), server.body)
     }
 
+    /// The browser has given up its own copy, and the link may work only once. So nothing is thrown away because somebody takes a while to choose a folder on another disk.
+    func testAnotherDiskIsChosenLate() async throws {
+        let server = try MiniServer(size: 6_000_000), fragile = try MiniServer(size: 6_000_000), c = center(), other = URL(fileURLWithPath: "/dev"), elsewhere = home.appendingPathComponent("Elsewhere") // nothing is written on the other disk
+        (server.speed, fragile.speed, fragile.sendsAll) = (100_000, 60_000, true)
+        c.settings.connections = 4
+        func ask(_ s: MiniServer, until isSoFar: @escaping (Download) -> Bool) async throws -> Download { let d = c.add(.init(request: RequestSpec(url: s.url)), provisional: true); c.begin(d); try await wait { isSoFar(d) }; return d }
+        let late = try await ask(server) { $0.received > 1_000_000 }, part = late.record.part
+        c.confirm(late, name: "late.zip", folder: other, later: true)
+        try await wait { late.status == .queued && late.live.phase == .stopped }
+        XCTAssertTrue(late.record.part == part && late.record.folder == other && FileManager.default.fileExists(atPath: part.path)); XCTAssertGreaterThan(late.received, 1_000_000)
+        // This one would begin again wherever it is.
+        let whole = try await ask(fragile) { $0.resumable == false && $0.received > 0 }, job = whole.job
+        c.confirm(whole, name: "whole.zip", folder: other, later: false)
+        XCTAssertTrue(whole.isRunning && whole.job === job && whole.record.folder == other)
+        c.remove([whole], deleteFiles: false)
+        // Of this one, there is hardly anything, and a copy of all of it would take longer.
+        c.settings.connections = 1
+        let early = try await ask(server) { $0.received > 0 }
+        XCTAssertLessThan(early.received, 600_000)
+        c.confirm(early, name: "early.zip", folder: other, later: true)
+        try await wait { early.status == .queued && early.live.phase == .stopped }
+        XCTAssertEqual(early.record.part.path, "/dev/early.zip.downpour"); XCTAssertEqual(early.received, 0)
+
+        c.move(late, to: elsewhere)
+        server.speed = 0
+        c.startNow(late)
+        try await wait { late.status == .finished && late.record.ready == nil }
+        XCTAssertEqual(try Data(contentsOf: elsewhere.appendingPathComponent("late.zip")), server.body)
+    }
+
     func testNamesThatDifferOnlyInCase() async throws {
         let site = try PageServer(["/a/Readme.txt": .init(type: "text/plain", body: Data(repeating: 65, count: 70_000)), "/b/README.txt": .init(type: "text/plain", body: Data(repeating: 66, count: 90_000))])
         let c = center()
@@ -1494,6 +1524,17 @@ final class CenterTests: XCTestCase {
         try await wait { FileManager.default.fileExists(atPath: volume.appendingPathComponent("moved.zip").path) }
         XCTAssertEqual(try Data(contentsOf: volume.appendingPathComponent("moved.zip")), server.body)
 
+        // Most of it was here before the user chose the other disk. Then it goes on where it is, and is copied in the end.
+        let late = c.add(.init(request: RequestSpec(url: server.url)), provisional: true)
+        c.begin(late)
+        try await wait { late.received > 1_000_000 }
+        let had = late.received
+        c.confirm(late, name: "late.zip", folder: volume, later: false)
+        XCTAssertGreaterThanOrEqual(late.received, had)
+        try await wait { late.status == .finished && late.record.ready == nil }
+        XCTAssertEqual(try Data(contentsOf: volume.appendingPathComponent("late.zip")), server.body)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: late.record.part.path))
+
         // It was complete before the user chose the other disk.
         server.speed = 0
         let quick = c.add(.init(request: RequestSpec(url: server.url)), provisional: true)
@@ -1513,7 +1554,7 @@ final class CenterTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: pair[0].record.file).count, server.body.count)
         XCTAssertEqual(try Data(contentsOf: pair[1].record.file).count, other.body.count)
         for d in pair { try FileManager.default.removeItem(at: d.record.file) }
-        for n in ["moved.zip", "quick.zip"] { try FileManager.default.removeItem(at: volume.appendingPathComponent(n)) }
+        for n in ["moved.zip", "late.zip", "quick.zip"] { try FileManager.default.removeItem(at: volume.appendingPathComponent(n)) }
 
         c.settings.sortByCategory = false
         c.settings.folder = path

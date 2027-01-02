@@ -275,7 +275,7 @@ public final class DownloadCenter {
             d.record.source = .service(order: order)
             (d.job as? ServiceDownload)?.decide(files)
         }
-        let isElsewhere = isOnAnotherDisk(d, than: folder)
+        let isElsewhere = isOnAnotherDisk(d, than: folder) && !isWellUnderWay(d, stops: later)
         // Until the server has answered, there is only the link to go by, and that may not say what kind of file it is.
         if d.record.source == nil, d.record.version == nil, name != d.record.name, nameIsGuess(d) { d.typed = name }
         d.record.name = FileNaming.sanitize(self.name(of: d, typed: name))
@@ -305,6 +305,15 @@ public final class DownloadCenter {
         if d.record.source == nil, d.status == .failed, case .cannotWrite? = d.record.error, d.record.received == 0 { return folder != d.record.folder }
         // The disk that is full is the one with the unfinished file on it, whatever folder has been chosen since.
         return d.growsInItsFolder && Self.volume(folder) != Self.volume(d.record.source == nil && d.lacksRoom != nil ? d.record.part : d.record.folder)
+    }
+
+    /// Whether it is less trouble to copy the whole file at the end than to fetch again what has arrived, if the link works a second time at all. A server
+    /// that only sends it from the beginning may have to make it anew. What a link service gets isn't fetched again but taken along, and everything else
+    /// waits for that. Where nothing more can be saved, there is no choice.
+    private func isWellUnderWay(_ d: Download, stops: Bool) -> Bool {
+        if case .cannotWrite? = d.record.error { return false }
+        if d.lacksRoom != nil { return false }
+        return d.resumable == false ? d.isRunning && !stops : d.received > min(d.record.source == nil ? 500_000_000 : 50_000_000, (d.total ?? .max) / 10)
     }
 
     /// Finishing on another disk would mean copying the whole file at the end, so it goes there now.
