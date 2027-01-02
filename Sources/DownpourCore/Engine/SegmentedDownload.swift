@@ -41,6 +41,10 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     // Confined to `queue`.
     private enum RangeSupport { case unknown, yes, no }
     private var ranges = RangeSupport.unknown
+    /// The server says that it gives out parts, but nobody has asked for one yet.
+    private var promisesRanges = false
+    /// Whether somebody else could go on where one has stopped.
+    private var canGoOn: Bool { ranges == .yes || ranges == .unknown && promisesRanges }
     private var connections: [Connection] = []
     /// Never reused, so a late packet from a replaced connection can't pass for a new one's.
     private var nextIndex = 0
@@ -377,7 +381,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         var evicted: Int?, isLate = false
         let isAlone = allowed == 1
         let found: Bool = lock.withLock {
-            guard map != nil else { return true } // the first request asks for everything
+            guard map != nil else { return !validated } // the first request asks for everything, and once it has an answer, nobody can help it
             // A server that puts up with one connection only often counts the requests as well. So this one gets all that comes behind its range. Where they
             // certainly are counted, everybody does, and nobody shares what somebody else will have in a few seconds.
             if !isAlone, let mine = map!.segment(ownedBy: c.index), !mine.isDone { return true }
@@ -516,9 +520,10 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     }
 
     /// Connections that have been silent for longer than this server usually needs, with the patience that they were given.
-    /// At the end of a file, everybody would be waiting for them. Call with `lock` held.
+    /// At the end of a file, everybody would be waiting for them. But only where somebody else can go on in the middle. Anywhere else, a second one
+    /// would begin at the front again, and what has come would be lost, or worse, mixed with that. Call with `lock` held.
     private func overdue(isTail: Bool = false) -> [Int: Double] {
-        guard !isLimited, !answerTimes.isEmpty else { return [:] }
+        guard ranges == .yes, !isLimited, !answerTimes.isEmpty else { return [:] }
         let now = monotonicNow(), usual = Self.usual(answerTimes)
         return Dictionary(uniqueKeysWithValues: connections.filter { c in
             c.isBusy && c.isTail == isTail && !c.isSleeping && c.reason == nil && now - c.lastActivity > min(options.stallTimeout, max(c.answered ? 3 : 1.5, usual * 2 * c.patience))
@@ -699,8 +704,9 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         if lock.withLock({ map == nil }) {
             c.failure = establish(candidate, size: candidate.total)
             guard c.failure == nil else { return false }
-            let refuses = http.value(forHTTPHeaderField: "Accept-Ranges")?.lowercased() == "none"
-            ranges = candidate.total == nil || refuses || !sendRangeHeader ? .no : .unknown
+            let says = http.value(forHTTPHeaderField: "Accept-Ranges")?.lowercased()
+            promisesRanges = says == "bytes"
+            ranges = candidate.total == nil || says == "none" || !sendRangeHeader ? .no : .unknown
             c.becameWhole()
             begin(on: c)
             return true
@@ -1232,7 +1238,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             if c.answered { c.meter.sample(bytes, at: now) }
             guard !c.isSleeping else { continue }
             let patience: Double
-            if c.answered { patience = anyReceiving ? options.stallTimeout : options.stallTimeout * 2 }
+            // Whoever hangs up on a server that can't go on in the middle loses everything. To sit out a pause costs nothing.
+            if c.answered { patience = !canGoOn ? options.longestPause : anyReceiving ? options.stallTimeout : options.stallTimeout * 2 }
             else { patience = !validated ? min(options.firstAnswerTimeout, isSecond ? 15 : .infinity) : anyReceiving ? options.stallTimeout : options.stallTimeout * 1.5 }
             if quiet > patience { c.cancel(.stalled) }
         }

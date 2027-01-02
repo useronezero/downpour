@@ -162,6 +162,8 @@ public struct EngineOptions: Sendable {
     public var patience: Double = 180
     /// Seconds without data before a connection is replaced.
     public var stallTimeout: Double = 10
+    /// The same where that would mean to begin again. Most servers give up by themselves after a minute, so after this, it is dead.
+    public var longestPause: Double = 90
     /// Seconds to wait for the first answer. Some servers build the file on demand.
     public var firstAnswerTimeout: Double = 60
     public var proxy: ProxySettings?

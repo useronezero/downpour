@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { serveFTP } from './ftp-server.mjs';
 import { slack } from '../slack.mjs';
 import { serve, Content } from './hostile-server.mjs';
@@ -75,6 +76,23 @@ const tests = {
   async 'unknown size, chunked'() {
     const s = await serve({ size: 5 * MB + 123, chunked: true, noRange: true });
     same(await run('chunked', [s.url + '/f.bin']), s.sha());
+  },
+  /// The server is looking for the next file, or the Wi-Fi stutters. What can't be taken up again is worth waiting for, and nobody else may begin it a second time.
+  async 'a pause where everything comes in one go'() {
+    const none = { 'accept-ranges': 'none' }, all = await Promise.all([['chunked', { chunked: true }], ['chunked, one connection', { chunked: true }, '-n', '1'], ['until it hangs up', { chunked: 'not even' }], ['HTTP/2', { chunked: true, h2: true }], ['with a length', { headers: none }], ['nobody knows whether it can', {}, '-n', '1']].map(async ([name, more, ...args], i) => {
+      const s = await serve({ size: 4 * MB, noRange: true, pause: { at: 2 * MB, for: 4500 }, ...more }), r = await run(`pause1-${i}`, [s.url + '/f.bin', ...args]);
+      same(r, s.sha()); check(s.stats.log.length === 1 && s.stats.pauses === 1, `${name}: asked ${s.stats.log.length} times`); return `${name} ${r.seconds.toFixed(1)}s`;
+    }));
+    return all.join(', ');
+  },
+  async 'a connection that is dead, where everything comes in one go'() {
+    const all = await Promise.all([{ chunked: true }, { headers: { 'accept-ranges': 'none' } }].map(async (more, i) => {
+      const s = await serve({ size: 4 * MB, noRange: true, pause: { at: 2 * MB, for: 1e6, times: 1 }, ...more }), r = await run(`pause2-${i}`, [s.url + '/f.bin', '--pause', '1.5', '-n', '1']);
+      same(r, s.sha()); check(s.stats.log.length === 2, `asked ${s.stats.log.length} times`); return `${r.seconds.toFixed(1)}s`;
+    }));
+    // This one says that it can go on in the middle. So nobody has to wait for long, and nothing comes twice.
+    const s = await serve({ size: 4 * MB, lazyRange: true, pause: { at: 2 * MB, for: 1e6, times: 1 } }), r = await run('pause3', [s.url + '/f.bin', '--stall', '1', '-n', '1']);
+    same(r, s.sha()); check(s.stats.sent < 5 * MB && r.seconds < 20, `${s.stats.sent} bytes, ${r.seconds} s`); return `${all.join(', ')}, ${r.seconds.toFixed(1)}s`;
   },
   async 'a link that only works once'() {
     const all = await Promise.all([['page', 10 * MB], [403, 10 * MB], ['hang', 10 * MB], ['page']].map(async ([once, perConn], i) => {
