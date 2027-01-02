@@ -522,8 +522,6 @@ final class MP4Tests: XCTestCase {
         for (name, file) in [("at the front", front.replacing("avc1", "avc3")), ("at the front of a complete file", whole.replacing("avc1", "avc3")), ("only in the pictures", inside.inPieces)] {
             let url = folder.appendingPathComponent("a.mp4")
             try file.write(to: url)
-            let before = try await count(url)
-            XCTAssertEqual(before, 0, "macOS plays both names now, so this could go")
             let result = try await Muxer.mux([.init(url: url, container: "mp4", isVideo: true)], in: folder), n = try await count(result)
             XCTAssertEqual(n, clip.pictures.count, name)
         }
