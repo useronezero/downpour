@@ -124,6 +124,35 @@ final class StreamTests: XCTestCase {
         XCTAssertNil(try Data(contentsOf: home.appendingPathComponent("support/downloads.json")).range(of: Data("secret".utf8)))
     }
 
+    /// Some servers hand out a cookie with the playlist, and only who brings it along gets the rest. Whoever pastes an address has no browser that does that for them.
+    func testACookieThatComesWithThePlaylist() async throws {
+        let film = Clip(seed: 7), pass = ["Set-Cookie": "pass=42; Path=/"], lock = Lock(), whole = try joined(film), pieces = (0..<12).map { "film/\($0).m4s" }
+        func manifest(_ inside: String) -> PageServer.Reply { .init(type: "application/dash+xml", body: Data("<MPD mediaPresentationDuration='PT1.6S'><Period><AdaptationSet mimeType='video/mp4'><Representation id='1' bandwidth='1000'>\(inside)</Representation></AdaptationSet></Period></MPD>".utf8), headers: pass) }
+        var replies = film.replies(at: "film").merging(film.replies(at: "inner")) { a, _ in a }
+        replies["/film/whole.mp4"] = .init(type: "video/mp4", body: film.whole)
+        // Everything up to here takes the cookie, and what follows hands it out: a playlist, an overview, a server on the way, and manifests.
+        let needs = replies.mapValues { _ in "pass=42" }
+        var closed = String(decoding: film.files["list.m3u8"]!, as: UTF8.self).replacingOccurrences(of: "URI=\"", with: "URI=\"film/")
+        closed = closed.replacingOccurrences(of: "#EXTINF:0.133,\n0.m4s", with: "#EXT-X-KEY:METHOD=AES-128,URI=\"film/key\",IV=0x\(lock.iv.map { String(format: "%02x", $0) }.joined())\n#EXTINF:0.133,\n0.m4s").replacingOccurrences(of: ".133,\n", with: ".133,\nclosed/")
+        for name in film.files.keys where name.hasSuffix(".m4s") { replies["/closed/\(name)"] = .init(type: "video/mp4", body: try lock.whole(film.files[name]!, "AES-128")) }
+        replies["/film/key"] = .init(type: "application/octet-stream", body: lock.key)
+        replies["/list.m3u8"] = .init(type: "application/vnd.apple.mpegurl", body: Data(closed.utf8), headers: pass)
+        replies["/all.m3u8"] = .init(type: "application/vnd.apple.mpegurl", body: Data("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=9000,RESOLUTION=1920x1080\ninner/list.m3u8\n".utf8), headers: pass)
+        replies["/go.m3u8"] = .init(body: Data(), headers: pass.merging(["Location": "/inner/list.m3u8"]) { a, _ in a }, status: 302)
+        replies["/pieces.mpd"] = manifest("<SegmentList duration='1'><Initialization sourceURL='film/head.mp4'/>\(pieces.map { "<SegmentURL media='\($0)'/>" }.joined())</SegmentList>")
+        replies["/whole.mpd"] = manifest("<BaseURL>film/whole.mp4</BaseURL>")
+        let server = try PageServer(replies, needs: needs.merging(["/film/key": "pass=42", "/closed/5.m4s": "pass=42"]) { a, _ in a }), home = home!
+        @Sendable func at(_ address: String) -> URL { server.base.appendingPathComponent(address) }
+        @Sendable func fetch(_ address: String, _ source: MediaSource) async -> Data {
+            do { return try await Data(contentsOf: StreamDownload(spec: RequestSpec(url: at(address)), source: source, work: home.appendingPathComponent(UUID().uuidString)).run()) } catch { XCTFail("\(address): \(error)"); return Data() }
+        }
+        async let list = fetch("list.m3u8", .hls(playlist: at("list.m3u8"), audio: nil)), all = fetch("all.m3u8", .hls(playlist: at("inner/list.m3u8"), audio: nil)), go = fetch("go.m3u8", .hls(playlist: at("go.m3u8"), audio: nil))
+        async let parts = fetch("pieces.mpd", .dash(manifest: at("pieces.mpd"), video: "1", audio: nil)), one = fetch("whole.mpd", .dash(manifest: at("whole.mpd"), video: "1", audio: nil))
+        for (name, film) in await [("a playlist, with a key", list), ("an overview", all), ("a server on the way", go), ("a manifest with pieces", parts), ("a manifest with a single file", one)] { XCTAssertEqual(film, whole, name) }
+        // Nobody asks an overview for no reason.
+        XCTAssertEqual(server.requests.filter { $0 == "/all.m3u8" }.count, 1)
+    }
+
     /// What it should be in the end.
     private func joined(_ clip: Clip) throws -> Data {
         let work = home.appendingPathComponent("expected"), whole = home.appendingPathComponent("whole.mp4")

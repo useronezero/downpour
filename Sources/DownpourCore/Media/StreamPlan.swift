@@ -75,6 +75,8 @@ public final class Fetcher: @unchecked Sendable {
     let spec: RequestSpec
     private let border: Border?
     private let session: URLSession
+    /// The cookies that servers have handed out since.
+    private let given: Cookies
     /// No playlist is anywhere near as long.
     private static let most = 32 << 20
 
@@ -90,7 +92,16 @@ public final class Fetcher: @unchecked Sendable {
         c.timeoutIntervalForRequest = 20
         // For servers that send a byte now and then.
         c.timeoutIntervalForResource = 600
-        session = URLSession(configuration: c, delegate: border.map { Guide(spec, $0) } ?? SessionGuard(spec), delegateQueue: nil)
+        let given = Cookies(RequestSpec(url: spec.url)), watch: SessionGuard = border.map { Guide(spec, $0, given) } ?? Collector(spec, given)
+        self.given = given
+        session = URLSession(configuration: c, delegate: watch, delegateQueue: nil)
+    }
+
+    /// Whoever asks for what a playlist names. Some servers only let those in who bring along the cookie that came with it.
+    var visitor: RequestSpec {
+        var r = spec
+        r.cookies += given.all.map { BrowserCookie(name: $0.name, value: $0.value, domain: $0.domain, path: $0.path, secure: $0.isSecure, hostOnly: !$0.domain.hasPrefix(".")) }
+        return r
     }
 
     deinit { session.invalidateAndCancel() }
@@ -139,6 +150,7 @@ public final class Fetcher: @unchecked Sendable {
     private func open(_ request: URLRequest) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
         let (body, response) = try await session.bytes(for: request)
         guard let http = response as? HTTPURLResponse else { throw DownloadError.network("Unexpected answer.") }
+        given.keep(from: http, by: nil)
         return (body, http)
     }
 
@@ -152,18 +164,42 @@ public final class Fetcher: @unchecked Sendable {
     }
 }
 
+/// Also keeps the cookies that somebody hands out on the way.
+private final class Collector: SessionGuard, @unchecked Sendable {
+    private let cookies: Cookies
+    init(_ spec: RequestSpec, _ cookies: Cookies) { self.cookies = cookies; super.init(spec) }
+
+    override func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        cookies.keep(from: response, by: nil)
+        super.urlSession(session, task: task, willPerformHTTPRedirection: response, newRequest: request, completionHandler: completionHandler)
+    }
+}
+
 extension StreamPlan {
     static func make(_ source: MediaSource, as visitor: RequestSpec, isFresh: Bool = false, proxy: ProxySettings?) async throws -> StreamPlan {
         let fetcher = Fetcher(visitor, proxy: proxy)
         do {
             switch source {
             case .hls(let playlist, let audio):
-                async let picture = hlsTrack(playlist, isVideo: true, fetcher)
-                async let sound = audio == nil ? nil : hlsTrack(audio!, isVideo: false, fetcher)
-                return try await StreamPlan(tracks: [picture] + (sound.map { [$0] } ?? []))
+                func look() async throws -> [Track] {
+                    async let picture = hlsTrack(playlist, isVideo: true, fetcher)
+                    async let sound = audio == nil ? nil : hlsTrack(audio!, isVideo: false, fetcher)
+                    return try await [picture] + (sound.map { [$0] } ?? [])
+                }
+                var tracks: [Track]
+                do { tracks = try await look() } catch let e as DownloadError {
+                    // The overview that names them may hand out a cookie for them.
+                    let before = fetcher.visitor
+                    guard [.http(401), .http(403)].contains(e), visitor.url != playlist, (try? await fetcher.get(visitor.url)) != nil, fetcher.visitor != before else { throw e }
+                    tracks = try await look()
+                }
+                // Both bring along the same, or their pieces wouldn't be fetched side by side.
+                let who = fetcher.visitor
+                for i in tracks.indices { tracks[i].request = who }
+                return StreamPlan(tracks: tracks)
 
             case .dash(let manifest, let video, let audio):
-                let (data, http) = try await fetcher.get(manifest), mpd = try DASHManifest(data, base: http.url ?? manifest)
+                let (data, http) = try await fetcher.get(manifest), mpd = try DASHManifest(data, base: http.url ?? manifest), visitor = fetcher.visitor
                 if mpd.isLive { throw DownloadError.unsupported("This is a live stream. Only finished videos can be downloaded.") }
                 let tracks = try [(video, true), (audio, false)].compactMap { id, isVideo -> Track? in
                     guard let id, let r = mpd.representations.first(where: { $0.id == id && ($0.kind == .video) == isVideo }) else { return nil }
@@ -222,7 +258,7 @@ extension StreamPlan {
         }
         guard !parts.isEmpty else { throw DownloadError.unsupported("This playlist is empty.") }
         let ext = list.segments.first?.url.pathExtension.lowercased() ?? ""
-        return Track(isVideo: isVideo, request: fetcher.spec, parts: parts, container: currentMap != nil ? "mp4" : ["aac", "mp3", "ac3", "vtt"].contains(ext) ? ext : "ts")
+        return Track(isVideo: isVideo, request: fetcher.visitor, parts: parts, container: currentMap != nil ? "mp4" : ["aac", "mp3", "ac3", "vtt"].contains(ext) ? ext : "ts")
     }
 }
 
