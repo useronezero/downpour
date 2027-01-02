@@ -315,6 +315,19 @@ const tests = {
     const s = await serve({ size: 2 * MB, gzip: true });
     same(await run('gzip', [s.url + '/f.bin']), s.sha());
   },
+  async 'parts of a packed file'() {
+    // It is unpacked on the way, and its parts are numbered as if it weren't.
+    const text = Buffer.from(Array.from({ length: 60000 }, (_, i) => `line ${i}, ${(i * 7919) % 10007}\n`).join('')), packed = zlib.gzipSync(text), want = crypto.createHash('sha256').update(text).digest('hex');
+    check(packed.length < text.length * 0.6 && packed.length > 200000, 'no good');
+    for (const [name, ...args] of [['export.csv'], ['export.csv.gz', '-n', '1'], ['data.json', '-l', String(2 * MB)]]) { const s = await serve({ packed, type: 'text/csv' }), r = await run(name, [`${s.url}/${name}`, ...args]); same(r, want); check(r.note === '', r.note); }
+    // Many servers say that of archives as well, and macOS leaves those as they are. They still come in parts.
+    const t = await serve({ packed, type: 'application/x-gzip', encoding: 'x-gzip' }), u = await run('archive.tar.gz', [t.url + '/archive.tar.gz']);
+    same(u, crypto.createHash('sha256').update(packed).digest('hex')); check(u.resumable === true && u.total === packed.length, `${u.resumable}, ${u.total}`);
+    // What an older version has kept of it is cut off as well.
+    const s = await serve({ packed, type: 'text/csv' }), out = path.join(dir, 'kept.csv'); fs.writeFileSync(out + '.part', text.subarray(0, 100000));
+    fs.writeFileSync(out + '.state', JSON.stringify({ map: { total: packed.length, segments: [[0, packed.length, 100000]] }, etag: '"v1"', lastModified: 'Mon, 01 Jan 2024 00:00:00 GMT', finalURL: s.url + '/kept.csv' }));
+    same(await run('kept.csv', [s.url + '/kept.csv']), want);
+  },
   async 'mirrors disagree about ETag'() {
     const s = await serve({ size: 20 * MB, etagFlap: true, perConn: 2 * MB });
     const r = await run('etag', [s.url + '/f.bin']);

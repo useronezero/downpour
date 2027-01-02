@@ -634,7 +634,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         if c.isTail {
             let whole = lock.withLock { map?.total }
             let r = ContentRange(http.value(forHTTPHeaderField: "Content-Range"))
-            let ok = http.statusCode == 206 && r?.start == c.from && (r?.total == nil || r?.total == whole)
+            let ok = http.statusCode == 206 && r?.start == c.from && (r?.total == nil || r?.total == whole) && !Self.isPacked(http)
             let isBusy = Self.isBusy(http)
             if ranges == .unknown, ok || !isBusy { ranges = ok ? .yes : .no }
             if !ok, !isBusy { c.failure = .cannotResume }
@@ -680,10 +680,11 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         }
         var candidate = ResourceInfo(http)
         candidate.total = r.total
+        let isPacked = Self.isPacked(http)
 
         guard let expected = lock.withLock({ map?.total }) else {
-            // Nobody knows how much is missing after the part that was asked for. So ask for the whole file.
-            if r.total == nil, c.to != nil {
+            // Nobody knows how much is missing after the part that was asked for, or where these bytes belong once they are unpacked. So ask for the whole file.
+            if isPacked || r.total == nil && c.to != nil {
                 sendRangeHeader = false
                 c.reason = .reconfigured
                 return false
@@ -695,6 +696,14 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             return true
         }
         if let total = r.total, total != expected { c.failure = .fileChanged; return false }
+        if isPacked {
+            if validated { c.failure = .network("A mirror has a different version of the file."); return false }
+            // What has been noted down came in the same way, and is no good.
+            startOver()
+            sendRangeHeader = false
+            queue.async { self.fill() }
+            return false
+        }
         if validated {
             // Mirrors behind one name often disagree about ETags for identical files, so an ETag
             // alone doesn't disqualify a connection. A different date as well does.
@@ -707,6 +716,12 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         ranges = .yes
         succeeded(c)
         return true
+    }
+
+    /// Whether the server counts in packed bytes, and macOS unpacks them before anybody gets to see them. It does so even if nobody has asked for it. Only then
+    /// it can't say how many there will be. Many a server calls an archive packed, and macOS leaves that as it is.
+    private static func isPacked(_ http: HTTPURLResponse) -> Bool {
+        http.expectedContentLength < 0 && !["", "identity"].contains(http.value(forHTTPHeaderField: "Content-Encoding")?.lowercased() ?? "")
     }
 
     private func acceptWhole(_ http: HTTPURLResponse, on c: Connection) -> Bool {
