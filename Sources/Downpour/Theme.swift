@@ -88,6 +88,7 @@ enum Words {
     }
 
     @MainActor static func status(_ d: Download) -> String {
+        if let disk = d.missingDisk, d.status == .queued || d.status == .running { return "The disk “\(disk)” isn’t connected" }
         switch d.status {
         case .finished: return d.record.ready == nil && !d.isMoving ? "Finished" : "Moving it to its folder"
         case .queued:

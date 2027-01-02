@@ -146,6 +146,8 @@ public final class Download: Identifiable {
     /// Brought up to date once a second. Nobody can read numbers that change faster than that.
     private var pace: (speed: Double, eta: TimeInterval?) = (0, nil)
     func notePace() { pace = (live.speed, live.eta) }
+    /// The name of the disk that it waits for, because nobody has connected it.
+    public internal(set) var missingDisk: String?
     /// What the server says it is.
     public internal(set) var mime: String?
     /// A web page is coming where a file should be, and nobody has said that they want it. If it is none after all, everything is fine.

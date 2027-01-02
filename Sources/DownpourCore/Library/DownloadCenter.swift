@@ -93,6 +93,12 @@ public final class DownloadCenter {
     @ObservationIgnored private var entries: [Site: (id: UUID, at: Double)] = [:]
     /// Those that were turned away, perhaps only because of others, and what the server said. They have no job until they ask again.
     @ObservationIgnored private var turnedAway: [UUID: DownloadError] = [:]
+    /// Those that couldn't be saved, perhaps only because their disk is gone, what was said then, and when that was. They have no job until it is clear.
+    @ObservationIgnored private var unsaved: [UUID: (error: DownloadError, at: Double)] = [:]
+    /// Since when a queue has had nothing to do but to wait for a disk.
+    @ObservationIgnored private var stranded: [String: Double] = [:]
+    /// For how long a disk may be away before somebody has to know.
+    @ObservationIgnored var diskPatience: TimeInterval = 10
     /// Downloads that were started together. All of them end with one message, and not each with its own.
     private struct Batch { var queue: String?; var ids: Set<UUID> }
     @ObservationIgnored private var batches: [Batch] = []
@@ -185,6 +191,8 @@ public final class DownloadCenter {
         guard settings.resumeAtLaunch else { return pausedQueues.formUnion(goOn.subtracting(runningQueues)) }
         list.filter { isOnItsOwn($0, atWork.union(over)) }.forEach(begin)
         goOn.forEach(run)
+        // These go on as soon as their disk is there.
+        for d in downloads where d.status == .failed { if let disk = Self.disk(of: place(of: d)), d.record.error == Self.isAway(disk) { d.missingDisk = disk } }
     }
 
     /// Whether it goes on by itself, and not when its queue does. Somebody can have started one by hand while its queue wasn't at work. But what was only
@@ -526,7 +534,8 @@ public final class DownloadCenter {
         // One that has been removed can still have something waiting to be done with it.
         guard d.job == nil, d.status != .finished, downloads.contains(where: { $0 === d }) else { return }
         taken.remove(d.id); spared.remove(d.id)
-        turnedAway[d.id] = nil
+        turnedAway[d.id] = nil; unsaved[d.id] = nil
+        if d.missingDisk != nil { d.missingDisk = nil }
         if let wish = calledOff, wish.ids.contains(d.id) {
             calledOff = nil
             // Unless the queue has been told otherwise since, or that was the evening before.
@@ -621,9 +630,47 @@ public final class DownloadCenter {
         return Self.isDiskThere(file) ? file : nil
     }
 
-    private nonisolated static func isDiskThere(_ file: URL) -> Bool {
+    private nonisolated static func isDiskThere(_ file: URL) -> Bool { missingDisk(of: file) == nil }
+
+    /// The name of the disk that it is on, unless that is the startup disk.
+    private nonisolated static func disk(of file: URL) -> String? {
         let path = file.standardizedFileURL.pathComponents
-        return path.count < 3 || path[1] != "Volumes" || FileManager.default.fileExists(atPath: "/Volumes/" + path[2])
+        return path.count > 2 && path[1] == "Volumes" ? path[2] : nil
+    }
+    /// The same if that disk isn't connected. One in the network can take minutes to answer, so this only asks macOS which ones there are.
+    nonisolated static func missingDisk(of file: URL, among disks: Set<String>? = nil) -> String? {
+        guard let disk = disk(of: file), !(disks ?? connected()).contains("/Volumes/\(disk)".lowercased()) else { return nil }
+        // Without a disk, there can be a link, as for the startup disk, or a folder that somebody has made.
+        return (try? FileManager.default.destinationOfSymbolicLink(atPath: "/Volumes/" + disk)) != nil || Darwin.access("/Volumes/" + disk, W_OK) == 0 ? nil : disk
+    }
+    private nonisolated static func connected() -> Set<String> {
+        var list = Array<statfs>(repeating: statfs(), count: max(0, Int(getfsstat(nil, 0, MNT_NOWAIT))) + 8)
+        let count = max(0, Int(getfsstat(&list, Int32(list.count * MemoryLayout<statfs>.stride), MNT_NOWAIT)))
+        return Set(list.prefix(count).map { withUnsafeBytes(of: $0.f_mntonname) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }.lowercased() })
+    }
+    private static func isAway(_ disk: String) -> DownloadError { .cannotWrite("The disk “\(disk)” isn’t connected.") }
+
+    /// Where the next of it goes.
+    private func place(of d: Download) -> URL { d.record.ready != nil || d.record.received == 0 ? d.record.folder : d.record.part }
+
+    /// A disk that is pulled out is still in the list of macOS for a moment. And if it is back soon, nobody needs to hear of it. After that, whatever was to go
+    /// there still does once it is connected.
+    private func lookForDisks() {
+        let list = downloads.filter { unsaved[$0.id] != nil || $0.missingDisk != nil }
+        guard !list.isEmpty else { return }
+        let disks = Self.connected(), now = monotonicNow()
+        for d in list {
+            let was = d.missingDisk, missing = Self.missingDisk(of: place(of: d), among: disks)
+            if missing != was { d.missingDisk = missing }
+            if was != nil, missing == nil, unsaved[d.id] != nil || d.status == .failed { begin(d); continue }
+            guard let (error, at) = unsaved[d.id] else { continue }
+            if missing != nil, d.record.inQueue, runningQueues.contains(d.record.queue) { unsaved[d.id] = nil; d.record.status = .queued; advanceSoon(d.record.queue) }
+            else if now - at > (missing == nil ? min(2, diskPatience) : diskPatience) {
+                unsaved[d.id] = nil
+                d.record.error = missing.map(Self.isAway) ?? error
+                giveUp(d, d.record.error ?? error)
+            }
+        }
     }
 
     /// Fills in what the user has told us before: for the server in the link, and for others that they have signed
@@ -955,7 +1002,17 @@ public final class DownloadCenter {
             var live = d.live
             (live.phase, live.isBusy, live.speed, live.received) = (.retrying, true, 0, d.record.received)
             d.live = live
+        } else if !isUrgent, isPerhapsAway(d, error) {
+            unsaved[d.id] = (error, monotonicNow())
+            d.record.status = .running
+            d.record.error = nil
+            var live = d.live
+            (live.phase, live.speed, live.received) = (.retrying, 0, d.record.received)
+            d.live = live
         } else { giveUp(d, error) }
+    }
+    private func isPerhapsAway(_ d: Download, _ error: DownloadError) -> Bool {
+        switch error { case .cannotWrite, .partGone: Self.disk(of: place(of: d)) != nil; default: false }
     }
 
     /// Nobody else is to blame for it.
@@ -1195,7 +1252,7 @@ public final class DownloadCenter {
             stopping[d.id]!.next.append(next)
             return
         }
-        if turnedAway.removeValue(forKey: d.id) != nil { (d.record.status, d.record.notBefore, hasEnded, dirty) = (status, nil, false, true) }
+        if turnedAway.removeValue(forKey: d.id) != nil || unsaved.removeValue(forKey: d.id) != nil { (d.record.status, d.record.notBefore, hasEnded, dirty) = (status, nil, false, true) }
         guard let job = d.job else { return next() }
         if !d.isProvisional { hasEnded = false }
         d.job = nil
@@ -1540,6 +1597,7 @@ public final class DownloadCenter {
 
     private func run(_ id: String) {
         pausedQueues.remove(id)
+        stranded[id] = nil
         if runningQueues.insert(id).inserted { busyQueues.remove(id); starts[id] = monotonicNow() }
         forgetTries(in: id)
         if settings.queue(id).keepsUpToDate { lookForChanges(in: id) }
@@ -1572,17 +1630,22 @@ public final class DownloadCenter {
         guard runningQueues.contains(id) else { return }
         let queue = settings.queue(id), now = Date()
         var running = downloads.count { isAtWork($0, in: id) }
-        var isWaiting = checking[id, default: 0] > 0
+        var isWaiting = checking[id, default: 0] > 0, isStranded = false
+        lazy var disks = Self.connected()
         for d in turns(in: id) where d.job == nil && d.status == .queued {
             if dataLimitUntil != nil || d.record.notBefore ?? .distantPast > now || !crowds.isEmpty && site(of: d).flatMap { crowds[$0] }?.next ?? 0 > monotonicNow() { isWaiting = true; continue }
             guard running < queue.maxActive else { return }
+            let place = place(of: d), missing = Self.disk(of: place) == nil ? nil : Self.missingDisk(of: place, among: disks)
+            if missing != d.missingDisk { d.missingDisk = missing }
+            if missing != nil { isStranded = true; continue }
             busyQueues.insert(id)
             leaveBatch([d])
             if let i = batches.firstIndex(where: { $0.queue == id }) { batches[i].ids.insert(d.id) } else { batches.append(Batch(queue: id, ids: [d.id])) }
             begin(d)
             if d.isRunning { running += 1 }
         }
-        guard running == 0, !isWaiting, !queuesToAdvance.contains(id) else { return }
+        stranded[id] = running == 0 && !isWaiting && isStranded ? stranded[id] ?? monotonicNow() : nil
+        guard running == 0, !isWaiting, !isStranded, !queuesToAdvance.contains(id) else { return }
         runningQueues.remove(id)
         onQueueDone?(queue)
         // A queue that had nothing to do is no reason to shut the Mac down, and neither is one in which something is left for later.
@@ -1772,7 +1835,7 @@ public final class DownloadCenter {
         checkDataLimit()
         lookAtCrowds()
         // Something may have been waiting for another try.
-        if ticks % 4 == 0 { runningQueues.forEach(advance); updateActivity() }
+        if ticks % 4 == 0 { lookForDisks(); runningQueues.forEach(advance); updateActivity() }
         if !batches.isEmpty { closeBatches() }
         sayGoodbyeIfIdle()
         // Also if the clock was wrong, and has been put back.
@@ -1793,10 +1856,10 @@ public final class DownloadCenter {
         if isStuck, !d.isProvisional { hasEnded = true }
     }
 
-    /// Whether something is downloading, will try again in a moment, or is on its way to its folder.
-    public var isBusy: Bool { dataLimitUntil == nil && !runningQueues.isEmpty || !destinations.isEmpty || downloads.contains(where: isUnderWay) }
+    /// Whether something is downloading, will try again in a moment, or is on its way to its folder. Nobody has to stay awake for hours because of a disk.
+    public var isBusy: Bool { dataLimitUntil == nil && runningQueues.contains { stranded[$0].map { monotonicNow() - $0 < longestCut } ?? true } || !destinations.isEmpty || downloads.contains(where: isUnderWay) }
     /// Not while the user is being asked which files of a torrent they want. If nobody is there to say so, that never ends.
-    private func isUnderWay(_ d: Download) -> Bool { (d.job != nil || turnedAway[d.id] != nil) && !d.isStuck && !(d.isProvisional && d.live.isAsking) }
+    private func isUnderWay(_ d: Download) -> Bool { (d.job != nil || turnedAway[d.id] != nil || unsaved[d.id] != nil) && !d.isStuck && !(d.isProvisional && d.live.isAsking) }
 
     /// Whether downloads are waiting for a queue that starts by itself in the next hours. A Mac that is asleep by then would miss it.
     public var isExpecting: Bool {
