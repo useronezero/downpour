@@ -358,8 +358,9 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
             guard map != nil else { streamed += Int64(count); return false }
             return map!.commit(for: w.id)
         }
-        let wait = limiters.map { $0.charge(count) }.max() ?? 0
-        if wait > 0 { Thread.sleep(forTimeInterval: min(wait, 10)) }
+        let until = monotonicNow() + min(limiters.map { $0.charge(count) }.max() ?? 0, 10)
+        // Bit by bit, so that neither a pause nor whoever takes the limit away has to wait for it.
+        while case let wait = until - monotonicNow(), wait > 0, limiters.contains(where: { $0.limit > 0 }), lock.withLock({ isRunning && !w.isCancelled }) { Thread.sleep(forTimeInterval: min(wait, 0.1)) }
         // Someone else has taken over the rest of this range.
         return !(isDone && count < n)
     }

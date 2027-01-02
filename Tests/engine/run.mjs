@@ -405,7 +405,9 @@ const tests = {
   },
   async 'FTP: speed limit'() {
     const s = await serveFTP({ size: 8 * MB }); const r = await run('ftplimit', [s.url + '/f.bin', '-l', String(2 * MB)]);
-    same(r, s.sha()); check(r.seconds > 2.8 && r.seconds < 6 * slack, `took ${r.seconds}`); return `${(8 / r.seconds).toFixed(2)} MB/s`;
+    same(r, s.sha()); check(r.seconds > 2.8 && r.seconds < 6 * slack, `took ${r.seconds}`);
+    // What comes first is enough for eight seconds.
+    const a = await run('ftplimit2', [s.url + '/f.bin', '-l', '500', '--stop-after', '1000']); check(a.result === 'stopped' && a.seconds < 5 * slack, `a pause took ${a.seconds}`); return `${(8 / r.seconds).toFixed(2)} MB/s`;
   },
   async 'FTP: another version comes while it downloads'() {
     // Everybody has to ask again, and is given the new one. Both together would be neither.
