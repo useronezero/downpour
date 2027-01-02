@@ -705,6 +705,14 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(stop, at(2, 7))
     }
 
+    /// Nobody can choose these in the settings. But the file can be changed by hand, and then the app has to open all the same.
+    func testNumbersInTheSettingsFileThatNobodyMeans() throws {
+        XCTAssertEqual(RateLimiter(bytesPerSecond: .max).limit, .max)
+        var s = Schedule(); s.isOn = true; s.start = 0; s.stop = nil; s.every = .max
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertNotNil(s.start(after: .distantPast, until: now)); _ = s.next(after: now)
+    }
+
     /// Runs that begin in the evening, and Macs that are only looked at again after midnight.
     func testSchedulesAcrossMidnight() {
         var calendar = Calendar(identifier: .gregorian)

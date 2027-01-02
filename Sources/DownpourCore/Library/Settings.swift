@@ -52,7 +52,7 @@ public struct Schedule: Codable, Equatable, Hashable, Sendable {
         latest(until: now, calendar) { day in
             guard let first = Self.time(start, on: day, calendar), first <= now else { return nil }
             guard let every, every > 0, let end = end(of: day, calendar) else { return first }
-            let step = Double(every * 60)
+            let step = Double(every) * 60
             return first.addingTimeInterval(max(0, (min(now, end.addingTimeInterval(-1)).timeIntervalSince(first) / step).rounded(.down)) * step)
         }.flatMap { last < $0 ? $0 : nil }
     }
@@ -70,7 +70,7 @@ public struct Schedule: Codable, Equatable, Hashable, Sendable {
             guard let first = Self.time(start, on: day, calendar) else { continue }
             if first > now { return first }
             guard let every, every > 0, let end = end(of: day, calendar) else { continue }
-            let step = Double(every * 60), run = first.addingTimeInterval(((now.timeIntervalSince(first) / step).rounded(.down) + 1) * step)
+            let step = Double(every) * 60, run = first.addingTimeInterval(((now.timeIntervalSince(first) / step).rounded(.down) + 1) * step)
             if run < end { return run }
         }
         return nil

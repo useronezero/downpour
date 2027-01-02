@@ -527,9 +527,9 @@ final class BrowserLink {
     }
 
     private func grab(_ m: [String: Any]) {
-        guard let json = m["choice"], let data = try? JSONSerialization.data(withJSONObject: json), let choice = try? JSONDecoder().decode(MediaChoice.self, from: data),
+        guard let json = m["choice"] as? [String: Any], let data = try? JSONSerialization.data(withJSONObject: json), let choice = try? JSONDecoder().decode(MediaChoice.self, from: data),
               // As the browser has written it. In the other one, a "[" has made "%2520" of "%20".
-              let request = request(m, url: (json as? [String: Any])?["url"] as? String) else { return }
+              let request = request(m, url: json["url"] as? String) else { return }
         let title = (m["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Video"
         let offer = DownloadCenter.Offer(request: request, name: ContentFinder.file(title, choice.ext), size: choice.size, source: choice.source, page: page(m))
         // An ordinary file can be what a download with a dead link is waiting for. Only that has nothing but its address to pass on.

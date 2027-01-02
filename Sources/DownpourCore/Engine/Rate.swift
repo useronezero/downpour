@@ -12,7 +12,7 @@ public final class RateLimiter: @unchecked Sendable {
 
     /// Zero means unlimited.
     public var limit: Int64 {
-        get { lock.withLock { Int64(bytesPerSecond) } }
+        get { lock.withLock { Int64(exactly: bytesPerSecond.rounded()) ?? .max } }
         set { lock.withLock { bytesPerSecond = Double(max(0, newValue)); paidUntil = 0 } }
     }
 
