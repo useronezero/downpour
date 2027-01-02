@@ -43,7 +43,7 @@ final class ContentSearch: @unchecked Sendable {
         }
     }
     /// A page can name as much as it likes. This is as far as it gets.
-    enum Most { static let finds = 5000, addresses = 30_000, reads = 200, scripts = 40, frames = 20, landings = 10, playlists = 60, questions = 12, names = 40, videos = 500, looks = 2000, trials = 400, behindALink = 100 }
+    enum Most { static let finds = 5000, addresses = 30_000, reads = 200, scripts = 40, frames = 20, landings = 10, playlists = 60, questions = 12, names = 40, videos = 500, episodes = 500, looks = 2000, trials = 400, behindALink = 100 }
 
     let page: URL
     /// The same, perhaps with a name and password in it. That is how the engine gets to know them.
@@ -519,12 +519,14 @@ final class ContentSearch: @unchecked Sendable {
         let isForeign = from.isForeign || from.way == .link && !isInside(address)
         var tips: [Tip] = []
         if start.contains("<rss") || start.contains("<feed") || start.contains("<rdf:rdf") {
-            for e in PageScan.feed(text, at: address) {
+            let episodes = PageScan.feed(text, at: address, most: Most.episodes + 1)
+            for e in episodes.prefix(Most.episodes) {
                 let ext = ContentFinder.kind(of: e.url) != nil ? (FileNaming.last(of: e.url) as NSString).pathExtension.lowercased() : FileNaming.preferredExtension(ContentFinder.bare(e.type)) ?? ""
                 tips.append(Tip(url: e.url, way: .link, text: e.title, page: from.page, picture: e.picture, name: e.title.map { ContentFinder.file($0, ext) }, type: e.type, size: e.size.flatMap { $0 > 10_000 ? $0 : nil }, seconds: e.seconds, isForeign: isForeign || !isInside(address)))
             }
             // News come with a picture for every entry, and those are on other pages.
             tips.removeAll { ContentFinder.judge($0.url, type: $0.type)?.kind == .picture }
+            if episodes.count > Most.episodes, !tips.isEmpty { lock.withLock { sayThereIsMore() } }
         } else if ContentFinder.isPage(answer.type) || paper == .page || paper == .frame {
             // Instead of a file, this is how a site says that there is no such thing. But what the browser has fetched is part of the page.
             guard paper == .page || paper == .frame || from.way == .request && isAtHome(address) else { return }
@@ -747,9 +749,12 @@ final class ContentSearch: @unchecked Sendable {
     @discardableResult
     private func add(_ find: Found, _ note: Finds.Note, or other: String?) -> Int? {
         if let id = finds.place(of: ContentFinder.key(find.url)) { learn(note.tip, about: id); return nil }
-        if finds.isFull, progress.note == nil { progress.note = "There is more on this page than fits into this list." }
+        if finds.isFull { sayThereIsMore() }
         return finds.add(find, note, or: other)
     }
+
+    /// A list can go on for thousands, or without an end, and only its beginning is shown. With the lock.
+    func sayThereIsMore() { progress.note = progress.note ?? "There is more on this page than fits into this list." }
 
     /// With the lock.
     private func check(_ id: Int) {
@@ -1025,7 +1030,9 @@ final class ContentSearch: @unchecked Sendable {
         let address = answer.info.finalURL
         // Old players and radio stations use the same format for a plain list of files.
         if answer.type != ContentFinder.manifest, !answer.data.contains(Data("#EXT-X-".utf8)) {
-            for song in PageScan.songs(PageScan.text(of: answer.data, contentType: answer.info.mime), at: address) {
+            let songs = PageScan.songs(PageScan.text(of: answer.data, contentType: answer.info.mime), at: address, most: Most.episodes + 1)
+            if songs.count > Most.episodes { lock.withLock { sayThereIsMore() } }
+            for song in songs.prefix(Most.episodes) {
                 if Task.isCancelled { return }
                 consider(Tip(url: song.url, way: .mention, text: song.title, page: tip.page, seconds: song.seconds, isDoubtful: true, distance: tip.distance + 1, isForeign: tip.isForeign || !isInside(address)))
             }

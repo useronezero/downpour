@@ -640,6 +640,32 @@ final class FinderTests: XCTestCase {
         XCTAssertEqual(left.map(\.url.lastPathComponent), ["1-both.mp4", "2-both.mp4", "3-high.m4a"])
     }
 
+    /// There is an end to what is listed. If a playlist, a channel or a podcast goes on after that, the window says so.
+    func testLongListsSayThatThereIsMore() async throws {
+        func feed(_ count: Int, _ type: String = "audio/mpeg", _ ending: String = "mp3") -> PageServer.Reply { text("<rss><channel>" + (1...count).map { "<item><title>Part \($0)</title><enclosure url='/\($0).\(ending)' length='7000000' type='\(type)'/></item>" }.joined() + "</channel></rss>", "application/rss+xml") }
+        // Nobody answers for the others, so they are soon left alone.
+        let songs = "/song.mp3\n" + (2...501).map { "http://[::1]:1/\($0).mp3\n" }.joined()
+        func page(_ link: String) -> PageServer.Reply { html("<title>Show</title>" + link) }
+        func links(_ count: Int) -> String { (1...count).map { "<a href='https://youtu.be/\(String(format: "%011d", $0))'>Part \($0)</a>" }.joined() }
+        let rss = "<link rel=alternate type='application/rss+xml' href="
+        let site = try PageServer(["/list": page(""), "/podcast": page(rss + "/500.rss>"), "/old-podcast": page(rss + "/501.rss>"), "/news": page(rss + "/news.rss>"), "/500.rss": feed(500), "/501.rss": feed(501), "/news.rss": feed(600, "image/jpeg", "jpg"),
+                                   "/radio": page("<a href=/500.m3u>Play</a>"), "/old-radio": page("<a href=/501.m3u>Play</a>"), "/500.m3u": text(String(repeating: "/song.mp3\n", count: 500), "audio/x-mpegurl"), "/501.m3u": text(songs, "audio/x-mpegurl"), "/song.mp3": file("audio/mpeg"), "/links": page(links(500)), "/more-links": page(links(501))])
+        /// Like yt-dlp, it gives no more than it is asked for. Videos that somebody has deleted come as nothing.
+        func look(_ path: String, _ count: Int = 0, deleted: Int = 0) async throws -> (Int, Bool) {
+            let engine = Engine { _, options in
+                guard count > 0, let i = options.firstIndex(of: "--playlist-end"), let end = Int(options[i + 1]) else { throw Engine.nothing }
+                return ["_type": "playlist", "entries": (1...min(count, end)).map { n -> Any in n <= deleted ? NSNull() : ["_type": "url", "ie_key": "Tube", "id": "v\(n)", "url": "https://tube.example/watch/\(n)", "title": "Part \(n)"] }]
+            }
+            let (progress, left, _) = try await finish(finder(site.base.appendingPathComponent(path)) { p, _, o in try await engine.read(p, o) })
+            return (left.count, progress.note?.contains("more on this page") == true)
+        }
+        for (path, count, deleted, expected) in [("list", 500, 0, (500, false)), ("list", 501, 0, (500, true)), ("list", 1200, 20, (481, true)), ("podcast", 0, 0, (500, false)), ("old-podcast", 0, 0, (500, true)), ("news", 0, 0, (0, false)),
+                                                 ("radio", 0, 0, (1, false)), ("old-radio", 0, 0, (1, true)), ("links", 0, 0, (500, false)), ("more-links", 0, 0, (500, true))] {
+            let found = try await look(path, count, deleted: deleted)
+            XCTAssertTrue(found == expected, "\(path) \(count): \(found)")
+        }
+    }
+
     func testMusicHasNoPicture() async throws {
         let site = try PageServer(["/": html("x")])
         let (_, left, _) = try await finish(finder(site.base.appendingPathComponent("/")) { _, _, _ in ["_type": "playlist", "entries": (1...9).map { ["_type": "url", "ie_key": "Soundcloud", "id": "\($0)", "url": "https://sound.example/\($0)", "title": "Song \($0)"] }] })
