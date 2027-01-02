@@ -173,13 +173,13 @@ const copy = (board, { text, html, marks = [], picture, file }) => sh('osascript
   ${picture ? `b.setDataForType($.NSImage.imageNamed('NSApplicationIcon').TIFFRepresentation, $.NSPasteboardTypeTIFF);` : ''} ${marks.map(m => `b.setStringForType('', ${JSON.stringify(m)});`).join(' ')}`);
 const quietly = { askBeforeDownload: false, showProgressWindow: false, showCompleteWindow: false, playSound: false };
 /** A site with what makes life hard: /slow/ stops half way until somebody says so, /whole/ does that and only ever sends a file from the beginning. /members/ is for
- *  those who have signed in, and /other/ has a file that is different. */
+ *  those who have signed in, /other/ has a file that is different, and /later/ thinks for two seconds. */
 async function site() {
   const all = Buffer.alloc(3_000_000, 7), other = Buffer.alloc(1_000_000, 8), waiting = []; let isOpen = false, isGone = false, isMember = false;
-  const s = http.createServer((q, r) => {
-    const kind = q.url.split('/')[1], file = kind === 'other' ? other : all; if (kind === 'members' && !isMember) { r.writeHead(403); return r.end(); }
-    if (isGone && !['quick', 'members', 'other'].includes(kind)) { r.writeHead(404); return r.end(); }
-    const g = kind === 'whole' ? null : /bytes=(\d+)-(\d*)/.exec(q.headers.range ?? ''), part = file.subarray(g ? +g[1] : 0, g?.[2] ? +g[2] + 1 : file.length), half = ['quick', 'members', 'other'].includes(kind) || isOpen ? part.length : part.length * 0.7 | 0;
+  const s = http.createServer(async (q, r) => {
+    const kind = q.url.split('/')[1], file = kind === 'other' ? other : all; if (kind === 'later') await sleep(2000); if (kind === 'members' && !isMember) { r.writeHead(403); return r.end(); }
+    if (isGone && ['slow', 'whole'].includes(kind)) { r.writeHead(404); return r.end(); }
+    const g = kind === 'whole' ? null : /bytes=(\d+)-(\d*)/.exec(q.headers.range ?? ''), part = file.subarray(g ? +g[1] : 0, g?.[2] ? +g[2] + 1 : file.length), half = !['slow', 'whole'].includes(kind) || isOpen ? part.length : part.length * 0.7 | 0;
     r.writeHead(g ? 206 : 200, { 'content-length': part.length, 'accept-ranges': kind === 'whole' ? 'none' : 'bytes', etag: '"1"', ...(g ? { 'content-range': `bytes ${g[1]}-${+g[1] + part.length - 1}/${file.length}` } : {}) });
     r.write(part.subarray(0, half)); if (half === part.length) r.end(); else waiting.push(() => r.end(part.subarray(half)));
   });
@@ -326,6 +326,17 @@ Object.assign(tests, {
       check((await card()).status === 'failed', 'the first one has taken it');
       const yes = await click('members/film.zip', { name: 'film.zip', size: s.file.length }); check(yes.taken, JSON.stringify(yes));
       await until('the rest', async () => { const c = await card(); check(c.count === 2, `${c.count} downloads`); return c.status === 'finished'; }, 20); await until('it to be in place', () => fs.readFileSync(at('film.zip')).equals(s.file));
+    } finally { t.end(); a.kill(); s.close(); }
+  },
+  async 'the time for an answer begins anew with each link'() {
+    const s = await site(), a = await fresh(() => ({ ...noSound, askBeforeDownload: false, showCompleteWindow: false }), { DOWNPOUR_PATIENCE: '4' }), t = talk(a), card = () => t.card('film.zip');
+    const click = (p, more) => t.ask({ type: 'download', url: s.url(p), page: 'https://video.example/1', ...more });
+    try {
+      t.say({ type: 'hello', browser: 'Chrome', version: '0' }); click('slow/film.zip'); await until('some of it', async () => (await card()).status === 'running'); await sleep(1000);
+      s.vanish(); await until('it to fail', async () => (await card()).status === 'failed', 20); await t.card('film.zip', 'open page');
+      // The first one is refused at once. The time that it had is over while the server still thinks about the second.
+      const no = await click('members/film.zip'); check(!no.taken, JSON.stringify(no)); await sleep(2500);
+      const yes = await click('later/film.zip', { name: 'film.zip', size: s.file.length }); check(yes.taken, JSON.stringify(yes));
     } finally { t.end(); a.kill(); s.close(); }
   },
   async 'asks before quitting or updating throws something away'() {

@@ -227,7 +227,7 @@ final class BrowserLink {
     @ObservationIgnored private let marker = DownloadCenter.defaultHome.appendingPathComponent("browser-connected")
 
     /// The browser keeps its own copy of a download going until we confirm that ours works.
-    private struct Question { var client: SocketServer.Client; var id: Any; var url: URL; var mime: String?; var size: Int64?; var isFreshLink = false, isFirst = false }
+    private struct Question { let key = UUID(); var client: SocketServer.Client; var id: Any; var url: URL; var mime: String?; var size: Int64?; var isFreshLink = false, isFirst = false }
     @ObservationIgnored private var questions: [UUID: Question] = [:]
     /// Links that turned out not to be for the download that waits for a new one.
     @ObservationIgnored private var strangers: Set<URL> = []
@@ -413,10 +413,21 @@ final class BrowserLink {
             center.begin(d)
             return present(d)
         }
-        questions[d.id] = Question(client: client, id: id, url: request.url, mime: m["mime"] as? String, size: offer.size, isFreshLink: fresh != nil, isFirst: isFirst)
+        let question = Question(client: client, id: id, url: request.url, mime: m["mime"] as? String, size: offer.size, isFreshLink: fresh != nil, isFirst: isFirst)
+        questions[d.id] = question
         if fresh != nil { windows.showRenewed(d) } else { center.begin(d) }
-        // The browser won't wait for ever before asking its own questions. If it hasn't started yet, there is more time.
-        DispatchQueue.main.asyncAfter(deadline: .now() + (isFirst ? 15 : 11)) { [weak self] in MainActor.assumeIsolated { self?.decline(d, "The server didn’t answer in time.", .late) } }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.patience(isFirst)) { [weak self] in MainActor.assumeIsolated {
+            // By then, the same download can have been offered another link, which has as much time.
+            if let self, self.questions[d.id]?.key == question.key { self.decline(d, "The server didn’t answer in time.", .late) }
+        } }
+    }
+
+    /// The browser won't wait for ever before asking its own questions. If it hasn't started yet, there is more time.
+    private static func patience(_ isFirst: Bool) -> TimeInterval {
+        #if DEBUG
+        if let test = ProcessInfo.processInfo.environment["DOWNPOUR_PATIENCE"].flatMap(TimeInterval.init) { return test }
+        #endif
+        return isFirst ? 15 : 11
     }
 
     /// The engine reached the server. Is it really the file the browser was about to save?
