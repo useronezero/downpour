@@ -50,16 +50,18 @@ public enum Links {
         if let address = spaced(text) { return [address] }
         // In programs and in the source of a page, some signs are written in another way.
         if text.rangeOfCharacter(from: CharacterSet(charactersIn: "\\&")) != nil { for (sign, plain) in [("\\/", "/"), ("&amp;", "&"), ("&quot;", "\""), ("&#39;", "'"), ("&lt;", "<"), ("&gt;", ">")] { text = text.replacingOccurrences(of: sign, with: plain) } }
+        // What comes out of that, and from the clipboard, can be kept in a way that takes long to read.
+        text.makeContiguousUTF8()
         return text.split { $0.isWhitespace || $0 == "\"" || $0 == "<" || $0 == ">" || $0 == "`" || !$0.isASCII && quotes.contains($0) }.flatMap { part -> [String] in
             let word = trimmed(part)
-            // Most are nothing but an address.
-            if !part.contains(":") || word.range(of: #"^https?://[A-Za-z0-9._~/%?=&-]+$"#, options: .regularExpression) != nil { return [String(word)] }
+            // Most are nothing but an address. And the colons in data, programs and logs seldom belong to one.
+            if !part.contains(":") || !part.utf8.contains(where: { $0 == UInt8(ascii: "/") || $0 == UInt8(ascii: "?") }) || word.range(of: #"^https?://[A-Za-z0-9._~/%?=&-]+$"#, options: .regularExpression) != nil { return [String(word)] }
             // A whole file can be written into an address, and then the others in it belong to the file.
             guard word.range(of: #"^data:[\w/+.;=-]*,"#, options: [.regularExpression, .caseInsensitive]) == nil else { return [String(word)] }
             let part = String(part), all = beginning.matches(in: part, range: NSRange(part.startIndex..., in: part)).compactMap { Range($0.range, in: part)?.lowerBound }
             // One that is written inside of another address belongs to that.
             let isBare = all.first.map { $0 > part.startIndex } == true && isBare(String(word), isAlone: false), starts = all.enumerated().filter { n, i in n == 0 && !isBare || !isInside(part[..<i]) }.map(\.element)
-            guard let first = starts.first else { return [String(all.isEmpty ? part.range(of: other, options: .regularExpression).map { trimmed(part[$0.lowerBound...]) } ?? word : word)] }
+            guard let first = starts.first else { return [String(all.isEmpty ? other.firstMatch(in: part, range: NSRange(part.startIndex..., in: part)).flatMap { Range($0.range, in: part) }.map { trimmed(part[$0.lowerBound...]) } ?? word : word)] }
             var words = [trimmed(part[..<first])]
             for (i, end) in zip(starts, starts.dropFirst() + [part.endIndex]) {
                 let address = trimmed(address(in: part[i..<end], after: part[..<i].last))
@@ -79,8 +81,8 @@ public enum Links {
 
     /// Not in "sftp://", nor in "blob:https://…" and "git+https://…", which are something else.
     private static let beginning = try! NSRegularExpression(pattern: #"(?i)(?<![a-z\d+.-])(?:ftps?://|magnet:\?)|(?<!\+|blob:)https?://"#)
-    /// Of a kind that Downpour can't use, and says so.
-    private static let other = #"(?i)(?<![a-z\d+.-])(?:(?:blob|data|file):|[a-z][a-z\d+.-]*+://)"#
+    /// Of a kind that Downpour can't use, and says so. Both are kept ready: to make one takes a hundred times as long as to use it, and some texts are full of such words.
+    private static let other = try! NSRegularExpression(pattern: #"(?i)(?<![a-z\d+.-])(?:(?:blob|data|file):|[a-z][a-z\d+.-]*+://)"#)
     /// Whether an address that begins after this is a part of another one: "/web/https://…", "?url=https://…", "%20https://…".
     private static func isInside(_ before: Substring) -> Bool {
         guard let c = before.last else { return false }

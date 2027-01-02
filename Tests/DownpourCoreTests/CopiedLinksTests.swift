@@ -162,6 +162,18 @@ final class CopiedLinksTests: XCTestCase {
         XCTAssertEqual(copied(list, isAsked: true).count, 2000, "at most"); XCTAssertEqual(Links.entered(list).count, 3000); XCTAssertLessThan(Date().timeIntervalSince(again), 15)
     }
 
+    /// Downpour looks at whatever is copied, and people copy data, programs and logs all day long. Those are full of colons.
+    func testDataAndProgramsDoNotTakeMuchLongerThanALetter() {
+        /// The work, and not the time, which also depends on what else the Mac is doing.
+        func work(_ line: String) -> Double {
+            let text = String(repeating: line + "\n", count: 100_000 / line.utf8.count)
+            return (0..<3).map { _ in let start = clock(); _ = copied(text); return Double(clock() - start) }.min()!
+        }
+        let letter = work("It rained all night, and in the morning the marsh was full of frogs, and of people who were looking for them.")
+        for line in [#"{"id": 1024, "name": "Rain", "at": "12:30:05", "tags": ["a:b", "c"], "size": null, "isOpen": true}"#, #"    func rain(at time: Date, for seconds: Int = 5) -> [String: Any] { isOpen ? ["a": time] : [:] }"#,
+                     "2027-01-02 02:59:38 /usr/lib/rain/main.js:12:5 warning: it rains, see src/rain.ts:104 and src/fog.ts:7", "a:hover { color: red; margin: 0 auto; } li::before { content: '-'; } td { width: 50%; }"] { XCTAssertLessThan(work(line) / letter, 8, line) }
+    }
+
     /// Any web page can put something on the clipboard once somebody has clicked there, and Downpour looks at that by itself.
     func testManyPatternsDoNotTakeForEver() {
         for text in [(0..<60).map { "http://a\($0).co/[0-9999].zip" }.joined(separator: " "), (0..<60).map { "http://a\($0).co/[1-9999][1-2].zip" }.joined(separator: " "), (0..<60).map { "a\($0):[0-9999]" }.joined(separator: " "), "http://a.co/[0-9999].zip?" + String(repeating: "x", count: 30_000)] {
