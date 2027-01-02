@@ -374,7 +374,11 @@ const tests = {
     }));
     return all.join(', ');
   },
-  async 'FTP: cannot start in the middle'() { const s = await serveFTP({ size: 5 * MB, noRest: true }); same(await run('ftprest', [s.url + '/f.bin']), s.sha()); },
+  async 'FTP: cannot start in the middle'() {
+    // That shows as soon as the second one comes. The first one goes on, and from then on everybody knows that a pause would cost all of it.
+    const s = await serveFTP({ size: 5 * MB, perConn: 3 * MB, noRest: true }), r = await run('ftprest', [s.url + '/f.bin']);
+    same(r, s.sha()); check(r.resumable === false && s.stats.ranges.length === 1, `${r.resumable}, asked ${s.stats.ranges.length} times`);
+  },
   async 'FTP: does not know the size'() { const s = await serveFTP({ size: 5 * MB, noSize: true }); same(await run('ftpsize', [s.url + '/f.bin']), s.sha()); },
   async 'FTP: connections keep dropping'() { const s = await serveFTP({ size: 12 * MB, drop: 0.5 }); same(await run('ftpdrop', [s.url + '/f.bin']), s.sha()); return `${s.stats.logins} logins`; },
   async 'FTP: must start again, and keeps being cut off'() {

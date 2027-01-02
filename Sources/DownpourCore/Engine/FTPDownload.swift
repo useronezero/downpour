@@ -36,6 +36,8 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
     private var phase = JobPhase.idle
     private var modified: String?
     private var canResume = true
+    /// Whether anything has ever come from the middle of the file.
+    private var hasSkipped = false
     /// The server wouldn't tell the size, so whether the file exists only shows when it arrives.
     private var isBlind = false
     private var isReady = false
@@ -242,6 +244,7 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
         /// Up to where it has asked. Its range can end before that by now.
         var end: Int64 = 0
         // Only used by its own thread.
+        var begin: Int64 = 0
         var position: Int64 = 0
         var problem: DownloadError?
         let session = ftp_open()
@@ -275,10 +278,10 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
             switch next {
             case .nothing: return
             case .whole:
-                w.position = 0
+                (w.begin, w.position) = (0, 0)
                 result = fetch(from: 0, count: -1, onlyLook: false, w)
             case .range(let from, let count):
-                w.position = from
+                (w.begin, w.position) = (from, from)
                 result = fetch(from: from, count: count, onlyLook: false, w)
             }
             let isFinished: Bool = lock.withLock {
@@ -298,15 +301,12 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
                 workers.removeAll { $0 === w }
                 map?.takeBack { id in workers.first { $0.id == id }?.end ?? 0 }
                 if result.has_changed { isOutdated = true }
+                // If nothing has ever come from the middle, the server can't do that, and all of it has to come in one go. Whoever has begun at the front goes on just like that.
+                if result.code == FTP_NO_RESUME, canResume, workers.isEmpty || !hasSkipped && result.reply >= 500 { canResume = false; return }
                 // As long as others are getting through, this only means one connection too many. Or there is a new version of the file, and they still get the old one.
                 if !workers.isEmpty { wanted = min(wanted, workers.count); growAt = monotonicNow() + 10; return }
                 // Nobody is, so it wasn't that.
                 wanted = max(wanted, min(most, proven))
-                if result.code == FTP_NO_RESUME, canResume {
-                    // Then all of it has to come in one go.
-                    canResume = false
-                    return
-                }
                 lastProblem = w.problem ?? (result.has_changed ? .fileChanged : error(for: result, wasIn: true))
                 failures = w.bytes > 0 ? 1 : failures + 1
             }
@@ -319,11 +319,9 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
         let proxy = options.proxy?.address
         return withExtendedLifetime(w) {
             spec.url.absoluteString.withCString { url in with(user) { user in with(password) { password in with(proxy) { proxy in
-                // A server that can't start in the middle is asked for everything from the beginning.
-                let isWhole = !lock.withLock({ canResume }) || count < 0
-                // Then another date is fine as well, but not another size.
-                let size = onlyLook ? nil : lock.withLock { map?.total }, date = isWhole || options.ignoresDates ? nil : lock.withLock { modified }.flatMap(Int64.init)
-                var request = ftp_request(session: w.session, url: url, user: user, password: password, proxy: proxy, from: from, count: isWhole ? -1 : count, size: size ?? -1, modified: date ?? -1, only_look: onlyLook, skip_size: lock.withLock { isBlind }, patience: 25,
+                // Whatever comes as a whole may have another date, but not another size.
+                let size = onlyLook ? nil : lock.withLock { map?.total }, date = count < 0 || options.ignoresDates ? nil : lock.withLock { modified }.flatMap(Int64.init)
+                var request = ftp_request(session: w.session, url: url, user: user, password: password, proxy: proxy, from: from, count: count, size: size ?? -1, modified: date ?? -1, only_look: onlyLook, skip_size: lock.withLock { isBlind }, patience: 25,
                     receive: { data, n, context in Unmanaged<Worker>.fromOpaque(context!).takeUnretainedValue().take(data!, n) },
                     go_on: { context in let w = Unmanaged<Worker>.fromOpaque(context!).takeUnretainedValue(); return w.job.lock.withLock { w.job.isRunning && !w.isCancelled } },
                     context: Unmanaged.passUnretained(w).toOpaque())
@@ -356,6 +354,7 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
             w.bytes += Int64(count)
             lastNews = monotonicNow()
             phase = .downloading
+            if w.begin > 0 { hasSkipped = true }
             // It isn't one that only sends a little and then hangs up, so the others can come back.
             if w.bytes >= options.minSplit { failures = 0; lastProblem = nil }
             guard map != nil else { streamed += Int64(count); return false }
