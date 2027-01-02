@@ -425,7 +425,10 @@ final class BrowserLink {
         guard let q = questions[d.id] else { return }
         // When in doubt, the browser keeps what it has: if ours turned out to be wrong, there would be nothing left.
         let got = Self.vagueness(of: info.mime), isShort = info.total ?? 0 < 100_000
-        if let expected = q.size, expected != info.total { return decline(d, "The server sent something else.", got > Self.vagueness(of: q.mime) ? .refused : .other) }
+        if let expected = q.size, expected != info.total {
+            let isMessage = got > Self.vagueness(of: q.mime)
+            return decline(d, "The server sent something else.", isMessage ? .refused : .other, isStranger: !isMessage && info.total != nil)
+        }
         if q.isFirst {
             // Nobody has seen the answer yet. A page is something for the browser, and so are a few words in place of a file.
             if got == 2 || got == 1 && isShort && !Self.texts.contains(d.record.request.url.pathExtension.lowercased()) { return decline(d, "The server sent a page instead of a file.", .page) }
@@ -462,20 +465,22 @@ final class BrowserLink {
             return true
         }
         let isRefused = if case .http(let code)? = d.record.error { (400..<500).contains(code) } else { d.record.error?.needsFreshLink == true }
-        decline(d, d.record.error?.message ?? "", isRefused ? .refused : .other)
+        decline(d, d.record.error?.message ?? "", isRefused ? .refused : .other, isStranger: d.record.error == .differentFile)
         return !q.isFreshLink
     }
 
     /// What the browser needs to know about it, to find its own way. `refused` is for what the server has given to the browser, but not to us.
     private enum Refusal: String { case page, late, refused, other }
-    private func decline(_ d: Download, _ why: String, _ kind: Refusal = .other) {
+    /// - Parameter isStranger: whether the link has turned out to lead to another file than the one that it was tried for.
+    private func decline(_ d: Download, _ why: String, _ kind: Refusal = .other, isStranger: Bool = false) {
         guard let q = questions.removeValue(forKey: d.id) else { return }
         q.client.send(["type": "answer", "id": q.id, "taken": false, "why": why, "kind": kind.rawValue])
         // One that was waiting for a new link keeps what it has.
         if !q.isFreshLink { return center.remove([d], deleteFiles: false) }
-        // That was another file. The right link can still come, and this one is a download of its own if it is offered again.
+        // The right link can still come. It can even be this one, once somebody has signed in, or when the browser asks for it itself. But if it leads to another
+        // file, that is a download of its own if it is offered again.
         center.awaitLink(for: d)
-        strangers.insert(q.url)
+        if isStranger { strangers.insert(q.url) }
     }
 
     private func present(_ d: Download) {
