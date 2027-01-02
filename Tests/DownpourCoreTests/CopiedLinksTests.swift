@@ -162,4 +162,21 @@ final class CopiedLinksTests: XCTestCase {
         XCTAssertEqual(copied(list, isAsked: true).count, 2000, "at most"); XCTAssertEqual(Links.entered(list).count, 3000); XCTAssertLessThan(Date().timeIntervalSince(again), 3)
     }
 
+    /// Any web page can put something on the clipboard once somebody has clicked there, and Downpour looks at that by itself.
+    func testManyPatternsDoNotTakeForEver() {
+        for text in [(0..<60).map { "http://a\($0).co/[0-9999].zip" }.joined(separator: " "), (0..<60).map { "http://a\($0).co/[1-9999][1-2].zip" }.joined(separator: " "), (0..<60).map { "a\($0):[0-9999]" }.joined(separator: " "), "http://a.co/[0-9999].zip?" + String(repeating: "x", count: 30_000)] {
+            let start = Date()
+            _ = copied(text); _ = Links.find(in: text); _ = Links.entered(text); _ = Links.obstacles(in: text, desk: ServiceDesk())
+            XCTAssertLessThan(Date().timeIntervalSince(start), 3, String(text.prefix(40)))
+        }
+        // Nobody who means it notices anything of that.
+        XCTAssertEqual(Links.entered("https://e.com/photo[0001-9000].jpg").count, 9000)
+        let some = "https://e.com/a[1-100].jpg https://e.com/b.zip\nhttps://e.com/c[01-20]-[a-c].jpg, e.com/d[10-1].jpg"
+        XCTAssertEqual(Links.entered(some).count, 171); XCTAssertEqual(Links.obstacles(in: some, desk: ServiceDesk()), [])
+        // Together they would be too many, and whoever has entered them hears of it.
+        let many = "https://e.com/a[1-9000].jpg https://e.com/b[1-9000].jpg https://e.com/c.zip"
+        XCTAssertEqual(Links.entered(many).count, 9001); XCTAssertEqual(Links.obstacles(in: many, desk: ServiceDesk()), [.tooMany])
+        // An address with a signature can be long.
+        let signed = "https://e.com/rain.zip?signature=" + String(repeating: "0a1b2c3d", count: 2000); XCTAssertEqual(Links.entered(signed).map(\.absoluteString), [signed])
+    }
 }

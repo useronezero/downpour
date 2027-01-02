@@ -29,7 +29,18 @@ public enum Links {
     /// Finds web addresses in pasted text, one or many. Magnet links as well, which name a torrent.
     public static func find(in text: String) -> [URL] {
         var seen = Set<URL>()
-        return words(of: text).flatMap(addresses).filter { seen.insert($0).inserted }
+        return read(text).flatMap { $0.urls }.filter { seen.insert($0).inserted }
+    }
+
+    /// The words of a text, and the addresses in each. All the patterns in it share the room that there is for one, or a text full of them would keep the Mac busy.
+    /// - Parameter isTyped: nobody types "https://", so it does without.
+    private static func read(_ text: String, isTyped: Bool = false) -> [(word: String, urls: [URL])] {
+        var room = 10_000
+        let words = words(of: text)
+        return words.map { word in
+            let found = addresses(in: word, &room)
+            return (word, found.isEmpty && isTyped && isBare(word, isAlone: words.count == 1) ? addresses(in: "https://" + word, &room) : found)
+        }
     }
 
     /// What stands between two spaces, without the brackets and the punctuation around it. In some languages there is no space between an address and the
@@ -111,9 +122,11 @@ public enum Links {
     private static func goesOn(_ text: Substring) -> Bool { text.prefix(60).range(of: #"/|\.[A-Za-z]"#, options: .regularExpression) != nil }
 
     /// Whatever has no scheme isn't an address, however many "[1-9000]" there are in a text.
-    private static func addresses(in word: String) -> [URL] {
-        word.contains(":") ? expand(word).filter { $0.isMagnet || schemes.contains($0.scheme?.lowercased() ?? "") && $0.host?.isEmpty == false } : []
+    private static func addresses(in word: String, _ room: inout Int) -> [URL] {
+        let scheme = word.contains(":") ? word.prefix { $0 != ":" }.lowercased() : ""
+        return schemes.contains(scheme) || scheme == "magnet" ? expand(word, &room).filter(isOurs) : []
     }
+    private static func isOurs(_ url: URL) -> Bool { url.isMagnet || schemes.contains(url.scheme?.lowercased() ?? "") && url.host?.isEmpty == false }
 
     /// Without the full stop or bracket of the sentence around it. A bracket can only stay if its other half is there.
     private static func trimmed(_ word: Substring) -> Substring {
@@ -130,26 +143,24 @@ public enum Links {
         return word
     }
 
-    /// "photo[01-20].jpg" → twenty addresses. Also understands "[a-f]". Anything else is returned as it is.
+    /// "photo[01-20].jpg" → twenty addresses. Also understands "[a-f]", and several of them. Anything else is returned as it is.
     /// - Parameter room: refuses to make more than this, so that a few brackets can't fill the memory.
-    public static func expand(_ pattern: String, room: Int = 10_000, patterns: Int = 4) -> [URL] {
+    public static func expand(_ pattern: String, room: Int = 10_000) -> [URL] { var room = room; return expand(pattern, &room) }
+
+    private static func expand(_ pattern: String, _ room: inout Int) -> [URL] {
+        var parts: [(before: Substring, values: [String])] = [], rest = pattern[...], all = 1 + pattern.utf8.count / 4096 // a long one takes the room of several
         // A torrent can be called "Rain [01-12]".
-        guard !pattern.lowercased().hasPrefix("magnet:"), let match = pattern.range(of: #"\[(\d+-\d+|[a-z]-[a-z]|[A-Z]-[A-Z])\]"#, options: .regularExpression) else {
-            return url(pattern).map { [$0] } ?? []
+        let mayHaveOne = pattern.contains("[") && !pattern.lowercased().hasPrefix("magnet:")
+        while mayHaveOne, let match = rest.range(of: #"\[([0-9]+-[0-9]+|[a-z]-[a-z]|[A-Z]-[A-Z])\]"#, options: .regularExpression) {
+            let ends = rest[match].dropFirst().dropLast().split(separator: "-"), isLetter = ends[0].first?.isLetter == true
+            let width = ends[0].hasPrefix("0") || ends[0].count == ends[1].count ? ends[0].count : 0
+            guard parts.count < 4, let a = isLetter ? ends[0].utf8.first.map(Int.init) : Int(ends[0]), let b = isLetter ? ends[1].utf8.first.map(Int.init) : Int(ends[1]), abs(a - b) < room / all else { return [] }
+            all *= abs(a - b) + 1
+            parts.append((rest[..<match.lowerBound], stride(from: a, through: b, by: a <= b ? 1 : -1).map { isLetter ? String(UnicodeScalar(UInt8($0))) : String(repeating: "0", count: max(0, width - String($0).count)) + String($0) }))
+            rest = rest[match.upperBound...]
         }
-        guard patterns > 0 else { return [] }
-        let bounds = pattern[match].dropFirst().dropLast().split(separator: "-").map(String.init)
-        var values: [String] = []
-        if let a = Int(bounds[0]), let b = Int(bounds[1]) {
-            let width = bounds[0].hasPrefix("0") || bounds[0].count == bounds[1].count ? bounds[0].count : 0
-            guard max(a, b) - min(a, b) < room else { return [] }
-            values = stride(from: a, through: b, by: a <= b ? 1 : -1).map { let s = String($0); return String(repeating: "0", count: max(0, width - s.count)) + s }
-        } else if let a = bounds[0].unicodeScalars.first?.value, let b = bounds[1].unicodeScalars.first?.value, a <= b {
-            values = (a...b).compactMap { UnicodeScalar($0).map { String(Character($0)) } }
-        }
-        guard !values.isEmpty, values.count <= room else { return [] }
-        // A second pattern in the same address is expanded too.
-        return values.flatMap { expand(pattern.replacingCharacters(in: match, with: $0), room: room / values.count, patterns: patterns - 1) }
+        if !parts.isEmpty { room -= all }
+        return parts.reduce([""]) { made, part in made.flatMap { start in part.values.map { start + part.before + $0 } } }.compactMap { url($0 + rest) }
     }
 
     // MARK: What the user enters
@@ -157,11 +168,7 @@ public enum Links {
     /// The addresses in what somebody has typed or pasted where links go. Nobody types "https://", so it does without.
     public static func entered(_ text: String) -> [URL] {
         var seen = Set<URL>()
-        let words = words(of: text)
-        return words.flatMap { word in
-            let found = addresses(in: word)
-            return found.isEmpty && isBare(word, isAlone: words.count == 1) ? addresses(in: "https://" + word) : found
-        }.filter { seen.insert($0).inserted }
+        return read(text, isTyped: true).flatMap { $0.urls }.filter { seen.insert($0).inserted }
     }
 
     /// "example.com/rain.zip". In a text, it takes more than a dot in a word.
@@ -181,14 +188,14 @@ public enum Links {
         case onThisMac
         /// It is a torrent, and there is no link service.
         case needsService
-        /// More addresses in one go than `expand` makes.
+        /// More addresses in one go than there is room for.
         case tooMany
     }
 
     /// What there is in it that can't be used, one for each. Words that nobody would take for an address only count if there is nothing else.
     public static func obstacles(in text: String, desk: ServiceDesk) -> [Obstacle] {
-        let words = words(of: text)
-        let found = words.compactMap { word -> Obstacle? in
+        let words = read(text, isTyped: true)
+        let found = words.compactMap { word, urls -> Obstacle? in
             let start = word.contains(":") ? word.prefix { $0 != ":" }.lowercased() : ""
             switch start {
             case "magnet": return desk.isOpen ? nil : .needsService
@@ -196,11 +203,11 @@ public enum Links {
             case "file": return .onThisMac
             default:
                 guard word.contains("://") || isBare(word, isAlone: words.count == 1) else { return nil }
-                if word.range(of: #"\[\d+-\d+\]"#, options: .regularExpression) != nil, expand(word).isEmpty { return .tooMany }
-                return word.lowercased().hasPrefix(start + "://") && !schemes.contains(start) ? .scheme(start) : nil
+                if word.lowercased().hasPrefix(start + "://"), !schemes.contains(start) { return .scheme(start) }
+                return urls.isEmpty && word.range(of: #"\[\d+-\d+\]"#, options: .regularExpression) != nil ? .tooMany : nil
             }
         }
-        return found.isEmpty && !words.isEmpty && entered(text).isEmpty ? [.noLink] : found
+        return found.isEmpty && !words.isEmpty && words.allSatisfy { $0.urls.isEmpty } ? [.noLink] : found
     }
 
     // MARK: The clipboard
@@ -254,11 +261,8 @@ public enum Links {
         var seen = Set<URL>(), found: [Copied] = [], prose = 0
         func add(_ u: URL, _ text: String?, isLoose: Bool) { if found.count < 2000, isWorthIt(u, isLoose: isLoose), seen.insert(u).inserted { found.append(Copied(url: u, text: text)) } }
         if let text {
-            let plain = words(of: text).flatMap { word in
-                let there = addresses(in: word)
-                if there.isEmpty { prose += word.utf16.count + 1 }
-                return there
-            }
+            let words = read(text), plain = words.flatMap { $0.urls }
+            prose = words.reduce(0) { $1.urls.isEmpty ? $0 + $1.word.utf16.count + 1 : $0 }
             // Several addresses and nothing else are a list of things to get.
             plain.forEach { add($0, nil, isLoose: isAsked || prose == 0 && plain.count > 1) }
             // "old.files/rain.zip" can also be a file in a folder. macOS knows what websites can be called.
