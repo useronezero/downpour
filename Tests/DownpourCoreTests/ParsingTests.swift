@@ -284,7 +284,7 @@ final class ParsingTests: XCTestCase {
 
     /// Only the qualities say how good a sound is, and the worst is often listed first. Which language it is, the playlist says itself.
     func testTheBestSoundOfAPlaylist() async throws {
-        func sound(_ url: String?, _ group: String, _ name: String, isDefault: Bool = false, channels: String? = nil) -> String { "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"\(group)\",NAME=\"\(name)\",DEFAULT=\(isDefault ? "YES" : "NO")\(channels.map { ",CHANNELS=\"\($0)\"" } ?? "")\(url.map { ",URI=\"\($0)\"" } ?? "")" }
+        func sound(_ url: String?, _ group: String, _ name: String, isDefault: Bool = false, language: String = "en", channels: String? = nil) -> String { "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"\(group)\",NAME=\"\(name)\",LANGUAGE=\"\(language)\",DEFAULT=\(isDefault ? "YES" : "NO")\(channels.map { ",CHANNELS=\"\($0)\"" } ?? "")\(url.map { ",URI=\"\($0)\"" } ?? "")" }
         func quality(_ url: String, _ bandwidth: Int, _ codecs: String = "avc1.4d401f,mp4a.40.2", group: String? = nil, height: Int? = nil) -> String { "#EXT-X-STREAM-INF:BANDWIDTH=\(bandwidth),CODECS=\"\(codecs)\"\(height.map { ",RESOLUTION=640x\($0)" } ?? "")\(group.map { ",AUDIO=\"\($0)\"" } ?? "")\n\(url)" }
         let list = PageServer.Reply(type: "application/vnd.apple.mpegurl", body: Data("#EXTM3U\n#EXTINF:4,\na.ts\n#EXT-X-ENDLIST\n".utf8)), server = try PageServer(Dictionary(uniqueKeysWithValues: ["best", "v1", "v2", "v3"].map { ("/\($0)", list) })), base = server.base.appendingPathComponent("all.m3u8"), best = server.base.appendingPathComponent("best")
         for (name, lines) in [
@@ -293,11 +293,16 @@ final class ParsingTests: XCTestCase {
             ("its own sound has no address", [sound(nil, "a", "English", isDefault: true), sound("de", "a", "Deutsch"), quality("v1", 500_000, group: "a", height: 360), quality("low", 64_000, "mp4a.40.2", group: "a"), quality("best", 128_000, "mp4a.40.2", group: "a")]),
             ("more loudspeakers than most people have", [sound("best", "a", "English", isDefault: true, channels: "2"), sound("many", "b", "English", isDefault: true, channels: "6"), sound("atmos", "c", "English", isDefault: true, channels: "16/JOC"), quality("v1", 3_000_000, group: "a", height: 720), quality("v2", 3_300_000, "avc1.4d401f,ac-3", group: "b", height: 720), quality("v3", 3_500_000, "avc1.4d401f,ec-3", group: "c", height: 720)]),
             ("nobody names the group", [sound("de", "a", "Deutsch"), sound("best", "a", "English", isDefault: true), quality("v1", 3_000_000, height: 720)]),
+            ("the same sound again, in another group", [sound(nil, "a", "English", isDefault: true), sound("de", "a", "Deutsch"), sound("fr", "b", "Français"), sound("best", "b", "English"), quality("v1", 3_000_000, group: "a", height: 720)]),
         ] {
             let menu = try await MediaInspector.stream(RequestSpec(url: base), proxy: nil, border: nil, known: (Data((["#EXTM3U"] + lines).joined(separator: "\n").utf8), base)).offer.choices
             XCTAssertEqual(menu.last?.label, "Audio only", name)
             XCTAssertEqual(menu.last?.source, MediaSource.hls(playlist: best, audio: nil), name)
         }
+        // The film's own sound is only in the stream of the picture. None at all is better than that in another language, or with somebody who describes the pictures.
+        let lines = ["#EXTM3U", sound(nil, "a", "English", isDefault: true), sound("de", "a", "Deutsch", language: "de"), sound("described", "a", "English, described"), quality("v1", 3_000_000, group: "a", height: 720)]
+        let menu = try await MediaInspector.stream(RequestSpec(url: base), proxy: nil, border: nil, known: (Data(lines.joined(separator: "\n").utf8), base)).offer.choices
+        XCTAssertEqual(menu.map(\.id), [server.base.appendingPathComponent("v1").absoluteString])
     }
 
     func testLinks() {
