@@ -55,6 +55,8 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
     private var speeds = SpeedMeter()
     /// Goes up when there is no point in waiting any longer, because there is another speed limit or another network.
     private var news = 0
+    /// What it turned out to be where the address doesn't say it.
+    private var seen = Lookalikes()
     /// What the website has turned away since it last gave out a page. It may be us that it doesn't want any more, and not these.
     private var refused: [Refusal] = []
     private struct Refusal { var index: Int, at: Double, isFirm: Bool }
@@ -172,6 +174,8 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
             // Nothing can be below a file. Older versions of the app didn't see to that, so this is fetched once more, and gets another place.
             let files = Set(items.compactMap { $0.path?.lowercased() })
             for i in items.indices { if let path = items[i].path, Self.folders(of: path).contains(where: files.contains) { (items[i].path, items[i].size, items[i].isDone) = (nil, 0, false) } }
+            // Nor did they know how people sign out or delete something in other languages.
+            for i in items.indices.dropFirst() where !items[i].isDone && [.page, .unsure].contains(items[i].kind) && SiteGrabber.isRisky(items[i].url) { (items[i].isDone, items[i].tries) = (true, nil) }
             places = Dictionary(items.enumerated().map { ($1.url, $0) }, uniquingKeysWith: { a, _ in a })
             taken = Set(items.compactMap { $0.path?.lowercased() })
             folders = Set(taken.flatMap(Self.folders))
@@ -366,13 +370,15 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
             var count: Int64 = 0, wish = 0.0
             do {
                 let (body, response) = try await session.bytes(for: request(item.url, from: item.from), delegate: watch)
-                watch.forgive(0) // it has said something
+                watch.hear()
                 guard let http = response as? HTTPURLResponse else { throw DownloadError.network("Unexpected answer.") }
                 guard (200..<300).contains(http.statusCode) else { body.task.cancel(); wish = Self.wish(http); throw DownloadError.http(http.statusCode) }
-                // It is a file after all, of a kind that nobody has heard of, or a way to another website. That doesn't belong in a copy, and can be large.
-                if item.kind == .unsure, http.value(forHTTPHeaderField: "Content-Type")?.lowercased().contains("html") != true || lock.withLock({ !plan.mayRead(http.url ?? item.url) }) {
+                // It is a file after all, of a kind that nobody has heard of, or a way to another website. That doesn't belong in a copy, and can be large. Or it is
+                // only a page about the file, and too far away to be read.
+                let isHTML = http.value(forHTTPHeaderField: "Content-Type")?.lowercased().contains("html") == true
+                if item.kind == .unsure && (!isHTML || lock.withLock { !plan.mayRead(http.url ?? item.url) }) || item.kind == .other && isHTML && GrabPlan.guess(item.url) == .about {
                     body.task.cancel()
-                    return lock.withLock { items[index].isDone = true }
+                    return lock.withLock { seen.note(item.url, isPage: isHTML); items[index].isDone = true }
                 }
                 try await take(body, into: file, watch, &count)
                 try keep(file, http, index, asked)
@@ -402,24 +408,29 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
             while piece.count < 32 << 10 { if let byte = try await bytes.next() { piece.append(byte) } else { isLast = true; break } }
             try handle.write(contentsOf: piece)
             count += Int64(piece.count)
-            lock.withLock { received += Int64(piece.count) }
+            let before = lock.withLock { received += Int64(piece.count); return news }
+            watch.hear()
             let pause = limiters.map { $0.charge(piece.count) }.max() ?? 0
-            if pause > 0 { watch.forgive(pause); try await rest(pause) }
+            if pause > 0 { watch.hold(true); try await rest(pause, since: before); watch.hold(false) }
             piece.removeAll(keepingCapacity: true)
         }
     }
 
-    private func rest(_ seconds: Double) async throws {
-        let before = lock.withLock { news }, end = monotonicNow() + seconds
+    /// - Parameter since: when the time was worked out. The speed limit can change right after that.
+    private func rest(_ seconds: Double, since: Int? = nil) async throws {
+        let before = since ?? lock.withLock { news }, end = monotonicNow() + seconds
         while monotonicNow() < end, lock.withLock({ news }) == before { try await Task.sleep(for: .seconds(min(0.2, max(0, end - monotonicNow())))) }
     }
 
     /// Ends requests that would never end by themselves, and those from which nothing comes any more. URLSession could do that as well, but it would also take it
-    /// for silence when the speed limit holds one back.
+    /// for silence when the speed limit holds one back. Here, only time counts in which something could have come.
     private final class Watch: SessionGuard, @unchecked Sendable {
         private let lock = NSLock(), silence: Double
-        private var task: URLSessionTask?
-        private var began = monotonicNow(), heard = monotonicNow(), count: Int64 = 0
+        private var task: URLSessionTask?, isHeld = false
+        /// When it last looked, and how much had come by then.
+        private var last = monotonicNow(), count: Int64 = 0
+        /// For how long it has been going on, and for how long nothing has come.
+        private var age = 0.0, quiet = 0.0
         private var reason: DownloadError?
         /// Why it was ended.
         var problem: DownloadError? { lock.withLock { reason } }
@@ -427,16 +438,21 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
         init(_ spec: RequestSpec, _ silence: Double) { self.silence = silence; super.init(spec) }
 
         func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) { lock.withLock { self.task = task } }
-        /// For so long, it is only held back.
-        func forgive(_ seconds: Double) { lock.withLock { began += seconds; heard = monotonicNow() + seconds } }
+        func hear() { lock.withLock { quiet = 0 } }
+        func hold(_ on: Bool) { lock.withLock { isHeld = on } }
 
+        /// To be called once a second. If it has been a lot longer than that, the Mac itself has stood still, and couldn't have heard anybody.
         func look(most: Int64) {
             let end: URLSessionTask? = lock.withLock {
+                let now = monotonicNow(), passed = isHeld ? 0 : min(2, now - last)
+                last = now
                 guard let task, reason == nil else { return nil }
-                let now = monotonicNow(), expected = task.countOfBytesExpectedToReceive
-                if task.countOfBytesReceived != count { (count, heard) = (task.countOfBytesReceived, max(heard, now)) }
-                if count > most || expected > most || expected < 0 && now - began > 90 { reason = SiteCopy.tooLarge }
-                else if now - heard > silence { reason = .network("The connection was lost.") }
+                let expected = task.countOfBytesExpectedToReceive
+                age += passed
+                quiet = task.countOfBytesReceived == count ? quiet + passed : 0
+                count = task.countOfBytesReceived
+                if count > most || expected > most || expected < 0 && age > 90 { reason = SiteCopy.tooLarge }
+                else if quiet > silence { reason = .network("The connection was lost.") }
                 return reason == nil ? nil : task
             }
             end?.cancel()
@@ -448,7 +464,7 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
         let item = lock.withLock { items[index] }
         let type = http.value(forHTTPHeaderField: "Content-Type"), address = http.url ?? item.url
         let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int64) ?? 0
-        let isPage = [.page, .unsure].contains(item.kind) && type?.lowercased().contains("html") != false
+        let isPage = [.page, .unsure].contains(item.kind) && type?.lowercased().contains("html") ?? (GrabPlan.guess(item.url) != .about)
         let path = claimPath(address, type: isPage ? "text/html" : type, isStyle: item.kind == .style)
         let isText = isPage || item.kind == .style, target = (isText ? originals : folder).appendingPathComponent(path)
         if index == 0 { lock.withLock { arrive(at: address) } }
@@ -472,6 +488,7 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
             items[index].isDone = true
             // Links are relative to where the server sent us, not to where we asked.
             items[index].from = address
+            if GrabPlan.guess(item.url) == .about { seen.note(item.url, isPage: isPage) }
             // Here is a page that it has given out. So it isn't us.
             if isPage { settle(isClear: false) { $0.at < asked }; (mostRefused, returns) = (Self.few, 0) }
             // Once, it may only have had a bad moment. Whoever says it twice means it.
@@ -485,19 +502,21 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
     private static let readable: Set<String> = Set(Category.defaults.filter { ["pictures", "documents"].contains($0.id) }.flatMap(\.extensions))
 
     private func discover(_ references: [PageScan.Reference], from page: URL, depth: Int) {
+        let touchy = SiteGrabber.risky(references)
         lock.withLock {
             var known = Dictionary(items.map { ($0.kind, 1) }, uniquingKeysWith: +)
             for r in references where r.instead == nil && places[r.url] == nil && items.count < Self.mostItems {
-                if [.link, .frame].contains(r.kind), SiteGrabber.isRisky(r.url) { continue }
+                if [.link, .frame].contains(r.kind), touchy.contains(r.url) { continue }
                 let ext = r.url.pathExtension.lowercased()
                 var item = Item(url: r.url, kind: .other, depth: depth, from: page)
                 switch r.kind {
                 case .link, .frame:
-                    let guess = GrabPlan.guess(r.url)
-                    if guess == .file { guard Self.readable.contains(ext), plan.mayRead(r.url) else { continue }; break }
-                    item.kind = guess == .page || GrabPlan.isPage(r.url) ? .page : .unsure
-                    item.depth = depth + (r.kind == .frame ? 0 : 1)
-                    guard item.depth <= plan.depth, plan.mayRead(r.url), item.kind == .page || !SiteGrabber.isRisky(r.url, asPage: true), known[item.kind, default: 0] < plan.mostPages else { continue }
+                    let guess = GrabPlan.guess(r.url), isReadable = Self.readable.contains(ext), level = depth + (r.kind == .frame ? 0 : 1)
+                    // What is too far away to be read as a page about a file can still be the file itself.
+                    if guess == .file || guess == .about && level > plan.depth && !seen.isPage(r.url) { guard isReadable, plan.mayRead(r.url) else { continue }; break }
+                    item.kind = guess == .page || GrabPlan.isPage(r.url) || guess == .about && isReadable ? .page : .unsure
+                    item.depth = level
+                    guard level <= plan.depth, plan.mayRead(r.url), item.kind == .page || !SiteGrabber.isRisky(r.url, asPage: guess == .either), known[item.kind, default: 0] < plan.mostPages else { continue }
                 case .style: item.kind = .style
                 case .picture, .media, .script: break
                 case .other: continue

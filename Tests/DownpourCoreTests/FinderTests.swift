@@ -1160,7 +1160,8 @@ final class FinderTests: XCTestCase {
         func isPrecious(_ s: String, _ text: String? = nil) -> Bool { ContentFinder.isPrecious(URL(string: s)!, text) }
         for s in ["https://shop.com/dl/8f3a9c/ebook.epub", "https://shop.com/dl/dQw4w9WgXcQ/a.zip", "https://shop.com/get/Xk3f9sL0pQ2/a.pdf", "https://shop.com/file?token=9f8e7d6c5b4a", "https://shop.com/x/9f8e7d6c5b4a39281706f5e4/a.pdf"] { XCTAssertTrue(isPrecious(s), s) }
         for s in ["https://a.com/download/v1.2/app.dmg", "https://cdn.a.com/dl/8f3a9c/a.zip", "https://github.com/a/b/releases/download/1.0/a.zip", "https://a.com/files/report-2026.pdf", "https://a.com/dl/a.zip?X-Amz-Signature=9f8e7d6c5b4a39281706f5e4&X-Amz-Date=20261228T000000Z", "https://a.com/wp-content/uploads/9f8e7d6c5b4a39281706f5e4/a.pdf", "https://archive.org/download/BigBuckBunny_124/film.avi", "https://a.com/download/BigBuckBunny_124", "https://a.com/dl/iPhone15ProMax/a.zip", "https://a.com/download/windows10x64/a.exe"] { XCTAssertFalse(isPrecious(s), s) }
-        XCTAssertTrue(isPrecious("https://a.com/get/1", "Download (5 credits)"))
+        for s in ["Download (5 credits)", "Download ($2)", "下载 (扣除 10 积分)", "Скачать (5 ₽)", "Скачать за 50 руб.", "Herunterladen (kostet 3 Punkte)", "Télécharger (2 crédits)", "Download (₹20)", "ダウンロード ¥300", "ダウンロード（300円）", "İndir (5 puan)"] { XCTAssertTrue(isPrecious("https://a.com/get/1", s), s) }
+        for s in ["Download", "Herunterladen", "Kostenlos herunterladen", "下载", "ダウンロード", "Скачать", "Monet, Seerosen (12 MB)", "Version 1.20 for Mac"] { XCTAssertFalse(isPrecious("https://a.com/get/1", s), s) }
     }
 
     /// The key to a video is often on the page's own server, behind its login, while the pieces are somewhere else.
