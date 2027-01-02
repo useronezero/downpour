@@ -201,6 +201,194 @@ final class MP4Tests: XCTestCase {
         XCTAssertEqual(overlapping.shown[419], 12 + 57.0 / 30, accuracy: 0.001)
     }
 
+    /// Sound with real settings. For this kind, the joiner knows what silence looks like.
+    private let aac: Data = { let settings = Data([3, 25, 0, 0, 0, 4, 17, 0x40, 0x15]) + Data(count: 11) + Data([5, 2, 0x11, 0x90, 6, 1, 2]); return Reel.entry("mp4a", el("esds", Data(count: 4), settings)) }()
+
+    /// Picture and sound in the same pieces, and somewhere a stretch that only has a picture: a logo, or an advert without sound.
+    private struct Stretch {
+        var picture: Reel, sound: Reel? = nil, pieces: Data
+
+        /// Six seconds with both.
+        static func film(_ seed: UInt64, clock: Int64 = 0, kind: Data? = nil) -> Stretch {
+            var picture = Reel.picture(count: 180, seed: seed), sound = Reel.sound(count: 282, seed: seed + 50)
+            picture.start = clock * 15360; sound.start = clock * 48000
+            if let kind { sound.kind = kind }
+            return Stretch(picture: picture, sound: sound, pieces: Reel.together(picture, sound, usesOffsets: true, isOldStyle: false))
+        }
+        /// Three seconds without sound.
+        static func silent(_ seed: UInt64, clock: Int64 = 0, id: UInt32 = 1) -> Stretch {
+            var picture = Reel.picture(count: 90, seed: seed)
+            picture.start = clock * 15360; picture.id = id; picture.kind = Reel.entry("avc1", Data("other".utf8))
+            return Stretch(picture: picture, pieces: picture.inPieces)
+        }
+        /// The same, but the front says that there is sound.
+        static func empty(_ seed: UInt64) -> Stretch {
+            var s = silent(seed), nothing = Reel.sound(count: 1)
+            nothing.moments = []
+            s.pieces = Reel.together(s.picture, nothing, usesOffsets: true, isOldStyle: false)
+            return s
+        }
+        /// Its clock begins anew, and nothing else says so.
+        var again: Stretch { var s = self; s.pieces = Data(pieces.dropFirst(picture.head.count)); return s }
+        var seconds: Double { max(Self.end(picture), sound.map(Self.end) ?? 0) }
+        private static func end(_ r: Reel) -> Double { let last = r.moments.last!; return Double(last.time + last.length) / Double(r.scale) }
+    }
+
+    /// What belongs together has to stay together, and one stretch comes after the other.
+    private func check(_ all: [Stretch], _ name: String, line: UInt = #line) throws {
+        let film = try joined(all.reduce(Data()) { $0 + $1.pieces }), picture = film.tracks[0], sound = film.tracks[1], silence = MP4Joiner.silence(for: 2)!
+        let heard = sound.data.indices.filter { sound.data[$0] != silence }
+        XCTAssertEqual(picture.data, all.flatMap { $0.picture.moments.map(\.data) }, name, line: line)
+        XCTAssertEqual(heard.map { sound.data[$0] }, all.flatMap { ($0.sound?.moments ?? []).map(\.data) }, name, line: line)
+        var p = 0, s = 0, begin = 0.0, late = 0.0, other = 0.0
+        for stretch in all {
+            for m in stretch.picture.moments { late = max(late, abs(picture.shown[p] - begin - Double(m.time) / 15360)); p += 1 }
+            for m in stretch.sound?.moments ?? [] { other = max(other, abs(sound.shown[heard[s]] - begin - Double(m.time) / 48000)); s += 1 }
+            begin += stretch.seconds
+        }
+        XCTAssertLessThan(late, 0.0001, "\(name): the picture", line: line)
+        // Silence can only be as long as a whole number of moments.
+        XCTAssertLessThan(other, heard.count < sound.data.count ? 0.0113 : 0.0001, "\(name): the sound", line: line)
+        XCTAssertEqual(film.seconds, begin, accuracy: 0.03, name, line: line)
+    }
+
+    func testStretchesWithoutSound() throws {
+        let one = Stretch.film(1), two = Stretch.film(2), three = Stretch.film(3), logo = Stretch.silent(7), other = Stretch.silent(8)
+        try check([logo, one], "in front")
+        try check([one, logo, two], "in the middle")
+        try check([one, logo], "at the end")
+        try check([logo, other, one], "two in front")
+        try check([one, logo, other, two, logo, three], "two of them, and one more")
+        try check([one, logo, logo.again, logo.again, two], "the same again and again")
+        try check([logo, logo.again, one], "the same again, in front")
+        try check([one, Stretch.silent(7, id: 2), two], "the number of the sound is that of a picture now")
+        try check([one, logo, Stretch.film(2, clock: 6)], "the film’s clock goes on")
+        try check([one, Stretch.silent(7, clock: 6), Stretch.film(2, clock: 9)], "all clocks go on")
+        try check([Stretch.empty(7), one, Stretch.empty(8), two], "sound that never comes")
+        try check([Stretch.film(1, kind: aac), logo, Stretch.film(2, kind: aac)], "silence that is filled in")
+    }
+
+    /// Stretches of every kind in any order, with a picture, with sound or with both, and clocks that go on, jump or begin anew. Where everything belongs is easy to say:
+    /// a header, or a clock that is another one, begins a part, and that comes right after what was there before.
+    func testAnyStretchesInAnyOrder() throws {
+        let silence = MP4Joiner.silence(for: 2)!
+        var g = Generator(seed: 11)
+        for round in 0..<120 {
+            var file = Data(), turns: [Int] = [], eye: [Data: Double] = [:], ear: [Data: Double] = [:], last = (hasPicture: false, hasSound: false), form = 0, clock = 0.0, base = 0.0, end = 0.0, story = ""
+            for n in 0..<Int.random(in: 2...7, using: &g) {
+                var picture = Reel.picture(count: 30 * Int.random(in: 1...3, using: &g), seed: UInt64(round * 100 + n)), sound = Reel.sound(count: 47 * picture.moments.count / 30, seed: UInt64(round * 100 + n + 50))
+                let now = [(true, true), (true, false), (true, true), (false, true)].randomElement(using: &g)!, isSaid = Bool.random(using: &g), isMarked = n > 0 && Bool.random(using: &g)
+                // The first stretch has a picture, and the last one both.
+                let (hasPicture, hasSound) = n == 0 ? (true, now.1) : now, step = [0, 0, -clock, 3, 40, 90, 5000].randomElement(using: &g)!, hasFront = n == 0 || last != (hasPicture, hasSound) || Bool.random(using: &g)
+                clock += n == 0 ? 7 : step
+                sound.kind = aac
+                picture.start = Int64((clock * 15360).rounded()); sound.start = Int64((clock * 48000).rounded())
+                if !hasPicture { picture.moments = [] }
+                if !hasSound { sound.moments = [] }
+                // A header can also name what doesn't come. Without one, the numbers of the tracks stay the same.
+                if hasFront { form = hasPicture && hasSound || isSaid ? 0 : hasPicture ? 1 : 2 }
+                let all = form == 0 ? Reel.together(picture, sound, usesOffsets: true, isOldStyle: false) : form == 1 ? picture.inPieces : sound.inPieces
+                if isMarked { turns.append(file.count) }
+                file += hasFront ? all : all[(all.range(of: Data("moof".utf8))!.lowerBound - 4)...]
+                let isNew = hasFront || step < -1 || step > (isMarked ? 0.5 : 60)
+                if isNew { base = end - clock }
+                for m in picture.moments { eye[m.data] = base + clock + Double(m.time) / 15360 }
+                for m in sound.moments { ear[m.data] = base + clock + Double(m.time) / 48000 }
+                let length = max(Double(picture.moments.count) / 30, Double(sound.moments.count) * 1024 / 48000)
+                story += " \(hasPicture ? "p" : "")\(hasSound ? "s" : "")\(hasFront ? " with a front" : "")\(isMarked ? " at a turn" : "") at \(clock),"
+                end = max(isNew ? 0 : end, base + clock + length)
+                // It goes on with its picture, if it has one.
+                clock += hasPicture ? Double(picture.moments.count) / 30 : length
+                last = (hasPicture, hasSound)
+            }
+            guard !ear.isEmpty else { continue }
+            let url = folder.appendingPathComponent("any.mp4")
+            try file.write(to: url)
+            let film = try Film(Data(contentsOf: MP4Joiner.join([url], in: folder, turns: [url: turns]))), (a, b) = (film.tracks[0], film.tracks[1])
+            XCTAssertEqual(a.data.count, eye.count, story)
+            XCTAssertLessThan(a.data.indices.map { abs(a.shown[$0] - (eye[a.data[$0]] ?? .infinity)) }.max()!, 0.001, "round \(round), the picture:\(story)")
+            let heard = b.data.indices.filter { b.data[$0] != silence }
+            XCTAssertLessThan(heard.map { abs(b.shown[$0] - (ear[b.data[$0]] ?? .infinity)) }.max()!, 0.022, "round \(round), the sound:\(story)")
+            XCTAssertGreaterThan(heard.count, ear.count - 8, "nearly nothing is left out:\(story)")
+        }
+    }
+
+    /// The first piece after such a stretch is damaged, and with it goes what it has said about the clock. Picture and sound have to notice the same.
+    func testADamagedPieceAfterAStretchWithoutSound() throws {
+        var picture = Reel.picture(count: 180, seed: 1), sound = Reel.sound(count: 282, seed: 2), silent = Reel.picture(count: 90, seed: 7)
+        picture.perPiece = 30; sound.perPiece = 47; silent.perPiece = 30
+        let film = Reel.together(picture, sound, usesOffsets: true, isOldStyle: false), starts = film.ranges(of: Data("moof".utf8)).map { $0.lowerBound - 4 }
+        let front = Data(film[..<starts[0]]), first = Data(film[starts[0]..<starts[1]]), rest = Data(film[starts[1]...])
+        let harmed: [(String, Data, Int)] = [("cut short", first.prefix(first.count * 3 / 5), 1), ("the beginning twice", first.prefix(900) + first, 0), ("noise", Data(first.map { $0 ^ 0x5A }), 1)]
+        for (name, piece, lost) in harmed {
+            let result = try joined(film + silent.inPieces + front + piece + rest), a = result.tracks[0], b = result.tracks[1]
+            XCTAssertEqual(a.data.count, 180 + 90 + 180 - 30 * lost, name)
+            XCTAssertEqual(b.data.count, 282 + 282 - 47 * lost, name)
+            let apart = lost == 0 ? 0 : 1 - 47 * 1024.0 / 48000, atTheEnd = 179.0 / 30 - 281 * 1024.0 / 48000
+            XCTAssertEqual(a.shown[270] - b.shown[282], apart, accuracy: 0.0001, name)
+            XCTAssertEqual(a.shown.last! - b.shown.last!, atTheEnd, accuracy: 0.0001, name)
+            XCTAssertEqual(a.shown[270], 6.016 + 3, accuracy: 0.03, name)
+        }
+    }
+
+    /// Encoders leave something out at the beginning: silence in front of the sound, or the time that it takes until the first picture can be shown. How much
+    /// that is, every header says for what comes after it.
+    func testEveryStretchBeginsInItsOwnWay() throws {
+        var picture = Reel.picture(count: 180, seed: 1), sound = Reel.sound(count: 282, seed: 2)
+        sound.kind = aac
+        let advert = (picture: picture, sound: sound)
+        for i in picture.moments.indices { picture.moments[i].shift = [2, 5, 1, 0][i % 4] * 512 }
+        picture.edits = [(6000, 1024)]; sound.edits = [(6000, 2112)]
+        let film = (picture: picture, sound: sound), silence = MP4Joiner.silence(for: 2)!
+        for (name, all) in [("the advert first", [advert, film]), ("the film first", [film, advert, film])] {
+            let result = try joined(all.reduce(Data()) { $0 + Reel.together($1.picture, $1.sound, usesOffsets: true, isOldStyle: false) }), heard = result.tracks[1].data.indices.filter { result.tracks[1].data[$0] != silence }
+            for (n, stretch) in all.enumerated() {
+                // When its first picture is shown, and when its first moment of sound plays.
+                func begin(_ r: Reel) -> Double { Double(Int64(r.moments[0].shift) - (r.edits.first?.1 ?? 0)) / Double(r.scale) }
+                let apart = result.tracks[0].shown[n * 180] - result.tracks[1].shown[heard[n * 282]]
+                XCTAssertEqual(apart, begin(stretch.picture) - begin(stretch.sound), accuracy: n == 0 ? 0.0001 : 0.0113, "\(name), stretch \(n)")
+            }
+        }
+        // A header that makes no sense there.
+        sound.edits = [(6000, 48000 * 60)]
+        let odd = try joined(Reel.together(advert.picture, advert.sound, usesOffsets: true, isOldStyle: false) + Reel.together(picture, sound, usesOffsets: true, isOldStyle: false))
+        XCTAssertEqual(odd.seconds, 12, accuracy: 0.2)
+    }
+
+    /// A recorder that was told to expect sound, but there was none. The film is whole, so nobody should read that it is damaged.
+    func testATrackWithoutAnythingInIt() async throws {
+        setenv("DOWNPOUR_NO_TOOLS", "1", 1)
+        defer { unsetenv("DOWNPOUR_NO_TOOLS") }
+        var said: [String] = []
+        func mux(_ files: [Data], soundOnly: Bool = false) async throws -> Data {
+            var inputs: [Muxer.Input] = []
+            for d in files { let url = folder.appendingPathComponent(UUID().uuidString); try d.write(to: url); inputs.append(.init(url: url, container: "mp4", isVideo: inputs.isEmpty)) }
+            said = []
+            let result = try await Muxer.mux(inputs, in: folder, soundOnly: soundOnly) { said.append($0) }
+            return try Data(contentsOf: result)
+        }
+        let picture = Reel.picture(), sound = Reel.sound()
+        var nothing = sound, black = picture
+        nothing.moments = []; black.moments = []
+        let quiet = Reel.together(picture, nothing, usesOffsets: true, isOldStyle: false), blind = Reel.together(black, sound, usesOffsets: true, isOldStyle: false)
+        let film = try await Film(mux([quiet]))
+        XCTAssertEqual(film.tracks.count, 1)
+        try check(film.tracks[0], picture)
+        XCTAssertEqual(said, [])
+        for file in [quiet, Reel.both(picture, nothing)] { do { _ = try await mux([file], soundOnly: true); XCTFail("there is no sound") } catch { XCTAssertEqual(error as? DownloadError, .unsupported("This video has no sound.")) } }
+        // The other way round, as a radio station may have it.
+        let radio = try await Film(mux([blind]))
+        XCTAssertEqual(radio.tracks.count, 1)
+        try check(radio.tracks[0], sound)
+        XCTAssertEqual(said, [])
+        // Where the sound has a file of its own, there has to be some. Nobody wants to find out after the download.
+        for silent in [quiet, Reel.together(nothing, nothing, usesOffsets: true, isOldStyle: false), sound.head] {
+            do { _ = try await mux([picture.inPieces, silent]); XCTFail("made a film without its sound") } catch { XCTAssertTrue(error is DownloadError, "\(error)") }
+        }
+        // A front without anything behind it is only the beginning of a file.
+        for front in [picture.head, sound.head] { XCTAssertThrowsError(try joined(front)) { XCTAssertEqual($0 as? DownloadError, .damaged) } }
+    }
+
     /// An encoder that makes each piece on its own begins it with a little of what was in the one before.
     func testSoundThatOverlaps() throws {
         for overlap in 1...5 {
@@ -550,8 +738,9 @@ struct Reel {
                     let isFirst = trafs.isEmpty, isEven = r.isTerse && Set(list.map(\.data.count)).count == 1
                     var flags: UInt32 = 0x100 | 0x400 | (isEven ? 0 : 0x200), place = Data()
                     if usesOffsets || isFirst { flags |= 1; place = be(UInt32(at)) } else if isOldStyle { flags |= 1; place = be(UInt32(0)) }
-                    let rows = list.reduce(into: Data()) { $0 += be(UInt32($1.length)) + (isEven ? Data() : be(UInt32($1.data.count))) + be(r.flags($1)) }
-                    trafs += el("traf", el("tfhd", be([(usesOffsets ? 0x20000 : 0) | (isEven ? 0x10 : 0), r.id]), isEven ? be(UInt32(list[0].data.count)) : Data()), el("tfdt", be([0, UInt32(list[0].time)])), el("trun", be([flags, UInt32(list.count)]), place, rows), r.cover?.boxes(closed[i].map(\.about), r.isPicture, piece: n, at: 0) ?? Data())
+                    if list.contains(where: { $0.shift != 0 }) { flags |= 0x800 }
+                    let rows = list.reduce(into: Data()) { $0 += be(UInt32($1.length)) + (isEven ? Data() : be(UInt32($1.data.count))) + be(r.flags($1)) + (flags & 0x800 == 0 ? Data() : be($1.shift)) }
+                    trafs += el("traf", el("tfhd", be([(usesOffsets ? 0x20000 : 0) | (isEven ? 0x10 : 0), r.id]), isEven ? be(UInt32(list[0].data.count)) : Data()), el("tfdt", be([0, UInt32(r.start + list[0].time)])), el("trun", be([flags, UInt32(list.count)]), place, rows), r.cover?.boxes(closed[i].map(\.about), r.isPicture, piece: n, at: 0) ?? Data())
                     at += data[i].count
                 }
                 return el("moof", el("mfhd", be([0, UInt32(n)])), trafs)

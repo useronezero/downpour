@@ -137,7 +137,7 @@ enum PageScan {
 
             switch tag {
             case "base":
-                if let href = value("href"), let url = URL(string: href, relativeTo: address)?.absoluteURL { base = url }
+                if let href = value("href"), let url = Links.url(href, relativeTo: address) { base = url }
                 if let place = attributes["href"] { page.obstacles.append(place) }
             case "a", "area":
                 let extras = page.extras.count
@@ -735,7 +735,7 @@ enum PageScan {
 
     static func resolve(_ text: String, _ base: URL, _ schemes: Set<String> = Border.web) -> URL? {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !text.hasPrefix("#"), let url = URL(string: text, relativeTo: base)?.absoluteURL, schemes.contains(url.scheme?.lowercased() ?? ""), url.host != nil else { return nil }
+        guard !text.isEmpty, !text.hasPrefix("#"), let url = Links.url(text, relativeTo: base), schemes.contains(url.scheme?.lowercased() ?? ""), url.host != nil else { return nil }
         guard url.fragment != nil, var parts = URLComponents(url: url, resolvingAgainstBaseURL: true) else { return url }
         parts.fragment = nil
         return parts.url

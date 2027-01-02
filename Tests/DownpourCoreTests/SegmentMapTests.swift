@@ -45,9 +45,12 @@ final class SegmentMapTests: XCTestCase {
                     map.release(me)
                 } else if Int.random(in: 0..<150, using: &random) == 0 {
                     // Found to be damaged: wipe it, as if it had never arrived.
-                    let mine = map.segment(ownedBy: me)!
-                    output.replaceSubrange(Int(mine.start)..<Int(mine.written), with: repeatElement(0, count: Int(mine.written - mine.start)))
-                    map.rewind(me)
+                    let mine = map.segment(ownedBy: me)!, lost = map.rewind(me)
+                    XCTAssertEqual(lost.upperBound, mine.written); XCTAssertEqual(map.segment(ownedBy: me)?.written, lost.lowerBound); assertSound(map)
+                    output.replaceSubrange(Int(lost.lowerBound)..<Int(lost.upperBound), with: repeatElement(0, count: lost.count))
+                } else if Int.random(in: 0..<100, using: &random) == 0, let mine = map.segment(ownedBy: me) {
+                    map.confirm(me, upTo: mine.written)
+                    XCTAssertEqual(map.segment(ownedBy: me)?.written, mine.written)
                 } else if Int.random(in: 0..<150, using: &random) == 0, let done = map.segments.filter(\.isDone).randomElement(using: &random) {
                     let a = Int64.random(in: done.start..<done.end, using: &random), b = Int64.random(in: a + 1...done.end, using: &random)
                     output.replaceSubrange(Int(a)..<Int(b), with: repeatElement(0, count: Int(b - a)))
@@ -89,6 +92,26 @@ final class SegmentMapTests: XCTestCase {
             assertSound(map)
             XCTAssertEqual(output, source, "seed \(seed)")
         }
+    }
+
+    /// Under a speed limit, a range is fetched in many small pieces. One that arrives damaged must not cost all those before it.
+    func testOnlyWhatIsInDoubtComesAgain() {
+        var map = SegmentMap(total: 1000)
+        _ = map.claim(by: 1, minSplit: 10) { _ in nil }
+        func arrives(_ count: Int) { let at = map.segment(ownedBy: 1)!.written; XCTAssertEqual(map.reserve(at, count: count, for: 1), count); map.commit(for: 1) }
+        arrives(100); XCTAssertEqual(map.rewind(1), 0..<100, "nobody has compared any of it")
+        arrives(100); map.confirm(1, upTo: 99); XCTAssertEqual(map.rewind(1), 0..<100, "that is somewhere else")
+        arrives(100); map.confirm(1, upTo: 100); arrives(50)
+        XCTAssertEqual(map.rewind(1), 100..<150); XCTAssertEqual(map.received, 100)
+        // Whoever goes on with it later knows as well.
+        arrives(50); map.release(1); _ = map.claim(by: 1, minSplit: 10) { _ in nil }
+        XCTAssertEqual(map.rewind(1), 100..<150)
+        XCTAssertEqual(map.rewind(1), 0..<100, "twice in a row in the same place: it is what comes before that is wrong")
+        XCTAssertEqual(map.rewind(1), 0..<0); XCTAssertEqual(map.rewind(2), 0..<0)
+        // Nothing of that counts for what has been fetched anew.
+        arrives(1000); map.confirm(1, upTo: 1000); map.release(1); map.discard(400..<600)
+        _ = map.claim(by: 1, minSplit: 10) { _ in nil }; arrives(100)
+        XCTAssertEqual(map.rewind(1), 400..<500)
     }
 
     /// On a disk that can't leave gaps, everybody begins right behind the others.
@@ -185,6 +208,38 @@ final class SegmentMapTests: XCTestCase {
         XCTAssertNil(map.extend(0), "something of the next one is on its way into the file")
         map.commit(for: third.owner!)
         XCTAssertNil(map.extend(0), "somebody has begun with the next one")
+    }
+
+    /// What has been cut off a stream's range comes with the stream all the same.
+    func testAStreamKeepsWhatNobodyHasFetched() {
+        func divided() -> SegmentMap {
+            var map = SegmentMap(total: 16_000_000)
+            for owner in 0...2 { _ = map.claim(by: owner, minSplit: 1024) { _ in nil } }
+            XCTAssertEqual(map.segments.map(\.owner), [0, 2, 1])
+            return map
+        }
+        // The first has asked for everything, and the others have gone without having got any of it.
+        var map = divided()
+        map.release(2); map.release(1); map.takeBack { _ in 16_000_000 }
+        assertSound(map); XCTAssertEqual(map.segments.map(\.owner), [0]); XCTAssertEqual(map.segment(ownedBy: 0)?.end, 16_000_000)
+        // Somebody is still at work behind that.
+        map = divided()
+        let end = map.segments[1].end
+        map.release(2); map.takeBack { [0: 16_000_000, 1: 16_000_000][$0]! }
+        assertSound(map); XCTAssertEqual(map.segments.map(\.owner), [0, 1]); XCTAssertEqual(map.segment(ownedBy: 0)?.end, end)
+        // It hasn't asked for that much, it is at the end of its range already, or something of the next one is there.
+        for (name, reach, change) in [("reach", 15_999_999, { _ in }), ("end", 16_000_000, { m in _ = m.reserve(0, count: 16_000_000, for: 0) }), ("begun", 16_000_000, { m in _ = m.reserve(m.segments[1].start, count: 1, for: 2); m.commit(for: 2) })] as [(String, Int64, (inout SegmentMap) -> Void)] {
+            map = divided(); map.release(1); change(&map); map.release(2)
+            let before = map
+            map.takeBack { _ in reach }
+            if name == "reach" { XCTAssertEqual(map.segments.map(\.owner), [0, nil], name) } else { XCTAssertEqual(map, before, name) }
+            assertSound(map)
+        }
+        // Nobody is sent ahead where they have to stay together.
+        map = SegmentMap(total: 100_000); map.keepTogether(stride: 10_000); _ = map.claim(by: 0, minSplit: 1000) { _ in nil }
+        let together = map
+        map.takeBack { _ in 100_000 }
+        XCTAssertEqual(map, together)
     }
 
     func testKnowingWhatIsThere() {

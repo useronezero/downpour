@@ -1,5 +1,5 @@
 import './files.js';
-import { dig, digPlayers, wake } from './dig.js';
+import { dig, digPlayers, stopSounds, wake } from './dig.js';
 import { addressOf, classify, cleanTitle, clock, cookiesToSend, defaults, extensionOf, hostOf, isSamePage, isSound, isWeb, kinOf, leadsFrom, lengthOf, marksIn, marksOf, matchUp, mayBeKey, mayMention, merge, nameOf, nameOfFile, namesSet, needsTool, newestFirst, onHost, playedBy, referrerFor, remember, shouldTake, storeForbids, summary, tally, willBeSaved, withChange } from './rules.js';
 
 // Firefox calls it "browser", and has the same functions there.
@@ -221,6 +221,8 @@ function isBypassed(tabId, time = now()) {
 /** What the app has waited for in vain after a click. The browser is on its way to it now, and nobody has to wait once more. */
 const declined = new Map(); // address → until when
 const isDeclined = (...urls) => urls.some(u => declined.get(u) > Date.now());
+/** What the app has just said no to. catch.js then clicks on it again, which Firefox hears of as well, and nobody has to wait twice for the same answer. */
+const refused = new Map(); // address → until when
 
 /**
  * Some sites give a file only to the first who asks, or to one at a time, and nothing says beforehand that it is one. What their addresses look like
@@ -253,8 +255,9 @@ const eager = new Set();
 /**
  * A click on a file, which the browser hasn't asked for yet, see catch.js. Resolves with whether that is taken care of.
  * @param isFar it would have opened in a window of its own, so it doesn't belong to the frame it was in
+ * @param isGoing the browser is on its way there already, so nobody clicks again
  */
-async function catchFirst({ url, name, isQuiet, isFar, isClick, isHosted }, tab, sender) {
+async function catchFirst({ url, name, isQuiet, isFar, isClick, isHosted, isGoing }, tab, sender) {
   if (/^magnet:/i.test(url)) return settings.takesTorrents && deliver({ type: 'magnet', url, page: tab.url, title: tab.title });
   // Where Downpour only asks first because of what happened there before, it may be a page as well.
   const frame = frameOf(sender), page = pages.get(tab.id), mayBePage = isHosted || globalThis.downpourFiles.isForFirst(url, settings, firsts);
@@ -268,8 +271,8 @@ async function catchFirst({ url, name, isQuiet, isFar, isClick, isHosted }, tab,
   if (answer && !tab.incognito) noteFirst(url, answer.taken === true);
   if (answer?.taken === true) return true;
   // If it was refused, it may still get the file when it asks exactly as the browser does, see `takeOver`.
-  if (!answer || answer.kind === 'late') declined.set(url, Date.now() + 60000);
-  if (declined.size > 100) declined.delete(declined.keys().next().value);
+  if (!answer || answer.kind === 'late') declined.set(url, Date.now() + 60000); else if (isFirefox && !isGoing) refused.set(url, Date.now() + 5000);
+  for (const map of [declined, refused]) if (map.size > 100) map.delete(map.keys().next().value);
   // Many pages go on to say thank you, and then there is nobody left to send the browser to the file.
   // One that has only changed its address is still there, and mustn't do it as well.
   return !!page && pages.get(tab.id) !== page && answer?.kind !== 'page' && (!mayBePage || globalThis.downpourFiles.isFile(url, settings, name)) && saveHere(url, tab).then(() => true, () => false);
@@ -334,9 +337,10 @@ if (isFirefox) chrome.webRequest.onHeadersReceived.addListener(async d => {
 // versions. Only for what the browser would save anyway: an address of a film could also have been opened to watch it.
 if (isFirefox) chrome.webRequest.onBeforeRequest.addListener(async d => {
   if (d.method !== 'GET' || !globalThis.downpourFiles.isSaved(d.url, settings) && !globalThis.downpourFiles.isForFirst(d.url, settings, firsts) || isDeclined(d.url) || bypass?.tabId === d.tabId && now() < bypass.time + 4000) return {};
+  if (refused.get(d.url) > Date.now()) { refused.delete(d.url); return {}; }
   // An address that somebody has typed has nothing to do with the page that is there.
   const tab = await chrome.tabs.get(d.tabId).catch(() => null), page = isWeb(d.originUrl) ? await pageOf(d.tabId) : { url: '', title: '' };
-  if (!tab || !await catchFirst({ url: d.url, isFar: d.type === 'main_frame', isClick: true }, { ...tab, ...page }, { frameId: d.type === 'main_frame' ? 0 : 1, url: d.originUrl }).catch(() => false)) return {};
+  if (!tab || !await catchFirst({ url: d.url, isFar: d.type === 'main_frame', isClick: true, isGoing: true }, { ...tab, ...page }, { frameId: d.type === 'main_frame' ? 0 : 1, url: d.originUrl }).catch(() => false)) return {};
   closeEmpty(d.tabId);
   return { cancel: true };
 }, { urls: WEB, types: ['main_frame', 'sub_frame'] }, ['blocking']);
@@ -429,6 +433,7 @@ const coming = new Map(); // tabId → { id, url, isPosted, known }: a page that
 const ahead = new Map(); // frame → what is known of the page that it is in, which the browser has loaded in case the user goes there
 
 chrome.webRequest.onResponseStarted.addListener(async d => {
+  const heard = now(); // what the page asks for next counts from here, however long it takes to find out whose this is
   const header = name => d.responseHeaders?.find(h => h.name.toLowerCase() === name)?.value;
   const seen = sent.get(d.requestId), said = name => Object.entries(seen?.headers ?? {}).find(([k]) => k.toLowerCase() === name)?.[1];
   const answer = { url: d.url, type: d.type, method: d.method, statusCode: d.statusCode, header, dest: said('sec-fetch-dest') };
@@ -452,7 +457,7 @@ chrome.webRequest.onResponseStarted.addListener(async d => {
   if (tabId < 0) return;
   const tab = known ?? await ownerOf(d, tabId);
   if (found) {
-    const item = { ...found, key: d.url.split('#')[0], url: d.url, headers: seen?.headers ?? {}, cookies: seen && [...seen.cookies, ...namesSet(d.responseHeaders)], by: d.type === 'main_frame' ? undefined : originOf(d.initiator ?? d.originUrl), posted: d.method !== 'GET', scripted: d.type === 'xmlhttprequest', frame, time: seen?.time ?? now(), heard: now() };
+    const item = { ...found, key: d.url.split('#')[0], url: d.url, headers: seen?.headers ?? {}, cookies: seen && [...seen.cookies, ...namesSet(d.responseHeaders)], by: d.type === 'main_frame' ? undefined : originOf(d.initiator ?? d.originUrl), posted: d.method !== 'GET', scripted: d.type === 'xmlhttprequest', frame, time: seen?.time ?? heard, heard };
     if (remember(tab, item) && !known && tab === caught.get(tabId)) changed(tabId);
   }
   if (isKey) { tab.keys = [...tab.keys.filter(k => k.url !== d.url), { url: d.url, headers: withoutPrivate(seen?.headers), frame }].slice(-20); }
@@ -566,9 +571,12 @@ const keysFor = (item, tab) => { const keys = item ? (caught.get(tab.id)?.keys ?
 const playerOn = tabId => Promise.race([chrome.tabs.sendMessage(tabId, { type: 'has-player' }).catch(() => null), sleep(300)]);
 const START = 'No video found yet. Start playing it, then try again.';
 
-/** The players on a tab, also in the frames, and what each says about itself. `finds` are what they could be showing. */
+/**
+ * The players on a tab, also in the frames, and what each says about itself. `finds` are what they could be showing. A page can have had any number of
+ * frames, most of them for adverts, so those that have loaded one of the finds come first.
+ */
 async function castOf(tab, finds) {
-  const marks = [...new Set(finds.flatMap(f => marksOf(f.url)))].slice(0, 800), frames = [...new Set([0, ...(caught.get(tab.id)?.frames ?? []).map(([id]) => id)])].slice(0, 40);
+  const marks = [...new Set(finds.flatMap(f => marksOf(f.url)))].slice(0, 800), frames = [...new Set([0, ...finds.map(f => f.frame ?? 0), ...(caught.get(tab.id)?.frames ?? []).map(([id]) => id)])].slice(0, 40);
   const ask = frame => Promise.race([chrome.tabs.sendMessage(tab.id, { type: 'who-plays', marks }, { frameId: frame }).catch(() => null), sleep(2500)]);
   return (await Promise.all(frames.map(async frame => { const all = await ask(frame); return Array.isArray(all) ? all.map(p => ({ ...p, frame })) : []; }))).flat().slice(0, 300);
 }
@@ -701,7 +709,9 @@ async function grab(ref) {
 
 // ---------------------------------------------------------------- Links on a page
 
-function collect(selectedOnly) {
+/** Runs in a frame. If its page is still coming in, the rest of that gets a moment to arrive. */
+async function collect(selectedOnly) {
+  if (document.readyState === 'loading') await Promise.race([new Promise(r => document.addEventListener('DOMContentLoaded', r)), new Promise(r => setTimeout(r, 2000))]);
   const selection = getSelection();
   const out = [];
   const push = (url, text) => { if (/^https?:/.test(url)) out.push({ url: url.split('#')[0], text: (text ?? '').replace(/\s+/g, ' ').trim().slice(0, 200) }); };
@@ -712,9 +722,10 @@ function collect(selectedOnly) {
 
 async function chooseLinks(tab, selectedOnly) {
   if (isFromStore && storeForbids(tab.url)) return false;
-  const frames = await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, func: collect, args: [selectedOnly] }).catch(() => []);
+  // Each frame is asked by itself, and nobody waits until it has loaded: one further down may not do that before somebody scrolls there.
+  const frames = await Promise.all([...await framesOf(tab)].map(([, { target }]) => run(tab, target, collect, 4, 'ISOLATED', [selectedOnly])));
   const links = new Map();
-  for (const l of frames.flatMap(f => f.result ?? [])) if (l.url !== tab.url && !links.has(l.url) && !(isFromStore && storeForbids(l.url))) links.set(l.url, l);
+  for (const l of frames.flat().flatMap(f => f.result ?? [])) if (l.url !== tab.url.split('#')[0] && !links.has(l.url) && !(isFromStore && storeForbids(l.url))) links.set(l.url, l);
   if (!links.size) return false;
   const one = [...links.values()];
   const perHost = new Map(one.map(l => [hostOf(l.url), l.url]));
@@ -729,9 +740,9 @@ async function grabSite(tab) {
 
 // ---------------------------------------------------------------- The deep search
 
-/** Runs a function of dig.js in the page. Whatever goes wrong or takes too long, others shouldn't have to wait for it. */
-const run = (tab, target, func, seconds, world = 'ISOLATED') => Promise.race([
-  Promise.resolve().then(() => chrome.scripting.executeScript({ target: { tabId: tab.id, ...target }, func, injectImmediately: true, ...(world === 'MAIN' ? { world } : {}) })).catch(() => []),
+/** Runs a function in the page, such as those of dig.js. Whatever goes wrong or takes too long, others shouldn't have to wait for it. */
+const run = (tab, target, func, seconds, world = 'ISOLATED', args = []) => Promise.race([
+  Promise.resolve().then(() => chrome.scripting.executeScript({ target: { tabId: tab.id, ...target }, func, args, injectImmediately: true, ...(world === 'MAIN' ? { world } : {}) })).catch(() => []),
   sleep(seconds * 1000).then(() => []),
 ]);
 
@@ -781,6 +792,17 @@ function unhush(tabId) {
 }
 
 /**
+ * Lets a tab be heard again after it has been woken. What plays with sound by then, such as an advert that took its time, nobody has asked for. So it is
+ * stopped, and the tab stays silent a little longer, in case something else comes after that. But not for ever, because not everything can be stopped.
+ * @param {number} tries how often to look for something
+ */
+async function unhushCalmly(tab, tries) {
+  const mine = hushed.get(tab.id), isLoud = tries > 0 && ((await run(tab, { allFrames: true }, stopSounds, 2)).some(f => f.result) || (await chrome.tabs.get(tab.id).catch(() => null))?.audible);
+  if (hushed.get(tab.id) !== mine) return; // the user has done something in the meantime, or it is being woken once more
+  if (isLoud) hushed.set(tab.id, setTimeout(unhushCalmly, 2500, tab, tries - 1)); else unhush(tab.id);
+}
+
+/**
  * Has a page load what it only loads when needed. That starts its players for a moment, which nobody should hear.
  * @param {object} page the one in the tab when the search began. Once there is another, or the user does something, it ends
  */
@@ -788,21 +810,23 @@ async function wakeUp(tab, page) {
   let isOver = () => pages.get(tab.id) !== page || page.isTheirs;
   const over = Promise.race([page.left, new Promise(r => { page.giveBack = r; })]).then(() => { isOver = () => true; });
   if ((await chrome.tabs.get(tab.id)).audible || isOver()) return; // somebody is listening to it
+  let hasBegun = false;
+  const wakeIn = async (target, isNew) => { const [r] = await run(tab, target, wake, 12, 'ISOLATED', [isNew]); if (r?.result !== false) hasBegun = true; };
   try {
     await hush(tab.id);
     watchUser(tab.id);
     // The tab can show the next page already, although the browser hasn't said so yet. Nobody wants that one to scroll by itself.
-    const isAnother = top => !!page.birth && !!top?.birth && top.birth !== page.birth, top = (await framesOf(tab)).get(0);
+    const isAnother = top => !!page.birth && !!top?.birth && top.birth !== page.birth, before = await framesOf(tab), top = before.get(0);
     if (!top || isAnother(top) || isOver()) return;
-    await Promise.race([over, run(tab, top.target, wake, 12)]);
+    await Promise.race([over, wakeIn(top.target, false)]);
     if (isOver()) return;
     // Frames further down only load once the page has been there.
     watchUser(tab.id);
-    const frames = await framesOf(tab);
-    if (!isOver() && !isAnother(frames.get(0))) await Promise.race([over, Promise.all([...frames].filter(([id]) => id).map(([, { target }]) => run(tab, target, wake, 12)))]);
+    const frames = await framesOf(tab), isNew = (id, birth) => !!top.birth && before.get(id)?.birth !== birth;
+    if (!isOver() && !isAnother(frames.get(0))) await Promise.race([over, Promise.all([...frames].filter(([id]) => id).map(([id, { birth, target }]) => wakeIn(target, isNew(id, birth))))]);
   } finally {
     // For another five seconds, players that start late are stopped again.
-    if (isOver()) unhush(tab.id); else if (hushed.has(tab.id)) hushed.set(tab.id, setTimeout(unhush, 5500, tab.id));
+    if (isOver()) unhush(tab.id); else if (hushed.has(tab.id)) hushed.set(tab.id, setTimeout(unhushCalmly, 5500, tab, hasBegun ? 4 : 0));
   }
 }
 

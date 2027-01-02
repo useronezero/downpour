@@ -127,7 +127,7 @@ final class ServiceTests: XCTestCase {
         do { let got = try await body(); XCTFail("\(name): no problem, but \(got)", line: line) } catch let p as ServiceProblem { return p } catch { XCTFail("\(name): \(error)", line: line) }
         return nil
     }
-    private func files(_ answer: ServiceAnswer, line: UInt = #line) -> [RemoteFile] { if case .ready(_, let files) = answer { return files } else { XCTFail("not ready: \(answer)", line: line); return [] } }
+    private func files(_ answer: ServiceAnswer, line: UInt = #line) -> [RemoteFile] { if case .ready(_, let files, _) = answer { return files } else { XCTFail("not ready: \(answer)", line: line); return [] } }
     private func work(_ answer: ServiceAnswer, line: UInt = #line) -> (ticket: String, ServiceAnswer.Work) { if case .working(let t, let w) = answer { return (t, w) } else { XCTFail("not busy: \(answer)", line: line); return ("", .init(stage: .stalled)) } }
     /// As it comes back from the list of downloads when the app has been started again. Addresses don't last that long.
     private func saved(_ file: RemoteFile) throws -> RemoteFile { var f = try JSONDecoder().decode(RemoteFile.self, from: JSONEncoder().encode(file)); f.address = nil; return f }
@@ -607,6 +607,18 @@ final class ServiceTests: XCTestCase {
         }
     }
 
+    /// Where Downpour knows more than the service says, people get to read that.
+    func testWhatPeopleRead() {
+        for (kind, words, message) in [(.gone, "Real-Debrid has found a virus in this torrent.", "Real-Debrid has found a virus in this torrent."), (.gone, "No such torrent for this user.", "Real-Debrid says that the file isn’t there any more."), (.gone, nil, "Real-Debrid says that the file isn’t there any more."), (.unsupported, "Bad link", "Real-Debrid can’t fetch this.")] as [(ServiceProblem.Kind, String?, String)] {
+            XCTAssertEqual(ServiceRefusal(.realDebrid, ServiceProblem(kind, words)).message, message)
+        }
+    }
+
+    /// What it means for a service if its own servers say no, or nothing at all.
+    func testWhoseFaultItIs() {
+        for (error, kind) in [(.network("No answer."), .network), (.http(429), .later), (.http(500), .later), (.http(502), .later), (.http(503), .later), (.http(504), .later), (.http(404), .gone), (.http(410), .gone), (.linkExpired(403), .gone), (.cannotResume, .gone)] as [(DownloadError, ServiceProblem.Kind)] { XCTAssertEqual(ServiceDownload.problem(error).kind, kind, "\(error)") }
+    }
+
     // MARK: - Torrents
 
     private static func bencoded(_ value: Any) -> Data {
@@ -731,6 +743,26 @@ final class ServiceTests: XCTestCase {
         XCTAssertEqual(desk.questions.count, 3)
     }
 
+    /// Whoever has been paused or removed doesn't want a turn any more. The others don't have to wait for it.
+    func testThoseWhoLeaveTheLine() async throws {
+        let turns = Turns()
+        try await turns.take("a", every: 2)
+        let begun = Date(), waiting = (0..<5).map { _ in Task { try await turns.take("a", every: 2) } }
+        try await Task.sleep(for: .milliseconds(200))
+        waiting.forEach { $0.cancel() }
+        for t in waiting { do { try await t.value; XCTFail("had a turn") } catch { XCTAssertTrue(error is CancellationError) } }
+        try await turns.take("a", every: 2)
+        XCTAssertLessThan(Date().timeIntervalSince(begun), 7, "waited for those who had gone")
+        // Everybody else goes in the order in which they have come, and never two at once. On the main actor, they really come one after the other.
+        let order = Order(), since = Date()
+        let line = (0..<4).map { n in Task { @MainActor in try await turns.take("b", every: 0.4); await order.add(n) } }
+        for t in line { try await t.value }
+        let (who, when) = await (order.who, order.when)
+        XCTAssertEqual(who, [0, 1, 2, 3])
+        for (n, at) in when.enumerated() { XCTAssertGreaterThan(at.timeIntervalSince(since), 0.4 * Double(n) - 0.05) }
+    }
+    private actor Order { var who: [Int] = [], when: [Date] = []; func add(_ n: Int) { who.append(n); when.append(Date()) } }
+
     func testTorrentsOfAllDebrid() async throws {
         let state: (String) -> PreparedServer.Reply = { .init(stringLiteral: #"{"status":"success","data":{"magnets":{"id":123456,\#($0)}}}"#) }
         let (ad, desk) = try ask(.allDebrid, [
@@ -786,6 +818,43 @@ final class ServiceTests: XCTestCase {
         let asked = desk.questions.count
         try await ad.choose(["1"], of: ticket)
         XCTAssertEqual(desk.questions.count, asked, "it always fetches everything")
+    }
+
+    /// It is finished, and there is nothing to fetch. That can take some minutes, or stay like that for ever.
+    func testATorrentThatIsDoneWithoutAnyFiles() async throws {
+        let now = Int(Date().timeIntervalSince1970)
+        let cases: [(ServiceID, Replies)] = [
+            (.realDebrid, ["GET /torrents/info/1": [#"{"id":"1","filename":"Rain","status":"downloaded","files":[{"id":1,"path":"/a.mkv","bytes":5,"selected":1},{"id":2,"path":"/b.mkv","bytes":5,"selected":1}],"links":[]}"#]]),
+            (.realDebrid, ["GET /torrents/info/1": [#"{"id":"1","filename":"Rain","status":"downloaded","files":[],"links":[]}"#]]),
+            (.allDebrid, ["POST /v4.1/magnet/status": [#"{"status":"success","data":{"magnets":{"id":1,"filename":"Rain","size":5,"statusCode":4,"files":[{"n":"a.mkv","s":5,"l":""}]}}}"#], "POST /v4/magnet/files": [#"{"status":"success","data":{"magnets":[{"id":"1","files":[{"n":"a.mkv","s":5}]}]}}"#]]),
+            (.allDebrid, ["POST /v4.1/magnet/status": [#"{"status":"success","data":{"magnets":{"id":1,"filename":"Rain","size":5,"statusCode":4}}}"#], "POST /v4/magnet/files": [#"{"status":"success","data":{"magnets":[{"id":"1","files":[{"n":"Empty","e":[]}]}]}}"#]]),
+            (.debridLink, ["GET /seedbox/activity": [#"{"success":true,"value":{"1":{"status":100,"downloadPercent":100,"files":[100]}}}"#], "GET /seedbox/list": [#"{"success":true,"value":[{"id":"1","name":"Rain","status":100,"downloadPercent":100,"files":[{"id":"1-1","name":"a.mkv","size":5,"downloadUrl":"","downloadPercent":100}]}]}"#]]),
+            (.torBox, ["GET /torrents/myitem": [#"{"success":true,"error":null,"data":{"id":1,"name":"Rain","download_state":"cached","download_finished":true,"download_present":true,"files":[]}}"#]]),
+        ]
+        for (id, replies) in cases {
+            let (c, _) = try ask(id, replies), early = work(try await c.look(atTorrent: "torrent=1"))
+            XCTAssertEqual(early.1.stage, .finishing, "\(id)")
+            expect(work(try await c.look(atTorrent: early.ticket)).ticket, early.ticket, "\(id)")
+            // For some of the files, a minute is enough. As long as there are none at all, there is no hurry.
+            expect(work(try await c.look(atTorrent: "torrent=1&short=\(now - 120)")).1.stage, .finishing, "\(id)")
+            let never = await problem("\(id)") { try await c.look(atTorrent: "torrent=1&short=\(now - 400)") }
+            XCTAssertEqual(never?.kind, .gone, "\(id)")
+            XCTAssertEqual(ServiceRefusal(id, never!).message, "\(id.name) says that it is done, but has no files for you. Trying again adds it once more.")
+        }
+        // Each link that is added is a sign that there are more to come, so the minute begins again.
+        let (rd, desk) = try ask(.realDebrid, [:]), info: (String) -> PreparedServer.Reply = { .init(stringLiteral: #"{"id":"1","filename":"Rain","status":"downloaded","files":[{"id":1,"path":"/a.mkv","bytes":5,"selected":1},{"id":2,"path":"/b.mkv","bytes":5,"selected":1},{"id":3,"path":"/c.mkv","bytes":5,"selected":1}],"links":[\#($0)]}"#) }
+        desk.prepare("POST /unrestrict/link", #"{"filename":"a.mkv","download":"https://x.com/a"}"#)
+        desk.prepare("GET /torrents/info/1", info(#""https://real-debrid.com/d/A","https://real-debrid.com/d/B""#))
+        let more = work(try await rd.look(atTorrent: "torrent=1&short=\(now - 200)&had=1")).ticket
+        expect(work(try await rd.look(atTorrent: more)).ticket, more)
+        guard case .ready(_, let there, let all) = try await rd.look(atTorrent: "torrent=1&short=\(now - 61)&had=2") else { return XCTFail("still waiting") }
+        XCTAssertEqual([there.count, all.count], [2, 3])
+        // A file that is there without an address is missing. One that nobody wanted isn't.
+        for (share, count) in [(100, 2), (0, 0)] {
+            let (dl, _) = try ask(.debridLink, ["GET /seedbox/list": [.init(stringLiteral: #"{"success":true,"value":[{"id":"1","name":"Rain","status":100,"downloadPercent":100,"files":[{"id":"1-1","name":"a.mkv","size":5,"downloadUrl":"https://x.com/a","downloadPercent":100},{"id":"1-2","name":"b.mkv","size":5,"downloadUrl":"","downloadPercent":\#(share)}]}]}"#)]])
+            guard case .ready(_, let there, let all) = try await dl.look(atTorrent: "torrent=1") else { return XCTFail("still waiting") }
+            XCTAssertEqual([there.count, all.count], [1, count])
+        }
     }
 
     func testTorrentsOfDebridLink() async throws {
@@ -970,6 +1039,34 @@ final class ServiceTests: XCTestCase {
         XCTAssertTrue(desk.questions.last?.body.contains("name=\"file\"; filename=\"Köln.torrent\"") == true)
     }
 
+    /// A collection can have hundreds of folders, and Premiumize has to be asked about each of them. Whatever is left out would be missing without a word.
+    func testALargeTorrentInTheCloud() async throws {
+        func folder(_ content: [String]) -> PreparedServer.Reply { .init(stringLiteral: #"{"status":"success","name":"Rain","parent_id":"p","content":[\#(content.joined(separator: ","))]}"#) }
+        func inner(_ n: Int) -> String { #"{"id":"f\#(n)","name":"Album \#(n)","type":"folder"}"# }
+        func song(_ n: Int) -> String { #"{"id":"i\#(n)","name":"\#(n).mp3","type":"file","size":5,"link":"https://x.com/\#(n)"}"# }
+        let (pm, desk) = try ask(.premiumize, ["GET /transfer/list": [#"{"status":"success","transfers":[{"id":"t1","name":"Rain","status":"finished","folder_id":"f"}]}"#], "GET /folder/list": [folder((0..<250).map(inner))] + (0..<250).map { folder([song($0)]) }])
+        func look() async throws -> [RemoteFile] { files(try await pm.look(atTorrent: "transfer=t1&name=Rain")) }
+        func asked() -> [String?] { desk.questions.filter { $0.path == "/folder/list" }.map { $0.asked["id"] } }
+        let all = try await look()
+        XCTAssertEqual(all.count, 250); XCTAssertEqual(Set(all.map(\.id)).count, 250)
+        XCTAssertEqual(asked().count, 251)
+        // One that leads back to where it came from.
+        desk.prepare("GET /folder/list", folder([inner(1), song(1)]), folder([#"{"id":"f","name":"Rain","type":"folder"}"#, inner(1), song(2)]))
+        let round = try await look()
+        XCTAssertEqual(round.map(\.id).sorted(), ["i1", "i2"])
+        XCTAssertEqual(asked().dropFirst(251), ["f", "f1"])
+        // So many questions can be too many at once. Then it goes on where it was, because from the beginning it would be too many again.
+        desk.prepare("GET /folder/list", folder([inner(1), inner(2)]), folder([song(1)]), .init(429, #"{"status":"error","code":"rate_limit_reached","message":"Slow down."}"#, ["Retry-After": "2"]), folder([song(2)]))
+        let slow = try await look()
+        XCTAssertEqual(slow.map(\.id).sorted(), ["i1", "i2"])
+        XCTAssertEqual(asked().dropFirst(253), ["f", "f2", "f1", "f1"])
+        // There has to be an end to it. Then none of it is better than a part that looks like all.
+        var strict = Premiumize(ServiceLine(.premiumize, key: "my-key", base: desk.base)); strict.most = 20
+        desk.prepare("GET /folder/list", folder((0..<30).map(inner) + [song(1)]))
+        let many = await problem { try await strict.look(atTorrent: "transfer=t1&name=Rain") }
+        XCTAssertEqual(many?.kind, .unsupported)
+    }
+
     /// When the user says no to a torrent, it goes away again. Nothing else ever does, and least of all what the user had there before.
     func testRemovingTorrents() async throws {
         let now = Int(Date().timeIntervalSince1970), long = now - 86400, iso: (Int) -> String = { ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: Double($0))) }
@@ -1039,7 +1136,7 @@ final class ServiceTests: XCTestCase {
             // And in the address of a file.
             let bad = "https://x.com/f?token=\(key)"
             for (question, _) in calls { desk.prepare(question, .init(stringLiteral: #"{"status":"success","success":true,"error":null,"download":"\#(bad)","filename":"a","data":{"link":"\#(bad)","filename":"a"},"value":{"id":"1","name":"a","downloadUrl":"\#(bad)"},"content":[{"path":"a","link":"\#(bad)"}]}"#)) }
-            if case .ready(_, let files)? = try? await c.open(link, password: nil) { XCTAssertFalse("\(files)".contains(key), "\(id)") }
+            if case .ready(_, let files, _)? = try? await c.open(link, password: nil) { XCTAssertFalse("\(files)".contains(key), "\(id)") }
             XCTAssertFalse(desk.questions.isEmpty)
             XCTAssertTrue(desk.questions.allSatisfy { q in !q.query.contains(key) && !q.path.contains(key) && !q.body.contains(key) && q.headers.allSatisfy { $0.key == "authorization" || !$0.value.contains(key) } }, "\(id)")
         }
@@ -1184,7 +1281,7 @@ final class ServiceTests: XCTestCase {
                         fine += 1
                         var files: [RemoteFile] = []
                         switch got as? ServiceAnswer {
-                        case .ready(_, let list), .choice(_, let list): files = list
+                        case .ready(_, let list, _), .choice(_, let list): files = list
                         case .working(_, let work):
                             XCTAssertTrue((2...3600).contains(work.pause), reply)
                             XCTAssertTrue(work.share.map { (0...1).contains($0) } ?? true, reply)
@@ -1223,7 +1320,7 @@ final class ServiceTests: XCTestCase {
         var answer = first
         for _ in 0..<40 {
             switch answer {
-            case .ready(_, let files): return files
+            case .ready(_, let files, _): return files
             case .choice(let ticket, let files): try await c.choose(files.filter { wanted?.contains($0.path) ?? true }.map(\.id), of: ticket); answer = try await again(ticket)
             case .working(let ticket, let work): try await Task.sleep(for: .seconds(min(work.pause, 2))); answer = try await again(ticket)
             }

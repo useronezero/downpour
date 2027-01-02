@@ -59,8 +59,8 @@ final class MainState {
     var isPausing: Bool { let chosen = chosen; return chosen.isEmpty || chosen.contains(where: \.isRunning) }
     var canPauseOrResume: Bool { isPausing ? chosen.contains(where: \.canPause) : chosen.contains(where: \.canResume) }
     func pauseOrResume() { if isPausing { pause(chosen) } else { resume(chosen) } }
-    func pause(_ list: [Download]) { list.filter(\.canPause).forEach(center.pause) }
-    func resume(_ list: [Download]) { list.filter(\.canResume).forEach(center.startNow) }
+    func pause(_ list: [Download]) { center.pause(list.filter(\.canPause)) }
+    func resume(_ list: [Download]) { center.resume(list.filter(\.canResume)) }
     /// What that is called for each of them, or if they differ, what fits all.
     func resumeTitle(for list: [Download]) -> String { let titles = Set(list.filter(\.canResume).map(\.resumeTitle)); return titles.count == 1 ? titles.first! : "Resume" }
     func copyLinks(of list: [Download]) { Clipboard.put(list.map(\.record.request.url.absoluteString).joined(separator: "\n")) }
@@ -74,10 +74,40 @@ final class MainState {
     }
 
     func remove(files: Bool) {
-        center.remove(removing, deleteFiles: files)
-        selection.subtract(removing.map(\.id))
+        let list = removing
         removing = []
+        // They would go on offering what can't be done with it any more.
+        list.forEach(windows.closeCard)
+        // Not before the dialog has gone that has asked about this.
+        center.remove(list, deleteFiles: files) { left in RunLoop.main.perform { MainActor.assumeIsolated { self.tell(left) } } }
+        selection.formIntersection(center.downloads.map(\.id))
     }
+
+    /// Some files are still there, although they should have gone to the Trash.
+    private func tell(_ left: [(download: Download, why: String?)]) {
+        let stuck = left.filter { $0.why != nil }, others = left.filter { $0.why == nil }.map(\.download)
+        if let why = stuck.first?.why {
+            let list = stuck.map(\.download)
+            if windows.asks(Words.stillThere(list), "\(why) \(list.count == 1 ? "It’s" : "They’re") still in your list, too.", yes: "Show in Finder", no: "OK") { windows.showInFinder(list) }
+        }
+        guard !others.isEmpty else { return }
+        let (title, text) = others.count == 1 ? ("“\(others[0].record.name)” wasn’t moved to the Trash.", "It isn’t the file that was downloaded any more, so you may still need it.")
+            : ("\(others.count) files weren’t moved to the Trash.", "They aren’t the files that were downloaded any more, so you may still need them.")
+        if windows.asks(title, text, yes: "Show in Finder", no: "OK") { windows.showInFinder(others) }
+    }
+
+    #if DEBUG
+    /// For the tests: does what the menu of the list and the dialog after it do.
+    func test(_ action: String?, _ names: [String], in folder: URL?) {
+        let list = center.visible.filter { names.contains($0.record.name) }
+        switch action {
+        case "remove": removing = list; remove(files: false)
+        case "throw away": removing = list; remove(files: true)
+        case "move": if let folder { list.forEach { center.move($0, to: folder) } }
+        default: break
+        }
+    }
+    #endif
 
     /// Gives the keyboard to the list, so that the arrow keys go on there. Whoever has it now may be in the middle of something, so this
     /// waits for a moment, and then asks whether it can be taken from them.
@@ -342,9 +372,8 @@ struct MainView: View {
                 Button("Grab a website…") { windows.showGrab() }
                 Button("Import a list…") { windows.importList() }
             } label: { Label("Add", systemImage: "plus") } primaryAction: { windows.showAdd() }.help("Add a link. Hold for more")
-            let resumable = center.visible.filter { $0.status == .paused || $0.status == .failed && $0.record.error?.needsFreshLink != true }
             if !center.active.contains(where: \.canPause) {
-                Button { center.resumeAll() } label: { Label("Resume all", systemImage: "play") }.disabled(resumable.isEmpty).help("Resume everything")
+                Button { center.resumeAll() } label: { Label("Resume all", systemImage: "play") }.disabled(!center.canResumeAll).help("Resume everything")
             } else {
                 Button { center.pauseAll() } label: { Label("Pause all", systemImage: "pause") }.help("Pause everything")
             }
@@ -500,7 +529,7 @@ struct DownloadRow: View {
             } else if d.status == .finished {
                 Text(Words.size(d.total))
                 Text(d.host).lineLimit(1)
-                if let note = d.record.note { Text(note).lineLimit(1).help(note) }
+                if d.isMoving { Text(Words.status(d)) } else if let note = d.record.note { Text(note).lineLimit(1).help(note) }
             } else { Progress(d: d) }
         }
         .font(.callout).monospacedDigit().foregroundStyle(.secondary)

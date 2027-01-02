@@ -105,10 +105,11 @@ final class ContentSearch: @unchecked Sendable {
     private var lines = Lane.allCases.map { _ in Line() }
     private var running: [Int: (lane: Lane, chore: Chore, task: Task<Void, Never>)] = [:]
     private var lastNumber = 0
-    /// Every address that has turned up, and those on the page's website that only others have named so far.
-    private var seen = Set<String>()
-    private var hearsay = Set<String>()
-    /// Playlists of a single quality. They wait here until it is clear that there is no overview with them in it.
+    /// Every address that has turned up, and those on the page's website that only others have named so far. Each with the weight
+    /// of the most telling way in which it has come.
+    private var seen: [String: Int] = [:]
+    private var hearsay: [String: Int] = [:]
+    /// Playlists of a single quality. They wait here for a moment, because there may be an overview with them in it.
     private var singles: [(Found, Finds.Note)] = []
     /// How often something was done, and how often it will have been in the end.
     private var done: [String: Int] = [:]
@@ -160,7 +161,7 @@ final class ContentSearch: @unchecked Sendable {
             // Loading an address like "/order/cancel" once more could do harm, and the browser says what is on it.
             let isSafe = !isInBrowser || !SiteGrabber.isRisky(page)
             put(.sort(firstLeads.prefix(Most.addresses).map(tip)), .sorting)
-            seen.insert(ContentFinder.key(page))
+            seen[ContentFinder.key(page)] = .max
             if isSafe {
                 put(.read(Tip(url: page, way: .link, page: page), .page), .reading)
                 if isAtVideoSite { askAboutPage(isRead: false) } else { isPageDue = true }
@@ -175,6 +176,7 @@ final class ContentSearch: @unchecked Sendable {
             guard isOn else { return [] }
             isOn = false
             progress.isDone = true
+            listSingles()
             // What is interrupted now has to be done again if this goes on.
             for (lane, chore, _) in running.values { lines[lane.rawValue].add(chore, 0) }
             defer { running = [:] }
@@ -234,10 +236,7 @@ final class ContentSearch: @unchecked Sendable {
     private func pump() {
         lock.withLock {
             guard isOn else { return }
-            if lines[Lane.playlists.rawValue].isEmpty, !running.values.contains(where: { $0.lane == .playlists }) {
-                for (find, note) in singles { add(find, note, or: ownName(find)) }
-                singles = []
-            }
+            if lines[Lane.playlists.rawValue].isEmpty, !running.values.contains(where: { $0.lane == .playlists }) { listSingles() }
             finds.settle()
             finds.takeBack().forEach(check)
             for lane in Lane.allCases {
@@ -349,14 +348,22 @@ final class ContentSearch: @unchecked Sendable {
 
     /// How often a server has had enough or hasn't answered, and when it may be asked again. `wish` is how long it wants to
     /// be left alone, in seconds.
-    private struct Break { var count = 0; var until = Date.distantPast; var isForGood = false; var wish: Double? }
-    private struct Declined: Error {}
+    private struct Break { var count = 0; var until = Date.distantPast; var why = Declined.busy; var isForGood = false; var wish: Double? }
+    /// Why a server isn't asked: it has had enough for now, or it doesn't answer. Neither says anything about what it has.
+    private enum Declined: Error { case busy, silent }
+
+    /// The same for an answer, or what came instead of one. Nil if it does say something.
+    private static func trouble(_ error: Error) -> Declined? {
+        if let error = error as? Declined { return error }
+        if [.http(429), .http(502), .http(503), .http(504)].contains(DownloadError(error)) { return .busy }
+        return (error as? DownloadError) == late || [.timedOut, .cannotConnectToHost, .networkConnectionLost].contains((error as? URLError)?.code) ? .silent : nil
+    }
 
     /// Asks a server something, but not while it wants a break. After a few of those, it is left alone for good.
     private func asking<T>(_ url: URL, _ body: () async throws -> T) async throws -> T {
         let host = url.host?.lowercased() ?? ""
         while let pause = lock.withLock({ breaks[host] }) {
-            if pause.isForGood { throw Declined() }
+            if pause.isForGood { throw pause.why }
             guard pause.until > Date() else { break }
             try await Task.sleep(for: .seconds(pause.until.timeIntervalSinceNow))
         }
@@ -366,10 +373,8 @@ final class ContentSearch: @unchecked Sendable {
             lock.withLock { if let pause = breaks[host], begun > pause.until { breaks[host] = nil } }
             return result
         } catch {
-            guard !Task.isCancelled else { throw error }
-            let code = (error as NSError).domain == NSURLErrorDomain ? (error as NSError).code : 0, isLate = code == NSURLErrorTimedOut || (error as? DownloadError) == Self.late
-            let isSilent = isLate || [NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost].contains(code)
-            guard isSilent || [.http(429), .http(502), .http(503), .http(504)].contains(DownloadError(error)) else { throw error }
+            guard !Task.isCancelled, let why = Self.trouble(error) else { throw error }
+            let isLate = (error as? URLError)?.code == .timedOut || (error as? DownloadError) == Self.late
             lock.withLock {
                 var pause = breaks[host] ?? Break()
                 // The others that were on their way at the same time say nothing new.
@@ -377,10 +382,11 @@ final class ContentSearch: @unchecked Sendable {
                 let wish = pause.wish ?? 0
                 pause.count += 1
                 pause.until = Date().addingTimeInterval(isLate ? 0.1 : max(2 * Double(pause.count), wish))
-                pause.isForGood = pause.count > (isSilent ? 1 : 2) || wish > 10
+                pause.why = why
+                pause.isForGood = pause.count > (why == .silent ? 1 : 2) || wish > 10
                 pause.wish = nil
                 breaks[host] = pause
-                if pause.isForGood, progress.note == nil { progress.note = isSilent ? "One of the servers doesn’t answer, so some sizes are missing." : "One of the servers doesn’t want to be asked this often, so some sizes are missing." }
+                if pause.isForGood, progress.note == nil { progress.note = why == .silent ? "One of the servers doesn’t answer, so some sizes are missing." : Self.tooOften }
             }
             throw error
         }
@@ -512,7 +518,7 @@ final class ContentSearch: @unchecked Sendable {
         var tips: [Tip] = []
         if start.contains("<rss") || start.contains("<feed") || start.contains("<rdf:rdf") {
             for e in PageScan.feed(text, at: address) {
-                let ext = ContentFinder.kind(of: e.url) != nil ? e.url.pathExtension.lowercased() : FileNaming.preferredExtension(ContentFinder.bare(e.type)) ?? ""
+                let ext = ContentFinder.kind(of: e.url) != nil ? (FileNaming.last(of: e.url) as NSString).pathExtension.lowercased() : FileNaming.preferredExtension(ContentFinder.bare(e.type)) ?? ""
                 tips.append(Tip(url: e.url, way: .link, text: e.title, page: from.page, picture: e.picture, name: e.title.map { ContentFinder.file($0, ext) }, type: e.type, size: e.size.flatMap { $0 > 10_000 ? $0 : nil }, seconds: e.seconds, isForeign: isForeign || !isInside(address)))
             }
             // News come with a picture for every entry, and those are on other pages.
@@ -526,7 +532,7 @@ final class ContentSearch: @unchecked Sendable {
             // The lesser sizes of a picture. The text scan would bring them back.
             var better = Set<String>(), lesser = Set<String>()
             for r in page.references where r.kind == .picture { if r.instead != nil || r.isAlternative { lesser.insert(ContentFinder.key(r.url)) } else { better.insert(ContentFinder.key(r.url)) } }
-            lock.withLock { seen.formUnion(lesser.subtracting(better)) }
+            lock.withLock { for key in lesser.subtracting(better) { seen[key] = .max } }
             for r in page.references + page.extras where !r.isMinor && r.instead == nil && !r.isAlternative && r.kind != .style {
                 let way: ContentFinder.Lead.Way = switch r.kind { case .link: .link; case .frame: .frame; case .picture: .picture; case .media: .media; default: .mention }
                 tips.append(Tip(url: r.url, way: way, text: r.text, page: place, base: page.base, picture: r.picture, name: r.name, type: r.type, width: r.width, height: r.height, full: r.full, depth: from.depth, isForeign: isForeign))
@@ -574,6 +580,12 @@ final class ContentSearch: @unchecked Sendable {
 
     // MARK: - Deciding
 
+    /// How much it says about an address that it has come this way. What a script names can be anything, and what the browser has
+    /// played as a stream is one.
+    private static func weight(_ way: ContentFinder.Lead.Way) -> Int {
+        switch way { case .mention: 0; case .request: 1; case .link: 2; case .picture: 3; case .media, .frame: 4; case .file: 5; case .stream: 6 }
+    }
+
     /// Decides what to do about an address that has turned up.
     func consider(_ tip: Tip) {
         var tip = tip, address = RequestSpec(url: tip.url)
@@ -584,11 +596,15 @@ final class ContentSearch: @unchecked Sendable {
         if let file = ContentFinder.file(behind: tip.url) { tip.url = file; tip.isDoubtful = true; tip.way = .link }
         guard border.isOpen(tip.url, tip.way == .link ? Links.schemes : Border.web), tip.url.absoluteString.utf8.count < 4096 else { return }
         tip.isForeign = tip.isForeign || !isInside(tip.page)
-        let key = ContentFinder.key(tip.url), isHearsay = tip.isForeign && isAtHome(tip.url), isNew = lock.withLock { () -> Bool in
+        let key = ContentFinder.key(tip.url), isHearsay = tip.isForeign && isAtHome(tip.url), weight = Self.weight(tip.way), isNew = lock.withLock { () -> Bool in
             if let id = finds.place(of: key) { learn(tip, about: id); return false }
-            guard seen.count + hearsay.count < Most.addresses, !finds.isInner(key), !seen.contains(key) else { return false }
+            // What hasn't come to anything gets another chance when it comes in a more telling way.
+            guard seen.count + hearsay.count < Most.addresses, !finds.isInner(key), weight > seen[key] ?? -1 else { return false }
             // Without the user's login, it may not have been there. So if the page names it as well, that counts once more.
-            return isHearsay ? hearsay.insert(key).inserted : seen.insert(key).inserted
+            guard isHearsay else { seen[key] = weight; return true }
+            guard weight > hearsay[key] ?? -1 else { return false }
+            hearsay[key] = weight
+            return true
         }
         guard isNew else { return }
 
@@ -881,7 +897,7 @@ final class ContentSearch: @unchecked Sendable {
                 finds.change(id) { $0.kind = verdict.kind; $0.size = info.total ?? $0.size; $0.request = request }
                 let key = ContentFinder.key(info.finalURL)
                 if let other = finds.place(of: key), other != id { finds.join(id, to: other) } else { finds.alias(key, of: id) }
-            case .playlist(let answer): finds.lose(id); put(.inspect(tip, answer), .playlists)
+            case .playlist(let answer): finds.giveUp(id); put(.inspect(tip, answer), .playlists)
             case .gone, .page, .refused:
                 guard let spare = finds.fallBack(id) else { if case .refused = outcome { finds.lose(id, isRefused: true) } else { finds.lose(id) }; return }
                 // The original isn't where it should be, so the version on the page has to do.
@@ -903,9 +919,14 @@ final class ContentSearch: @unchecked Sendable {
     }
 
     private static let more = "This page has more links than Downpour can try, so there may be more files."
+    private static let tooOften = "One of the servers doesn’t want to be asked this often, so some sizes are missing."
+    /// Something is left out that may well be there. The sizes aren't the only thing that is missing then.
+    private func mayBeMore() { lock.withLock { if progress.note == Self.tooOften { progress.note = "One of the servers doesn’t want to be asked this often, so there may be more files. Look again later." } } }
 
     /// Finds out whether something is a file at all, and lists it if it is.
     private func tryOut(_ tip: Tip) async {
+        // While it was waiting, it can have come into the list another way.
+        guard lock.withLock({ if let id = finds.place(of: ContentFinder.key(tip.url)), !finds.list[id].isGone { learn(tip, about: id); return false } else { return true } }) else { return }
         var tip = tip
         let pattern = Self.pattern(tip.url), isUnknown = ContentFinder.kind(of: tip.url) == nil
         for address in [tip.url, tip.spare].compactMap({ $0 }) {
@@ -931,8 +952,11 @@ final class ContentSearch: @unchecked Sendable {
                 lock.withLock { habits[pattern, default: Habit()].pages += 1 }
                 if let answer, isDoor(tip), lock.withLock({ spend("landings", Most.landings) }) { return scanLanding(answer, tip) }
             case .refused: lock.withLock { if refused.count < 500 { refused.append(tip) } }
-            // Nobody could be asked, but the page says that this is a file.
-            case .unclear: if tip.way == .link, tip.name != nil || ContentFinder.isUnusual(tip.url) || ContentFinder.saysDownload(tip.url, tip.text) { return list(tip, Self.guess(tip), isAsked: true) }
+            // Nobody could be asked, but the page says that this is a file, or the browser has played it.
+            case .unclear:
+                if tip.way == .link, tip.name != nil || ContentFinder.isUnusual(tip.url) || ContentFinder.saysDownload(tip.url, tip.text) { return list(tip, Self.guess(tip), isAsked: true) }
+                if tip.way == .file, let verdict = ContentFinder.judge(tip.url, type: "video/mp4", title: name(for: tip)) { return list(tip, verdict, isAsked: true) }
+                mayBeMore()
             case .gone: break
             }
         }
@@ -954,10 +978,8 @@ final class ContentSearch: @unchecked Sendable {
     private func inspect(_ tip: Tip, _ known: Answer?) async {
         guard lock.withLock({ !finds.isInner(ContentFinder.key(tip.url)) }) else { return }
         guard lock.withLock({ spend("playlists", Most.playlists) }) else {
-            // There are too many to read them all. Once the user wants one of the rest, the engine finds out what is in it.
-            guard !tip.isDoubtful else { return lock.withLock { progress.note = progress.note ?? Self.more } }
-            let choices = MediaInspector.standardChoices(for: tip.url, seconds: nil, soundOnly: false), find = stream(tip, at: tip.url, choices, spec(for: tip))
-            return lock.withLock { _ = add(find, Finds.Note(tip: tip, origin: .stream, isAsked: true), or: ownName(find)) }
+            // There are too many to read them all.
+            return tip.isDoubtful ? lock.withLock { progress.note = progress.note ?? Self.more } : listUnread(tip)
         }
         guard await border.mayPass(tip.url), !Task.isCancelled else { return }
         var answer = known
@@ -971,7 +993,9 @@ final class ContentSearch: @unchecked Sendable {
                     guard attempt == 2 || e.isPermanent || error is Declined else { continue }
                     if let spare = tip.spare { var other = tip; other.url = spare; other.spare = nil; return await inspect(other, nil) }
                     if e == .http(403) { lock.withLock { if refused.count < 500 { refused.append(tip) } } }
-                    return
+                    // Nobody could be asked. It is there all the same if the browser has got it, or if the page shows it and the server has only had enough for now.
+                    guard let why = Self.trouble(error), why == .busy || tip.way == .stream else { return }
+                    return tip.isDoubtful ? mayBeMore() : listUnread(tip)
                 }
             }
         }
@@ -989,8 +1013,10 @@ final class ContentSearch: @unchecked Sendable {
         // The first is the page's own, for a key that is kept there. The others come with the pieces.
         let stream: MediaInspector.Stream
         do { stream = try await MediaInspector.stream(spec(for: tip, led: address, all: []), proxy: proxy, border: border, known: (answer.data, address)) } catch {
-            if !Task.isCancelled { lock.withLock { remark(DownloadError(error).message) } }
-            return
+            guard !Task.isCancelled else { return }
+            // The overview is there. It is only that the server has no time for what is in it.
+            if Self.trouble(error) == .busy { return listUnread(tip) }
+            return lock.withLock { remark(DownloadError(error).message) }
         }
         var choices = await MediaInspector.open(stream.offer.choices, border)
         guard !Task.isCancelled, var best = choices.first else { return }
@@ -999,9 +1025,26 @@ final class ContentSearch: @unchecked Sendable {
         let sources = stream.pieces + stream.inner.prefix(50), find = self.stream(tip, at: address, choices, spec(for: tip, led: address, all: sources))
         var note = Finds.Note(tip: tip, origin: .stream, inner: Set(stream.inner.prefix(500).map(ContentFinder.key)), marks: Set(stream.pieces.map(ContentFinder.trail)), doors: Set(stream.inner.prefix(200).map(ContentFinder.trail)), sources: sources)
         note.isAsked = true
-        lock.withLock {
-            if stream.inner.isEmpty { singles.append((find, note)) } else if let id = add(find, note, or: ownName(find)) { finds.alias(ContentFinder.key(address), of: id) }
+        guard stream.inner.isEmpty else { return lock.withLock { if let id = add(find, note, or: ownName(find)) { finds.alias(ContentFinder.key(address), of: id) } } }
+        lock.withLock { singles.append((find, note)) }
+        // Another playlist may be on a server that doesn't answer, and it takes half a minute to find that out.
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            self?.lock.withLock { self?.listSingles(find.url) }
         }
+    }
+
+    /// - Parameter only: just this one, if it is still waiting. With the lock.
+    private func listSingles(_ only: URL? = nil) {
+        let all = singles
+        singles = only == nil ? [] : all.filter { $0.0.url != only }
+        for (find, note) in all where only == nil || find.url == only { add(find, note, or: ownName(find)) }
+    }
+
+    /// Lists a stream that nobody has read. Once the user wants it, the engine finds out what is in it.
+    private func listUnread(_ tip: Tip) {
+        let choices = MediaInspector.standardChoices(for: tip.url, seconds: nil, soundOnly: false), find = stream(tip, at: tip.url, choices, spec(for: tip))
+        lock.withLock { _ = add(find, Finds.Note(tip: tip, origin: .stream, isAsked: true), or: ownName(find)) }
     }
 
     /// - Parameter address: where its playlist is, which can be somewhere else than the page says.

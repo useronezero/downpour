@@ -25,6 +25,7 @@ public struct HLSPlaylist {
         public var language: String?
         public var url: URL?
         public var isDefault: Bool
+        var channels = 2
     }
 
     public struct Key: Hashable {
@@ -46,6 +47,8 @@ public struct HLSPlaylist {
         public var key: Key?
         public var map: Map?
         public var sequence: Int
+        /// Something else begins here: an advert, or the film after it. Its clock can be another one.
+        public var isTurn = false
 
         public static func == (a: Segment, b: Segment) -> Bool { a.url == b.url && a.range == b.range && a.sequence == b.sequence }
     }
@@ -65,7 +68,7 @@ public struct HLSPlaylist {
         guard lines.first?.replacingOccurrences(of: "\u{FEFF}", with: "").hasPrefix("#EXTM3U") == true else {
             throw DownloadError.unsupported("That isn’t a video playlist.")
         }
-        func resolve(_ s: String) -> URL? { URL(string: s, relativeTo: base)?.absoluteURL }
+        func resolve(_ s: String) -> URL? { Links.url(s, relativeTo: base) }
 
         var pendingVariant: Variant?
         var duration = 0.0
@@ -76,6 +79,7 @@ public struct HLSPlaylist {
         // the place of those before. `session` has the same for lines that only announce keys.
         var key: Key?, isLocked = false, isNew = true, session = Set<Bool>()
         var map: Map?
+        var isTurn = false
         var ended = false
         var isVOD = false
 
@@ -99,8 +103,9 @@ public struct HLSPlaylist {
                 // Two seconds each would be more than four days.
                 guard segments.count < 200_000 else { throw DownloadError.unsupported("This playlist is too long.") }
                 settle()
-                segments.append(Segment(url: url, duration: duration, range: range, key: key, map: map, sequence: sequence))
+                segments.append(Segment(url: url, duration: duration, range: range, key: key, map: map, sequence: sequence, isTurn: isTurn))
                 sequence += 1
+                isTurn = false
                 duration = 0
                 pendingRange = nil
                 continue
@@ -122,7 +127,7 @@ public struct HLSPlaylist {
                 let a = Self.attributes(value)
                 guard a["TYPE"] == "AUDIO" else { break }
                 audio.append(Rendition(group: a["GROUP-ID"] ?? "", name: a["NAME"] ?? "", language: a["LANGUAGE"],
-                                       url: a["URI"].flatMap(resolve), isDefault: a["DEFAULT"] == "YES"))
+                                       url: a["URI"].flatMap(resolve), isDefault: a["DEFAULT"] == "YES", channels: Int(a["CHANNELS"]?.prefix { $0.isNumber } ?? "") ?? 2))
             case "#EXTINF":
                 duration = (Double(value.split(separator: ",", omittingEmptySubsequences: false).first.map { $0.trimmingCharacters(in: .whitespaces) } ?? "") ?? 0).within(0...86400)
             case "#EXT-X-BYTERANGE":
@@ -139,6 +144,8 @@ public struct HLSPlaylist {
                 guard let url = a["URI"].flatMap(resolve) else { break }
                 let r = a["BYTERANGE"].flatMap(Self.byteRange)
                 map = Map(url: url, range: r.flatMap { DownpourCore.byteRange($0.offset ?? 0, $0.length) }, key: key.flatMap { $0.method.isInside ? nil : $0 })
+            case "#EXT-X-DISCONTINUITY":
+                isTurn = true
             case "#EXT-X-PLAYLIST-TYPE":
                 isVOD = value == "VOD"
             case "#EXT-X-ENDLIST":
@@ -197,9 +204,19 @@ public struct HLSPlaylist {
     }
 
     /// The best separate audio track for a variant, if its audio isn't already mixed in.
-    func audioTrack(for v: Variant) -> URL? {
+    func audioTrack(for v: Variant) -> URL? { rendition(for: v)?.url }
+
+    private func rendition(for v: Variant) -> Rendition? {
         guard let group = v.audioGroup else { return nil }
         let candidates = audio.filter { $0.group == group }
-        return (candidates.first(where: \.isDefault) ?? candidates.first)?.url
+        return candidates.first(where: \.isDefault) ?? candidates.first
+    }
+
+    /// The best sound to have without a picture. How good it is, only the variants say that go with it. If it has no address, it is in the variants
+    /// themselves, and one of them may have nothing else in it. What does have an address then is often another language.
+    var soundAlone: URL? {
+        func rank(_ v: Variant) -> (Int, Int) { (rendition(for: v)?.channels ?? 2 <= 2 ? 1 : 0, v.bandwidth) }
+        return variants.max { rank($0) < rank($1) }.flatMap(audioTrack) ?? variants.filter(\.isAudioOnly).max { $0.bandwidth < $1.bandwidth }?.url
+            ?? audio.first { $0.isDefault && $0.url != nil }?.url ?? audio.first { $0.url != nil }?.url
     }
 }

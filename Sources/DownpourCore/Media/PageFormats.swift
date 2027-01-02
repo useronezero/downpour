@@ -186,22 +186,24 @@ extension StreamPlan {
     static func page(_ page: URL, _ format: String, _ quality: String, as visitor: RequestSpec, isFresh: Bool, proxy: ProxySettings?) async throws -> StreamPlan {
         let ids = format.split(separator: "+").map(String.init), wanted = quality.hasPrefix("max") ? Int(quality.dropFirst(3)) : nil
         /// What there was at first, if that was less than wanted. It is better than nothing.
-        var less: (option: MediaInspector.Option, info: [String: Any])?
+        var less: (option: MediaInspector.Option, info: [String: Any], item: Int)?
         // YouTube sometimes offers less than it has.
         for attempt in 0..<3 {
             let isFresh = isFresh || attempt > 0
             var found = less
             do {
-                let answer = try await EngineRoom.shared.read(page, as: visitor, ["--no-playlist", "--playlist-items", "1"], isFresh: isFresh), info = (answer["entries"] as? [[String: Any]])?.first ?? answer
-                if let option = MediaInspector.option(ids, quality, in: info) { found = (option, info) }
+                let (info, item) = EngineRoom.firstVideo(in: try await EngineRoom.shared.read(page, as: visitor, EngineRoom.oneVideo(on: page), isFresh: isFresh))
+                if let option = MediaInspector.option(ids, quality, in: info) { found = (option, info, item) }
             } catch let problem as EngineRoom.Problem { if less == nil { throw problem.asDownloadError } }
-            guard let (option, info) = found else { continue }
+            guard let (option, info, item) = found else { continue }
             let lines = option.picture?.lines
             if attempt == 0, let wanted, let lines, lines < wanted { less = found; continue }
             // How long it is, or nil if it may still be going on.
             let isLive = info["is_live"] as? Bool, seconds = isLive == true ? nil : (info["duration"] as? NSNumber)?.doubleValue ?? (isLive == false ? 0 : nil)
 
+            func forTheEngine(_ f: PageFormat) -> Track { Track(isVideo: f.hasPicture, request: visitor, parts: f.isFile ? nil : [], container: f.ext, id: f.id) }
             var plan = StreamPlan(tracks: [], isSoundOnly: option.isTakenOut, format: option.files.map(\.id).joined(separator: "+"), quality: option.id)
+            plan.item = item
             plan.title = (info["title"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             if let wanted, let lines, lines != wanted, let name = MediaInspector.label(height: lines, width: nil, fps: nil) { plan.note = "\(wanted)p wasn’t on offer, so this is \(name)." }
             do {
@@ -209,14 +211,14 @@ extension StreamPlan {
                     // For what is left to yt-dlp, it is enough to know what it is.
                     let track = try await track(f, lasting: seconds, proxy: proxy)
                     plan.isOurs = plan.isOurs && track != nil
-                    plan.tracks.append(track ?? Track(isVideo: f.hasPicture, request: visitor, container: f.ext, id: f.id))
+                    plan.tracks.append(track ?? forTheEngine(f))
                 }
             } catch DownloadError.http(let code) {
                 // Its playlist may have expired since.
                 guard isFresh else { continue }
                 guard (400..<500).contains(code) else { throw DownloadError.http(code) }
                 plan.isOurs = false
-                plan.tracks = option.files.map { Track(isVideo: $0.hasPicture, request: visitor, container: $0.ext, id: $0.id) }
+                plan.tracks = option.files.map(forTheEngine)
             }
             // YouTube only hands out a video when its adverts could be over.
             let wait = (option.files.compactMap { ($0.info["available_at"] as? NSNumber)?.doubleValue }.max() ?? 0) - Date().timeIntervalSince1970
@@ -228,14 +230,14 @@ extension StreamPlan {
 
     /// Nil if it is served in a way that isn't worth building in.
     private static func track(_ f: PageFormat, lasting seconds: Double?, proxy: ProxySettings?) async throws -> Track? {
-        guard let url = (f.info["url"] as? String).flatMap(URL.init(string:)), ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return nil }
+        guard let url = (f.info["url"] as? String).flatMap({ Links.url($0) }), ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return nil }
         let me = request(for: f.info, at: url)
         var track = Track(isVideo: f.hasPicture, request: me, container: f.isWebM ? "webm" : f.ext, id: f.id)
         if f.isHLS { track = try await hlsTrack(url, isVideo: f.hasPicture, lasting: seconds, Fetcher(me, proxy: proxy)); track.id = f.id }
         else if f.way == "http_dash_segments" {
-            let base = (f.info["fragment_base_url"] as? String).flatMap(URL.init(string:)), fragments = f.info["fragments"] as? [[String: Any]] ?? []
+            let base = (f.info["fragment_base_url"] as? String).flatMap { Links.url($0) }, fragments = f.info["fragments"] as? [[String: Any]] ?? []
             track.parts = fragments.prefix(200_000).enumerated().compactMap { i, p in
-                ((p["url"] ?? p["path"]) as? String).flatMap { URL(string: $0, relativeTo: base)?.absoluteURL }.map { Part(url: $0, duration: (p["duration"] as? NSNumber)?.doubleValue ?? 0, isHead: i == 0) }
+                ((p["url"] ?? p["path"]) as? String).flatMap { Links.url($0, relativeTo: base) }.map { Part(url: $0, duration: (p["duration"] as? NSNumber)?.doubleValue ?? 0, isHead: i == 0) }
             }
             guard track.parts?.isEmpty == false, track.parts?.count == fragments.count else { return nil }
         } else if !f.isFile { return nil }

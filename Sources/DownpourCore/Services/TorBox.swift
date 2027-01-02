@@ -127,7 +127,8 @@ struct TorBox: LinkService {
     private func answer(_ item: Loose, _ ticket: ServiceTicket, _ kind: Kind) throws -> ServiceAnswer {
         let state = item["download_state"].text?.lowercased() ?? "", share = item["progress"].number.map { ($0 > 1 ? $0 / 100 : $0).within(0...1) }
         // Neither of the two is enough by itself: at first, the files still have to be stored.
-        if item["download_finished"].flag == true, item["download_present"].flag == true {
+        let isThere = item["download_finished"].flag == true && item["download_present"].flag == true
+        if isThere {
             let files = item["files"].list.compactMap { f in
                 f["id"].text.map { RemoteFile(id: $0, path: RemoteFile.path(f["name"].text) ?? RemoteFile.path(f["short_name"].text) ?? "File \($0)", size: f["size"].size, ticket: ticket.text) }
             }
@@ -143,7 +144,8 @@ struct TorBox: LinkService {
         else if state.hasPrefix("paused") || state.hasPrefix("queued") { work.stage = .queued }
         else if state.hasPrefix("stalled") { work.stage = .stalled }
         else if kind == .web, share == 0 { work.share = nil } // Many hosts never say how far it is.
-        return .working(ticket: ticket.text, work)
+        guard let later = isThere ? patience(ticket.text, has: 0) : ticket.text else { throw noFiles }
+        return .working(ticket: later, work)
     }
 
     /// Why it hasn't got something is only there in words. If those don't say that a file is gone, somebody else may still get it.
@@ -174,7 +176,7 @@ struct TorBox: LinkService {
     private func secret(_ raw: String?) -> URL? {
         guard let raw, var parts = URLComponents(string: raw), parts.scheme?.lowercased() == line.base.scheme, !parts.path.hasSuffix("/requestdl"), let all = parts.queryItems, all.contains(where: { $0.name == "token" }) else { return nil }
         parts.queryItems = all.filter { $0.name != "token" }
-        return line.address(parts.string) == nil ? nil : URL(string: raw)
+        return line.address(parts.string) == nil ? nil : Links.url(raw)
     }
 
     // MARK: Its language

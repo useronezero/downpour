@@ -21,14 +21,14 @@ function later(name, version, { id, needs, broken, sign = true } = {}) {
   if (sign) sh('codesign', '--force', '--sign', '-', app);
   return pack(app, path.join(dir, name + '.zip'));
 }
-const releases = {}; // "owner/name" → { version, files: { name: bytes }, digests? }
-const github = http.createServer((q, r) => {
-  const m = /^\/repos\/([^/]+\/[^/]+)\/releases\/latest$/.exec(q.url), base = `http://127.0.0.1:${github.address().port}`;
+const releases = {}, requests = []; // "owner/name" → { version, files: { name: bytes }, digests?, until? }, with a promise for files that take a while
+const github = http.createServer(async (q, r) => {
+  requests.push(q.url); const m = /^\/repos\/([^/]+\/[^/]+)\/releases\/latest$/.exec(q.url), base = `http://127.0.0.1:${github.address().port}`;
   if (m) {
     const rel = releases[m[1]]; if (!rel) { r.writeHead(404); return r.end(); }
     return r.end(JSON.stringify({ tag_name: rel.version, body: '## New\n- Faster', html_url: base, assets: Object.entries(rel.files).map(([name, b]) => ({ name, size: b.length, browser_download_url: `${base}/${m[1]}/${name}`, digest: 'sha256:' + crypto.createHash('sha256').update(rel.promised?.[name] ?? b).digest('hex') })) }));
   }
-  const [, owner, repo, name] = q.url.split('?')[0].split('/'), b = releases[`${owner}/${repo}`]?.files[name]; if (!b) { r.writeHead(404); return r.end(); }
+  const [, owner, repo, name] = q.url.split('?')[0].split('/'), release = releases[`${owner}/${repo}`], b = release?.files[name]; if (!b) { r.writeHead(404); return r.end(); } await release.until;
   const g = /bytes=(\d+)-(\d*)/.exec(q.headers.range ?? ''), from = g ? +g[1] : 0, to = g?.[2] ? Math.min(+g[2], b.length - 1) : b.length - 1;
   r.writeHead(g ? 206 : 200, { 'content-length': to - from + 1, 'accept-ranges': 'bytes', ...(g ? { 'content-range': `bytes ${from}-${to}/${b.length}` } : {}) }); r.end(b.subarray(from, to + 1));
 });
@@ -115,6 +115,11 @@ const tests = {
   async 'so does the window of a download'() { await withKeys('cardkeys', process.env.DOWNPOUR_TEST_VOLUME ? 'once they are gone, it is' : 'no small disk'); },
   async 'so do those for links, and the menu bar'() { await withKeys('hands', 'there is a button'); },
   async 'so does the one with what a page has'() { await withKeys('keys', 'closing it lets go of everything'); },
+  async 'nobody waits for a disk that doesn’t answer'() { await withKeys('away', 'still without waiting for the disk'); },
+  async 'what somebody writes in the settings counts once they are done'() {
+    const isOn = true, quota = { isOn, bytes: 10e9, hours: 24 }, sinceThen = Date.now() / 1000 - 978307200; // Swift counts from 2001
+    await withKeys('fields', 'closing the window makes it count', { 'settings.json': { limitOn: isOn, quota }, 'data-use.json': { began: sinceThen - 3600, used: quota.bytes / 2 } });
+  },
   async 'a page can’t bury anybody in questions'() {
     releases['some/page'] = { files: { 'a.zip': Buffer.alloc(300000, 1) } };
     const a = await fresh(), line = net.connect(a.socket), answers = []; let rest = '';
@@ -137,9 +142,9 @@ const tests = {
   },
 };
 /** Has the app press the keys itself, in windows that nobody can see and with a clipboard of its own. It says what came of it. */
-async function withKeys(part, last) {
+async function withKeys(part, last, files = {}) {
   const port = await new Promise(ok => { const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => ok(port)); }); }), d = path.join(dir, part), home = path.join(d, 'home'), disk = process.env.DOWNPOUR_TEST_VOLUME;
-  fs.mkdirSync(home, { recursive: true }); fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({ folder: d, showMenuBarIcon: false, updatesEngine: false }));
+  fs.mkdirSync(home, { recursive: true }); files['settings.json'] = { folder: d, showMenuBarIcon: false, updatesEngine: false, ...files['settings.json'] }; for (const f in files) fs.writeFileSync(path.join(home, f), JSON.stringify(files[f]));
   const server = spawn(process.execPath, [path.join(import.meta.dirname, '../../scripts/demo-server.mjs'), `${port}`], { stdio: 'ignore' }); let p, said = '';
   try {
     await until('the server', () => new Promise(ok => { const s = net.connect(port, '127.0.0.1', () => { s.destroy(); ok(true); }); s.on('error', () => ok(false)); }));
@@ -280,6 +285,20 @@ Object.assign(tests, {
     const s = await site(), a = await fresh(() => ({ ...noSound, askBeforeDownload: false }), { DOWNPOUR_ANSWER: 'yes' }), t = talk(a), file = path.join(a.app, '../Compressed/a.zip');
     try { t.ask({ type: 'download', url: s.url('quick/a.zip') }); await until('the file', () => fs.existsSync(file)); await sleep(300); fs.rmSync(file); await t.card('a.zip', 'open'); await until('it to be back', () => fs.existsSync(file)); check(!a.lines().some(l => l.startsWith('open')), a.lines().join()); } finally { t.end(); a.kill(); s.close(); }
   },
+  async 'what is removed takes its window along, and what stays all the same is said'() {
+    const s = await site(), a = await fresh(() => ({ ...noSound, askBeforeDownload: false })), t = talk(a), folder = path.join(a.app, '../Compressed'), locked = path.join(a.app, '../Locked'); fs.mkdirSync(locked, { mode: 0o555 });
+    const list = (what, name, to) => t.ask({ type: 'test-list', do: what, names: [name], in: to }), saved = () => JSON.parse(fs.readFileSync(path.join(a.home, 'downloads.json'))), is = async (name, status) => (await t.card(name)).status === status;
+    try {
+      t.ask({ type: 'download', url: s.url('slow/film.zip') }); const film = await until('the film to be in the list', () => saved().find(d => d.name === 'film.zip')), window = () => a.ask({ type: 'test-window', window: 'card-' + film.id });
+      check((await window()).isOpen, 'no window'); await list('remove', 'film.zip'); check(await is('film.zip', 'none') && !(await window()).isOpen, 'its window is still there');
+      for (const n of ['a.zip', 'b.zip']) { t.ask({ type: 'download', url: s.url('quick/' + n) }); await until(n, () => is(n, 'finished')); } await until('both to be in place', () => ['a.zip', 'b.zip'].every(n => fs.existsSync(path.join(folder, n))));
+      // Somebody has gone on working with this one. None of these may end up in the Trash of whoever runs the tests.
+      fs.appendFileSync(path.join(folder, 'a.zip'), 'mine'); await list('throw away', 'a.zip'); await a.said('asks “a.zip” wasn’t moved to the Trash.'); check(await is('a.zip', 'none') && fs.existsSync(path.join(folder, 'a.zip')), 'gone');
+      fs.chmodSync(folder, 0o555); await list('throw away', 'b.zip'); await a.said('asks “b.zip” is still in '); check(await is('b.zip', 'finished') && fs.existsSync(path.join(folder, 'b.zip')), 'nothing leads to it any more'); fs.chmodSync(folder, 0o755);
+      await list('move', 'b.zip', locked); await until('a word about it', () => a.lines().filter(l => l.startsWith('asks “b.zip” is still in ')).length === 2); check(await is('b.zip', 'finished') && fs.existsSync(path.join(folder, 'b.zip')), 'lost on the way');
+      fs.rmSync(path.join(folder, 'b.zip')); await list('move', 'b.zip', path.dirname(folder)); check(/^asks “b.zip” isn’t in .+ any more\.$/.test(await until('the last word', () => a.lines().filter(l => l.startsWith('asks')).at(3))), a.lines().join());
+    } finally { t.end(); a.kill(); s.close(); for (const d of [folder, locked]) if (fs.existsSync(d)) fs.chmodSync(d, 0o755); }
+  },
   async 'the keyboard goes from one question to the next, and a failure leaves it alone'() {
     const s = await site(), a = await fresh(() => noSound), t = talk(a), holder = async () => (await t.card('a.zip')).keyboard;
     try {
@@ -290,6 +309,29 @@ Object.assign(tests, {
       await t.card('b.zip', 'close'); s.vanish(); await until('it to fail', async () => (await t.card('b.zip')).status === 'failed', 20); check((await t.card('b.zip')).isOpen && await holder() === '', 'taken from somebody who types elsewhere');
     } finally { t.end(); a.kill(); s.close(); }
   },
+  async 'what a window still asks about is there when the Mac has shut down by itself'() {
+    const s = await site(), p = await patient(), id = crypto.randomUUID().toUpperCase(), a = await fresh((home, d) => {
+      fs.writeFileSync(path.join(home, 'downloads.json'), JSON.stringify([{ id, status: 'running', inQueue: true, queue: 'main', name: 'last.zip', folder: `file://${d}/`, part: `file://${d}/last.zip.downpour`, request: { url: p.url('last.zip') } }]));
+      return { ...noSound, queues: [{ id: 'main', name: 'Main queue', after: 'shutDown' }] };
+    }, { DOWNPOUR_COUNTDOWN: '8' }), t = talk(a), at = path.join(a.app, '../Compressed'), asked = () => a.lines().filter(l => l.startsWith('asks')).length;
+    try {
+      t.ask({ type: 'download', url: s.url('quick/film.zip') }); await until('all of it', async () => { const c = await t.card('film.zip'); return c.status === 'finished' && c.asks; });
+      // In the last minute, somebody can still be there. If they quit, they are asked as always.
+      p.open(); await a.said('panel Downloads finished'); await a.tell({ type: 'test-quit' }); await until('the question', () => asked() === 1); check(alive(a.pid), 'has quit all the same');
+      // Then macOS quits every app.
+      await a.said('shut down'); await a.tell({ type: 'test-quit' }); await until('it to quit', () => !alive(a.pid)); check(asked() === 1, 'asks although nobody is there');
+      check(fs.readdirSync(at).sort().join() === 'film.zip,last.zip' && fs.readFileSync(path.join(at, 'film.zip')).equals(s.file), `in its folder: ${fs.readdirSync(at)}`);
+      const list = JSON.parse(fs.readFileSync(path.join(a.home, 'downloads.json'))).map(d => `${d.name} ${d.status}`); check(list.sort().join() === 'film.zip finished,last.zip finished', `in the list: ${list}`);
+    } finally { t.end(); a.kill(); s.close(); p.close(); }
+  },
+  async 'after a crash, what a window still asked about is in the list'() {
+    const s = await site(), a = await fresh(() => noSound), part = path.join(a.app, '../Compressed/film.zip.downpour'); let t = talk(a), b;
+    try {
+      t.ask({ type: 'download', url: s.url('slow/film.zip') }); await until('the question', async () => (await t.card('film.zip')).asks);
+      await until('it to be noted down', () => fs.existsSync(part) && fs.readFileSync(path.join(a.home, 'downloads.json'), 'utf8').includes('film.zip'));
+      process.kill(a.pid, 'SIGKILL'); t.end(); await sleep(300); b = await again(a); t = talk(b); const c = await t.card('film.zip'); check(c.status === 'paused' && !c.asks && c.count === 1 && fs.existsSync(part), JSON.stringify(c));
+    } finally { t.end(); a.kill(); b?.kill(); s.close(); }
+  },
   async 'what is clicked on the page goes on with a download whose link is dead'() {
     const s = await site(), a = await fresh(() => ({ ...noSound, askBeforeDownload: false, showCompleteWindow: false })), t = talk(a), page = 'https://video.example/1';
     try {
@@ -298,6 +340,16 @@ Object.assign(tests, {
       // The button on a video that is an ordinary file.
       await t.ask({ type: 'grab', title: 'film', page, url: page, choice: { id: '1', label: '1080p', ext: 'mp4', size: s.file.length, url: s.url('quick/another-address') } });
       await until('the file', async () => { const c = await t.card('film.mp4'); check(c.count === 1, `${c.count} downloads`); return c.status === 'finished'; }, 20); await until('it to be in place', () => fs.readFileSync(path.join(a.app, '../Video/film.mp4')).equals(s.file));
+    } finally { t.end(); a.kill(); s.close(); }
+  },
+  async 'asks for the same file as the browser, whatever there is in its address'() {
+    const s = await files(), a = await fresh(() => quietly), t = talk(a), plain = decodeURIComponent;
+    try {
+      // What the browser tells is what its `URL` makes of a link: it encodes spaces, and leaves brackets and the like as they are.
+      for (const [type, name] of [['download', 'Rain [1].zip'], ['download', 'get?name=My%20File&ids[]=3|4'], ['add', 'café [2].zip?a=%2F|']]) {
+        const { href } = new URL(s.url(name)), wanted = plain(href).slice(plain(href).indexOf('/', 8)); t.ask({ type, url: href });
+        await until(`somebody to ask for ${href}`, () => { check(!s.asked.some(u => u.includes('%25')), `${href} became ${s.asked.at(-1)}`); return s.asked.some(u => plain(u) === wanted); });
+      }
     } finally { t.end(); a.kill(); s.close(); }
   },
   async 'also while its window still asks where to save it'() {
@@ -329,6 +381,43 @@ Object.assign(tests, {
         await v.card('film.zip', 'accept'); await until('it to be saved', async () => !(await v.card('film.zip')).asks); await c.tell({ type: 'test-quit' }); await until('it to quit without a word', () => !alive(c.pid)); check(asked(c).length === 1, 'asked twice');
       } finally { v.end(); c.kill(); }
     } finally { t.end(); u.end(); a.kill(); await sleep(300); b.kill(); s.close(); }
+  },
+  async 'an update can be called off, and asks about what has begun since'() {
+    const s = await site(), settings = () => ({ ...noSound, askBeforeDownload: false, showCompleteWindow: false }), questions = x => x.lines().filter(l => l.startsWith('asks')), work = x => path.join(x.home, 'Update'), held = [];
+    const hold = () => { releases[mine].until = new Promise(ok => held.push(ok)); }, go = () => held.splice(0).forEach(f => f()); releases[mine] = { version: 'v99.0.0', files: { 'Downpour.zip': later('called-off', '99.0.0') } };
+    const a = await fresh(settings), t = talk(a), b = await fresh(settings, { DOWNPOUR_ANSWER: 'yes' }), u = talk(b), look = (x, press) => x.ask({ type: 'test-voices', window: 'update', press });
+    const begin = async (x, app) => { hold(); await x.ask({ type: 'test-show-update' }); await until('the offer', async () => (await look(x)).state === 'available'); await look(x, 'Install and restart'); await until('it to begin', () => fs.existsSync(work(app))); };
+    try {
+      await t.ask({ type: 'show' });
+      for (const button of ['Later', 'Skip this version']) {
+        await begin(t, a); const { state } = await look(t); check(state.startsWith('fetching'), state); await look(t, button); await until('the window to close', async () => !(await look(t)).says.length);
+        go(); await until('it to be put away', () => !fs.existsSync(work(a))); check(versionOf(a.app) === now && alive(a.pid), `${button}: it was installed all the same`);
+        const { state: then, offered } = await look(t), isOffered = (await t.ask({ type: 'test-voices', window: 'main' })).says.some(l => l.includes('Update to 99.0.0')); check(then === 'available' && !!offered === isOffered && isOffered === (button === 'Later'), `${button}: ${then}, offers ${offered}, ${isOffered}`);
+      }
+      // There was nothing to ask about when it began. Now there is something that would be lost.
+      for (const [x, app] of [[t, a], [u, b]]) { await begin(x, app); x.ask({ type: 'download', url: s.url('whole/source.zip') }); await until('some of it', async () => (await x.card('source.zip')).status === 'running'); } await sleep(1500); check(!questions(a).length, 'asked too early'); go();
+      for (const x of [a, b]) { await until('the question', () => questions(x).length === 1, 20); check(/^asks Quit and lose the 2.1 MB of “source.zip”\?$/.test(questions(x)[0]), questions(x)[0]); }
+      await until('the other one to go on', () => versionOf(b.app) === '99.0.0' && !alive(b.pid), 20); await until('it to be put away', () => !fs.existsSync(work(a)));
+      check(versionOf(a.app) === now && alive(a.pid), 'installed all the same'); check((await look(t)).state === 'available' && (await t.card('source.zip')).status === 'running', 'not what somebody has chosen');
+      let waits = true; try { sh('pgrep', '-f', `kill -0.* ${a.pid} `); } catch { waits = false; } check(!waits, 'the script waits for the end of the app');
+    } finally { t.end(); u.end(); a.kill(); await sleep(300); b.kill(); s.close(); }
+  },
+  async 'says so when it couldn’t look for a new version, and only offers one that is newer'() {
+    delete releases[mine]; const a = await fresh(() => quietly), t = talk(a), look = press => t.ask({ type: 'test-voices', window: 'update', press }), texts = w => w.says.join('\n'), again = async () => { await look('Try again'); };
+    const shows = (what, title, ...rest) => until(what, async () => { const w = await look(), all = texts(w); return all.includes(title) && rest.every(r => r.test(all)) && (w.all = all, w); }), failed = /GitHub answered with an error \(404\)/, install = /AXButton Install and restart/;
+    try {
+      // Nothing is known yet, so there is nothing to install.
+      await t.ask({ type: 'test-show-update' }); let w = await shows('it to say so', 'Couldn’t look for a new version', failed, /AXButton Try again/); check(!install.test(w.all) && !/is available/.test(w.all), w.all);
+      releases[mine] = { version: 'v' + now, files: {} }; await again(); await shows('the newest version', 'You have the newest version');
+      // The one that is known by now is the one that is here.
+      delete releases[mine]; await t.ask({ type: 'test-show-update' }); w = await shows('it to say so again', 'Couldn’t look for a new version', failed); check(!install.test(w.all), w.all);
+      releases[mine] = { version: 'v99.0.0', files: {} }; await again(); await shows('the new one', 'Downpour 99.0.0 is available', install);
+      // It looks by itself once a day. If that is in vain, the new one is still there.
+      delete releases[mine]; const before = requests.length; await t.ask({ type: 'test-look' }); await until('it to ask', () => requests.length > before); await sleep(300); w = await look(); check(w.offered === '99.0.0' && w.state === 'available' && texts(w).includes('Downpour 99.0.0 is available') && install.test(texts(w)), JSON.stringify(w));
+      await t.ask({ type: 'test-show-update' }); w = await shows('it again', 'Downpour 99.0.0 is available', install); check(w.state === 'available' && !failed.test(w.all), w.all);
+      // Whoever skips it hears no more of it.
+      const offers = async () => (await t.ask({ type: 'test-voices', window: 'main' })).says.some(l => l.includes('Update to 99.0.0')); await t.ask({ type: 'show' }); await until('the line in the main window', offers); await look('Skip this version'); await until('it to go', async () => !await offers());
+    } finally { t.end(); a.kill(); }
   },
   async 'an extension from before an update finishes first what it is doing'() {
     const s = await patient(), a = await fresh(() => quietly, { DOWNPOUR_QUIET: '3' }), line = net.connect(a.socket), heard = [], bundled = JSON.parse(fs.readFileSync(path.join(a.app, 'Contents/Resources/Extension/manifest.json'))).version; let rest = '';
@@ -464,6 +553,18 @@ Object.assign(tests, {
       // Older ones don't say where they are. One that is still there after it has heard of the new version has begun anew in vain.
       const old = browser(); old.say({ type: 'hello', browser: 'Brave', version: '1.0.0' }); await sleep(300); check(!(await one.ask()).strays.length, 'too early'); await until('it to be noticed', async () => (await one.ask()).strays.join() === 'Brave', 6);
       lines[1].destroy(); await until('it to be gone', async () => !(await one.ask()).strays.length);
+    } finally { lines.forEach(l => l.destroy()); a.kill(); }
+  },
+  async 'an app that is replaced while it is open goes on with the extension that it has given out'() {
+    let a = await fresh(() => quietly, { DOWNPOUR_QUIET: '1' }); const inside = path.join(a.app, 'Contents/Resources/Extension/manifest.json'), manifest = JSON.parse(fs.readFileSync(inside)), lines = [];
+    const browser = (name, version) => { const heard = [], l = net.connect(a.socket); let rest = ''; lines.push(l); l.on('data', d => { rest += d; for (let i; (i = rest.indexOf('\n')) >= 0; rest = rest.slice(i + 1)) heard.push(JSON.parse(rest.slice(0, i))); });
+      for (const m of [{ type: 'hello', browser: name, version }, { type: 'folder', mark }]) l.write(JSON.stringify(m) + '\n'); return () => heard.filter(m => m.type === 'welcome' && m.extensionVersion).map(m => m.extensionVersion).join(); };
+    const { mark } = await until('the mark in the folder', async () => { const b = await a.ask({ type: 'test-browsers' }); return b.mark && b; });
+    try {
+      // Somebody else who uses this Mac has installed a newer one. The browser can't get that here before this one is opened again.
+      fs.writeFileSync(inside, JSON.stringify({ ...manifest, version: '99.0.0' })); const same = browser('Chrome', manifest.version), other = browser('Brave', '0.9.0');
+      const { strays } = await until('another one to be noticed', async () => { const b = await a.ask({ type: 'test-browsers' }); return b.strays.includes('Brave') && b; }); check(strays.join() === 'Brave' && [same(), other()].every(v => v === manifest.version), `${strays}, told ${same()} and ${other()}`);
+      a.kill(); a = await again(a, { DOWNPOUR_QUIET: '1' }); const then = browser('Chrome', manifest.version); await until('it to hear of the newer one', () => then() === '99.0.0');
     } finally { lines.forEach(l => l.destroy()); a.kill(); }
   },
   async 'only the last one gives the lid back'() {

@@ -144,11 +144,12 @@ struct AllDebrid: LinkService {
             work.stage = .finishing
             work.share = t["uploaded"].share(of: Double(size ?? 0))
         case 4:
-            let all = isComplete(t["files"]) ? t["files"] : try await tree(number), files = self.files(in: all, ticket)
+            let listed = isComplete(t["files"]) ? t["files"] : try await tree(number), all = self.files(in: listed, ticket), files = all.filter { !$0.id.isEmpty }
             work.stage = .finishing
             // It is ready a little earlier than the links to its files.
-            if !isComplete(all), let later = patience(ticket) { return .working(ticket: later, work) }
-            if !files.isEmpty { return .ready(ticket: ticket, RemoteFile.inFolder(work.name, files)) }
+            if files.isEmpty || !isComplete(listed), let later = patience(ticket, has: files.count) { return .working(ticket: later, work) }
+            guard !files.isEmpty else { throw noFiles }
+            return .ready(ticket: ticket, RemoteFile.inFolder(work.name, files), of: files.count < all.count ? RemoteFile.inFolder(work.name, all) : [])
         case 5...15: throw ServiceProblem(.gone, line.words(said))
         default:
             // It can stand at nothing for ten minutes without a name or a size, and still get there. That isn't a failure.
@@ -168,13 +169,14 @@ struct AllDebrid: LinkService {
         guard depth < 60 else { return true }
         return (depth > 0 || !tree.list.isEmpty) && tree.list.allSatisfy { $0["e"].isThere ? isComplete($0["e"], depth: depth + 1) : $0["l"].text != nil }
     }
-    /// Folders have what is in them under "e", and files their link under "l".
+    /// Folders have what is in them under "e", and files their link under "l". Those without one have no `id` here.
     private func files(in tree: Loose, _ ticket: String, below folder: String = "", depth: Int = 0) -> [RemoteFile] {
         guard depth < 60 else { return [] }
         return tree.list.flatMap { entry -> [RemoteFile] in
             let path = folder + "/" + (entry["n"].text ?? "")
             if entry["e"].isThere { return files(in: entry["e"], ticket, below: path, depth: depth + 1) }
-            return entry["l"].text.map { [RemoteFile(id: $0, path: RemoteFile.path(path) ?? "File", size: entry["s"].size, ticket: ticket)] } ?? []
+            guard entry["l"].text != nil || entry["s"].isThere else { return [] }
+            return [RemoteFile(id: entry["l"].text ?? "", path: RemoteFile.path(path) ?? "File", size: entry["s"].size, ticket: ticket)]
         }
     }
     /// It always fetches everything.
