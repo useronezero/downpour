@@ -393,10 +393,40 @@ enum MP4Joiner {
 
     // MARK: - Reading
 
+    /// Tells which part of a video a piece belongs to. Every picture and sound in the file has a say in that, not only the one that is
+    /// wanted. So all of them find the same parts, also where one is missing.
+    private struct Course {
+        private(set) var part = -1
+        private var isInterrupted = true
+        /// For each track, how many ticks a second has, in which part it was last, and when it goes on there.
+        private var clocks: [UInt64: (ticks: Int64, part: Int, next: Int64)] = [:]
+
+        /// What comes after a header is another part.
+        mutating func interrupt(_ ticks: [UInt64: Int64]) {
+            isInterrupted = true
+            clocks = ticks.mapValues { (ticks: $0, part: -1, next: 0) }
+        }
+
+        mutating func startPiece() { if isInterrupted { (part, isInterrupted) = (part + 1, false) } }
+
+        /// Every piece says when it begins. If one is missing, the last picture stays until the next one. After an advert,
+        /// the count can start anew.
+        mutating func start(_ track: UInt64, at time: Int64) {
+            guard let c = clocks[track] else { return }
+            let step = time - c.next
+            if c.part == part, step < -c.ticks || step > min(60 * c.ticks, 1 << 31) { part += 1 }
+            clocks[track] = (c.ticks, part, time)
+        }
+
+        mutating func goOn(_ track: UInt64, for length: Int64) {
+            if let c = clocks[track] { clocks[track] = (c.ticks, c.part, min(c.next + length, 1 << 60)) }
+        }
+    }
+
     /// A track of an MP4 file.
     private final class FileTrack: Track {
         let file: JoinInput
-        private var seen = 0, isCut = false, isInterrupted = false
+        private var seen = 0, isCut = false, course = Course()
         // What the last header says: which track is ours, its ticks and descriptions, and for each track, what goes for samples
         // that say nothing.
         private var id: UInt64 = 0, ticks: Int64 = 1, known: [UInt8] = [], usual: [UInt64: [UInt64]] = [:]
@@ -406,27 +436,29 @@ enum MP4Joiner {
             file = try JoinInput(url)
             super.init(isPicture: isPicture)
             // Where the last piece is, and what there was before it. And how much makes no sense, in bytes.
-            var at = 0, last = 0, before = state, pieces = 0, damaged = 0, lost = 0
+            var at = 0, last = 0, before = (state, course), pieces = 0, damaged = 0, lost = 0
             while at < file.count {
                 try Task.checkCancellation()
                 do {
                     guard let b = try file.box(at, file.count), !isInPieces || b.isLikely else { throw DownloadError.damaged }
                     // The end of the file can be missing.
                     if b.type == "moov", !b.isCut { try readHeader(b) }
-                    if b.type == "moof", !b.isCut { (last, before, pieces, isCut) = (at + 8, state, pieces + 1, false); try readPiece(b) }
+                    if b.type == "moof", !b.isCut { (last, before, pieces, isCut) = (at + 8, (state, course), pieces + 1, false); try readPiece(b) }
                     if b.type == "mdat" { last = b.contents.lowerBound }
                     at = b.contents.upperBound
                 } catch DownloadError.damaged where isInPieces {
                     // One bad piece is no reason to lose the others.
                     guard let next = try file.find([UInt8]("moof".utf8), from: last + 8, { try $0 + 16 <= file.count && file.data($0 + 8..<$0 + 12) == Data("mfhd".utf8) }) else { lost += file.count - last; break }
                     // The data of the last one ran into it. So either that was cut short, or something came twice.
-                    if next - 4 < at { state = before }
+                    if next - 4 < at { (state, course) = before }
                     (damaged, lost, last, at) = (damaged + 1, lost + max(0, next - 4 - at), next, next - 4)
                 }
             }
             if kinds.isEmpty { return nil }
             isDamaged = damaged > 0
             guard !samples.isEmpty, samples.count > seen / 10 * 9, damaged <= max(1, pieces / 10), lost <= file.count / 8 else { throw DownloadError.damaged }
+            // Every track has as many parts as the others, also if it ends before them.
+            if course.part > 0 { begin(clock, part: course.part) }
         }
 
         override func copy(_ range: Range<Int>, to out: JoinOutput) throws {
@@ -439,10 +471,11 @@ enum MP4Joiner {
             try out.copy(stretch, of: file)
         }
 
-        /// There can be another one later on, when a video that comes in pieces was interrupted by an advert.
+        /// There can be another one later on, when a video that comes in pieces was interrupted by an advert. That can be a silent one.
         private func readHeader(_ moov: Box) throws {
             let parts = try file.boxes(moov.contents)
             usual = try file.usual(parts)
+            course.interrupt(file.clocks(in: parts))
             for trak in parts where trak.type == "trak" {
                 guard let mdia = try file.find("mdia", in: trak), let hdlr = try file.find("hdlr", in: mdia), try file.number(hdlr, 8) == (isPicture ? 0x7669_6465 : 0x736F_756E), // "vide", "soun"
                       let tkhd = try file.find("tkhd", in: trak), let mdhd = try file.find("mdhd", in: mdia), let minf = try file.find("minf", in: mdia), let stbl = try file.find("stbl", in: minf), let stsd = try file.find("stsd", in: stbl) else { continue }
@@ -462,7 +495,7 @@ enum MP4Joiner {
                     }
                     known.append(UInt8(n))
                 }
-                guard scale == 0 else { isInterrupted = true; return }
+                guard scale == 0 else { return }
 
                 scale = ticks
                 language = try file.data(mdhd, file.isLong(mdhd) ? 32 : 20, 2)
@@ -483,6 +516,8 @@ enum MP4Joiner {
                 try readTables(stbl)
                 return
             }
+            // There is nothing of ours. Another track can have its number now.
+            (id, known) = (.max, [])
         }
 
         /// The samples of a file that isn't in pieces.
@@ -509,12 +544,19 @@ enum MP4Joiner {
 
         private func readPiece(_ moof: Box) throws {
             isInPieces = true
-            try Self.read(moof, of: file, usual) { owner, kind, _, parts in
-                guard owner == id, scale > 0 else { return nil }
-                if let tfdt = parts.first(where: { $0.type == "tfdt" }) { start(convert(Int64(clamping: try file.number(tfdt, 4, file.isLong(tfdt) ? 8 : 4)), from: ticks, to: scale)) }
+            course.startPiece()
+            let lengths = try Self.read(moof, of: file, usual) { owner, kind, _, parts in
+                let isOurs = owner == id && scale > 0
+                if let tfdt = parts.first(where: { $0.type == "tfdt" }) {
+                    let time = min(Int64(clamping: try file.number(tfdt, 4, file.isLong(tfdt) ? 8 : 4)), 1 << 60)
+                    course.start(owner, at: time)
+                    if isOurs, !isCut { begin(convert(time, from: ticks, to: scale), part: course.part) }
+                }
+                guard isOurs else { return nil }
                 // It can't be the first to be decoded, or it depends on others.
                 return { [self] at, size, length, flags, shift in try add(at, size, for: Int64(length), shift: shift, kind: kind, isKey: flags & (isPicture ? 0x101_0000 : 0x1_0000) == 0) }
             }
+            for (owner, length) in lengths { course.goOn(owner, for: length) }
         }
 
         /// The tables in front of a piece, one for each track, and the samples in it.
@@ -522,9 +564,11 @@ enum MP4Joiner {
         ///   - usual: for each track, what goes for samples that say nothing.
         ///   - begin: gets the number of a track, the number of its description, the place from which it counts, and its tables. What
         ///     it returns gets each sample: where it is, its size, its length, its flags, and how much later it is shown.
-        static func read(_ moof: Box, of file: JoinInput, _ usual: [UInt64: [UInt64]], _ begin: (UInt64, UInt64, Int, [Box]) throws -> ((Int, UInt64, UInt64, UInt64, UInt64) throws -> Void)?) throws {
+        /// - Returns: for each track, how long its samples last together.
+        @discardableResult
+        static func read(_ moof: Box, of file: JoinInput, _ usual: [UInt64: [UInt64]], _ begin: (UInt64, UInt64, Int, [Box]) throws -> ((Int, UInt64, UInt64, UInt64, UInt64) throws -> Void)?) throws -> [UInt64: Int64] {
             // Where the data of the last table ends. If the next one doesn't say where its own is, it begins there.
-            var end = moof.start
+            var end = moof.start, lengths: [UInt64: Int64] = [:]
             for traf in try file.boxes(moof.contents) where traf.type == "traf" {
                 let parts = try file.boxes(traf.contents)
                 guard let tfhd = parts.first(where: { $0.type == "tfhd" }) else { continue }
@@ -541,29 +585,28 @@ enum MP4Joiner {
                 let take = reader(tfhd, given, 8)
                 let base = try take(0x01, 8).map { Int(clamping: $0) } ?? (given & 0x2_0000 != 0 ? moof.start : end), kind = try take(0x02, 4) ?? usual[0], length = try take(0x08, 4) ?? usual[1], size = try take(0x10, 4) ?? usual[2], flags = try take(0x20, 4) ?? usual[3]
                 let use = try begin(owner, kind, base, parts)
-                var at = base
+                var at = base, whole: UInt64 = 0
                 for trun in parts where trun.type == "trun" {
                     let given = try file.number(trun, 0), take = reader(trun, given, 8), count = try file.number(trun, 4)
                     if let offset = try take(0x01, 4) { at = base.addingReportingOverflow(Int(Int32(bitPattern: UInt32(offset)))).partialValue }
                     var first = try take(0x04, 4)
-                    if use == nil, given & 0x200 == 0 { at = at.addingReportingOverflow(Int(count).multipliedReportingOverflow(by: Int(size)).partialValue).partialValue; continue }
+                    if use == nil, given & 0x300 == 0 {
+                        at = at.addingReportingOverflow(Int(count).multipliedReportingOverflow(by: Int(size)).partialValue).partialValue
+                        whole = min(whole + min(count * length, 1 << 60), 1 << 60)
+                        continue
+                    }
                     for _ in 0..<count {
                         let length = try take(0x100, 4) ?? length, size = try take(0x200, 4) ?? size, flags = try take(0x400, 4) ?? first ?? flags, shift = try take(0x800, 4) ?? 0
                         try use?(at, size, length, flags, shift)
                         first = nil
                         at = at.addingReportingOverflow(Int(size)).partialValue
+                        whole = min(whole + length, 1 << 60)
                     }
                 }
                 end = at
+                lengths[owner] = min((lengths[owner] ?? 0) + Int64(whole), 1 << 60)
             }
-        }
-
-        /// Every piece says when it begins. If one is missing, the last picture stays until the next one. After an advert,
-        /// the count can start anew.
-        private func start(_ time: Int64) {
-            let step = time - clock
-            if !isCut { begin(time, part: parts.isEmpty || !(isInterrupted || step < -scale || step > min(60 * scale, 1 << 31)) ? max(0, parts.count - 1) : parts.count) }
-            isInterrupted = false
+            return lengths
         }
 
         private func add(_ at: Int, _ size: UInt64, for length: Int64, shift: UInt64, kind: UInt64, isKey: Bool) throws {
@@ -900,6 +943,15 @@ private extension JoinInput {
         ((try? boxes(moov.contents)) ?? []).filter { $0.type == "trak" }.flatMap { trak -> [Box] in
             guard let mdia = try? find("mdia", in: trak), let minf = try? find("minf", in: mdia), let stbl = try? find("stbl", in: minf), let stsd = try? find("stsd", in: stbl) else { return [] }
             return (try? boxes(stsd.contents.dropFirst(8))) ?? []
+        }
+    }
+
+    /// The tracks with pictures or sound, and how many ticks a second has in each of them.
+    func clocks(in moov: [Box]) -> [UInt64: Int64] {
+        moov.filter { $0.type == "trak" }.reduce(into: [:]) { clocks, trak in
+            guard let tkhd = try? find("tkhd", in: trak), let mdia = try? find("mdia", in: trak), let hdlr = try? find("hdlr", in: mdia), let mdhd = try? find("mdhd", in: mdia),
+                  let kind = try? number(hdlr, 8), [0x7669_6465, 0x736F_756E].contains(kind), let id = try? number(tkhd, isLong(tkhd) ? 20 : 12) else { return } // "vide", "soun"
+            clocks[id] = try? ticks(mdhd)
         }
     }
 

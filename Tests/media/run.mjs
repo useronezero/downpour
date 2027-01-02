@@ -183,6 +183,14 @@ const tests = {
     const s = await serve(), r = await cliRun([s.url + '/ad/i.m3u8', '--pick', 'Video', '-o', out('ad.mp4')], noTools); check(r.includes('"finished"'), r); const p = await probe(out('ad.mp4')); check(!p.damage && Math.abs(p.seconds - 28) < 0.3 && +p.video.nb_read_packets === 840 && p.audio, JSON.stringify(p));
     const t = await times(out('ad.mp4')), sorted = [...t].sort((a, b) => a - b); check(sorted.every((x, i) => !i || x - sorted[i - 1] < 0.12), 'a gap in the picture'); return 'both, one after the other';
   },
+  async 'a logo without sound, and then the film'() {
+    // Picture and sound are in the same pieces. The sound has to wait as long as the picture does.
+    const d = path.join(dir, 'logo'), hls = n => ['-f', 'hls', '-hls_time', '2', '-hls_playlist_type', 'vod', '-hls_segment_type', 'fmp4', '-hls_fmp4_init_filename', n + '.mp4', '-hls_segment_filename', `${d}/${n}%d.m4s`, `${d}/${n}.m3u8`]; fs.mkdirSync(d);
+    await sh('ffmpeg', ['-v', 'error', '-i', path.join(root, 'src720.mp4'), '-c', 'copy', ...hls('film')]); await sh('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'smptebars=size=1280x720:rate=30:duration=3', '-c:v', 'libx264', '-preset', 'ultrafast', '-bf', '2', '-g', '60', ...hls('logo')]);
+    const [logo, film] = ['logo', 'film'].map(n => fs.readFileSync(`${d}/${n}.m3u8`, 'utf8')); fs.writeFileSync(d + '/i.m3u8', logo.replace('#EXT-X-ENDLIST', '#EXT-X-DISCONTINUITY') + film.slice(film.indexOf('#EXT-X-MAP')));
+    const s = await serve(), r = await cliRun([s.url + '/logo/i.m3u8', '--pick', 'Video', '-o', out('logo.mp4')], noTools); check(r.includes('"finished"'), r); const p = await probe(out('logo.mp4')), a = (await times(out('logo.mp4'), 'a')).sort((a, b) => a - b), v = (await times(out('logo.mp4'))).sort((a, b) => a - b);
+    check(!p.damage && v.length === 810 && Math.abs(v[90] - 3) < 0.1 && Math.abs(a[0] - v[90]) < 0.1 && Math.abs(a.at(-1) - v.at(-1)) < 0.1, `${v.length} pictures, the film's from ${v[90]} to ${v.at(-1)}, its sound from ${a[0]} to ${a.at(-1)} ${p.damage}`); return `both begin after ${v[90].toFixed(2)} s`;
+  },
   async 'other sound in a transport stream'() {
     const s = await serve(); return (await Promise.all([['libmp3lame', 'mp3'], ['mp2', 'mp2'], ['ac3', 'ac3'], ['eac3', 'eac3']].map(async ([codec, name]) => { fs.mkdirSync(path.join(dir, name)); await sh('ffmpeg', ['-v', 'error', '-i', path.join(root, 'src720.mp4'), '-c:v', 'copy', '-c:a', codec, '-f', 'hls', '-hls_time', '2', '-hls_playlist_type', 'vod', path.join(dir, name, 'i.m3u8')]);
       const r = await cliRun([`${s.url}/${name}/i.m3u8`, '--pick', 'Video', '-o', out(name + '.mp4')], noTools); check(r.includes('"finished"'), r); await good(out(name + '.mp4')); check((await probe(out(name + '.mp4'))).audio.codec_name === name, name); return name; }))).join(', ');
