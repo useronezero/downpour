@@ -515,6 +515,32 @@ final class CenterTests: XCTestCase {
         await fulfillment(of: [quit], timeout: 30)
     }
 
+    private nonisolated static func isMarked(_ file: URL) -> Bool { getxattr(file.path, "com.apple.quarantine", nil, 0, 0, 0) > 0 }
+
+    /// macOS checks programs from the internet before it opens them, if they are marked. So nobody may find one under its name that isn't yet.
+    func testMarkedBeforeItIsInItsPlace() async throws {
+        let c = center(), fm = FileManager.default, disk = try? SmallDisk(), names = (0..<500).map { "\($0).command" }
+        defer { disk?.giveBack() }
+        for place in [home.appendingPathComponent("Downloads"), disk?.url].compactMap({ $0 }) {
+            let d = c.add(.init(request: RequestSpec(url: URL(string: "https://site.example/")!), name: "Tools", source: .zip(entries: []), folder: place)), all = d.record.part.appendingPathComponent("Tools"), target = d.record.file
+            try fm.createDirectory(at: all, withIntermediateDirectories: true)
+            for n in names { try Data("#!/bin/sh".utf8).write(to: all.appendingPathComponent(n)) }
+            // Somebody looks there all the time, and tries to open everything at once.
+            let look = Task.detached { () -> [String]? in
+                let end = Date().addingTimeInterval(30)
+                while !FileManager.default.fileExists(atPath: target.path) { if Date() > end { return nil }; usleep(200) }
+                return names.filter { !Self.isMarked(target.appendingPathComponent($0)) }
+            }
+            (d.record.ready, d.record.status) = (all, .failed)
+            c.begin(d)
+            let open = await look.value
+            XCTAssertEqual(open?.count, 0, "on \(place.path)")
+            try await wait { !c.isBusy }
+            XCTAssertEqual(d.record.file, target); XCTAssertTrue(Self.isMarked(target)); XCTAssertTrue(Self.isMarked(target.appendingPathComponent("7.command")))
+            try fm.removeItem(at: target)
+        }
+    }
+
     /// The list is only saved every now and then. What has finished since then is there all the same when the app starts again after a crash.
     func testWhatHadJustFinishedBeforeACrash() async throws {
         let server = try MiniServer(size: 3_000_000), fm = FileManager.default, support = home.appendingPathComponent("support"), crashed = home.appendingPathComponent("crashed"), films = home.appendingPathComponent("Films")
@@ -547,7 +573,10 @@ final class CenterTests: XCTestCase {
         try await wait { fm.fileExists(atPath: crashed.path) }
         let asked = server.asked
         try list { $0.status = .running; $0.ready = nil }
+        // Older versions only marked it after that, and then it was too late. But what somebody has agreed to open stays as it is.
+        XCTAssertEqual(removexattr(d.record.file.path, "com.apple.quarantine", 0), 0)
         let first = try await start()
+        try await wait(20, "the mark") { Self.isMarked(d.record.file) }
         XCTAssertEqual(first.status, .finished); XCTAssertEqual(first.record.file, d.record.file); XCTAssertEqual(first.received, 3_000_000); XCTAssertEqual(first.record.savedAs, d.record.savedAs)
         XCTAssertEqual(isIn(films), ["file.zip"]); XCTAssertEqual(server.asked, asked, "it was fetched again")
         XCTAssertEqual(isIn(crashed.appendingPathComponent("State")), [], "that is in the list now")
@@ -563,6 +592,7 @@ final class CenterTests: XCTestCase {
         let healed = DownloadCenter(home: crashed)
         // It has to have begun before it can end. Otherwise it would only begin then, and save its own list in here while the next one is at work.
         await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        XCTAssertEqual(setxattr(d.record.file.path, "com.apple.quarantine", "00c1;0;Downpour;", 16, 0, 0), 0)
         healed.begin(healed.downloads[0])
         try await wait(20, "the end") { healed.downloads[0].status == .failed || healed.downloads[0].status == .finished && healed.downloads[0].record.ready == nil }
         XCTAssertEqual(healed.downloads[0].status, .finished, healed.downloads[0].record.error?.message ?? ""); XCTAssertEqual(isIn(films), ["file.zip"])
@@ -2027,9 +2057,10 @@ final class CenterTests: XCTestCase {
         for i in 0..<300 { try page.write(to: work.appendingPathComponent("Site/\(i).html")) }
         defer { for n in ["Film.mp4", "Site", "plain.bin", "plain.bin.downpour"] { try? fm.removeItem(at: disk.url.appendingPathComponent(n)) } }
         let start = Date()
-        try DownloadCenter.moveSafely(work.appendingPathComponent("film.mp4"), to: disk.url.appendingPathComponent("Film.mp4"), id: UUID())
-        try DownloadCenter.moveSafely(work.appendingPathComponent("Site"), to: disk.url.appendingPathComponent("Site"), id: UUID())
-        try DownloadCenter.moveSafely(disk.url.appendingPathComponent("plain.bin.downpour"), to: disk.url.appendingPathComponent("plain.bin"), id: UUID())
+        func move(_ file: URL, _ name: String) throws { try DownloadCenter.moveSafely(file, to: disk.url.appendingPathComponent(name), id: UUID()) { Provenance.mark($0, source: URL(string: "https://site.example/")!, page: nil) } }
+        try move(work.appendingPathComponent("film.mp4"), "Film.mp4")
+        try move(work.appendingPathComponent("Site"), "Site")
+        try move(disk.url.appendingPathComponent("plain.bin.downpour"), "plain.bin")
         let took = Date().timeIntervalSince(start)
         try run("/bin/cp", "-c", image, copy.path)
         print("LOOK moving took \(took) s")
@@ -2040,6 +2071,7 @@ final class CenterTests: XCTestCase {
         defer { _ = try? run("/usr/bin/hdiutil", "detach", "-quiet", "-force", place.path) }
         XCTAssertEqual(try? Data(contentsOf: place.appendingPathComponent("Film.mp4")), film); XCTAssertEqual(try? Data(contentsOf: place.appendingPathComponent("plain.bin")), film)
         XCTAssertEqual((0..<300).filter { (try? Data(contentsOf: place.appendingPathComponent("Site/\($0).html"))) == page }.count, 300)
+        for n in ["Film.mp4", "plain.bin", "Site", "Site/7.html"] { XCTAssertTrue(Self.isMarked(place.appendingPathComponent(n)), n) }
     }
 
     func testAnotherDiskAndAFullOne() async throws {
