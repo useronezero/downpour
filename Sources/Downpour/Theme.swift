@@ -67,9 +67,11 @@ enum Words {
     /// "Downloads › Compressed": the last two folders, as Finder calls them. That is enough to find something, and nobody has to read a path.
     static func folder(_ url: URL) -> String {
         let fm = FileManager.default, places = [NSHomeDirectory(), "/Volumes", "/"]
+        // Those on other disks are called what they are called, and one in the network can take minutes to say so.
+        func name(_ u: URL) -> String { u.path.hasPrefix("/Volumes/") ? u.lastPathComponent : fm.displayName(atPath: u.path) }
         var names: [String] = [], at = url.standardizedFileURL
-        while names.count < 2, !places.contains(at.path) { names.insert(fm.displayName(atPath: at.path), at: 0); at.deleteLastPathComponent() }
-        return names.isEmpty ? fm.displayName(atPath: at.path) : names.joined(separator: " › ")
+        while names.count < 2, !places.contains(at.path) { names.insert(name(at), at: 0); at.deleteLastPathComponent() }
+        return names.isEmpty ? name(at) : names.joined(separator: " › ")
     }
     /// VoiceOver would read the sign between them as well.
     static func spoken(folder url: URL) -> String { folder(url).replacingOccurrences(of: " › ", with: ", ") }
@@ -169,13 +171,11 @@ extension Download {
 
     /// The icon Finder would show for this file, before it exists.
     @MainActor var icon: NSImage {
-        if status != .finished {
-            // These end up as folders.
-            if case .site = record.source { return NSWorkspace.shared.icon(for: .folder) }
-            if case .zip(let entries) = record.source, entries.count > 1 { return NSWorkspace.shared.icon(for: .folder) }
-            if case .service(let order) = record.source, order.isTorrent, contents.count != 1 { return NSWorkspace.shared.icon(for: .folder) }
-        }
-        if status == .finished, FileManager.default.fileExists(atPath: record.file.path) { return NSWorkspace.shared.icon(forFile: record.file.path) }
+        if status == .finished, record.ready == nil, let own = IconCache.own(record.file) { return own }
+        // These end up as folders. What was in a torrent is only known until the app is closed.
+        if case .site = record.source { return NSWorkspace.shared.icon(for: .folder) }
+        if case .zip(let entries) = record.source, entries.count > 1 { return NSWorkspace.shared.icon(for: .folder) }
+        if case .service(let order) = record.source, order.isTorrent, status == .finished ? contents.count > 1 : contents.count != 1 { return NSWorkspace.shared.icon(for: .folder) }
         return IconCache.icon(for: record.name)
     }
 }
@@ -218,6 +218,66 @@ import UniformTypeIdentifiers
         let icon = NSWorkspace.shared.icon(for: UTType(filenameExtension: ext) ?? .data)
         icons[ext] = icon
         return icon
+    }
+
+    private static var files: [String: FileIcon] = [:]
+    /// The icon of a file that is here, such as an app. Nil if it isn't, or if nobody knows yet. Whoever shows it hears of it when that changes.
+    static func own(_ file: URL) -> NSImage? {
+        if files.count > 200 { files = [:] }
+        let icon = files[file.path] ?? FileIcon(file.path)
+        files[file.path] = icon
+        icon.look()
+        return icon.image
+    }
+}
+
+/// Only its disk knows the icon of a file, and one in the network can take minutes to answer. So nobody waits for that.
+@MainActor @Observable
+private final class FileIcon {
+    private(set) var image: NSImage?
+    private let path: String, queue: DispatchQueue
+    /// When the file was last changed in any way, which it also is by getting another icon.
+    @ObservationIgnored private var changed: Date?
+    @ObservationIgnored private var isLooking = false
+    @ObservationIgnored private var isAsked = false
+    /// One for each disk, so that one that doesn't answer only holds up what is on it.
+    private static var queues: [String: DispatchQueue] = [:]
+
+    init(_ path: String) {
+        let parts = path.split(separator: "/", maxSplits: 2), disk = parts.count > 2 && parts[0] == "Volumes" ? String(parts[1]) : ""
+        self.path = path
+        queue = Self.queues[disk] ?? DispatchQueue(label: "downpour.icons", qos: .userInitiated)
+        Self.queues[disk] = queue
+    }
+
+    /// Files are moved and deleted without anybody telling Downpour. So this is done again each time that the icon is drawn, but not with every movement of
+    /// the pointer.
+    func look() {
+        guard !isLooking else { isAsked = true; return }
+        (isLooking, isAsked) = (true, false)
+        queue.async { [path, changed] in
+            let now = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.attributeModificationDateKey]).attributeModificationDate, new = now == nil || now == changed ? nil : Self.draw(path)
+            DispatchQueue.main.async { MainActor.assumeIsolated {
+                if now != changed { (self.changed, self.image) = (now, new) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { MainActor.assumeIsolated { self.isLooking = false; if self.isAsked { self.look() } } }
+            } }
+        }
+    }
+
+    /// In the sizes that it is shown in. The icon that macOS gives out would only ask the disk while it is being drawn.
+    private nonisolated static func draw(_ path: String) -> NSImage {
+        let icon = NSWorkspace.shared.icon(forFile: path), copy = NSImage(size: NSSize(width: 48, height: 48))
+        for side in [32, 48] {
+            // With the colours of current screens. Some icons have more than sRGB knows.
+            guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: side * 2, pixelsHigh: side * 2, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)?.retagging(with: .displayP3) else { continue }
+            rep.size = NSSize(width: side, height: side)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+            icon.draw(in: NSRect(x: 0, y: 0, width: side, height: side))
+            NSGraphicsContext.restoreGraphicsState()
+            copy.addRepresentation(rep)
+        }
+        return copy
     }
 }
 

@@ -124,7 +124,7 @@ extension Snapshots {
         func fields(in view: NSView?) -> [NSTextField] { view.map { v in ((v as? NSTextField).map { $0.isEditable ? [$0] : [] } ?? []) + v.subviews.flatMap { fields(in: $0) } } ?? [] }
         func field(_ n: Int) -> NSTextField? { let tabs = window.contentViewController as? NSTabViewController, all = fields(in: tabs?.tabViewItems[tabs!.selectedTabViewItemIndex].view); return all.indices.contains(n) ? all[n] : nil }
         /// Everything in a field is marked when the keyboard comes to it, so this takes its place.
-        func write(_ text: String, in n: Int) async { window.makeFirstResponder(field(n)); await wait(0.1); (window.firstResponder as? NSTextView)?.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0)); await wait(0.1) }
+        func write(_ text: String, in n: Int) async { for _ in 0..<100 where field(n) == nil { await wait(0.1) }; window.makeFirstResponder(field(n)); await wait(0.1); (window.firstResponder as? NSTextView)?.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0)); await wait(0.1) }
         func shown(_ n: Int) -> String { field(n)?.stringValue ?? "no field" }
 
         let limit = 1, hours = 2, had = d.received
@@ -166,6 +166,56 @@ extension Snapshots {
         await check("and so are websites", c.settings.skipHosts == ["bank.com", "shop.example", "intranet"] && shown(sites) == "bank.com shop.example intranet", (c.settings.skipHosts, shown(sites)))
         await write("rain.example", in: sites); w.close("settings"); await wait(0.6)
         await check("closing the window makes it count as well", c.settings.skipHosts == ["rain.example"], c.settings.skipHosts)
+    }
+
+    /// The files are on a disk that may not answer for minutes, such as one in the network when the Mac isn't there any more. Then nothing in the app may wait
+    /// for it, and least of all what is drawn.
+    static func away(_ app: AppDelegate, _ base: String) async {
+        let c = app.center, w = app.windows, folder = DownloadCenter.defaultHome.appendingPathComponent("Far away")
+        w.close("main"); w.close("browser")
+        (c.settings.folder, c.settings.sortByCategory, c.settings.showCompleteWindow, c.settings.showProgressWindow) = (folder.path, false, false, false)
+        let list = ["one.pdf", "two.pdf", "three.pdf", "four.pdf", "five.zip", "Rain.app"].map { c.add(.init(request: RequestSpec(url: URL(string: base + "/quick?size=10000&name=\($0)")!), name: $0)) }
+        for d in list { c.begin(d); for _ in 0..<200 where d.status != .finished || d.record.ready != nil { await wait(0.05) } }
+        let rain = list[5].record.file, inside = rain.appendingPathComponent("Contents/Resources")
+        try? FileManager.default.removeItem(at: rain)
+        try? FileManager.default.createDirectory(at: inside, withIntermediateDirectories: true)
+        try? FileManager.default.copyItem(at: Bundle.main.url(forResource: "AppIcon", withExtension: "icns")!, to: inside.appendingPathComponent("AppIcon.icns"))
+        try? PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": "org.example.rain", "CFBundlePackageType": "APPL", "CFBundleIconFile": "AppIcon"], format: .xml, options: 0).write(to: rain.appendingPathComponent("Contents/Info.plist"))
+
+        // Whoever asks about one of them on the main thread would hold up everything else.
+        nonisolated(unsafe) var waited: [String] = []
+        for (type, name) in [(FileManager.self as AnyClass, #selector(FileManager.fileExists(atPath:))), (FileManager.self, #selector(FileManager.displayName(atPath:))), (NSWorkspace.self, #selector(NSWorkspace.icon(forFile:)))] {
+            guard let m = class_getInstanceMethod(type, name) else { continue }
+            // One says yes or no, and the others give an object. Either fits in there, and goes on to whoever has asked.
+            let real = unsafeBitCast(method_getImplementation(m), to: (@convention(c) (AnyObject, Selector, NSString) -> Int).self)
+            method_setImplementation(m, imp_implementationWithBlock({ me, path in
+                if Thread.isMainThread, path.contains("/Far away/") || path.hasPrefix("/Volumes/") { waited.append("\(name) \(path.lastPathComponent)") }
+                return real(me, name, path)
+            } as @convention(block) (AnyObject, NSString) -> Int))
+        }
+        func pixels(_ image: NSImage) -> Data? { image.tiffRepresentation }
+        w.showMain()
+        let visit = PanelVisit(), panel = NSWindow(contentViewController: NSHostingController(rootView: MenuBarPanel(center: c, windows: w, visit: visit) {}))
+        hide(panel); panel.orderFront(nil)
+        for _ in 0..<200 where list.contains(where: { $0.icon === IconCache.icon(for: $0.record.name) }) { await wait(0.1) }
+        await check("the icons of the files come by themselves", list.allSatisfy { $0.icon !== IconCache.icon(for: $0.record.name) })
+        await check("an app has its own", pixels(list[5].icon) != nil && pixels(list[5].icon) != pixels(NSWorkspace.shared.icon(for: .application)))
+        /// What can be opened in the panel, once this is among it.
+        func offered(with name: String) async -> [String] { var all: [String] = []; for _ in 0..<15 where !all.contains(where: { $0.hasPrefix(name) }) { all = await voices(in: panel.contentView).filter { $0.hasPrefix("AXButton Open ") }.map { String($0.dropFirst(14)) } }; return all }
+        let before = await offered(with: "Rain.app")
+        await check("the newest are in the menu bar", ["Rain.app", "five.zip", "four.pdf", "three.pdf", "two.pdf"].allSatisfy { name in before.contains { $0.hasPrefix(name) } } && !before.contains { $0.hasPrefix("one.pdf") }, before)
+        // It is a folder, and only the disk can have said so.
+        if list[5].record.file.hasDirectoryPath { waited.append("the address of Rain.app") }
+        await check("nobody has waited for the disk", waited.isEmpty, waited)
+        await check("nor to say where something is", Words.folder(URL(fileURLWithPath: "/Volumes/Marsh/Downloads/Compressed", isDirectory: true)) == "Downloads › Compressed" && waited.isEmpty, waited)
+        try? FileManager.default.removeItem(at: rain)
+        for _ in 0..<100 where list[5].icon !== IconCache.icon(for: "Rain.app") { await wait(0.1) }
+        await check("one that has been deleted looks like any other", list[5].icon === IconCache.icon(for: "Rain.app"))
+        visit.began = Date()
+        let then = await offered(with: "one.pdf")
+        await check("and in the menu bar, the next one takes its place", !then.contains { $0.hasPrefix("Rain.app") } && then.contains { $0.hasPrefix("one.pdf") }, then)
+        await check("still without waiting for the disk", waited.isEmpty, waited)
+        panel.close()
     }
 
     private static func adds(_ app: AppDelegate, _ base: String) async {
