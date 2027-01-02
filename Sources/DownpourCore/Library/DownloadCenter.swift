@@ -176,8 +176,6 @@ public final class DownloadCenter {
         downloads.filter { $0.status == .finished && $0.record.ready != nil }.forEach(settle)
         let list = interrupted, notes = (try? Data(contentsOf: home.appendingPathComponent("queues.json"))).flatMap { try? JSONDecoder().decode(QueueNotes.self, from: $0) }
         interrupted = []
-        // The limit that they were waiting for is over.
-        if dataLimitUntil == nil { for d in list where d.record.waitsForData { d.record.waitsForData = false } }
         // What was due while Downpour was closed counts as if the Mac had been asleep.
         if let notes {
             let known = downloads.map(\.id)
@@ -188,8 +186,11 @@ public final class DownloadCenter {
         checkSchedules()
         // Older versions haven't noted down which queues were at work.
         let atWork = notes?.running ?? busyBefore, goOn = atWork.subtracting(over)
+        // The limit that they were waiting for is over. What has to begin again still does that one after the other, if it goes on by itself at all.
+        func takesTurns(_ d: Download) -> Bool { settings.resumeAtLaunch && d.resumable == false && (isOnItsOwn(d, atWork.union(over)) || goOn.contains(d.record.queue)) }
+        if dataLimitUntil == nil { for d in list where d.record.waitsForData && !takesTurns(d) { d.record.waitsForData = false } }
         guard settings.resumeAtLaunch else { return pausedQueues.formUnion(goOn.subtracting(runningQueues)) }
-        list.filter { isOnItsOwn($0, atWork.union(over)) }.forEach(begin)
+        for d in list where isOnItsOwn(d, atWork.union(over)) && (dataLimitUntil != nil || !isHeldBack(d)) { begin(d) }
         goOn.forEach(run)
         // These go on as soon as their disk is there.
         for d in downloads where d.status == .failed { if let disk = Self.disk(of: place(of: d)), d.record.error == Self.isAway(disk) { d.missingDisk = disk } }
@@ -1224,6 +1225,8 @@ public final class DownloadCenter {
             if !isTurn { pausedTogether.insert(d.id) }
             halt(d, leaving: isTurn ? .queued : .paused) {}
         }
+        // Nor does anything begin by itself that is still held back after the data limit.
+        for d in downloads where d.record.waitsForData && d.status == .paused { d.record.waitsForData = false; pausedTogether.insert(d.id) }
         runningQueues.forEach(forgetTries)
         runningQueues = []
         batches = []
@@ -1633,7 +1636,7 @@ public final class DownloadCenter {
         var isWaiting = checking[id, default: 0] > 0, isStranded = false
         lazy var disks = Self.connected()
         for d in turns(in: id) where d.job == nil && d.status == .queued {
-            if dataLimitUntil != nil || d.record.notBefore ?? .distantPast > now || !crowds.isEmpty && site(of: d).flatMap { crowds[$0] }?.next ?? 0 > monotonicNow() { isWaiting = true; continue }
+            if isHeldBack(d) || d.record.notBefore ?? .distantPast > now || !crowds.isEmpty && site(of: d).flatMap { crowds[$0] }?.next ?? 0 > monotonicNow() { isWaiting = true; continue }
             guard running < queue.maxActive else { return }
             let place = place(of: d), missing = Self.disk(of: place) == nil ? nil : Self.missingDisk(of: place, among: disks)
             if missing != d.missingDisk { d.missingDisk = missing }
@@ -1787,12 +1790,23 @@ public final class DownloadCenter {
     public func liftDataLimit(startingAgain: Bool = true) {
         if startingAgain { data = DataUse() }
         dataLimitUntil = nil
-        for d in downloads where d.record.waitsForData {
+        letGo()
+        runningQueues.forEach(advance)
+        dirty = true
+    }
+
+    /// Whether it still has to wait because of the data limit. When that is over, those that have to begin again go on one after the other: together, they can need
+    /// more than there is in one period. Then the limit would stop them every time, and none of them would ever arrive.
+    private func isHeldBack(_ d: Download) -> Bool {
+        dataLimitUntil != nil || settings.quota.isOn && d.record.waitsForData && d.resumable == false && downloads.contains { $0.isRunning && $0.resumable == false && !$0.isStuck }
+    }
+    private func letGo() {
+        for d in downloads where d.record.waitsForData && !isHeldBack(d) {
+            // These begin when it is their turn.
+            if d.resumable == false, d.record.inQueue, runningQueues.contains(d.record.queue) { continue }
             d.record.waitsForData = false
             if isOnItsOwn(d, runningQueues) { begin(d) }
         }
-        runningQueues.forEach(advance)
-        dirty = true
     }
 
     /// Reorders the list, which is also the order the queue works in.
@@ -1843,7 +1857,7 @@ public final class DownloadCenter {
         checkDataLimit()
         lookAtCrowds()
         // Something may have been waiting for another try.
-        if ticks % 4 == 0 { lookForDisks(); runningQueues.forEach(advance); updateActivity() }
+        if ticks % 4 == 0 { if dataLimitUntil == nil { letGo() }; lookForDisks(); runningQueues.forEach(advance); updateActivity() }
         if !batches.isEmpty { closeBatches() }
         sayGoodbyeIfIdle()
         // Also if the clock was wrong, and has been put back.

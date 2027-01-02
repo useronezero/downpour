@@ -118,6 +118,27 @@ final class QueueTests: XCTestCase {
         XCTAssertTrue(d.record.error?.message.contains("larger than your data limit") == true, "\(String(describing: d.record.error))")
     }
 
+    /// Each of them would fit, but not both. So after the limit, one goes on after the other, or none of them would ever arrive.
+    func testTwoThatAreTooLargeTogether() async throws {
+        let whole = try serving(100_000, speed: 80_000, sendsAll: true)
+        func isDone(_ pair: [Download]) -> Bool { pair.allSatisfy { $0.status == .finished } }
+        let all = ["on their own", "in a queue"].map { name -> (c: DownloadCenter, pair: [Download]) in
+            let c = center(name) { $0.quota.isOn = true; $0.quota.bytes = 140_000 }, pair = add(c, whole, 2)
+            if name == "in a queue" { c.enqueue(pair); c.startQueue() } else { pair.forEach(c.begin) }
+            return (c, pair)
+        }
+        try await wait("the limit") { all.allSatisfy { $0.c.dataLimitUntil != nil && $0.c.active.isEmpty || isDone($0.pair) } }
+        all.forEach { $0.c.liftDataLimit() }
+        let (c, pair) = all[0]
+        if !isDone(pair) { XCTAssertEqual(pair.map(\.isRunning), [true, false]); XCTAssertTrue(pair[1].record.waitsForData) }
+        for _ in 0..<4 where !all.allSatisfy({ isDone($0.pair) }) {
+            try await wait("the next limit") { all.allSatisfy { $0.c.dataLimitUntil != nil && $0.c.active.isEmpty || isDone($0.pair) } }
+            for (c, pair) in all where !isDone(pair) { c.liftDataLimit() }
+        }
+        try await wait("both of them", 10) { all.allSatisfy { isDone($0.pair) } }
+        XCTAssertTrue(c.active.isEmpty && !all[1].c.isRunning(queue: Queue.main))
+    }
+
     /// What has been started by hand goes on after the limit, although it is from a queue that isn't at work.
     func testTheEndOfTheDataLimit() async throws {
         let server = try serving(3_000_000, speed: 200_000), c = center { $0.quota.isOn = true; $0.quota.bytes = 50_000 }
