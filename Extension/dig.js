@@ -690,13 +690,18 @@ export async function wake() {
   }
 
   const canScroll = el => el.scrollHeight > el.clientHeight + 100, page = document.scrollingElement;
-  const inner = [...document.querySelectorAll('div, main, section, ul')].slice(0, 20000).find(el => el.clientHeight > innerHeight / 2 && el.clientWidth > innerWidth / 2 && canScroll(el) && /auto|scroll/.test(getComputedStyle(el).overflowY));
+  const inner = [...document.querySelectorAll(`${page && canScroll(page) ? '' : 'body, '}div, main, section, ul`)].slice(0, 20000).find(el => el.clientHeight > innerHeight / 2 && el.clientWidth > innerWidth / 2 && canScroll(el) && /auto|scroll/.test(getComputedStyle(el).overflowY));
   const places = [page, inner].filter(el => el && canScroll(el)).map(el => ({ el, left: el.scrollLeft, top: el.scrollTop }));
+  /** Whether it stays where it is while the page scrolls, like everything in a menu at the top. Whole columns can be "sticky" as well, but those do scroll. */
+  function isStuck(el) {
+    for (let n = el; n; n = n.assignedSlot ?? n.parentElement ?? n.getRootNode().host) { const { position } = getComputedStyle(n); if (position === 'fixed' || position === 'sticky' && n.getBoundingClientRect().height < innerHeight) return true; }
+    return false;
+  }
   /** What the reader has near the top of the window. Pictures further up can load only now, and push everything down. */
   function reading() {
-    if (!canScroll(page) || !page.scrollTop) return null;
+    if (!page || !canScroll(page) || !page.scrollTop) return null; // in some old pages, nothing does
     for (let y = .03; y < .7; y += .03) for (const el of document.elementsFromPoint(innerWidth / 2, innerHeight * y)) {
-      if (el !== document.body && el !== page && el.localName !== 'downpour-button' && getComputedStyle(el).position !== 'fixed' && el.getBoundingClientRect().height < innerHeight) return el;
+      if (el !== document.body && el !== page && el.localName !== 'downpour-button' && el.getBoundingClientRect().height < innerHeight && !isStuck(el)) return el;
     }
     return null;
   }

@@ -299,8 +299,15 @@ const lazyPage = `<!doctype html><title>Lazy</title><style>html { scroll-behavio
   theirs.play();
 </script>`;
 
-/** Pictures that load when they are near, and don't say how high they are. */
-const articlePage = `<!doctype html><title>Article</title><style>p { min-height: 600px }</style>${Array.from({ length: 30 }, (_, i) => `<p id=p${i}>Paragraph ${i}. ${'word '.repeat(60)}</p><img loading=lazy src="/tall/${i}.svg">`).join('')}`;
+/** An embedded player as some simple ones are: without a doctype, and with nothing that could scroll. */
+const oldPage = `<title>Old</title><style>html, body { height: 100%; margin: 0; overflow: hidden }</style><video id=film width=320 height=180></video><script>film.onplay = () => fetch('/late/old.m3u8')</script>`;
+
+/** One in which the body scrolls instead of the page, as so many do without meaning to. */
+const bodyPage = `<!doctype html><title>Body</title><style>html, body { height: 100%; margin: 0; overflow-x: hidden }</style><div style="height:5000px"></div><p id=far>far down</p>
+  <script>new IntersectionObserver(([e]) => { if (e.isIntersecting) fetch('/late/below.m3u8'); }).observe(far)</script>`;
+
+/** Pictures that load when they are near, and don't say how high they are. Some pages have menus that stay in front of them, in one of two ways. */
+const articlePage = hasMenus => `<!doctype html><title>Article</title><style>p { min-height: 600px } nav, header { top: 0; height: 60px; background: #fff } nav { position: fixed; left: 0; right: 0; z-index: 1 } header { position: sticky; height: 120px }</style>${hasMenus ? '<nav><div>Menu</div></nav><header><div>Article</div></header>' : ''}${Array.from({ length: 30 }, (_, i) => `<p id=p${i}>Paragraph ${i}. ${'word '.repeat(60)}</p><img loading=lazy src="/tall/${i}.svg?${hasMenus}">`).join('')}`;
 
 const asked = [];
 const site = http.createServer((req, res) => {
@@ -311,7 +318,9 @@ const site = http.createServer((req, res) => {
     case '/': return send('text/html', mainPage({ port }), 200, { 'content-security-policy': "default-src 'self' http://localhost:* data: blob: 'unsafe-inline'" });
     case '/frame': return send('text/html', `<!doctype html><base href="/frame-files/sub/"><a href="based.zip">b</a><script>fetch('/frame-files/log.m3u8').then(r => r.text())</script>`);
     case '/lazy': return send('text/html', lazyPage);
-    case '/article': return send('text/html', articlePage);
+    case '/article': return send('text/html', articlePage(u.searchParams.has('menus')));
+    case '/old': return send('text/html', oldPage);
+    case '/body': return send('text/html', bodyPage);
     case '/players': return send('text/html', playersPage);
     case '/hostile': return send('text/html', hostilePage.replace('BREAK', breakage[u.searchParams.get('what')] ?? ''));
     case '/huge': return send('text/html', hugePage());
@@ -440,10 +449,16 @@ Object.assign(tests, {
     assert.deepEqual(items.filter(i => i.url.includes('/late/')).map(i => i.way), ['file', 'file', 'file']);
     return `${ms} ms`;
   },
+  async 'pages that scroll in another way, or not at all'() {
+    const old = await open('/old'); assert.equal(await old.evaluate('document.scrollingElement'), null); await old.run(wake, { frames: false }); assert.ok(asked.includes('/late/old.m3u8'), 'its player was left asleep');
+    const page = await open('/body'); await page.evaluate('document.body.scrollTop = 700'); await page.run(wake, { frames: false }); assert.ok(asked.includes('/late/below.m3u8'), 'didn’t get to the end'); assert.equal(await page.evaluate('document.body.scrollTop'), 700);
+  },
   async 'the reader stays where he was, and what he does comes first'() {
-    const page = await open('/article'); await page.evaluate(`p15.scrollIntoView({ behavior: 'instant' })`); await sleep(300);
-    const where = () => page.evaluate(`[Math.round(p15.getBoundingClientRect().top), document.documentElement.scrollHeight]`), [top, height] = await where();
-    await page.run(wake, { frames: false }); await sleep(300); const [now, after] = await where(); assert.ok(after > height + 1000, `nothing was loaded: ${height}, ${after}`); assert.ok(Math.abs(now - top) <= 3, `paragraph 15 was at ${top} and is at ${now}`);
+    for (const address of ['/article', '/article?menus']) {
+      const page = await open(address); await page.evaluate(`p15.scrollIntoView({ behavior: 'instant' })`); await sleep(300);
+      const where = () => page.evaluate(`[Math.round(p15.getBoundingClientRect().top), document.documentElement.scrollHeight]`), [top, height] = await where();
+      await page.run(wake, { frames: false }); await sleep(300); const [now, after] = await where(); assert.ok(after > height + 1000, `nothing was loaded: ${height}, ${after}`); assert.ok(Math.abs(now - top) <= 3, `${address}: paragraph 15 was at ${top} and is at ${now}`);
+    }
     // Told that the user is there, it gives up at once.
     const lazy = await open('/lazy'), t = Date.now(), waking = lazy.run(wake, { frames: false }); await sleep(250); await lazy.run(() => { globalThis.downpourIsTheirs = true; }, { frames: false }); await waking; assert.ok(Date.now() - t < 1500, `took ${Date.now() - t} ms`);
   },
