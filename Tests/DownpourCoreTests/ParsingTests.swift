@@ -115,9 +115,13 @@ final class ParsingTests: XCTestCase {
         for (typed, expected) in [("Lisbon with Eva", "Lisbon with Eva.zip"), ("Dr. Smith", "Dr. Smith.zip"), ("Tax form 12.2025", "Tax form 12.2025.zip"), ("Trip v2.final", "Trip v2.final.zip"), ("Trip 12/2025", "Trip 12-2025.zip"),
                                   ("Trip.", "Trip.zip"), ("Trip.ZIP", "Trip.ZIP"), ("Trip.zip", "Trip.zip"), (" Trip ", "Trip.zip"),
                                   // Another type is what somebody wants, whether macOS knows it or only the lists of types.
-                                  ("notes.txt", "notes.txt"), ("Trip.vsix", "Trip.vsix"),
+                                  ("notes.txt", "notes.txt"), ("Trip.vsix", "Trip.vsix"), ("Trip.cbz", "Trip.cbz"),
+                                  // Words can end like one by chance.
+                                  ("Intro to Node.js", "Intro to Node.js.zip"), ("Our trip to the U.S", "Our trip to the U.S.zip"),
                                   // Only the ending is left, or not even that.
                                   ("", "export_2025-11(3).zip"), (".zip", "export_2025-11(3).zip"), (" . ", "export_2025-11(3).zip")] { XCTAssertEqual(name(typed), expected, typed) }
+        for (old, typed, expected) in [("trip.mp4", "Intro to Node.js", "Intro to Node.js.mp4"), ("trip.mp4", "Our trip to the U.S", "Our trip to the U.S.mp4"), ("song.mp3", "R.E.M", "R.E.M.mp3"), ("trip.mp4", "The master.key", "The master.key.mp4"), ("talk.pdf", "Washington D.C", "Washington D.C.pdf"), ("photo.jpg", "Call at 9 a.m", "Call at 9 a.m.jpg"),
+                                       ("trip.mp4", "trip.m4v", "trip.m4v"), ("trip.mp4", "trip.mp3", "trip.mp3"), ("photo.heic", "photo.jpg", "photo.jpg"), ("old.txt", "old.md", "old.md"), ("old.txt", "old.json", "old.json"), ("old.txt", "old.py", "old.py"), ("old.bin", "old.iso", "old.iso"), ("old.json", "old.txt", "old.txt"), ("old.html", "old.js", "old.js"), ("rain.c", "rain.h", "rain.h")] { XCTAssertEqual(name(typed, for: old), expected) }
         XCTAssertEqual(name("Trip", for: "photos.tar.gz"), "Trip.tar.gz")
         XCTAssertEqual(name("Trip.tar.gz", for: "photos.tar.gz"), "Trip.tar.gz")
         XCTAssertEqual(name("Trip", for: "photos.7z.001"), "Trip.7z.001")

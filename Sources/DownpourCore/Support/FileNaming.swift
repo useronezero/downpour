@@ -206,9 +206,18 @@ public enum FileNaming {
         let new = typed.replacingOccurrences(of: "/", with: "-").trimmingCharacters(in: .whitespacesAndNewlines), ending = ending(of: name)
         // They have taken everything away but the ending.
         if new.allSatisfy({ ". ".contains($0) }) || new == "." + (ending ?? "") { return name }
-        let own = fileType(of: new), isType = !own.isEmpty && (UTType(filenameExtension: own)?.isDeclared == true || types.contains { $0.extensions.contains(own) })
-        guard let ending, !isType, !new.lowercased().hasSuffix("." + ending.lowercased()) else { return new }
+        guard let ending, !isWish(fileType(of: new), for: fileType(of: name), types), !new.lowercased().hasSuffix("." + ending.lowercased()) else { return new }
         return new + (new.hasSuffix(".") ? "" : ".") + ending
+    }
+
+    /// Whether somebody who ends a name like this wants another type. "Intro to Node.js" and "Our trip to the U.S" only look like it, and nobody turns a film into a program.
+    private static func isWish(_ new: String, for old: String, _ types: [Category]) -> Bool {
+        guard new.count > 1 || new.count == old.count, !new.isEmpty else { return false }
+        func isMedia(_ ext: String) -> Bool { [.video, .audio, .picture].contains(ContentFinder.kinds[ext]) }
+        if isMedia(old) { return isMedia(new) || types.contains { $0.extensions.contains(old) && $0.extensions.contains(new) } }
+        if ContentFinder.kinds[new] != nil || types.contains(where: { $0.extensions.contains(new) }) { return true }
+        guard let type = UTType(filenameExtension: new), type.isDeclared else { return false }
+        return ContentFinder.kinds[old] == nil || type.conforms(to: .text) && UTType(filenameExtension: old)?.conforms(to: .text) == true
     }
 
     /// Makes a name safe to use as a single path component.
