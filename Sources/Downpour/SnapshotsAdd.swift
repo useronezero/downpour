@@ -86,14 +86,18 @@ extension Snapshots {
     }
 
     /// What VoiceOver finds in a window: "AXButton Open rain.zip". SwiftUI only has an answer once somebody has asked for it like this.
-    private static func voices(in view: NSView?) async -> [String] {
+    /// - Parameters:
+    ///   - button: one to press, by its name.
+    ///   - time: how long the answer may take at most. The first is the slowest.
+    static func voices(in view: NSView?, pressing button: String? = nil, within time: Double = 0.6) async -> [String] {
         NSApp.perform(NSSelectorFromString("accessibilitySetValue:forAttribute:"), with: true as NSNumber, with: "AXEnhancedUserInterface")
-        await wait(0.6)
+        await wait(time)
         var all: [String] = []
         func look(at thing: Any, _ depth: Int) {
             guard depth < 20, let thing = thing as? NSObject else { return }
             func ask(_ what: String) -> Any? { let s = NSSelectorFromString("accessibility" + what); return thing.responds(to: s) ? thing.perform(s)?.takeUnretainedValue() : nil }
             all.append([ask("Role"), ask("Label"), ask("Value")].compactMap { $0.map { "\($0)" } }.joined(separator: " "))
+            if let button, ask("Role") as? String == "AXButton", [ask("Label"), ask("Title")].contains(where: { $0 as? String == button }) { thing.perform(NSSelectorFromString("accessibilityPerformPress")) }
             (ask("Children") as? [Any] ?? []).forEach { look(at: $0, depth + 1) }
         }
         if let view { look(at: view, 0) }
@@ -105,6 +109,113 @@ extension Snapshots {
         await adds(app, base)
         await chooses(app, base)
         await drags(app, base)
+    }
+
+    /// Writes into the fields of the settings. Half of the data limit has been used up already, and a download is under way that can't go on again once it was stopped.
+    static func fields(_ app: AppDelegate, _ base: String) async {
+        let c = app.center, w = app.windows, used = c.dataUsed
+        w.close("main"); w.close("browser")
+        let d = c.add(.init(request: RequestSpec(url: URL(string: base + "/whole?size=90000000&pace=0.1")!), name: "source.zip")); c.begin(d)
+        for _ in 0..<100 where !d.isAllOrNothing || d.received < 200_000 { await wait(0.1) }
+        await check("half of the data limit is used up", used == 5_000_000_000 && c.settings.quota.bytes == 2 * used && d.isAllOrNothing, (used, c.settings.quota, d.status))
+        w.showSettings(.speed); await wait()
+        guard let window = w.open["settings"] else { return print("FAIL no settings") }
+        let hands = Hands(window)
+        func fields(in view: NSView?) -> [NSTextField] { view.map { v in ((v as? NSTextField).map { $0.isEditable ? [$0] : [] } ?? []) + v.subviews.flatMap { fields(in: $0) } } ?? [] }
+        func field(_ n: Int) -> NSTextField? { let tabs = window.contentViewController as? NSTabViewController, all = fields(in: tabs?.tabViewItems[tabs!.selectedTabViewItemIndex].view); return all.indices.contains(n) ? all[n] : nil }
+        /// Everything in a field is marked when the keyboard comes to it, so this takes its place.
+        func write(_ text: String, in n: Int) async { for _ in 0..<100 where field(n) == nil { await wait(0.1) }; window.makeFirstResponder(field(n)); await wait(0.1); (window.firstResponder as? NSTextView)?.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0)); await wait(0.1) }
+        func shown(_ n: Int) -> String { field(n)?.stringValue ?? "no field" }
+
+        let limit = 1, hours = 2, had = d.received
+        await write("1", in: limit); await wait(0.6)
+        await check("nothing is stopped while somebody writes 100", c.dataLimitUntil == nil && d.isRunning && c.settings.quota.bytes == 10_000_000_000, (c.settings.quota.bytes, d.status))
+        await hands.write("00"); await hands.press("\r", 36)
+        await check("Return makes it count", c.settings.quota.bytes == 100_000_000_000 && shown(limit) == "100", (c.settings.quota.bytes, shown(limit)))
+        await check("and the download has never been stopped", d.isRunning && d.received > had, (d.status, had, d.received))
+        await write("4", in: hours)
+        await check("so it is with the hours", c.settings.quota.hours == 24, c.settings.quota.hours)
+        await hands.write("8"); window.makeFirstResponder(field(limit)); await wait(0.2)
+        await check("and going to the next field is enough", c.settings.quota.hours == 48, c.settings.quota.hours)
+        await write("50000000000", in: limit); await hands.press("\r", 36)
+        await check("a number that nobody means is the largest that makes sense", c.settings.quota.bytes == 1_000_000_000_000_000 && (try? Double(shown(limit), format: .number)) == 1_000_000, (c.settings.quota.bytes, shown(limit)))
+        await write("99999999999999", in: 0); await hands.press("\r", 36)
+        await check("also for the speed", c.settings.limit == 1_000_000_000_000, c.settings.limit)
+        await write("0" + (Locale.current.decimalSeparator ?? ".") + "5", in: 0); await hands.press("\r", 36)
+        await check("small ones are fine", c.settings.limit == 500_000, c.settings.limit)
+        await write("0", in: 0); await hands.press("\r", 36)
+        await check("but not nothing at all", c.settings.limit == 10_000, c.settings.limit)
+        await write("rain", in: limit); await hands.press("\r", 36)
+        await check("what is no number changes nothing", c.settings.quota.bytes == 1_000_000_000_000_000 && (try? Double(shown(limit), format: .number)) == 1_000_000, (c.settings.quota.bytes, shown(limit)))
+
+        // Nobody has to press Return.
+        await write("200", in: limit); window.resignKey(); await wait(0.2)
+        await check("a click on another window makes it count", c.settings.quota.bytes == 200_000_000_000, c.settings.quota.bytes)
+        // After that, the app doesn't wait for anything any more.
+        await write("300", in: limit); NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: NSApp); let then = c.settings.quota.bytes
+        await check("so does quitting", then == 300_000_000_000, then)
+        await write("400", in: limit); w.showSettings(.browser); await wait(0.6)
+        await check("so does another page of the settings", c.settings.quota.bytes == 400_000_000_000, c.settings.quota.bytes)
+
+        let size = 0, types = 1, sites = 2
+        await write("99999999999999999999", in: size); await hands.press("\r", 36)
+        await check("the smallest size can't be too large either", c.settings.captureMinimum == 1_000_000_000_000, c.settings.captureMinimum)
+        await write(".zip *.ISO, rar", in: types); await hands.press("\r", 36)
+        await check("file types are understood however they are written", c.settings.skipExtensions == ["zip", "iso", "rar"] && shown(types) == "zip iso rar", (c.settings.skipExtensions, shown(types)))
+        await write("https://www.Bank.com/login, *.shop.example intranet", in: sites); await hands.press("\r", 36)
+        await check("and so are websites", c.settings.skipHosts == ["bank.com", "shop.example", "intranet"] && shown(sites) == "bank.com shop.example intranet", (c.settings.skipHosts, shown(sites)))
+        await write("rain.example", in: sites); w.close("settings"); await wait(0.6)
+        await check("closing the window makes it count as well", c.settings.skipHosts == ["rain.example"], c.settings.skipHosts)
+    }
+
+    /// The files are on a disk that may not answer for minutes, such as one in the network when the Mac isn't there any more. Then nothing in the app may wait
+    /// for it, and least of all what is drawn.
+    static func away(_ app: AppDelegate, _ base: String) async {
+        let c = app.center, w = app.windows, folder = DownloadCenter.defaultHome.appendingPathComponent("Far away")
+        w.close("main"); w.close("browser")
+        (c.settings.folder, c.settings.sortByCategory, c.settings.showCompleteWindow, c.settings.showProgressWindow) = (folder.path, false, false, false)
+        let list = ["one.pdf", "two.pdf", "three.pdf", "four.pdf", "five.zip", "Rain.app"].map { c.add(.init(request: RequestSpec(url: URL(string: base + "/quick?size=10000&name=\($0)")!), name: $0)) }
+        for d in list { c.begin(d); for _ in 0..<200 where d.status != .finished || d.record.ready != nil { await wait(0.05) } }
+        let rain = list[5].record.file, inside = rain.appendingPathComponent("Contents/Resources")
+        try? FileManager.default.removeItem(at: rain)
+        try? FileManager.default.createDirectory(at: inside, withIntermediateDirectories: true)
+        try? FileManager.default.copyItem(at: Bundle.main.url(forResource: "AppIcon", withExtension: "icns")!, to: inside.appendingPathComponent("AppIcon.icns"))
+        try? PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": "org.example.rain", "CFBundlePackageType": "APPL", "CFBundleIconFile": "AppIcon"], format: .xml, options: 0).write(to: rain.appendingPathComponent("Contents/Info.plist"))
+
+        // Whoever asks about one of them on the main thread would hold up everything else.
+        nonisolated(unsafe) var waited: [String] = []
+        for (type, name) in [(FileManager.self as AnyClass, #selector(FileManager.fileExists(atPath:))), (FileManager.self, #selector(FileManager.displayName(atPath:))), (NSWorkspace.self, #selector(NSWorkspace.icon(forFile:)))] {
+            guard let m = class_getInstanceMethod(type, name) else { continue }
+            // One says yes or no, and the others give an object. Either fits in there, and goes on to whoever has asked.
+            let real = unsafeBitCast(method_getImplementation(m), to: (@convention(c) (AnyObject, Selector, NSString) -> Int).self)
+            method_setImplementation(m, imp_implementationWithBlock({ me, path in
+                if Thread.isMainThread, path.contains("/Far away/") || path.hasPrefix("/Volumes/") { waited.append("\(name) \(path.lastPathComponent)") }
+                return real(me, name, path)
+            } as @convention(block) (AnyObject, NSString) -> Int))
+        }
+        func pixels(_ image: NSImage) -> Data? { image.tiffRepresentation }
+        w.showMain()
+        let visit = PanelVisit(), panel = NSWindow(contentViewController: NSHostingController(rootView: MenuBarPanel(center: c, windows: w, visit: visit) {}))
+        hide(panel); panel.orderFront(nil)
+        for _ in 0..<200 where list.contains(where: { $0.icon === IconCache.icon(for: $0.record.name) }) { await wait(0.1) }
+        await check("the icons of the files come by themselves", list.allSatisfy { $0.icon !== IconCache.icon(for: $0.record.name) })
+        await check("an app has its own", pixels(list[5].icon) != nil && pixels(list[5].icon) != pixels(NSWorkspace.shared.icon(for: .application)))
+        /// What can be opened in the panel, once this is among it.
+        func offered(with name: String) async -> [String] { var all: [String] = []; for _ in 0..<15 where !all.contains(where: { $0.hasPrefix(name) }) { all = await voices(in: panel.contentView).filter { $0.hasPrefix("AXButton Open ") }.map { String($0.dropFirst(14)) } }; return all }
+        let before = await offered(with: "Rain.app")
+        await check("the newest are in the menu bar", ["Rain.app", "five.zip", "four.pdf", "three.pdf", "two.pdf"].allSatisfy { name in before.contains { $0.hasPrefix(name) } } && !before.contains { $0.hasPrefix("one.pdf") }, before)
+        // It is a folder, and only the disk can have said so.
+        if list[5].record.file.hasDirectoryPath { waited.append("the address of Rain.app") }
+        await check("nobody has waited for the disk", waited.isEmpty, waited)
+        await check("nor to say where something is", Words.folder(URL(fileURLWithPath: "/Volumes/Marsh/Downloads/Compressed", isDirectory: true)) == "Downloads › Compressed" && waited.isEmpty, waited)
+        try? FileManager.default.removeItem(at: rain)
+        for _ in 0..<100 where list[5].icon !== IconCache.icon(for: "Rain.app") { await wait(0.1) }
+        await check("one that has been deleted looks like any other", list[5].icon === IconCache.icon(for: "Rain.app"))
+        visit.began = Date()
+        let then = await offered(with: "one.pdf")
+        await check("and in the menu bar, the next one takes its place", !then.contains { $0.hasPrefix("Rain.app") } && then.contains { $0.hasPrefix("one.pdf") }, then)
+        await check("still without waiting for the disk", waited.isEmpty, waited)
+        panel.close()
     }
 
     private static func adds(_ app: AppDelegate, _ base: String) async {

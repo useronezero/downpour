@@ -17,6 +17,8 @@ final class Goodbye {
     private let center: DownloadCenter, windows: WindowManager
     private var state = State.nothing { didSet { if state != oldValue { prepare() } } }
     private var activity: NSObjectProtocol?
+    /// The minute to object is over, so nobody is there.
+    var isShuttingDown: Bool { state == .leaving }
 
     init(center: DownloadCenter, windows: WindowManager) {
         self.center = center; self.windows = windows

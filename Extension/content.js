@@ -8,15 +8,31 @@
 
   const send = message => { try { return chrome.runtime.sendMessage(message).catch(() => null); } catch { return Promise.resolve(null); } };
 
-  addEventListener('click', e => { if (e.altKey && e.isTrusted) send({ type: 'bypass', at: Date.now(), url: e.composedPath().find(n => n.localName === 'a')?.href }); }, true);
+  // A page can write itself anew, with document.open(). The window stays the same, and so does this script, but nobody who has listened there hears of
+  // anything any more, and a button that is still there is dead. Then everything in this list is listened to once more.
+  const heard = [], hear = (type, f, options) => { heard.push([type, f, options]); addEventListener(type, f, options); };
+  let html = document.documentElement;
+  new MutationObserver(() => {
+    if (!document.documentElement || document.documentElement === html) return;
+    html = document.documentElement;
+    for (const all of [...window.__downpourCatches ?? [], ...heard]) addEventListener(...all);
+    if (menu) close();
+    carry(null);
+    host?.remove(); host = null; isShown = false; explored = new WeakSet();
+    clearTimeout(again); again = setTimeout(choose, 500);
+  }).observe(document, { childList: true });
+
+  hear('click', e => { if (e.altKey && e.isTrusted) send({ type: 'bypass', at: Date.now(), url: e.composedPath().find(n => n.localName === 'a')?.href }); }, true);
 
   let host, root, wrap, pill, main, words, count, menu;
 
   // What the user does with the button is between the two of them. This script runs before any of the page's, so it is
   // the first to hear of everything: it keeps what is meant for the button, and passes it on in there.
   const handlers = { __proto__: null };
-  const POINTER = 'pointerover pointerout pointerenter pointerleave pointermove pointerrawupdate pointerdown pointerup pointercancel gotpointercapture lostpointercapture mouseover mouseout mouseenter mouseleave mousemove mousedown mouseup click dblclick auxclick contextmenu wheel mousewheel touchstart touchmove touchend touchcancel dragstart selectstart';
-  for (const type of `${POINTER} keydown keypress keyup focus blur focusin focusout`.split(' ')) addEventListener(type, e => {
+  // "pointerrawupdate" isn't among them: as soon as anybody listens for that, browsers send every little movement of the mouse through the page, wherever
+  // it is. All that a page hears by it is that the pointer is on the button, which it can see anyway.
+  const POINTER = 'pointerover pointerout pointerenter pointerleave pointermove pointerdown pointerup pointercancel gotpointercapture lostpointercapture mouseover mouseout mouseenter mouseleave mousemove mousedown mouseup click dblclick auxclick contextmenu wheel mousewheel touchstart touchmove touchend touchcancel dragstart selectstart';
+  for (const type of `${POINTER} keydown keypress keyup focus blur focusin focusout`.split(' ')) hear(type, e => {
     // Inside another element that keeps its parts to itself, that one is the target.
     if (!host || e.target !== host && (!host.isConnected || host.getRootNode() === document || e.composedPath()[0] !== host)) return;
     e.stopImmediatePropagation();
@@ -157,7 +173,7 @@
 
   // ------------------------------------------------------------ Players on the page
 
-  const players = new Map(); // video or audio element → how much of it can be seen, in square points
+  const players = new Map(); // video or audio element → how much of it can be seen, 1 for all of it
   const unwanted = new WeakSet(), greeted = new WeakSet(); // where the button is hidden, and where it has been in full
   let player = null, pointed = null; // the one that has the button, and the last one the pointer was on
   let bar = null, dismissed = ''; // what to show at the bottom of the page instead, and the page where that isn't wanted
@@ -210,18 +226,20 @@
       || o.localName === 'img' && /jpe?g/i.test(o.currentSrc) || /jpe?g/i.test(s.backgroundImage) && /cover|contain|100%/.test(s.backgroundSize)) && opacityOf(o) > .8);
   }
 
-  const cut = new WeakMap(); // player → how much of its sides the boxes around it cut off
+  const cut = new WeakMap(); // player → how much of its width the boxes around it cut off on each side
   function boxOf(m) {
-    const { left, right, top, bottom } = m.getBoundingClientRect(), [l, r] = cut.get(m) ?? [0, 0];
-    return { left: left + l, right: right - r, top, bottom, width: right - left - l - r, height: bottom - top };
+    const { left, right, top, bottom, width } = m.getBoundingClientRect(), [l, r] = (cut.get(m) ?? [0, 0]).map(share => share * width);
+    return { left: left + l, right: right - r, top, bottom, width: width - l - r, height: bottom - top };
   }
+  /** How much of a player can be seen, in square points. One that grows where it is may show as much of itself as before, and then nothing says that it is larger. */
+  const areaOf = m => { const { width, height } = m.getBoundingClientRect(); return players.get(m) * width * height; };
 
   /** Whether the user can see a player: enough of it, not see-through, and not covered by something else. */
   function isSeen(m) {
     const b = boxOf(m), left = Math.max(0, b.left), top = Math.max(0, b.top), width = Math.min(innerWidth, b.right) - left, height = Math.min(innerHeight, b.bottom) - top;
     if (m.localName === 'audio') return width > 40 && height > 10;
     // There has to be room for the button.
-    if (width < 130 || height < 56 || players.get(m) < Math.min(.2 * b.width * b.height, 40000)) return false;
+    if (width < 130 || height < 56 || areaOf(m) < Math.min(.2 * b.width * b.height, 40000)) return false;
     if (m.checkVisibility && !m.checkVisibility({ opacityProperty: true, visibilityProperty: true, checkOpacity: true, checkVisibilityCSS: true })) return false;
     if (opacityOf(m) < .2) return false;
     if (getComputedStyle(m).pointerEvents === 'none') return true; // then there is no telling what is on top of it
@@ -230,9 +248,9 @@
   }
 
   const watcher = new IntersectionObserver(entries => {
-    for (const { target, boundingClientRect: b, intersectionRect: r } of entries) if (players.has(target)) {
-      players.set(target, r.width * r.height);
-      cut.set(target, r.width ? [r.left - b.left, b.right - r.right] : [0, 0]);
+    for (const { target, intersectionRatio, boundingClientRect: b, intersectionRect: r } of entries) if (players.has(target)) {
+      players.set(target, intersectionRatio);
+      cut.set(target, r.width ? [(r.left - b.left) / b.width, (b.right - r.right) / b.width] : [0, 0]);
     }
     pause = 500;
     choose();
@@ -255,11 +273,11 @@
       choose();
     }, true);
   }
-  listen(document);
+  listen({ addEventListener: hear }); // in all of the page, except in what some elements keep to themselves
 
   /** The inside of an element that keeps it to itself. Events of players in there don't get out. */
   const inside = n => { try { return n instanceof HTMLElement ? n.openOrClosedShadowRoot ?? chrome.dom?.openOrClosedShadowRoot(n) ?? n.shadowRoot : null; } catch { return null; } };
-  const explored = new WeakSet();
+  let explored = new WeakSet();
   let looked = -1e9;
   function explore(place = document) {
     if (place === document) { if (performance.now() - looked < 2000) return; looked = performance.now(); }
@@ -285,7 +303,7 @@
   }
 
   let last = 0, later;
-  addEventListener('pointermove', e => {
+  hear('pointermove', e => {
     // Only the user's own mouse counts.
     if (!e.isTrusted || document.fullscreenElement) return;
     clearTimeout(later);
@@ -296,7 +314,7 @@
   function follow(x, y, path) {
     last = performance.now();
     const m = playerAt(x, y, path);
-    if (m && m !== pointed) { pointed = m; pause = 500; meet(m); players.set(m, players.get(m) || 1e6); choose(); }
+    if (m && m !== pointed) { pointed = m; pause = 500; meet(m); players.set(m, players.get(m) || 1); choose(); }
     else if (!m && pointed !== player) pointed = null;
     if (!host?.isConnected) return;
     // The page could have moved the player, covered it, or shown its own controls where the button is.
@@ -309,11 +327,11 @@
     if (x > b.left - near && x < b.right + near && y > b.top - near && y < b.bottom + near) shrinkSoon();
   }
 
-  for (const type of ['scroll', 'resize', 'load']) addEventListener(type, () => { if (host?.isConnected) place(); }, { capture: true, passive: true });
-  document.addEventListener('fullscreenchange', () => { if (document.fullscreenElement) hide(); else choose(); });
-  addEventListener('pagehide', () => { if (player) send({ type: 'moved', on: false }); });
+  for (const type of ['scroll', 'resize', 'load']) hear(type, () => { if (host?.isConnected) place(); }, { capture: true, passive: true });
+  hear('fullscreenchange', () => { if (document.fullscreenElement) hide(); else choose(); });
+  hear('pagehide', () => { if (player) send({ type: 'moved', on: false }); });
   let rightClicked = null; // the player that the browser's menu was opened on
-  addEventListener('contextmenu', e => { if (e.isTrusted) { const m = playerAt(e.clientX, e.clientY, e.composedPath(), () => true); rightClicked = m && new WeakRef(m); } }, { capture: true, passive: true });
+  hear('contextmenu', e => { if (e.isTrusted) { const m = playerAt(e.clientX, e.clientY, e.composedPath(), () => true); rightClicked = m && new WeakRef(m); } }, { capture: true, passive: true });
 
   // ------------------------------------------------------------ Where the button goes
 
@@ -326,7 +344,7 @@
     if (document.fullscreenElement) return hide();
     const here = [...players.keys()].filter(m => players.get(m) && fits(m, true));
     if (allowed === undefined && (here.length || bar)) return ask();
-    const worth = m => players.get(m) * (m.paused ? 1 : 1000) * (m === player ? 1.2 : 1);
+    const worth = m => areaOf(m) * (m.paused ? 1 : 1000) * (m === player ? 1.2 : 1);
     if (!allowed || !here.includes(pointed)) pointed = null;
     const all = allowed ? here.filter(m => m === pointed || fits(m)).sort((a, b) => (b === pointed) - (a === pointed) || worth(b) - worth(a)).slice(0, 5) : [], best = all.find(isSeen) ?? null;
     // Players fade in, and what is on top of them goes away. A page can also take them all out. Nothing says so.
@@ -450,7 +468,7 @@
     if (!host) return;
     if (menu) close();
     wrap.classList.remove('on');
-    setTimeout(() => { if (!isShown) host.remove(); }, 200);
+    setTimeout(() => { if (!isShown) host?.remove(); }, 200);
   }
 
   // ------------------------------------------------------------ Choosing a quality
@@ -546,8 +564,8 @@
   }
 
   // What is meant for the menu itself never gets here, see above.
-  addEventListener('pointerdown', () => { if (menu) { close(); choose(); } }, true);
-  addEventListener('keydown', e => { if (menu && e.key === 'Escape') { close(); choose(); } }, true);
+  hear('pointerdown', () => { if (menu) { close(); choose(); } }, true);
+  hear('keydown', e => { if (menu && e.key === 'Escape') { close(); choose(); } }, true);
 
   // ------------------------------------------------------------ Which video is which
 

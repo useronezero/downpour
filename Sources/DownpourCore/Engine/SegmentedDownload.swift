@@ -30,6 +30,10 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     private var map: SegmentMap?
     private var file: PartFile?
     private var streamed: Int64 = 0
+    /// Who brings all of it, as long as nobody knows how much that is. Nobody else may add anything to it.
+    private var streamer: Int?
+    /// How much an earlier try has left in the file before the server broke off. Whoever brings the same once more only adds what comes after that.
+    private var kept: Int64?
     private var seams: [Seam] = []
     private var tail: Data?
     private var repairCount = 0
@@ -40,7 +44,12 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
 
     // Confined to `queue`.
     private enum RangeSupport { case unknown, yes, no }
-    private var ranges = RangeSupport.unknown
+    /// Where nobody can go on in the middle, what may have been noted down by then is of no use, and would only be believed the next time.
+    private var ranges = RangeSupport.unknown { didSet { if ranges == .no { removeSavedState() } } }
+    /// The server says that it gives out parts, but nobody has asked for one yet.
+    private var promisesRanges = false
+    /// Whether somebody else could go on where one has stopped.
+    private var canGoOn: Bool { ranges == .yes || ranges == .unknown && promisesRanges }
     private var connections: [Connection] = []
     /// Never reused, so a late packet from a replaced connection can't pass for a new one's.
     private var nextIndex = 0
@@ -70,6 +79,10 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     /// Since when nobody has got anything new, although they keep asking.
     private var inVainSince: Double?
     private var startOvers = 0
+    /// A stream has ended, and somebody is finding out whether that was all. And what the server has said about it the last time, and where it broke off, if it wasn't.
+    private var isMakingSure = false, lastTime: (said: ResourceInfo?, count: Int64)?
+    /// What the user should know about the file.
+    private var note: String?
     /// How long the server took for its last answers to new connections.
     private var answerTimes: [Double] = []
     /// The same for connections that were already open, which saves them the handshakes.
@@ -87,6 +100,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     private static let mostTailTries = 5
     private var completeSince: Double?
     private var mismatches = 0
+    /// How much had to be thrown away because of them, and how much was there when that was last little compared with what has come.
+    private var damaged: Int64 = 0, soundBefore: Int64 = 0
     /// How many ranges have ended without anything to compare them with.
     private var reopened = 0
     /// The parts wouldn't fit together, so the file is being fetched in one go.
@@ -102,6 +117,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     private var meter = SpeedMeter()
     /// What was there a moment ago, and when that was new.
     private var receivedBefore: Int64 = 0, lastNews = monotonicNow()
+    /// When the Mac has last woken up in the middle of something that can't be taken up again.
+    private var wokeAt = 0.0
     private var timer: DispatchSourceTimer?
     private var watcher: UUID?
     private var lastSave = 0.0
@@ -116,6 +133,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         var etag: String?
         var lastModified: String?
         var finalURL: URL
+        /// Whether the server has ever given out a part of the file. Versions up to 1.4.0 didn't note that down.
+        var isProven: Bool?
 
         /// Forgets what was noted down, but isn't there. A disk that was unplugged, or had no power any more, can have lost what came last, although
         /// macOS had said that it was written.
@@ -163,6 +182,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
 
     public func stop(completion: (() -> Void)? = nil) {
         queue.async { [self] in
+            // Everything has come, and the server is only being asked whether that was all.
+            if running, isMakingSure { finish(Self.unclear) }
             if running {
                 shutDown()
                 save(wait: true)
@@ -196,11 +217,17 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     public func reconnect() {
         queue.async { [self] in
             guard running else { return }
-            attempts = 0
+            (attempts, startOvers) = (0, 0)
             inVainSince = nil
             nextTry = nil
             wires = (false, false, 0, 0)
             counted = nil
+            if isMakingSure { return }
+            // To hang up would cost everything that has come so far, and after a short sleep it often just goes on. If it doesn't, `tick` notices.
+            if !canGoOn, let c = connections.first(where: { $0.answered && $0.isBusy && !$0.isTail }) {
+                wokeAt = monotonicNow()
+                return lock.withLock { c.lastActivity = max(c.lastActivity, wokeAt) }
+            }
             replaceConnections()
             if lock.withLock({ tail == nil }) { askedForTail = false; tailTries = 0 }
             if ranges == .no { startOver() }
@@ -246,6 +273,10 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
 
     private func fatal(_ error: DownloadError) {
         guard running else { return }
+        // Something has come from there before, and perhaps that was all. It is better than nothing. Only a disk that takes nothing more has to be heard.
+        let isAboutDisk = switch error { case .diskFull, .cannotWrite: true; default: false }
+        if !isAboutDisk, lock.withLock({ kept }) != nil { return finish(Self.cutOff) }
+        note = nil
         shutDown()
         // A disk that takes nothing any more may not have what it got just before that either. The last note is from when all was well.
         if case .cannotWrite = error { saver.sync {} } else { save(wait: true) }
@@ -272,14 +303,30 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         onEvent?(.finished(partURL))
     }
 
-    /// Forgets everything received so far. Only when it cannot be continued.
-    private func startOver(keepingTail: Bool = false) {
+    private static let unclear = "The server didn’t say how large this file is, so Downpour can’t tell whether it’s complete."
+    private static let cutOff = "The server broke off, so the end of this file may be missing."
+    /// Takes what there is of a stream, although that may not be all.
+    private func finish(_ doubt: String) {
+        note = doubt
+        let size = lock.withLock { () -> Int64 in
+            streamed = max(streamed, kept ?? 0)
+            kept = nil
+            return streamed
+        }
+        if size > 0, lock.withLock({ file }) == nil, let old = try? PartFile(url: partURL, size: nil, startOver: false) { lock.withLock { file = old } }
+        finish()
+    }
+
+    /// Forgets everything received so far. Only when it cannot be continued. If the file comes in one go because its parts didn't fit together, its end stays:
+    /// nobody could fetch that any more, and there is nothing else to compare with.
+    private func startOver() {
         replaceConnections()
         lock.withLock {
-            map = nil; file = nil; streamed = 0; seams = []
-            if !keepingTail { tail = nil }
+            if let old = kept { kept = max(old, streamed) }
+            map = nil; file = nil; streamed = 0; streamer = nil; seams = []
+            if !inOneGo { tail = nil }
         }
-        askedForTail = keepingTail
+        askedForTail = inOneGo
         completeSince = nil
         saved = nil
         info = nil
@@ -377,7 +424,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         var evicted: Int?, isLate = false
         let isAlone = allowed == 1
         let found: Bool = lock.withLock {
-            guard map != nil else { return true } // the first request asks for everything
+            guard map != nil else { return !validated } // the first request asks for everything, and once it has an answer, nobody can help it
             // A server that puts up with one connection only often counts the requests as well. So this one gets all that comes behind its range. Where they
             // certainly are counted, everybody does, and nobody shares what somebody else will have in a few seconds.
             if !isAlone, let mine = map!.segment(ownedBy: c.index), !mine.isDone { return true }
@@ -516,9 +563,10 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     }
 
     /// Connections that have been silent for longer than this server usually needs, with the patience that they were given.
-    /// At the end of a file, everybody would be waiting for them. Call with `lock` held.
+    /// At the end of a file, everybody would be waiting for them. But only where somebody else can go on in the middle. Anywhere else, a second one
+    /// would begin at the front again, and what has come would be lost, or worse, mixed with that. Call with `lock` held.
     private func overdue(isTail: Bool = false) -> [Int: Double] {
-        guard !isLimited, !answerTimes.isEmpty else { return [:] }
+        guard ranges == .yes, !isLimited, !answerTimes.isEmpty else { return [:] }
         let now = monotonicNow(), usual = Self.usual(answerTimes)
         return Dictionary(uniqueKeysWithValues: connections.filter { c in
             c.isBusy && c.isTail == isTail && !c.isSleeping && c.reason == nil && now - c.lastActivity > min(options.stallTimeout, max(c.answered ? 3 : 1.5, usual * 2 * c.patience))
@@ -614,13 +662,15 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         if c.isTail {
             let whole = lock.withLock { map?.total }
             let r = ContentRange(http.value(forHTTPHeaderField: "Content-Range"))
-            let ok = http.statusCode == 206 && r?.start == c.from && (r?.total == nil || r?.total == whole)
+            let ok = http.statusCode == 206 && r?.start == c.from && (r?.total == nil || r?.total == whole) && !Self.isPacked(http)
             let isBusy = Self.isBusy(http)
             if ranges == .unknown, ok || !isBusy { ranges = ok ? .yes : .no }
             if !ok, !isBusy { c.failure = .cannotResume }
             return ok
         }
 
+        // Nobody may replace what has come before with a page, or with a few words about why there is nothing more.
+        if !validated, http.statusCode < 300 || http.statusCode == 416, isSomethingElse(http) { c.failure = .cannotResume; return false }
         if changesName(after: http) {
             c.reason = .reconfigured
             return false
@@ -631,7 +681,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         case 416:
             if lock.withLock({ map == nil }) {
                 if ContentRange(http.value(forHTTPHeaderField: "Content-Range"))?.total == 0 {
-                    c.failure = establish(ResourceInfo(http), size: 0)
+                    c.failure = establish(ResourceInfo(http), size: 0, on: c)
                 } else if sendRangeHeader {
                     sendRangeHeader = false // some servers cannot handle the header at all
                     c.reason = .reconfigured
@@ -660,21 +710,30 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         }
         var candidate = ResourceInfo(http)
         candidate.total = r.total
+        let isPacked = Self.isPacked(http)
 
         guard let expected = lock.withLock({ map?.total }) else {
-            // Nobody knows how much is missing after the part that was asked for. So ask for the whole file.
-            if r.total == nil, c.to != nil {
+            // Nobody knows how much is missing after the part that was asked for, or where these bytes belong once they are unpacked. So ask for the whole file.
+            if isPacked || r.total == nil && c.to != nil {
                 sendRangeHeader = false
                 c.reason = .reconfigured
                 return false
             }
-            c.failure = establish(candidate, size: r.total)
+            c.failure = establish(candidate, size: r.total, on: c)
             guard c.failure == nil else { return false }
             ranges = r.total == nil ? .no : .yes
             begin(on: c)
             return true
         }
         if let total = r.total, total != expected { c.failure = .fileChanged; return false }
+        if isPacked {
+            if validated { c.failure = .network("A mirror has a different version of the file."); return false }
+            // What has been noted down came in the same way, and is no good.
+            startOver()
+            sendRangeHeader = false
+            queue.async { self.fill() }
+            return false
+        }
         if validated {
             // Mirrors behind one name often disagree about ETags for identical files, so an ETag
             // alone doesn't disqualify a connection. A different date as well does.
@@ -689,23 +748,45 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         return true
     }
 
+    /// Whether this can't be the file of which an earlier try has brought a part.
+    private func isSomethingElse(_ http: HTTPURLResponse) -> Bool {
+        guard let kept = lock.withLock({ kept }) else { return false }
+        let size = Self.isPacked(http) ? nil : http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init)
+        return http.statusCode == 416 || lastTime?.said?.mime?.lowercased() != http.value(forHTTPHeaderField: "Content-Type")?.lowercased() || size.map { $0 < kept } ?? false
+    }
+
+    /// Whether the server counts in packed bytes, and macOS unpacks them before anybody gets to see them. It does so even if nobody has asked for it. Then it
+    /// expects another number than the server has named: none at first, and that of the unpacked ones as soon as it has got them. Many a server calls an archive
+    /// packed, and macOS leaves that as it is.
+    private static func isPacked(_ http: HTTPURLResponse) -> Bool {
+        !["", "identity"].contains(http.value(forHTTPHeaderField: "Content-Encoding")?.lowercased() ?? "") && http.expectedContentLength != http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init)
+    }
+
     private func acceptWhole(_ http: HTTPURLResponse, on c: Connection) -> Bool {
         var candidate = ResourceInfo(http)
         // If the server compresses anyway, lengths and offsets describe the compressed form.
         let encoding = http.value(forHTTPHeaderField: "Content-Encoding")?.lowercased() ?? "identity"
         let compressed = encoding != "identity" && encoding != ""
         candidate.total = compressed ? nil : http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init)
+        let isPage = Self.isPage(candidate.mime) && !Self.isPage(info?.mime) && !spec.url.isPageItself
 
+        // It was never more than a hope that this could go on, or hardly anything is lost. So it begins again, and this is already the beginning.
+        if !validated, let old = saved, old.isProven.map({ !$0 }) ?? (old.map.received < 4 << 20), !isPage, candidate.total == old.map.total, !ResourceInfo(old).differs(from: candidate, lenient: options.ignoresDates) {
+            removeSavedState()
+            saved = nil
+            lock.withLock { map = nil }
+        }
         if lock.withLock({ map == nil }) {
-            c.failure = establish(candidate, size: candidate.total)
+            c.failure = establish(candidate, size: candidate.total, on: c)
             guard c.failure == nil else { return false }
-            let refuses = http.value(forHTTPHeaderField: "Accept-Ranges")?.lowercased() == "none"
-            ranges = candidate.total == nil || refuses || !sendRangeHeader ? .no : .unknown
+            let says = http.value(forHTTPHeaderField: "Accept-Ranges")?.lowercased()
+            promisesRanges = says == "bytes"
+            ranges = candidate.total == nil || says == "none" || !sendRangeHeader ? .no : .unknown
             c.becameWhole()
             begin(on: c)
             return true
         }
-        if Self.isPage(candidate.mime), !Self.isPage(info?.mime), !spec.url.isPageItself, validated ? ranges == .yes : saved != nil {
+        if isPage, validated ? ranges == .yes : saved != nil {
             // A page in place of the rest. A busy server may say so politely, but if it keeps doing that, the link has been used up.
             let now = monotonicNow()
             politeSince = politeSince ?? now
@@ -722,10 +803,10 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     }
 
     /// First contact: the file's size and name are now known.
-    private func establish(_ candidate: ResourceInfo, size: Int64?) -> DownloadError? {
+    private func establish(_ candidate: ResourceInfo, size: Int64?, on c: Connection) -> DownloadError? {
         do {
-            let opened = try PartFile(url: partURL, size: size, startOver: true)
-            lock.withLock { file = opened; streamed = 0 }
+            let goesOn = size == nil && lock.withLock({ kept }) != nil, opened = try PartFile(url: partURL, size: size, startOver: !goesOn)
+            lock.withLock { file = opened; streamed = 0; streamer = size == nil ? c.index : nil; if !goesOn { kept = nil } }
         } catch { return DownloadError(error) }
         let candidate = signed(candidate)
         info = candidate
@@ -799,10 +880,19 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         c.lastActivity = monotonicNow()
 
         guard map != nil else { // nothing to divide: write it down as it comes
-            let offset = streamed
+            guard c.index == streamer else { lock.unlock(); c.cancel(.superseded); return }
+            let offset = streamed, old = Int(min(Int64(data.count), max(0, (kept ?? 0) - offset)))
             lock.unlock()
-            guard write(data, skip: 0, count: data.count, at: offset, to: file) else { return }
-            lock.withLock { streamed += Int64(data.count); c.bytes += Int64(data.count) }
+            // What is there from the last time stays, as long as it is the same. So nothing is lost if this one doesn't get as far.
+            var same = 0
+            if old > 0 { if file.matches(Data(data.prefix(old)), at: offset) { same = old } else { lock.withLock { kept = nil } } }
+            guard same == data.count || write(data, skip: same, count: data.count - same, at: offset + Int64(same), to: file) else { return }
+            // A disk can take its time. If everything has begun again meanwhile, these bytes are in the old file and don't count for the new one.
+            lock.lock()
+            guard c.index == streamer else { lock.unlock(); c.cancel(.superseded); return }
+            streamed += Int64(data.count)
+            c.bytes += Int64(data.count)
+            lock.unlock()
             return hold(c, for: data.count)
         }
         guard let mine = map!.segment(ownedBy: c.index) else { lock.unlock(); c.cancel(.rangeDone); return }
@@ -813,8 +903,11 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             skip = Int(min(Int64(data.count), mine.written - start))
             lock.unlock()
             guard file.matches(Data(data.prefix(skip)), at: start) else { c.cancel(.mismatch); return }
-            if skip == data.count { return }
             lock.lock()
+            guard map != nil else { lock.unlock(); return } // everything has begun again meanwhile
+            // So whatever is found to be damaged later came after this.
+            if skip >= 64 { map!.confirm(c.index, upTo: start + Int64(skip)) }
+            if skip == data.count { lock.unlock(); return }
         }
 
         let position = start + Int64(skip)
@@ -908,11 +1001,13 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             return (ready, file)
         }
         for s in ready where target?.matches(s.bytes, at: s.at) == false {
-            guard mismatch() else { return }
-            lock.withLock {
+            let lost = lock.withLock { () -> Int64 in
+                let before = map?.received ?? 0
                 map?.discard(s.suspect)
                 forget(s.suspect)
+                return before - (map?.received ?? 0)
             }
+            guard mismatch(lost) else { return }
             saveAtOnce()
         }
     }
@@ -927,15 +1022,20 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     /// Returns true if fetching the damaged range again is enough. If the parts keep disagreeing, the
     /// server is probably handing out different versions, and only an uninterrupted stream will do.
     /// The end of the file, fetched earlier, still shows whether that one arrived whole.
-    private func mismatch() -> Bool {
-        mismatches += 1
-        lock.withLock { repairCount += 1 }
+    /// - Parameter lost: how much has been thrown away.
+    private func mismatch(_ lost: Int64) -> Bool {
+        let sound = lock.withLock { repairCount += 1; return map?.received ?? 0 }
         completeSince = nil
+        // Something on the way that damages a stream now and then does so for as long as the download takes. As long as it gets ahead by more than twice
+        // of what that costs, it goes on. With two versions of a file behind one address, half of everything is lost, and that shows soon.
+        damaged += lost
+        if !inOneGo, sound - soundBefore > 2 * damaged { (mismatches, damaged, soundBefore) = (0, 0, sound) }
+        mismatches += 1
         // Without the end of the file, nothing could check what comes in one go. So that has to be there first, if it can be had at all.
         if !inOneGo, mismatches <= 24 || mismatches <= 48 && lock.withLock({ tail == nil }) { return true }
         if inOneGo, mismatches > 8 { fatal(.damaged); return false }
         if !inOneGo { mismatches = 0; inOneGo = true }
-        startOver(keepingTail: true)
+        startOver()
         sendRangeHeader = false
         queue.async { self.fill() }
         return false
@@ -978,11 +1078,12 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             return fill()
         }
         if reason == .mismatch {
-            guard mismatch() else { return }
-            lock.withLock {
-                if let mine = map?.segment(ownedBy: c.index), mine.written > mine.start { forget(mine.start..<mine.written) }
-                map?.rewind(c.index)
+            let lost = lock.withLock { () -> Int64 in
+                guard let range = map?.rewind(c.index), !range.isEmpty else { return 0 }
+                forget(range)
+                return Int64(range.count)
             }
+            guard mismatch(lost) else { return }
             saveAtOnce()
             return next(c)
         }
@@ -999,11 +1100,11 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             return fill() // in case something has to be fetched again
         }
 
-        if isStream, reason == nil, failure == nil, error == nil { return finish() }
+        if isStream, reason == nil, failure == nil, error == nil { return streamEnded(c) }
 
-        // Stopped on purpose, or reached the end of what it was asked to fetch.
+        // Stopped on purpose, or reached the end of what it was asked to fetch. What nobody knows the size of has no such end.
         let gotSomething = c.bytes > c.bytesAtOpen
-        if failure == nil, reason != nil && reason != .stalled || error == nil && (gotSomething || mine == nil || mine!.isDone) {
+        if failure == nil, !isStream, reason != nil && reason != .stalled || error == nil && (gotSomething || mine == nil || mine!.isDone) {
             if gotSomething { attempts = 0; inVainSince = nil }
             c.failures = 0
             return next(c)
@@ -1016,6 +1117,35 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         let isSecond = lock.withLock { name.changes == 1 }, isHungUpOn = reason == nil && (error as? URLError)?.code == .networkConnectionLost
         if failure == nil, !c.answered, isSecond ? Reachability.shared.isOnline && (isHungUpOn || reason == .stalled) : isHungUpOn && !everAnswered, changesName(after: nil) { return next(c) }
         failed(c, why, beforeAnswer: !c.answered, gotSomething: gotSomething)
+    }
+
+    /// Nobody knows how much there should have been, so this is all, unless the server has broken off. Newer versions of HTTP would say so. In the older one, an
+    /// empty chunk comes last, and macOS doesn't tell when it is missing. But the connection does: it only stays open after a proper end.
+    private func streamEnded(_ c: Connection) {
+        switch c.end {
+        case .certain: finish()
+        case .unclear: finish(Self.unclear)
+        case .open:
+            isMakingSure = true
+            c.isStillThere { [weak self] isThere in
+                guard let self, running, isMakingSure else { return }
+                isMakingSure = false
+                switch isThere { case true?: finish(); case false?: brokeOff(); case nil: finish(Self.unclear) }
+            }
+        }
+    }
+
+    /// Perhaps all of it comes the next time. Until then, what is there stays where it is.
+    private func brokeOff() {
+        let count = lock.withLock { kept = max(kept ?? 0, streamed); return streamed }
+        // Twice in the same place: either that was all, or nobody will ever get more.
+        if count == lastTime?.count { return finish(Self.unclear) }
+        startOvers += 1
+        guard startOvers <= 5 else { return finish(Self.cutOff) }
+        lastTime = (info, count)
+        startOver()
+        nextTry = monotonicNow() + Double(startOvers)
+        phase = .retrying
     }
 
     /// A connection is free: give it more, once any speed limit allows it.
@@ -1168,6 +1298,9 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             return
         }
 
+        // There is something from the last time, so nobody has to wait for long. The server may only be starting again.
+        if lock.withLock({ kept }) != nil, error.isPermanent || !Reachability.shared.isOnline || now - lastNews > 60 { return fatal(error) }
+
         if !Reachability.shared.isOnline {
             phase = .offline
             nextTry = .infinity // until the network comes back
@@ -1228,11 +1361,13 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         let anyReceiving = receiving > 0, isSecond = lock.withLock { name.changes == 1 }
 
         for c in connections where c.isBusy {
-            let (bytes, quiet) = lock.withLock { (c.bytes, now - c.lastActivity) }
+            let (bytes, quiet, isAlive) = lock.withLock { (c.bytes, now - c.lastActivity, c.lastActivity > wokeAt) }
             if c.answered { c.meter.sample(bytes, at: now) }
             guard !c.isSleeping else { continue }
             let patience: Double
-            if c.answered { patience = anyReceiving ? options.stallTimeout : options.stallTimeout * 2 }
+            // Whoever hangs up on a server that can't go on in the middle loses everything. To sit out a pause costs nothing. Only after the Mac has
+            // slept, there is often nobody left. Then again, the server may have been trying less and less often to get through meanwhile.
+            if c.answered { patience = !canGoOn ? min(options.longestPause, isAlive ? .infinity : options.stallTimeout * 3) : anyReceiving ? options.stallTimeout : options.stallTimeout * 2 }
             else { patience = !validated ? min(options.firstAnswerTimeout, isSecond ? 15 : .infinity) : anyReceiving ? options.stallTimeout : options.stallTimeout * 1.5 }
             if quiet > patience { c.cancel(.stalled) }
         }
@@ -1266,6 +1401,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         s.connections = connections.map { $0.info }
         s.allowed = refusals > 0 && cap < options.connections ? cap : nil
         s.isBusy = isBusy && phase == .retrying
+        s.note = note
         lock.withLock {
             s.received = map?.received ?? streamed
             s.total = map?.total ?? info?.total
@@ -1327,7 +1463,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             return
         }
         lastSavedBytes = current.received
-        let state = SavedState(map: current, etag: info.etag, lastModified: info.lastModified, finalURL: options.isSecret ? info.finalURL.withoutQuery : info.finalURL)
+        let state = SavedState(map: current, etag: info.etag, lastModified: info.lastModified, finalURL: options.isSecret ? info.finalURL.withoutQuery : info.finalURL, isProven: ranges == .yes)
         let work = { [stateURL] in
             // The bytes must reach the disk before the note that says they did.
             guard target?.barrier() != false, let data = try? JSONEncoder().encode(state) else { return }
@@ -1359,6 +1495,8 @@ private final class Connection: NSObject, URLSessionDataDelegate, WireUser, @unc
     var from: Int64 = 0
     var isTail = false
     var answered = false
+    /// What the server has said to the last request that it has given something for.
+    private var head: HTTPURLResponse?
     var failure: DownloadError?
     var retryAfter: Double?
     var retryAt = 0.0
@@ -1398,6 +1536,8 @@ private final class Connection: NSObject, URLSessionDataDelegate, WireUser, @unc
     private var requestEnd: Int64?
     private var collected: Data?
     private var throttle = 0.0
+    /// Which version of HTTP the last answer came in, and when its last byte did.
+    private var version: String?, endedAt: Date?
     private let interrupt = DispatchSemaphore(value: 0)
 
     init(index: Int, job: SegmentedDownload, cookies: Cookies, proxy: ProxySettings?, pump: Pump) {
@@ -1487,8 +1627,11 @@ private final class Connection: NSObject, URLSessionDataDelegate, WireUser, @unc
         next.resume()
     }
 
-    /// Asked for a piece, but the server is sending everything.
-    func becameWhole() { own.withLock { requestEnd = nil } }
+    /// Asked for a piece, but the server is sending everything, from the beginning.
+    func becameWhole() {
+        from = 0
+        own.withLock { start = 0; requestEnd = nil }
+    }
 
     func cancel(_ why: StopReason) {
         if isSleeping { isSleeping = false }
@@ -1530,6 +1673,46 @@ private final class Connection: NSObject, URLSessionDataDelegate, WireUser, @unc
         }
     }
 
+    // MARK: The end of a stream
+
+    enum End { case certain, open, unclear }
+    /// Whether the last answer was whole, now that it has ended without an error.
+    var end: End {
+        // Since HTTP/2, an end without a word is an error.
+        if own.withLock({ version })?.hasPrefix("http/1") == false { return .certain }
+        // That is what macOS leaves of "chunked".
+        if head?.value(forHTTPHeaderField: "Transfer-Encoding") != nil { return Self.saysGoodbye(head) ? .unclear : .open }
+        // So is anything less than the length.
+        return head?.value(forHTTPHeaderField: "Content-Length") != nil ? .certain : .unclear
+    }
+
+    /// Whether the server has said that it will hang up after this.
+    private static func saysGoodbye(_ http: HTTPURLResponse?) -> Bool { http?.value(forHTTPHeaderField: "Connection")?.lowercased().contains("close") == true }
+
+    /// Asks the server for next to nothing, and looks whether that goes over the connection that the last answer came over.
+    /// - Parameter then: called on the job's queue. Nil if that says nothing.
+    func isStillThere(_ then: @escaping (Bool?) -> Void) {
+        // With a low speed limit, the end has been waiting here for a while, and no server keeps a connection for ever that nobody uses.
+        let isLate = own.withLock { endedAt }.map { Date().timeIntervalSince($0) > 3 } ?? true
+        askForNothing { [self] isThere, answer in
+            guard isThere == false, !isLate, Reachability.shared.isOnline else { return then(isThere == true ? true : nil) }
+            guard let answer, !Self.saysGoodbye(answer) else { return then(false) }
+            // Some servers hang up after everything, without a word. Then it says nothing either.
+            askForNothing { isThere, _ in then(isThere == false ? nil : false) }
+        }
+    }
+
+    private func askForNothing(_ then: @escaping (_ isSameWay: Bool?, _ answer: HTTPURLResponse?) -> Void) {
+        guard let session, let url = head?.url, let target = URL(string: "/robots.txt", relativeTo: url)?.absoluteURL else { return then(nil, nil) }
+        var r = URLRequest(url: target, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 5)
+        r.httpMethod = "HEAD"
+        r.httpShouldHandleCookies = false
+        r.setValue(job?.visitor.userAgent ?? RequestSpec.defaultUserAgent, forHTTPHeaderField: "User-Agent")
+        let scout = Scout(), question = session.dataTask(with: r) { [jobQueue] _, answer, _ in jobQueue.async { then(scout.isSameWay, answer as? HTTPURLResponse) } }
+        question.delegate = scout
+        question.resume()
+    }
+
     // MARK: Whatever it comes from
 
     private func heard(_ http: HTTPURLResponse?, goOn: @escaping (Bool) -> Void) {
@@ -1537,7 +1720,7 @@ private final class Connection: NSObject, URLSessionDataDelegate, WireUser, @unc
             guard let job, let http else { return goOn(false) }
             job.touch(self)
             let accepted = job.answered(http, on: self)
-            if accepted { answered = true }
+            if accepted { answered = true; head = http }
             goOn(accepted)
         }
     }
@@ -1573,7 +1756,9 @@ private final class Connection: NSObject, URLSessionDataDelegate, WireUser, @unc
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) { take(data, of: dataTask) }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
-        Wire.Habits.current.learn(from: metrics.transactionMetrics.last?.request, of: task.originalRequest)
+        let last = metrics.transactionMetrics.last
+        Wire.Habits.current.learn(from: last?.request, of: task.originalRequest)
+        own.withLock { (version, endedAt) = (last?.networkProtocolName, last?.responseEndDate) }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
@@ -1593,8 +1778,21 @@ private final class Connection: NSObject, URLSessionDataDelegate, WireUser, @unc
         if let trust = challenge.protectionSpace.serverTrust, challenge.protectionSpace.host == "localhost",
            ProcessInfo.processInfo.environment["DOWNPOUR_TRUST_LOCALHOST"] != nil { return completionHandler(.useCredential, URLCredential(trust: trust)) }
         #endif
-        if let answer = job?.visitor.answer(to: challenge) { completionHandler(.useCredential, answer) } else { completionHandler(.performDefaultHandling, nil) }
+        let (what, login) = job?.visitor.reply(to: challenge) ?? (.performDefaultHandling, nil)
+        completionHandler(what, login)
     }
+}
+
+/// Looks which way a request has gone.
+private final class Scout: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    /// Whether it was the same as that of the one before. Nil if the two can't be compared.
+    private(set) var isSameWay: Bool?
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        guard let first = metrics.transactionMetrics.first, first.networkProtocolName?.hasPrefix("http/1") != false else { return }
+        isSameWay = first.isReusedConnection
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
 }
 
 extension SegmentedDownload {

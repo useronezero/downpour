@@ -343,7 +343,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
         let done = list.filter { $0.status == .finished && $0.record.ready == nil }, files = done.map(\.record.file).filter { FileManager.default.fileExists(atPath: $0.path) }
         if let d = done.first, files.isEmpty {
             let isOne = done.count == 1
-            if asks(isOne ? "“\(d.record.name)” isn’t in \(Words.folder(d.record.folder)) any more." : "None of these \(done.count) files is where it was saved.", isOne ? "It was moved or deleted." : "They were moved or deleted.", yes: "Download again", no: "OK") { done.forEach(center.startOver) }
+            if asks(isOne ? "“\(d.record.name)” isn’t in \(Words.folder(d.record.folder)) any more." : "None of these \(done.count) files is where it was saved.", isOne ? "It was moved or deleted." : "They were moved or deleted.", yes: "Download again", no: "OK") { center.startOver(done) }
         }
         return files
     }
@@ -384,24 +384,31 @@ final class WindowManager: NSObject, NSWindowDelegate {
     func startOver(_ list: [Download]) {
         let lost = list.filter { $0.status != .finished }.reduce(Int64(0)) { $0 + $1.received }
         if lost > 1_000_000, !asks(Words.startingOver, Words.startingOverCosts(lost), yes: "Start over", isLoss: true) { return }
-        list.forEach(center.startOver)
+        center.startOver(list)
     }
 
+    /// Nobody has said yet where these should go, and what isn't saved is gone.
+    private var unsaved: [Download] { center.downloads.filter { $0.isProvisional && $0.received > 1_000_000 } }
+    /// All that `mayQuit` asks about.
+    var atStake: Set<UUID> { Set((unsaved + center.atStake).map(\.id)) }
+
     /// What can go on later is no reason to ask. But some servers only send a file from the beginning, and then everything that has come is lost.
-    func mayQuit() -> Bool {
-        // Nobody has said yet where these should go, and what isn't saved is gone.
-        let unsaved = center.downloads.filter { $0.isProvisional && $0.received > 1_000_000 }
+    /// - Parameters:
+    ///   - agreed: those that somebody has given up already.
+    ///   - why: what this is about, if the question comes as a surprise.
+    func mayQuit(losing agreed: Set<UUID> = [], because why: String? = nil) -> Bool {
+        let unsaved = unsaved.filter { !agreed.contains($0.id) }, more = why.map { " " + $0 } ?? ""
         if let d = unsaved.first {
             let size = Words.size(unsaved.reduce(0) { $0 + $1.received }), isOne = unsaved.count == 1
-            guard asks("Quit and lose the \(size) of \(isOne ? "“\(d.record.name)”" : "\(unsaved.count) downloads")?", isOne ? "Its window still asks where to save it." : "Their windows still ask where to save them.", yes: "Quit", no: "Don’t quit", isLoss: true) else {
+            guard asks("Quit and lose the \(size) of \(isOne ? "“\(d.record.name)”" : "\(unsaved.count) downloads")?", (isOne ? "Its window still asks where to save it." : "Their windows still ask where to save them.") + more, yes: "Quit", no: "Don’t quit", isLoss: true) else {
                 ask(about: d)
                 return false
             }
         }
-        let lost = center.atStake
+        let lost = center.atStake.filter { !agreed.contains($0.id) }
         guard let d = lost.first else { return true }
         let size = Words.size(lost.reduce(0) { $0 + $1.received })
-        return asks("Quit and lose the \(size) of \(lost.count == 1 ? "“\(d.record.name)”" : "\(lost.count) downloads")?", lost.count == 1 ? "This server only sends the file from the beginning, so it would have to start over." : "Their servers only send them from the beginning, so they would have to start over.",
+        return asks("Quit and lose the \(size) of \(lost.count == 1 ? "“\(d.record.name)”" : "\(lost.count) downloads")?", (lost.count == 1 ? "This server only sends the file from the beginning, so it would have to start over." : "Their servers only send them from the beginning, so they would have to start over.") + more,
                     yes: "Quit", no: "Keep downloading", isLoss: true)
     }
 
@@ -508,6 +515,8 @@ final class WindowManager: NSObject, NSWindowDelegate {
         case "stop": model.stop()
         case "look again": model.lookAgain()
         case "tick last": if let id = model.shown.last { model.setTicked(id, true) }
+        // By the second click, there is a line in the place of its arrow.
+        case "click the last arrow twice": if let id = model.shown.last { model.download([id], .atOnce); model.click(id, count: 2, shift: false) }
         case "close": close(key)
         default: break
         }

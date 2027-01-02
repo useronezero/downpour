@@ -4,9 +4,15 @@ import SwiftUI
 
 struct LinkItem: Identifiable {
     let id = UUID()
-    var offer: DownloadCenter.Offer
-    var text: String?
-    var name: String { offer.name ?? (offer.request.url.isMagnet ? Links.Copied(url: offer.request.url).name : offer.request.url.lastPathComponent.removingPercentEncoding ?? "") }
+    let offer: DownloadCenter.Offer
+    let text: String?
+    /// What it will be called, as far as the address says. Worked out once, because long lists are sorted by it.
+    let name: String
+
+    init(offer: DownloadCenter.Offer, text: String? = nil) {
+        self.offer = offer; self.text = text
+        name = offer.name ?? (offer.request.url.isMagnet ? Links.Copied(url: offer.request.url).name : FileNaming.name(disposition: nil, url: offer.request.url, mime: nil))
+    }
 }
 
 struct LinksView: View {

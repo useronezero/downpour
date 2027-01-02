@@ -95,7 +95,7 @@ extension ContentSearch {
         for e in entries {
             if Task.isCancelled { return }
             if let find = q.find { return improve(find, e, q) }
-            let isOwn = e.address != nil && e.address != q.address && e.address.map(ContentFinder.key) != (info["webpage_url"] as? String).flatMap(URL.init(string:)).map(ContentFinder.key)
+            let isOwn = e.address != nil && e.address != q.address && e.address.map(ContentFinder.key) != (info["webpage_url"] as? String).flatMap({ Links.url($0) }).map(ContentFinder.key)
             if e.hasFormats, e.isGuess || isList && !isOwn { suggest(e, q); continue }
             guard let address = isList ? e.address : q.address, border.isOpen(address), e.address.map({ border.isOpen($0) }) ?? true else { continue }
             if e.hasFormats {
@@ -139,18 +139,18 @@ extension ContentSearch {
         /// Leads to more than one video.
         var isList: Bool { ["Tab", "Playlist", "Album", "Channel", "User", "Show", "Series", "Set", "Season", "Artist", "Collection"].contains { site.hasSuffix($0) } }
         var isMusic: Bool { ["Soundcloud", "Bandcamp", "Mixcloud", "Audio", "Podcast", "Music", "Radio", "Audiomack", "Spreaker", "Simplecast", "Libsyn"].contains { site.contains($0) } }
-        var address: URL? { (hasFormats ? text("webpage_url") : text("url") ?? text("webpage_url")).flatMap { URL(string: $0) } }
+        var address: URL? { (hasFormats ? text("webpage_url") : text("url") ?? text("webpage_url")).flatMap { Links.url($0) } }
         var title: String? { text("title").map(FileNaming.visible) }
         var seconds: Double? { (info["duration"] as? NSNumber)?.doubleValue }
         /// Large enough to look good in a list, and no larger.
         var picture: URL? {
             let all = (info["thumbnails"] as? [[String: Any]] ?? []).map { (url: $0["url"] as? String, width: ($0["width"] as? NSNumber)?.doubleValue ?? 0) }
-            return ((all.filter { $0.width >= 300 }.min { $0.width < $1.width })?.url ?? text("thumbnail") ?? all.last?.url).flatMap { URL(string: $0) }
+            return ((all.filter { $0.width >= 300 }.min { $0.width < $1.width })?.url ?? text("thumbnail") ?? all.last?.url).flatMap { Links.url($0) }
         }
         var formats: [[String: Any]] { info["formats"] as? [[String: Any]] ?? [] }
         /// Each of its files with all the addresses it can be known by: its own, and the overview that it is in.
         var files: [[String]] {
-            formats.filter { PageFormat($0, duration: seconds) != nil }.prefix(500).map { f in [f["url"], f["manifest_url"]].compactMap { ($0 as? String).flatMap(URL.init(string:)).map(ContentFinder.key) } }.filter { !$0.isEmpty }
+            formats.filter { PageFormat($0, duration: seconds) != nil }.prefix(500).map { f in [f["url"], f["manifest_url"]].compactMap { ($0 as? String).flatMap { Links.url($0) }.map(ContentFinder.key) } }.filter { !$0.isEmpty }
         }
     }
 
@@ -209,13 +209,14 @@ extension ContentSearch {
 
     /// Plain files and streams that the engine has come across. Downpour gets those by itself, which is quicker.
     private func suggest(_ e: Entry, _ q: Question) {
-        func address(_ value: Any?) -> URL? { (value as? String).flatMap { URL(string: $0) } }
+        func address(_ value: Any?) -> URL? { (value as? String).flatMap { Links.url($0) } }
         let streams = Set(e.formats.compactMap { f -> URL? in
             let how = f["protocol"] as? String ?? ""
             return how.contains("m3u8") || how.contains("dash") ? address(f["manifest_url"]) ?? (how.contains("m3u8") ? address(f["url"]) : nil) : nil
         })
         for url in streams { consider(Tip(url: url, way: .stream, text: e.title, page: q.page, picture: e.picture, seconds: e.seconds, isForeign: q.isForeign)) }
-        // The last is the best.
-        if streams.isEmpty, let url = e.formats.last.flatMap({ address($0["url"]) }) { consider(Tip(url: url, way: .media, text: e.title, page: q.page, picture: e.picture, seconds: e.seconds, isForeign: q.isForeign)) }
+        // The last is the best. But it may be a picture that has its sound somewhere else, and here, nobody would put the two together.
+        let best = e.formats.last { $0["vcodec"] as? String != "none" && $0["acodec"] as? String != "none" } ?? e.formats.last
+        if streams.isEmpty, let url = best.flatMap({ address($0["url"]) }) { consider(Tip(url: url, way: .media, text: e.title, page: q.page, picture: e.picture, seconds: e.seconds, isForeign: q.isForeign)) }
     }
 }

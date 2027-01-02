@@ -96,7 +96,8 @@ enum ServiceAnswer: Equatable, Sendable {
     case working(ticket: String, Work)
     /// It wants to know which files to fetch.
     case choice(ticket: String, [RemoteFile])
-    case ready(ticket: String, [RemoteFile])
+    /// - Parameter all: what there should be, if it hasn't got all of that.
+    case ready(ticket: String, [RemoteFile], of: [RemoteFile] = [])
 
     struct Work: Equatable, Sendable {
         enum Stage: Equatable, Sendable { case looking, queued, fetching, stalled, finishing }
@@ -165,6 +166,8 @@ protocol LinkService: Sendable {
     func open(_ link: URL, password: String?) async throws -> ServiceAnswer
     /// Asks again about a link that it is busy with.
     func look(atLink ticket: String) async throws -> ServiceAnswer
+    /// Whether it has the file behind a link itself, and not only an address. Then `look` has a new address for it, and `open` would have it fetched once more.
+    func keeps(_ ticket: String) -> Bool
     /// Hands over a torrent. Returns the ticket for it.
     func add(_ torrent: TorrentSource) async throws -> String
     func look(atTorrent ticket: String) async throws -> ServiceAnswer

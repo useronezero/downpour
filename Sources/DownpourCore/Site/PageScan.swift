@@ -137,7 +137,7 @@ enum PageScan {
 
             switch tag {
             case "base":
-                if let href = value("href"), let url = URL(string: href, relativeTo: address)?.absoluteURL { base = url }
+                if let href = value("href"), let url = Links.url(href, relativeTo: address) { base = url }
                 if let place = attributes["href"] { page.obstacles.append(place) }
             case "a", "area":
                 let extras = page.extras.count
@@ -651,13 +651,81 @@ enum PageScan {
     /// Turns the bytes of a page into text, whatever character set it was written in.
     static func text(of data: Data, contentType: String?) -> String {
         var name = contentType.flatMap(charset)
-        if data.starts(with: [0xEF, 0xBB, 0xBF]) { name = "utf-8" }
-        if name == nil { name = charset(String(decoding: data.prefix(2048), as: UTF8.self)) }
-        if let name, name.lowercased() != "utf-8" {
-            let code = CFStringConvertIANACharSetNameToEncoding(name as CFString)
-            if code != kCFStringEncodingInvalidId, let s = String(data: data, encoding: .init(rawValue: CFStringConvertEncodingToNSStringEncoding(code))) { return s }
+        if data.starts(with: [0xEF, 0xBB, 0xBF]) { name = "utf-8" } else if data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF]) { name = "utf-16" }
+        if name == nil {
+            let start = String(decoding: data.prefix(2048), as: UTF8.self)
+            // A script on the page can be written in another one, and say so first.
+            name = start.range(of: #"<meta[^>]*charset\s*=[^>]*"#, options: [.regularExpression, .caseInsensitive]).flatMap { charset(String(start[$0])) } ?? charset(start)
+            // What could be read like this is no UTF-16, whatever it says.
+            if let said = name, CFStringConvertIANACharSetNameToEncoding(said as CFString) & 0xFFFF == CFStringBuiltInEncodings.UTF16.rawValue { name = "utf-8" }
         }
-        return String(data: data, encoding: .utf8) ?? (name == nil ? String(data: data, encoding: .windowsCP1252) : nil) ?? String(decoding: data, as: UTF8.self)
+        let set = name.map { CFStringConvertIANACharSetNameToEncoding($0 as CFString) } ?? kCFStringEncodingInvalidId
+        guard set != kCFStringEncodingInvalidId, set != CFStringBuiltInEncodings.UTF8.rawValue else {
+            return String(data: data, encoding: .utf8) ?? (name == nil ? String(data: data, encoding: .windowsCP1252) : nil) ?? String(decoding: data, as: UTF8.self)
+        }
+        func read(_ data: Data, _ set: CFStringEncoding) -> String? { String(data: data, encoding: .init(rawValue: CFStringConvertEncodingToNSStringEncoding(set))) }
+        let strict = read(data, set)
+        // Some pages say the wrong name, and are UTF-8.
+        if strict == nil, let s = String(data: data, encoding: .utf8) { return s }
+        guard let wide = wider(set) else { return strict ?? patched([UInt8](data), set) }
+        let bytes = set == CFStringEncoding(CFStringEncodings.EUC_JP.rawValue) ? Data(shifted([UInt8](data))) : data
+        return read(bytes, wide) ?? patched([UInt8](bytes), wide)
+    }
+
+    /// The character set that is meant by the name of an old one. Many pages give that name and write ㈱, € or 囧, which only came with Windows. macOS
+    /// takes them at their word, and then can't read any of it. Browsers know better.
+    private static func wider(_ set: CFStringEncoding) -> CFStringEncoding? {
+        if set == CFStringBuiltInEncodings.isoLatin1.rawValue || set == CFStringBuiltInEncodings.ASCII.rawValue { return CFStringBuiltInEncodings.windowsLatin1.rawValue }
+        let wide: CFStringEncodings? = switch CFStringEncodings(rawValue: CFIndex(set)) {
+        case .shiftJIS, .EUC_JP: .dosJapanese
+        case .EUC_CN, .GBK_95, .dosChineseSimplif: .GB_18030_2000
+        case .big5, .dosChineseTrad: .big5_HKSCS_1999
+        case .EUC_KR, .macKorean: .dosKorean
+        case .isoLatin5: .windowsLatin5
+        case .isoLatinThai: .dosThai
+        default: nil
+        }
+        return wide.map { CFStringEncoding($0.rawValue) }
+    }
+
+    /// From one way of writing Japanese to the other, EUC-JP to Shift_JIS, because macOS knows the additions only in that one. Both have the same table,
+    /// and count its rows differently.
+    private static func shifted(_ b: [UInt8]) -> [UInt8] {
+        var out: [UInt8] = [], i = 0
+        out.reserveCapacity(b.count)
+        while i < b.count {
+            let c = b[i], next = i + 1 < b.count ? b[i + 1] : 0, isPair = (0xA1...0xFE).contains(next)
+            if c < 0x80 { out.append(c); i += 1 }
+            else if c == 0x8E, isPair { out.append(next); i += 2 } // small kana
+            else if (0xA1...0xFE).contains(c), isPair {
+                let row = c - 0xA1, cell = next - 0xA1
+                out.append(row / 2 + (row < 62 ? 0x81 : 0xC1))
+                out.append(cell + (row % 2 == 1 ? 0x9F : cell < 63 ? 0x40 : 0x41))
+                i += 2
+            } else { out.append(0xFF); i += c == 0x8F && isPair ? 3 : 1 } // a rare one that isn't in that table, or half of one
+        }
+        return out
+    }
+
+    /// Text with something in it that is no character, such as half of one, because somebody has cut a title short. That becomes a �, and the rest is as it was.
+    private static func patched(_ b: [UInt8], _ set: CFStringEncoding) -> String {
+        let isPaired = CFStringGetMaximumSizeForEncoding(1, set) > 1
+        func read(_ from: Int, _ count: Int) -> String? { b.withUnsafeBufferPointer { CFStringCreateWithBytes(nil, $0.baseAddress! + from, count, set, false) as String? } }
+        var out = "", i = 0
+        while i < b.count {
+            // Nothing below 0x30 is ever the second half of a character, so the text can be divided there.
+            var end = min(b.count, i + 200)
+            while end < b.count, b[end] >= 0x30 { end += 1 }
+            if let s = read(i, end - i) { out += s; i = end; continue }
+            while i < end {
+                var n = isPaired && b[i] >= 0x80 ? 2 : 1, s = i + n <= end ? read(i, n) : nil
+                for other in [1, 4] where s == nil && isPaired && i + other <= end { s = read(i, other); n = other }
+                if s == nil { n = isPaired && i + 1 < end && (0x81...0xFE).contains(b[i]) && b[i + 1] >= 0x80 ? 2 : 1 }
+                out += s ?? "\u{FFFD}"
+                i += n
+            }
+        }
+        return out
     }
 
     private static func charset(_ text: String) -> String? {
@@ -667,7 +735,7 @@ enum PageScan {
 
     static func resolve(_ text: String, _ base: URL, _ schemes: Set<String> = Border.web) -> URL? {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !text.hasPrefix("#"), let url = URL(string: text, relativeTo: base)?.absoluteURL, schemes.contains(url.scheme?.lowercased() ?? ""), url.host != nil else { return nil }
+        guard !text.isEmpty, !text.hasPrefix("#"), let url = Links.url(text, relativeTo: base), schemes.contains(url.scheme?.lowercased() ?? ""), url.host != nil else { return nil }
         guard url.fragment != nil, var parts = URLComponents(url: url, resolvingAgainstBaseURL: true) else { return url }
         parts.fragment = nil
         return parts.url

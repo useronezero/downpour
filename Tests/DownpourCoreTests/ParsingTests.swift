@@ -22,12 +22,37 @@ final class ParsingTests: XCTestCase {
         for (header, expected) in cases { XCTAssertEqual(FileNaming.dispositionName(header), expected, header) }
     }
 
+    /// Programs that were written long ago, or with a little too much care.
+    func testNamesAsServersSendThem() {
+        /// The way a header arrives that isn't written in UTF-8.
+        func raw(_ s: String, _ set: CFStringEncodings) -> String { String(data: s.data(using: .init(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(set.rawValue))))!, encoding: .isoLatin1)! }
+        let cases: [(String, String?)] = [
+            // Quotes that nobody meant to be in the name.
+            ("attachment; filename='rain.zip'", "rain.zip"), (#"attachment; filename=\"rain.zip\""#, "rain.zip"), (#"attachment; filename="\"rain.zip\"""#, "rain.zip"), ("attachment; filename=“rain.zip”", "rain.zip"), ("attachment; filename=\"Rock 'n' Roll.mp3\"", "Rock 'n' Roll.mp3"),
+            // Nothing where the better name should be.
+            ("attachment; filename*=UTF-8''; filename=\"rain.zip\"", "rain.zip"),
+            // Other character sets, as long as they are named.
+            ("attachment; filename*=GBK''%D3%EA.zip", "雨.zip"), ("attachment; filename*=Shift_JIS''%89J.zip", "雨.zip"), ("attachment; filename*=windows-1251''%D4%E0%E9%EB.zip", "Файл.zip"), ("attachment; filename*=ISO-8859-1''caf%E9.zip", "café.zip"), ("attachment; filename*=ISO-8859-1''Don%92t.zip", "Don’t.zip"), ("attachment; filename*=GB2312''%87%E5.zip", "囧.zip"), ("attachment; filename*=Shift_JIS''%87%8A.zip", "㈱.zip"),
+            // As in mails, where a long name comes in several pieces.
+            ("attachment; filename=\"=?UTF-8?B?6Zuo?= =?UTF-8?B?LnppcA==?=\"", "雨.zip"), ("attachment; filename=\"=?GB2312?B?0+o=?=.zip\"", "雨.zip"), ("attachment; filename=\"=?utf-8?Q?Rain=20songs_2.zip?=\"", "Rain songs 2.zip"), ("attachment; filename=\"=?broken\"", "=?broken"),
+            (#"attachment; filename="100%+1.zip""#, "100%+1.zip"), (#"attachment; filename="caf%E9.zip""#, "caf%E9.zip"),
+        ]
+        for (header, expected) in cases { XCTAssertEqual(FileNaming.dispositionName(header), expected, header) }
+        XCTAssertNotNil(FileNaming.dispositionName(String(data: "attachment; filename=\"caf\u{E9}.zip\"".data(using: .windowsCP1252)!, encoding: .isoLatin1)!)?.range(of: #"^caf.\.zip$"#, options: .regularExpression))
+        // A slash can be punctuation, or a folder on the server.
+        for (said, name) in [("Invoice 12/2025", "Invoice 12-2025.pdf"), ("INV/2024-25/0012.pdf", "2024-25-0012.pdf"), ("2026/05/rain.pdf", "rain.pdf"), ("../../etc/12.pdf", "12.pdf")] { XCTAssertEqual(FileNaming.name(disposition: said, url: URL(string: "https://x.com/get")!, mime: "application/pdf"), name) }
+        // Which language it is can only be guessed, and with a few letters that goes wrong now and then. But the rest of the name is as it was.
+        for (name, set) in [("中文资料.rar", CFStringEncodings.GB_18030_2000), ("機能表ソ.rar", .dosJapanese), ("사용설명서.rar", .dosKorean), ("Инструкция.rar", .windowsCyrillic)] {
+            let made = FileNaming.dispositionName(raw("attachment; filename=\"\(name)\"", set)) ?? ""; XCTAssertTrue(made.hasSuffix(".rar") && made.count > 4, made)
+        }
+    }
+
     func testDangerousNames() {
         XCTAssertEqual(FileNaming.sanitize("../../etc/passwd"), "passwd")
         XCTAssertEqual(FileNaming.sanitize(#"C:\Users\me\file.txt"#), "file.txt")
         XCTAssertEqual(FileNaming.sanitize(".bashrc"), "bashrc")
         XCTAssertEqual(FileNaming.sanitize(".."), "download")
-        XCTAssertEqual(FileNaming.sanitize("a:b\n.txt"), "a_b_.txt")
+        XCTAssertEqual(FileNaming.sanitize("a:b\n.txt"), "a_b_.txt"); XCTAssertEqual(FileNaming.sanitize("a\u{92}b\u{7F}.txt\n"), "a_b_.txt")
         XCTAssertFalse(FileNaming.sanitize("exe.\u{202E}gpj").unicodeScalars.contains("\u{202E}"))
         let long = FileNaming.sanitize(String(repeating: "é", count: 400) + ".mp4")
         XCTAssertLessThanOrEqual(long.utf8.count, 220)
@@ -42,6 +67,47 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(name("https://x.com/", "text/html"), "x.com.html")
         XCTAssertEqual(name("https://x.com/app-1.2.3", "application/octet-stream"), "app-1.2.3")
     }
+
+    /// Whatever unpacks a large archive looks for "big.7z.001", "big.7z.002" and so on. Many servers say what the whole of it is.
+    func testPiecesOfAnArchiveKeepTheirNames() {
+        func names(_ s: String, _ mime: String) -> [String] { [FileNaming.name(disposition: nil, url: URL(string: "https://x.com/" + s)!, mime: mime), FileNaming.name(disposition: s, url: URL(string: "https://x.com/get")!, mime: mime)] }
+        for (name, mime) in [("big.7z.001", "application/x-7z-compressed"), ("big.7z.002", "text/plain"), ("big.zip.010", "application/zip"), ("film.mp4.001", "video/mp4"), ("disk.ISO.003", "application/x-iso9660-image"), ("big.part1.rar", "application/zip"), ("big.r00", "application/zip")] { XCTAssertEqual(names(name, mime), [name, name]) }
+        // Three digits at the end can also be something else, and then the type is worth having.
+        for (name, mime, full) in [("Show.Title.101", "video/mp4", "Show.Title.101.mp4"), ("report 12.2025", "application/pdf", "report 12.2025.pdf"), ("app-1.2.300", "application/zip", "app-1.2.300.zip"), ("download.php.001", "application/zip", "download.php.001.zip")] { XCTAssertEqual(names(name, mime), [full, full]) }
+        // Somebody has typed another name for it, or this one for the whole of it.
+        XCTAssertEqual(FileNaming.renaming(names("big.7z.001", "application/x-7z-compressed")[0], to: "other"), "other.7z.001"); XCTAssertEqual(FileNaming.renaming("big.zip", to: "big.zip.001"), "big.zip.001")
+        // They belong where archives go, and are worth downloading like those.
+        for (name, category) in [("big.7z.001", "compressed"), ("film.mp4.001", "video"), ("film.r00", "compressed"), ("film.z01", "compressed"), ("Show.Title.101", "other"), ("a.123", "other")] { XCTAssertEqual(Settings().category(for: name).id, category, name) }
+        XCTAssertEqual(copied("https://x.com/big.7z.001\nhttps://x.com/big.7z.002\nhttps://x.com/film.r00\nhttps://x.com/v1.2.300"), 3)
+    }
+
+    /// Older sites write their addresses in the character set of their country, which `URL` can't read.
+    func testNamesThatAreNotInUTF8() {
+        func name(_ s: String, _ mime: String? = nil) -> String { FileNaming.name(disposition: nil, url: URL(string: "https://x.com/" + s)!, mime: mime) }
+        // Which letters those are is for macOS to guess, and it goes by the language of the user. The rest of the name is certain.
+        for (s, mime, like) in [("d/caf%E9.zip", nil, #"caf.\.zip"#), ("caf%E9.zip?a=1#b", "application/octet-stream", #"caf.\.zip"#), ("caf%E9", "application/zip", #"caf.\.zip"#), ("d%E9p/", nil, "d.p"), ("%D6%D0%CE%C4.rar", nil, #".+\.rar"#), ("%89J.rar", nil, #".+\.rar"#), ("%C4%EE%E6%E4%FC.rar", nil, #".+\.rar"#), ("%E9%00%0A.zip", nil, #".__\.zip"#)] as [(String, String?, String)] {
+            XCTAssertNotNil(name(s, mime).range(of: "^\(like)$", options: .regularExpression), "\(s) is called \(name(s, mime))")
+        }
+        XCTAssertNotEqual(name("caf%E9.zip"), name("caf%E8.zip"), "two files that nobody can tell apart")
+        XCTAssertEqual(copied("https://x.com/caf%E9.zip"), 1); XCTAssertEqual(ContentFinder.kind(of: URL(string: "https://x.com/caf%E9.zip")!), .archive, "on a page")
+        // What was fine before, and what really has no name.
+        XCTAssertEqual(name("caf%C3%A9.zip"), "café.zip"); XCTAssertEqual(name("d%E9p/file.zip"), "file.zip"); XCTAssertEqual(name(""), "x.com"); XCTAssertEqual(name("?a=%E9", "application/zip"), "x.com.zip"); XCTAssertEqual(name("//"), "x.com")
+        // Nothing in it may lead to another folder.
+        XCTAssertEqual(name("%E9%2F..%2F..%2Fetc%2Fpasswd"), "passwd")
+    }
+
+    func testEndingsThatDontSayWhatTheFileIs() {
+        func name(_ s: String, _ mime: String?) -> String { FileNaming.name(disposition: nil, url: URL(string: "https://x.com/" + s)!, mime: mime) }
+        // It only opens with an ending that somebody knows.
+        for (s, mime, full) in [("Rain.2026.1080p", "video/mp4", "Rain.2026.1080p.mp4"), ("Meeting.Notes", "application/pdf", "Meeting.Notes.pdf"), ("rain-12.html", "application/pdf", "rain-12.pdf"), ("get.cfm?id=3", "application/pdf", "get.pdf"), ("Vol.%202.", "application/zip", "Vol. 2.zip"),
+                                // These are fine, and so is what nobody here has heard of.
+                                ("film.MKV", "video/mp4", "film.MKV"), ("song.mpga", "audio/mpeg", "song.mpga"), ("rain.htm", "text/html", "rain.htm"), ("rain.html", "text/plain", "rain.html"), ("rain.html", "application/octet-stream", "rain.html"), ("model.gguf", "application/zip", "model.gguf"), ("theme.skin", "application/zip", "theme.skin"), ("README", nil, "README"),
+                                // What a server has for itself behind a name, and a line that ends in the middle of the address.
+                                ("rain.zip;jsessionid=0A1B", "application/zip", "rain.zip"), ("photo.jpg;width=640;height=480", "image/jpeg", "photo.jpg"), ("Rain;songs=1", nil, "Rain;songs=1"), ("rain.zip%0A", "application/zip", "rain.zip")] as [(String, String?, String)] { XCTAssertEqual(name(s, mime), full) }
+        XCTAssertEqual(ContentFinder.kind(of: URL(string: "https://x.com/rain.zip;jsessionid=0A1B")!), .archive); XCTAssertEqual(copied("https://x.com/rain.zip;jsessionid=0A1B"), 1)
+        for (mime, ending) in [("application/x-rar", "rar"), ("application/x-gtar", "tar"), ("video/matroska", "mkv"), ("audio/x-flac", "flac"), ("application/x-debian-package", "deb")] { XCTAssertEqual(name("get/12", mime), "12." + ending) }
+    }
+    private func copied(_ text: String) -> Int { Links.copied(text: text, html: nil, settings: Settings(), desk: ServiceDesk()).count }
 
     /// Nobody has to know that the end of a name says what kind of file it is.
     func testNamesThatPeopleType() {
@@ -68,10 +134,10 @@ final class ParsingTests: XCTestCase {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
-        for n in ["a.tar.gz", "b.txt", "b (1).txt"] { FileManager.default.createFile(atPath: dir.appendingPathComponent(n).path, contents: nil) }
+        for n in ["a.tar.gz", "b.txt", "b (1).txt", "c.7z.001"] { FileManager.default.createFile(atPath: dir.appendingPathComponent(n).path, contents: nil) }
         XCTAssertEqual(FileNaming.unique("a.tar.gz", in: dir).lastPathComponent, "a (1).tar.gz")
         XCTAssertEqual(FileNaming.unique("b.txt", in: dir).lastPathComponent, "b (2).txt")
-        XCTAssertEqual(FileNaming.unique("c.txt", in: dir).lastPathComponent, "c.txt")
+        XCTAssertEqual(FileNaming.unique("c.txt", in: dir).lastPathComponent, "c.txt"); XCTAssertEqual(FileNaming.unique("c.7z.001", in: dir).lastPathComponent, "c (1).7z.001")
         try FileManager.default.createDirectory(at: dir.appendingPathComponent("example.com"), withIntermediateDirectories: true)
         XCTAssertEqual(FileNaming.unique("example.com", in: dir, isFolder: true).lastPathComponent, "example.com (1)")
     }
@@ -213,6 +279,24 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(MediaInspector.label(height: 2160, width: 3840, fps: nil), "4K")
     }
 
+    /// A manifest can say how long the film is, and how long a piece, but not how many there are. For a computer, 18.018 / 2.002 is a little more than 9.
+    func testHowManyPiecesThereAre() throws {
+        func read(_ periods: [(seconds: String, template: String, timeline: String)]) throws -> [StreamPlan.Part] {
+            let list = periods.map { "<Period duration='PT\($0.seconds)S'><AdaptationSet mimeType='video/mp4'><SegmentTemplate initialization='i' media='$Number$' \($0.template)>\($0.timeline)</SegmentTemplate><Representation id='v' bandwidth='9'/></AdaptationSet></Period>" }
+            return try DASHManifest(Data("<MPD>\(list.joined())</MPD>".utf8), base: URL(string: "https://x.com/a.mpd")!).video[0].parts
+        }
+        func count(_ seconds: String, _ template: String, _ timeline: String = "") throws -> Int { try read([(seconds, template, timeline)]).count - 1 }
+        for (seconds, length, expected) in [("6.006", 2002, 3), ("18.018", 2002, 9), ("600.6", 2002, 300), ("10", 2000, 5), ("10.5", 2000, 6), ("10.021", 2000, 6), ("0.5", 2000, 1), ("0.001", 2000, 1), ("0", 2000, 0)] {
+            XCTAssertEqual(try count(seconds, "timescale='1000' duration='\(length)'"), expected, seconds)
+            XCTAssertEqual(try count(seconds, "timescale='90000'", "<SegmentTimeline><S t='0' d='\(length * 90)' r='-1'/></SegmentTimeline>"), max(1, expected), "\(seconds), up to the end")
+        }
+        for n in 1...300 { XCTAssertEqual(try count(String(format: "%.3f", Double(n) * 2.002), "timescale='1000' duration='2002'"), n); XCTAssertEqual(try count(String(format: "%.3f", Double(n) * 2.002), "timescale='90000'", "<SegmentTimeline><S t='0' d='180180' r='-1'/></SegmentTimeline>"), n, "\(n), up to the end") }
+        // The last one may not exist, unless somebody says so: a complete timeline, or the next period, which begins with it.
+        func guesses(_ periods: (String, String, String)...) throws -> [String] { try read(periods.map { ($0.0, $0.1, $0.2) }).filter(\.isGuess).map(\.url.lastPathComponent) }
+        XCTAssertEqual(try guesses(("10.5", "duration='2'", "")), ["6"]); XCTAssertEqual(try guesses(("10.5", "", "<SegmentTimeline><S t='0' d='2' r='-1'/></SegmentTimeline>")), ["6"]); XCTAssertEqual(try guesses(("10.5", "", "<SegmentTimeline><S t='0' d='2' r='5'/></SegmentTimeline>")), [])
+        XCTAssertEqual(try guesses(("7", "duration='2'", ""), ("6", "duration='2' startNumber='4' presentationTimeOffset='7'", "")), ["6"])
+    }
+
     /// What a DRM system protects is left out, wherever the manifest says so.
     func testProtectedManifests() async throws {
         let base = URL(string: "https://x.com/a.mpd")!, lock = "<ContentProtection schemeIdUri='urn:mpeg:dash:mp4protection:2011' value='cenc'/>", system = "<cp:ContentProtection xmlns:cp='urn:mpeg:dash:schema:mpd:2011' schemeIdUri='urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed'/>"
@@ -263,6 +347,47 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(inside.map(\.label), ["720p"], "the sound may be in the same file")
     }
 
+    /// A film with several sounds. Each has a bitrate of its own by chance, and that of a dub, or of somebody who describes the pictures, can be the highest.
+    func testTheSoundThatBelongsToTheFilm() async throws {
+        setenv("DOWNPOUR_NO_TOOLS", "1", 1)
+        defer { unsetenv("DOWNPOUR_NO_TOOLS") }
+        func set(_ id: String, _ bandwidth: Int, _ language: String? = nil, role: String? = nil, help: String? = nil, channels: String? = nil, _ more: String = "") -> String {
+            "<AdaptationSet mimeType='audio/mp4'\(language.map { " lang='\($0)'" } ?? "")>\(help.map { "<Accessibility schemeIdUri='urn:tva:metadata:cs:AudioPurposeCS:2007' value='\($0)'/>" } ?? "")\(role.map { "<Role schemeIdUri='urn:mpeg:dash:role:2011' value='\($0)'/>" } ?? "")\(channels.map { "<AudioChannelConfiguration schemeIdUri='urn:mpeg:dash:23003:3:audio_channel_configuration:2011' value='\($0)'/>" } ?? "")<Representation id='\(id)' bandwidth='\(bandwidth)'><BaseURL>\(id)</BaseURL></Representation>\(more)</AdaptationSet>"
+        }
+        let base = URL(string: "https://x.com/a.mpd")!, low = "<Representation id='low' bandwidth='64000'><BaseURL>low</BaseURL></Representation>"
+        for (name, sets) in [
+            ("a dub and a description", [set("film", 128_000, "en", role: "main"), set("dub", 128_900, "de", role: "dub"), set("described", 129_400, "en", role: "description")]),
+            ("only the order tells", [set("film", 128_000, "en"), set("other", 129_000, "de")]), ("the main one isn’t the first", [set("other", 129_000, "de"), set("film", 128_000, "en", role: "main")]),
+            ("all of them are main ones", [set("film", 128_000, "en", role: "main"), set("other", 129_000, "de", role: "main")]), ("another way to say that it is a description", [set("film", 128_000, "en", role: "main"), set("described", 129_400, "en", role: "main", help: "1")]),
+            ("the better of two qualities", [set("film", 128_000, "en", role: "main", low), set("other", 192_000, "de", role: "alternate")]), ("the better one in a set of its own", [set("low", 64_000, "en", role: "main"), set("dub", 130_000, "de", role: "dub"), set("film", 128_000, "en", role: "main")]),
+            ("nothing is said at all", [set("low", 64_000), set("film", 128_000)]), ("a dub with more loudspeakers", [set("film", 192_000, "en"), set("dub", 384_000, "de", channels: "6")]),
+            ("more loudspeakers than most people have", [set("film", 128_000, "en", channels: "2"), set("many", 384_000, "en", channels: "6"), set("dolby", 640_000, "en", channels: "F801")]), ("only the dub is in stereo", [set("film", 384_000, "en", role: "main", channels: "F801"), set("dub", 128_000, "de", role: "dub", channels: "2")]),
+            ("nothing but extras", [set("film", 96_000, "en", role: "commentary"), set("other", 128_000, "de", role: "dub")]), ("the main one is protected", [set("locked", 128_000, "en", role: "main", "<ContentProtection schemeIdUri='urn:mpeg:dash:mp4protection:2011' value='cenc'/>"), set("film", 129_000, "de", role: "dub")]),
+        ] {
+            let xml = "<MPD mediaPresentationDuration='PT60S'><Period><AdaptationSet mimeType='video/mp4'><Representation id='v' bandwidth='9' height='720'><BaseURL>v</BaseURL></Representation></AdaptationSet>\(sets.joined())</Period></MPD>"
+            let menu = try await MediaInspector.stream(RequestSpec(url: base), proxy: nil, border: nil, known: (Data(xml.utf8), base)).offer.choices
+            XCTAssertEqual(menu.map(\.source), ["v", nil].map { .dash(manifest: base, video: $0, audio: "film") }, name)
+        }
+    }
+
+    /// Only the qualities say how good a sound is, and the worst is often listed first. Which language it is, the playlist says itself.
+    func testTheBestSoundOfAPlaylist() async throws {
+        func sound(_ url: String?, _ group: String, _ name: String, isDefault: Bool = false, channels: String? = nil) -> String { "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"\(group)\",NAME=\"\(name)\",DEFAULT=\(isDefault ? "YES" : "NO")\(channels.map { ",CHANNELS=\"\($0)\"" } ?? "")\(url.map { ",URI=\"\($0)\"" } ?? "")" }
+        func quality(_ url: String, _ bandwidth: Int, _ codecs: String = "avc1.4d401f,mp4a.40.2", group: String? = nil, height: Int? = nil) -> String { "#EXT-X-STREAM-INF:BANDWIDTH=\(bandwidth),CODECS=\"\(codecs)\"\(height.map { ",RESOLUTION=640x\($0)" } ?? "")\(group.map { ",AUDIO=\"\($0)\"" } ?? "")\n\(url)" }
+        let list = PageServer.Reply(type: "application/vnd.apple.mpegurl", body: Data("#EXTM3U\n#EXTINF:4,\na.ts\n#EXT-X-ENDLIST\n".utf8)), server = try PageServer(Dictionary(uniqueKeysWithValues: ["best", "v1", "v2", "v3"].map { ("/\($0)", list) })), base = server.base.appendingPathComponent("all.m3u8"), best = server.base.appendingPathComponent("best")
+        for (name, lines) in [
+            ("a radio", [quality("low", 48_000, "mp4a.40.5"), quality("best", 320_000, "mp4a.40.2"), quality("middle", 128_000, "mp4a.40.2")]),
+            ("groups", [sound("low", "a", "English", isDefault: true), sound("fr", "b", "Français"), sound("best", "b", "English", isDefault: true), quality("v1", 500_000, group: "a", height: 360), quality("v2", 3_000_000, group: "b", height: 720)]),
+            ("its own sound has no address", [sound(nil, "a", "English", isDefault: true), sound("de", "a", "Deutsch"), quality("v1", 500_000, group: "a", height: 360), quality("low", 64_000, "mp4a.40.2", group: "a"), quality("best", 128_000, "mp4a.40.2", group: "a")]),
+            ("more loudspeakers than most people have", [sound("best", "a", "English", isDefault: true, channels: "2"), sound("many", "b", "English", isDefault: true, channels: "6"), sound("atmos", "c", "English", isDefault: true, channels: "16/JOC"), quality("v1", 3_000_000, group: "a", height: 720), quality("v2", 3_300_000, "avc1.4d401f,ac-3", group: "b", height: 720), quality("v3", 3_500_000, "avc1.4d401f,ec-3", group: "c", height: 720)]),
+            ("nobody names the group", [sound("de", "a", "Deutsch"), sound("best", "a", "English", isDefault: true), quality("v1", 3_000_000, height: 720)]),
+        ] {
+            let menu = try await MediaInspector.stream(RequestSpec(url: base), proxy: nil, border: nil, known: (Data((["#EXTM3U"] + lines).joined(separator: "\n").utf8), base)).offer.choices
+            XCTAssertEqual(menu.last?.label, "Audio only", name)
+            XCTAssertEqual(menu.last?.source, MediaSource.hls(playlist: best, audio: nil), name)
+        }
+    }
+
     func testLinks() {
         XCTAssertEqual(Links.expand("http://x/a[08-11].jpg").map(\.lastPathComponent), ["a08.jpg", "a09.jpg", "a10.jpg", "a11.jpg"])
         XCTAssertEqual(Links.expand("http://x/[a-c][1-2]").count, 6)
@@ -270,11 +395,47 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(Links.find(in: "ftp://files.example.com/pub/a.iso").first?.host, "files.example.com")
     }
 
+    /// Browsers leave "[" and "|" in an address as they are, also next to "%20". Here it has to lead to the same file.
+    func testAddressesAsBrowsersWriteThem() {
+        for (written, address) in [("https://x.com/My%20File%20[1].zip", "https://x.com/My%20File%20%5B1%5D.zip"), ("https://x.com/get?name=My%20File&ids[]=3", "https://x.com/get?name=My%20File&ids%5B%5D=3"), ("https://x.com/get?sig=a%2Fb|c", "https://x.com/get?sig=a%2Fb%7Cc"), ("ftp://x.com/a%20[1].zip", "ftp://x.com/a%20%5B1%5D.zip"),
+                                   ("https://x.com/Gr%C3%B6ße.zip", "https://x.com/Gr%C3%B6%C3%9Fe.zip"), ("https://x.com/файл%20[1].zip?a=%7B^%7D", "https://x.com/%D1%84%D0%B0%D0%B9%D0%BB%20%5B1%5D.zip?a=%7B%5E%7D"),
+                                   // Nothing has to be done for these.
+                                   ("https://x.com/a%2Fb/c%5B1%5D?d=%25&e=(f)", "https://x.com/a%2Fb/c%5B1%5D?d=%25&e=(f)"), ("https://x.com/a[1].zip", "https://x.com/a%5B1%5D.zip"), ("https://u:p%40q@x.com:81/a%20b", "https://u:p%40q@x.com:81/a%20b"),
+                                   // The name of a server has rules of its own.
+                                   ("https://müller.test/a%20[1].zip", "https://xn--mller-kva.test/a%20%5B1%5D.zip"), ("http://[::1]:8080/a%20[1].zip", "http://[::1]:8080/a%20%5B1%5D.zip"), ("https://x.com?a=%20[1]", "https://x.com?a=%20%5B1%5D"),
+                                   // A percent sign that only stands for itself.
+                                   ("https://x.com/100%/My%20File.zip", "https://x.com/100%25/My%20File.zip"), ("https://x.com/50%zz%20%4.zip", "https://x.com/50%25zz%20%254.zip")] {
+            XCTAssertEqual(Links.find(in: written).map(\.absoluteString), [address]); XCTAssertEqual(Links.entered(written).map(\.absoluteString), [address]); XCTAssertEqual(Links.url(written)?.absoluteString, address)
+            if written.hasPrefix("http") { XCTAssertEqual(Links.offers(in: Data("<a href='\(written)'>x</a>".utf8)).map(\.request.url.absoluteString), [address], "in a page") }
+        }
+        XCTAssertEqual(Links.entered("x.com/My%20File%20[1].zip").map(\.absoluteString), ["https://x.com/My%20File%20%5B1%5D.zip"])
+        // On a page, most are only a part of an address.
+        let here = URL(string: "https://x.com/files/list.html?all=1")!
+        for (written, address) in [("My%20File%20[1].zip", "https://x.com/files/My%20File%20%5B1%5D.zip"), ("/a%20|b.zip#c%20|", "https://x.com/a%20%7Cb.zip"), ("?a=%20[1]", "https://x.com/files/list.html?a=%20%5B1%5D"), ("//cdn.x.com/a%20[1].zip", "https://cdn.x.com/a%20%5B1%5D.zip"), ("../a b%20c.zip", "https://x.com/a%20b%20c.zip"),
+                                   // Somebody has written the page by hand, perhaps on Windows.
+                                   ("a\n  b%20c.zip", "https://x.com/files/a%20%20b%20c.zip"), ("old\\new%20[1].zip?a=\\", "https://x.com/files/old/new%20%5B1%5D.zip?a=%5C"), ("https://", nil), ("%", "https://x.com/files/%25")] as [(String, String?)] { XCTAssertEqual(PageScan.resolve(written, here)?.absoluteString, address) }
+        // The part after the "#" can hold the key to a file, and a magnet link the addresses of its trackers.
+        XCTAssertEqual(Links.find(in: "https://x.com/file/a%20b#k%20|#l").map(\.absoluteString), ["https://x.com/file/a%20b#k%20%7C%23l"])
+        let magnet = Links.find(in: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=[Marsh]%20Rain%20[01-12]&tr=udp%3A%2F%2Ft.test%3A80").first
+        XCTAssertEqual(magnet?.magnetName, "[Marsh] Rain [01-12]"); XCTAssertEqual(magnet?.absoluteString.hasSuffix("&tr=udp%3A%2F%2Ft.test%3A80"), true)
+        XCTAssertEqual(Links.expand("https://x.com/My%20[x]%20[09-10].zip").map(\.absoluteString), ["https://x.com/My%20%5Bx%5D%2009.zip", "https://x.com/My%20%5Bx%5D%2010.zip"])
+    }
+
     func testToolErrorsAreReadable() {
         XCTAssertEqual(EngineRoom.explain("WARNING: x\nERROR: [youtube] dQw4w9WgXcQ: Private video. Sign in").text, "The site says: Private video. Sign in")
         XCTAssertEqual(EngineRoom.explain("ERROR: Unsupported URL: https://x").text, "No downloadable video was found on this page.")
         XCTAssertTrue(EngineRoom.explain("ERROR: Unsupported URL: https://x").isUnknownPage)
         XCTAssertEqual(EngineRoom.explain("ERROR: [youtube] a-b_c1: Sign in to confirm your age. Use --cookies-from-browser or --cookies. See  https://x").text, "The site says: Sign in to confirm your age")
+        // The reason, and not what follows from it. In the middle of these lines, it goes back to the beginning.
+        func trouble(_ why: String, _ rest: String) -> EngineRoom.Problem { EngineRoom.explain("ERROR: \r[download] Got error: \(why). Giving up after 10 retries\nERROR: \(rest)\n") }
+        let gone = trouble("HTTP Error 404: Not Found", "fragment 11 not found, unable to continue")
+        XCTAssertEqual(gone.text, "The site says: HTTP Error 404: Not Found")
+        XCTAssertEqual(gone.code, 404)
+        XCTAssertFalse(gone.isTemporary)
+        for why in ["('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))", "50000 bytes read, 100000 more expected", "HTTPConnection(host='x', port=80): Failed to establish a new connection: [Errno 65] No route to host", "HTTP Error 503: Service Unavailable", "HTTP Error 429: Too Many Requests"] {
+            XCTAssertTrue(trouble(why, "Unable to download video: [Errno 2] No such file or directory: '/x/video.0.mp4.part-Frag9'").isTemporary, why)
+        }
+        XCTAssertFalse(EngineRoom.explain("ERROR: unable to download video data: HTTP Error 403: Forbidden").isTemporary)
     }
 
     func testReadingWhatYtDlpFound() throws {
@@ -395,8 +556,8 @@ final class ParsingTests: XCTestCase {
 
     /// If a page comes in place of a file, the link has been used up. Shops have links that lead to nothing but a question.
     func testLinksToPages() {
-        for page in ["https://x.com", "https://x.com/", "https://x.com/?", "https://x.com/about.html?a=1", "https://x.com/a/b.XHTML"] { XCTAssertTrue(URL(string: page)!.isPageItself, page) }
-        for file in ["https://x.com/?download_file=12&key=a", "https://x.com?wpdmdl=7", "https://x.com/get", "https://x.com/a.zip", "https://x.com/html/a"] { XCTAssertFalse(URL(string: file)!.isPageItself, file) }
+        for page in ["https://x.com", "https://x.com/", "https://x.com/?", "https://x.com/about.html?a=1", "https://x.com/a/b.XHTML", "https://x.com/caf%E9.html"] { XCTAssertTrue(URL(string: page)!.isPageItself, page) }
+        for file in ["https://x.com/?download_file=12&key=a", "https://x.com?wpdmdl=7", "https://x.com/get", "https://x.com/a.zip", "https://x.com/html/a", "https://x.com/caf%E9.zip"] { XCTAssertFalse(URL(string: file)!.isPageItself, file) }
     }
 
     func testPiecesThatLookWrong() {
@@ -489,6 +650,49 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(stop, at(2, 7))
     }
 
+    /// Runs that begin in the evening, and Macs that are only looked at again after midnight.
+    func testSchedulesAcrossMidnight() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Europe/Berlin")!
+        func at(_ day: Int, _ h: Int, _ m: Int = 0) -> Date { calendar.date(from: DateComponents(year: 2026, month: 3, day: day, hour: h, minute: m))! } // 1 March 2026 is a Sunday
+        var s = Schedule()
+        s.isOn = true; s.start = 23 * 60; s.stop = 7 * 60
+        func start(_ last: Date, _ now: Date) -> Date? { s.start(after: last, until: now, calendar: calendar) }
+        func stop(_ last: Date, _ now: Date) -> Date? { s.stop(after: last, until: now, calendar: calendar) }
+        func next(_ now: Date) -> Date? { s.next(after: now, calendar: calendar) }
+        XCTAssertEqual(start(at(2, 22, 30), at(3, 0, 30)), at(2, 23), "asleep when it was due")
+        XCTAssertNil(start(at(2, 23), at(3, 0, 30)), "only once")
+        XCTAssertEqual(start(at(2, 22, 30), at(3, 9)), at(2, 23)); XCTAssertEqual(stop(at(2, 22, 30), at(3, 9)), at(3, 7), "the later one counts")
+        XCTAssertEqual(stop(at(2, 23, 30), at(4, 9)), at(4, 7), "the last one")
+        s.stop = nil
+        XCTAssertEqual(start(at(2, 22, 30), at(3, 8)), at(2, 23))
+        s.start = 20 * 60; s.stop = 23 * 60
+        XCTAssertEqual(stop(at(2, 22), at(3, 9)), at(2, 23))
+        XCTAssertNil(start(at(2, 22), at(3, 9)))
+        // Over a weekend without runs: 6 March is a Friday.
+        s.days = [2, 3, 4, 5, 6]
+        XCTAssertEqual(stop(at(6, 22), at(9, 9)), at(6, 23))
+        XCTAssertNil(stop(at(7, 22), at(9, 9)))
+        s.days = []
+        XCTAssertNil(start(at(1, 0), at(9, 9))); XCTAssertNil(stop(at(1, 0), at(9, 9))); XCTAssertNil(next(at(1, 0)))
+
+        // Every hour, from Monday evening until Tuesday morning.
+        s.days = [2]; s.start = 22 * 60; s.stop = 6 * 60; s.every = 60
+        let from = at(1, 12), runs = (1...48 * 60).compactMap { start(from.addingTimeInterval(Double($0 - 1) * 60), from.addingTimeInterval(Double($0) * 60)) }
+        XCTAssertEqual(runs, [at(2, 22), at(2, 23)] + (0...5).map { at(3, $0) })
+        XCTAssertEqual([at(2, 21), at(2, 22), at(2, 23, 30), at(3, 4, 59)].map(next), [at(2, 22), at(2, 23), at(3, 0), at(3, 5)])
+        XCTAssertNil(next(at(3, 5)), "over at six, and not before next Monday")
+        XCTAssertEqual(start(at(2, 12), at(3, 3, 30)), at(3, 3))
+        XCTAssertNil(start(at(3, 5, 59), at(3, 6)))
+        // Around the clock.
+        s.days = [1, 2, 3, 4, 5, 6, 7]; s.start = 7 * 60; s.stop = 7 * 60; s.every = 8 * 60
+        XCTAssertEqual([at(2, 8), at(2, 16), at(2, 23), at(3, 6)].map(next), [at(2, 15), at(2, 23), at(3, 7), at(3, 7)])
+        XCTAssertEqual(start(at(2, 20), at(3, 2)), at(2, 23))
+        // In the night of 29 March, there is no half past two.
+        s.every = nil; s.start = 150; s.stop = 420
+        XCTAssertNotNil(start(at(29, 1, 59), at(29, 3, 30))); XCTAssertNil(start(at(29, 3, 30), at(29, 6)))
+    }
+
     func testSiteRules() {
         var s = Settings()
         s.connections = 16
@@ -498,6 +702,20 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(s.connections(for: "a.slow.EXAMPLE.com"), 1)
         XCTAssertEqual(s.connections(for: "notexample.com"), 16)
         XCTAssertEqual(s.connections(for: nil), 16)
+    }
+
+    /// The browser only knows "example.com" and "zip", but people write that in many ways.
+    func testWebsitesAndTypesThatSomebodyHasWritten() throws {
+        for (text, sites) in [("bank.com", ["bank.com"]), ("https://www.Bank.com/login?a=1#b", ["bank.com"]), ("*.bank.com, .shop.example;intranet\nhttp://kim:key@192.168.1.5:8080/", ["bank.com", "shop.example", "intranet", "192.168.1.5"]),
+                              ("müller.de", ["xn--mller-kva.de"]), ("http://[::1]:3000/", ["[::1]"]), ("bank.com. www.bank.com bank.com", ["bank.com"]), ("*bank* * . https://", []), ("", [])] {
+            XCTAssertEqual(Settings.websites(in: text), sites, text)
+        }
+        XCTAssertEqual(Settings.types(in: "zip .RAR *.7z,iso;zip"), ["zip", "rar", "7z", "iso"])
+        // Older versions have kept it the way it was written. A name that has worked until now still means the same.
+        let old = try JSONDecoder().decode(Settings.self, from: Data(#"{"skipHosts":["https://bank.com/","*.shop.example","www.rain.example","*bank*"],"skipExtensions":[".zip","*.iso","rar"],"sites":[{"id":"6B29FC40-CA47-1067-B31D-00DD010662DA","host":"https://Example.com/","connections":2}]}"#.utf8))
+        XCTAssertEqual(old.skipHosts, ["bank.com", "shop.example", "www.rain.example"])
+        XCTAssertEqual(old.skipExtensions, ["zip", "iso", "rar"])
+        XCTAssertEqual(old.connections(for: "dl.example.com"), 2)
     }
 
     func testImportingAndExportingLists() {
@@ -516,6 +734,13 @@ final class ParsingTests: XCTestCase {
         let record = Record(request: offer.request, page: offer.page, name: "one.zip", folder: URL(fileURLWithPath: "/tmp"), category: "other", part: URL(fileURLWithPath: "/tmp/x"))
         XCTAssertEqual(String(decoding: Links.export([record], forIDM: false), as: UTF8.self), "https://example.com/one.zip\n")
         XCTAssertEqual(Links.offers(in: Links.export([record], forIDM: true)).first?.request.referrer, "https://example.com/page?a=1")
+        // In such a list, every address is exactly what it says. Nobody has written a pattern there.
+        let named = "<\r\nhttps://example.com/Show%20[01-12].rar\r\n>\r\n<\r\nmagnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Rain\r\n>\r\n<\r\nfile:///etc/passwd\r\n>\r\n"
+        XCTAssertEqual(Links.offers(in: Data(named.utf8)).map(\.request.url.absoluteString), ["https://example.com/Show%20%5B01-12%5D.rar", "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Rain"])
+        // Links to FTP servers on a saved page, and in a piece of one that was copied.
+        let old = "<html><a href='ftp://example.com/pub/one.zip'>One</a> <a href='https://example.com/two.zip'>two</a> <a href='/three.zip'>three</a> <a href='mailto:a@example.com'>mail</a></html>"
+        XCTAssertEqual(Set(Links.offers(in: Data(old.utf8)).map(\.request.url.absoluteString)), ["ftp://example.com/pub/one.zip", "https://example.com/two.zip"])
+        XCTAssertEqual(Set(Links.copied(text: nil, html: Data(old.utf8), settings: Settings(), desk: ServiceDesk()).map(\.url.absoluteString)), ["ftp://example.com/pub/one.zip", "https://example.com/two.zip"])
     }
 
     func testPagesWithVideos() {
@@ -624,6 +849,18 @@ final class ParsingTests: XCTestCase {
         XCTAssertTrue(info(nil, "1").differs(from: info(nil, "2")))
         XCTAssertFalse(info(nil, nil).differs(from: info("Mon", "1")))
         XCTAssertNil(ContentRange("bytes 0-5/-5")?.total)
+    }
+
+    /// The same rule for files that a queue keeps up to date.
+    func testNewVersionsAreNoticed() {
+        func version(_ date: String?, _ etag: String?, _ size: Int64? = 5) -> FileVersion { FileVersion(etag: etag, lastModified: date, size: size) }
+        XCTAssertFalse(version("Mon", "1").differs(from: version("Tue", "1")), "a server that always says “just now”")
+        XCTAssertFalse(version("Mon", "1").differs(from: version("Mon", "2")), "mirrors")
+        XCTAssertTrue(version("Mon", "1").differs(from: version("Tue", "2")))
+        XCTAssertTrue(version("Mon", "1").differs(from: version("Mon", "1", 6)))
+        XCTAssertTrue(version("Mon", nil).differs(from: version("Tue", nil))); XCTAssertTrue(version("Mon", "1").differs(from: version("Tue", nil)))
+        XCTAssertTrue(version(nil, "1").differs(from: version("Tue", "2"))); XCTAssertFalse(version(nil, "1").differs(from: version(nil, "1")))
+        XCTAssertFalse(version("Mon", "1").differs(from: version(nil, nil, nil)))
     }
 
     func testOddLinksInLists() {

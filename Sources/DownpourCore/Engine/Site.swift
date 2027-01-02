@@ -49,7 +49,7 @@ extension URL {
     }
 
     /// Whoever wants this wants the page, and not a file that it leads to. The front page has no questions: shops give out files as "/?download_file=12".
-    var isPageItself: Bool { path.count < 2 && query?.isEmpty != false || ["htm", "html", "xhtml", "shtml"].contains(pathExtension.lowercased()) }
+    var isPageItself: Bool { path(percentEncoded: true).count < 2 && query?.isEmpty != false || ["htm", "html", "xhtml", "shtml"].contains(FileNaming.fileType(of: FileNaming.last(of: self))) }
 
     /// The same address without "name:password@", and what was there.
     public var separated: (url: URL, user: String?, password: String?) {
@@ -74,6 +74,7 @@ class SessionGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-        if let answer = spec.answer(to: challenge) { completionHandler(.useCredential, answer) } else { completionHandler(.performDefaultHandling, nil) }
+        let (what, login) = spec.reply(to: challenge)
+        completionHandler(what, login)
     }
 }

@@ -123,7 +123,8 @@ struct Finds {
         guard places[key] == nil, !isFull else { return nil }
         var find = find, note = note
         find.id = id
-        if let other, seats[find.name]?.isEmpty == false, seats[other]?.isEmpty != false { find.name = other }
+        // The qualities of a stream make room for it, and that goes for the name as well.
+        if let other, seats[find.name]?.contains(where: { note.inner.isEmpty || !note.inner.contains(ContentFinder.key(list[$0].url)) }) == true, seats[other]?.isEmpty != false { find.name = other }
         note.name = find.name
         list.append(find)
         notes.append(note)
@@ -213,6 +214,12 @@ struct Finds {
         guard !notes[id].isMissing else { return }
         notes[id].isMissing = true
         followUp(id)
+    }
+
+    /// It is something else than it seemed, and will be added as that. So its addresses have to be free, and it never comes back.
+    mutating func giveUp(_ id: Int) {
+        lose(id)
+        places = places.filter { $0.value != id }
     }
 
     /// It is there after all.

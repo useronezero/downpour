@@ -94,13 +94,8 @@ extension ServiceLine {
 
     /// A direct address. It has to lead to the web, and one with the key in it isn't one that may be kept or shown.
     func address(_ raw: String?) -> URL? {
-        guard let raw, let url = Self.url(raw), ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host?.isEmpty == false, key.isEmpty || !raw.contains(key) else { return nil }
+        guard let raw, let url = Links.url(raw), ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host?.isEmpty == false, key.isEmpty || !raw.contains(key) else { return nil }
         return url
-    }
-    /// If there is a single space or umlaut left in an address, `URL` encodes all of it, also what is encoded already.
-    private static func url(_ raw: String) -> URL? {
-        let fine = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?#@!$&'()*+,;=%")
-        return URL(string: raw, encodingInvalidCharacters: false) ?? raw.addingPercentEncoding(withAllowedCharacters: fine).flatMap { URL(string: $0, encodingInvalidCharacters: false) } ?? URL(string: raw)
     }
 
     /// - Parameters:
@@ -122,6 +117,9 @@ extension ServiceProblem.Kind {
 }
 
 extension LinkService {
+    /// Most only have addresses, and those don't last.
+    func keeps(_ ticket: String) -> Bool { false }
+
     /// Keeps asking until it is there. A file that was ready once may have to be fetched again before the service can say where it is,
     /// and whoever goes on with a download has to wait for that.
     func wait(for first: ServiceAnswer, atMost seconds: Double = 300, _ again: (String) async throws -> ServiceAnswer) async throws -> [RemoteFile] {
@@ -132,7 +130,7 @@ extension LinkService {
             try await Task.sleep(for: .seconds(work.pause))
             answer = try await again(ticket)
         }
-        guard case .ready(_, let files) = answer else { throw ServiceProblem(.later) }
+        guard case .ready(_, let files, _) = answer else { throw ServiceProblem(.later) }
         return files
     }
 
@@ -150,14 +148,17 @@ extension LinkService {
     }
 
     /// A torrent is finished, but not all of its files can be fetched. That may take another moment, or some of them never can.
-    /// - Returns: the ticket to ask with again, or nil after a minute, because what there is has to do then.
-    func patience(_ ticket: String) -> String? {
+    /// - Parameter count: how many can be by now. Each that is added is a sign that there are more to come.
+    /// - Returns: the ticket to ask with again, or nil after a minute, because what there is has to do then. Without any it is worth waiting longer.
+    func patience(_ ticket: String, has count: Int) -> String? {
         var t = ServiceTicket(ticket)
         let now = Int(Date().timeIntervalSince1970)
-        if let since = t["short"].flatMap(Int.init) { return (0..<60).contains(now - since) ? ticket : nil }
-        t["short"] = "\(now)"
+        if let since = t["short"].flatMap(Int.init), count <= t["had"].flatMap(Int.init) ?? count { return (-60..<(count == 0 ? 300 : 60)).contains(now - since) ? ticket : nil }
+        (t["short"], t["had"]) = ("\(now)", "\(count)")
         return t.text
     }
+    /// It is finished, and even after that there is nothing to fetch. By then, a ticket is so old that the next try begins anew.
+    var noFiles: ServiceProblem { ServiceProblem(.gone, "\(id.name) says that it is done, but has no files for you. Trying again adds it once more.") }
 
     /// Something isn't in any list. It may just be on its way from one to another, so that only counts the second time.
     func missing(_ ticket: ServiceTicket, _ work: ServiceAnswer.Work) throws -> ServiceAnswer {
@@ -246,11 +247,15 @@ extension TorrentSource {
 
 /// Keeps things apart that a service doesn't want too soon after each other. The first one doesn't have to wait.
 actor Turns {
-    private var free: [String: Date] = [:]
+    private var free: [String: ContinuousClock.Instant] = [:], line: [String: [UUID]] = [:]
+    /// Everybody in the order in which they have come. Whoever gives up waiting leaves the line, and takes no turn.
     func take(_ name: String, every seconds: Double) async throws {
-        let now = Date(), turn = max(now, free[name] ?? now)
-        free[name] = turn.addingTimeInterval(seconds)
-        if turn > now { try await Task.sleep(for: .seconds(turn.timeIntervalSince(now))) }
+        let me = UUID()
+        line[name, default: []].append(me)
+        defer { line[name]?.removeAll { $0 == me } }
+        try Task.checkCancellation()
+        while let at = free[name], at > .now || line[name]?.first != me { try await Task.sleep(until: max(at, .now + .milliseconds(50)), clock: .continuous) }
+        free[name] = .now + .seconds(seconds)
     }
 }
 

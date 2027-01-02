@@ -145,6 +145,16 @@ public struct RequestSpec: Codable, Equatable, Sendable {
         return URLCredential(user: login.user, password: password, persistence: .forSession)
     }
 
+    /// What to tell macOS when somebody wants to know who is asking.
+    func reply(to challenge: URLAuthenticationChallenge) -> (URLSession.AuthChallengeDisposition, URLCredential?) {
+        if let login = answer(to: challenge) { return (.useCredential, login) }
+        // Windows servers offer Kerberos first, and a name and a password after that. Unless it is turned down, macOS never gets that far. Whoever hasn't given a name may
+        // well be known there by other means.
+        let space = challenge.protectionSpace
+        if space.authenticationMethod == NSURLAuthenticationMethodNegotiate, !space.isProxy(), logins.contains(where: { $0.site == Site(space) && $0.password != nil }) { return (.rejectProtectionSpace, nil) }
+        return (.performDefaultHandling, nil)
+    }
+
     /// The same visitor asking for something else. What was meant for one server is of no concern to another.
     /// Cookies and logins can stay, because each knows where it belongs.
     public func aimed(at other: URL, from page: URL? = nil) -> RequestSpec {
@@ -192,6 +202,10 @@ public enum DownloadError: Error, Equatable, Codable, Sendable {
     case service(String)
     /// The file host wants a password for this very file.
     case passwordRequired
+    /// The unfinished file isn't where it was. Somebody has renamed or moved its folder, or has thrown it away.
+    case partGone(file: String, folder: String)
+    /// Instead of the file: that somebody has to sign in first, or that it isn't there any more. Many servers send that as if all were well.
+    case sentPage
 
     public var message: String {
         switch self {
@@ -216,6 +230,8 @@ public enum DownloadError: Error, Equatable, Codable, Sendable {
         case .protected: return "This video is protected by DRM and can’t be downloaded."
         case .unsupported(let why), .service(let why): return why
         case .passwordRequired: return "This file has a password."
+        case .partGone(let file, let folder): return "“\(file)” isn’t in “\(folder)” any more. Put it back and try again, or start over."
+        case .sentPage: return "The server sent a web page instead of the file."
         }
     }
 
@@ -224,5 +240,5 @@ public enum DownloadError: Error, Equatable, Codable, Sendable {
 
     /// The same link will never work, but a new link to the same file would.
     public var needsFreshLink: Bool { if case .linkExpired = self { return true } else { return self == .differentFile } }
-    public var needsRestart: Bool { [.fileChanged, .cannotResume, .damaged].contains(self) }
+    public var needsRestart: Bool { if case .partGone = self { return true } else { return [.fileChanged, .cannotResume, .damaged].contains(self) } }
 }

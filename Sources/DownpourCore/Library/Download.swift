@@ -56,7 +56,8 @@ public struct Record: Codable, Identifiable, Equatable, Sendable {
     /// What the user should know about it, such as that it has another quality than they had chosen.
     public var note: String?
 
-    public var file: URL { folder.appendingPathComponent(name) }
+    /// Said like this even where it is a folder. Otherwise the disk would be asked each time, and one in the network can take minutes to answer.
+    public var file: URL { folder.appendingPathComponent(name, isDirectory: false) }
 
     init(id: UUID = UUID(), request: RequestSpec, source: MediaSource? = nil, page: URL? = nil, name: String, folder: URL, category: String, part: URL) {
         self.id = id; self.request = request; self.source = source; self.page = page
@@ -107,11 +108,14 @@ public struct FileVersion: Codable, Equatable, Sendable {
     public var etag: String?
     public var lastModified: String?
     public var size: Int64?
+    /// What the server calls it, unless that was in doubt. One that calls everything a page does so again the next time.
+    public var type: String?
 
     /// False when there is nothing to compare, because fetching a file again for no reason is worse.
     func differs(from now: FileVersion) -> Bool {
         if let size, let other = now.size, size != other { return true }
-        if let lastModified, let other = now.lastModified { return lastModified != other }
+        // Some servers always say "just now", and mirrors can disagree about the date or the ETag of the very same file.
+        if let lastModified, let other = now.lastModified { return lastModified != other && (etag == nil || now.etag == nil || etag != now.etag) }
         if let etag, let other = now.etag { return etag != other }
         return false
     }
@@ -142,6 +146,10 @@ public final class Download: Identifiable {
     func notePace() { pace = (live.speed, live.eta) }
     /// What the server says it is.
     public internal(set) var mime: String?
+    /// A web page is coming where a file should be, and nobody has said that they want it. If it is none after all, everything is fine.
+    @ObservationIgnored var isPageInstead = false
+    /// It is being copied to another disk, where its folder is.
+    public internal(set) var isMoving = false
     /// Started in the background while the user is still being asked about it.
     public internal(set) var isProvisional = false
     @ObservationIgnored var job: (any DownloadJob)?
@@ -156,6 +164,8 @@ public final class Download: Identifiable {
     /// What had arrived and how far a service was when there was last something new, and when that was. The clock stands still while the
     /// Mac is asleep.
     @ObservationIgnored var news: (received: Int64, share: Double?, at: Double) = (0, nil, 0)
+    /// When its job was started, by the same clock.
+    @ObservationIgnored var begun = 0.0
     /// Nothing has happened to it for hours, although it is running: nobody has the torrent any more, or there is no network.
     @ObservationIgnored var isStuck = false
     /// The record as it would be if the job ended now.

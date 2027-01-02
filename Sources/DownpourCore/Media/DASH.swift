@@ -13,6 +13,9 @@ public struct DASHManifest {
         public var height: Int?
         public var frameRate: Double?
         public var language: String?
+        /// 2 if the manifest calls it the main one, 1 if it says nothing, and 0 for a dub, a commentary and the like.
+        var standing = 1
+        var channels = 2
         public var isProtected: Bool
         var parts: [StreamPlan.Part]
         /// The whole track is a single file, so it can be fetched in byte ranges.
@@ -74,8 +77,12 @@ public struct DASHManifest {
         }
         for (n, i) in clear.enumerated() where line.count > 1 {
             var parts = Array(feature[n].parts.prefix(1))
-            // A piece at the border can be in both.
-            for period in line { let last = parts.last; parts += period[n].parts.dropFirst().drop { $0 == last } }
+            // A piece at the border can be in both. What one of them only guesses, the next one knows.
+            for period in line {
+                let next = period[n].parts.dropFirst()
+                if let a = parts.last, let b = next.first, (a.url, a.isHead) == (b.url, b.isHead), a.range == b.range { parts.removeLast() }
+                parts += next
+            }
             representations[i].parts = parts
         }
         isPartial = lengths.reduce(0, +) * 0.9 > duration
@@ -88,7 +95,7 @@ public struct DASHManifest {
         var representations: [Representation] = []
         let periodBase = Self.base(period, root)
         for set in period.all("AdaptationSet") {
-            let setBase = Self.base(set, periodBase)
+            let setBase = Self.base(set, periodBase), roles = Set((set.all("Role") + set.all("Accessibility")).compactMap { $0.value("value")?.lowercased() })
             for r in set.all("Representation") where room > 0 {
                 func inherited(_ name: String) -> String? { r.value(name) ?? set.value(name) }
                 let mime = inherited("mimeType") ?? ""
@@ -100,7 +107,7 @@ public struct DASHManifest {
                     id: r.value("id") ?? "\(representations.count)", kind: kind, mime: mime, codecs: codecs,
                     bandwidth: (Int(r.value("bandwidth") ?? "") ?? 0).clamped(to: 0...10_000_000_000), width: inherited("width").flatMap(Int.init),
                     height: inherited("height").flatMap(Int.init), frameRate: inherited("frameRate").flatMap(Self.fraction),
-                    language: set.value("lang"),
+                    language: set.value("lang"), standing: !roles.isDisjoint(with: Self.extras) ? 0 : roles.contains("main") ? 2 : 1, channels: Self.channels((r.all("AudioChannelConfiguration") + set.all("AudioChannelConfiguration")).first?.value("value")),
                     isProtected: [period.parent as? XMLElement, period, set, r].contains { $0?.all("ContentProtection").isEmpty == false }, parts: [])
                 let baseURL = Self.base(r, setBase)
                 let levels = [period, set, r]
@@ -123,7 +130,7 @@ public struct DASHManifest {
     /// Vimeo says the same things in a format of its own. The beginning of each track is written right into it.
     private mutating func readVimeo(_ data: Data, _ base: URL) throws {
         guard let top = try? JSONSerialization.jsonObject(with: data) as? [String: Any], top["video"] is [Any] || top["audio"] is [Any] else { throw DownloadError.unsupported("This playlist couldn’t be understood.") }
-        func place(_ path: Any?, _ parent: URL) -> URL { (path as? String).flatMap { $0.isEmpty ? nil : URL(string: $0, relativeTo: parent)?.absoluteURL } ?? parent }
+        func place(_ path: Any?, _ parent: URL) -> URL { (path as? String).flatMap { $0.isEmpty ? nil : Links.url($0, relativeTo: parent) } ?? parent }
         let root = place(top["base_url"], base)
         for (key, kind) in [("video", Representation.Kind.video), ("audio", .audio)] {
             for t in (top[key] as? [[String: Any]] ?? []).prefix(200) {
@@ -158,8 +165,19 @@ public struct DASHManifest {
     /// or ffmpeg.
     func bestAudio(for v: Representation?) -> Representation? {
         let all = representations.filter { $0.kind == .audio && !$0.isProtected }, fitting = all.filter { v == nil || $0.mime.contains("webm") == v!.mime.contains("webm") }
-        return (fitting.isEmpty && Tool.find("ffmpeg") != nil ? all : fitting).max { $0.bandwidth < $1.bandwidth }
+        let list = fitting.isEmpty && Tool.find("ffmpeg") != nil ? all : fitting
+        // The film's own language is that of the main sound, or else of the first. The highest bitrate can be that of a dub by chance, so it only decides in the
+        // end. Surround sound is three times the size, and some players can't play it at all.
+        let language = list.max { $0.standing < $1.standing }?.language
+        func rank(_ r: Representation) -> (Int, Int, Int, Int) { (min(r.standing, 1), r.language == language ? 1 : 0, r.channels <= 2 ? 1 : 0, r.bandwidth) }
+        return list.max { rank($0) < rank($1) }
     }
+
+    /// What isn't simply the sound of the film. The numbers stand for help for those who see or hear badly, and for commentaries.
+    private static let extras: Set<String> = ["dub", "commentary", "description", "alternate", "supplementary", "enhanced-audio-intelligibility", "emergency", "karaoke", "1", "2", "3", "4", "5"]
+
+    /// Dolby has four digits, with a bit for each loudspeaker. Everybody else has a small number.
+    private static func channels(_ s: String?) -> Int { s.flatMap { $0.count == 4 ? Int($0, radix: 16)?.nonzeroBitCount : Int($0) } ?? 2 }
 
     // MARK: Segments
 
@@ -192,34 +210,36 @@ public struct DASHManifest {
                 }
                 rest = rest[rest.index(after: b)...]
             }
-            return URL(string: out + rest, relativeTo: base)?.absoluteURL
+            return Links.url(out + rest, relativeTo: base)
         }
 
         var parts: [StreamPlan.Part] = []
         if let start = attribute("initialization"), let url = expand(start, number: 0, time: 0) { parts.append(.init(url: url, isHead: true)) }
+        // For a computer, 18.018 / 2.002 is a little more than 9. But no piece lasts only a few milliseconds.
+        let seconds = duration - 0.005
 
         if let timeline = templates.reversed().compactMap({ $0.all("SegmentTimeline").first }).first {
             var now: Int64 = 0, number = first
             let entries = timeline.all("S")
-            let end = (Int64(checked: (duration * timescale).rounded(.up)) ?? 0).plus(time(attribute("presentationTimeOffset")) ?? 0)
+            let end = (Int64(checked: (seconds * timescale).rounded(.up)) ?? 0).plus(time(attribute("presentationTimeOffset")) ?? 0)
             for (i, s) in entries.enumerated() {
                 if let t = time(s.value("t")) { now = t }
                 guard let d = time(s.value("d")), d > 0 else { continue }
                 var repeats = Int(s.value("r") ?? "") ?? 0
+                let isOpen = repeats < 0 && i + 1 == entries.count
                 if repeats < 0 { // "until the next entry"
                     let until = i + 1 < entries.count ? time(entries[i + 1].value("t")) ?? end : end
                     repeats = max(0, Int(until.plus(-now) / d + (until.plus(-now) % d > 0 ? 1 : 0)) - 1)
                 }
-                for _ in 0...min(repeats, most) where parts.count < most {
-                    if let url = expand(media, number: number, time: now) { parts.append(.init(url: url, duration: Double(d) / timescale)) }
+                for n in 0...min(repeats, most) where parts.count < most {
+                    if let url = expand(media, number: number, time: now) { parts.append(.init(url: url, duration: Double(d) / timescale, isGuess: isOpen && n == repeats)) }
                     now = now.plus(d); number += 1
                 }
             }
         } else if let d = attribute("duration").flatMap(Double.init)?.within(0...1e12), d > 0 {
-            let length = d / timescale
-            let count = Int((duration / length).rounded(.up).within(0...Double(most)))
+            let length = d / timescale, count = duration > 0 ? Int((seconds / length).rounded(.up).within(1...Double(most))) : 0
             for i in 0..<count {
-                if let url = expand(media, number: first + i, time: Int64(Double(i) * d)) { parts.append(.init(url: url, duration: length)) }
+                if let url = expand(media, number: first + i, time: Int64(Double(i) * d)) { parts.append(.init(url: url, duration: length, isGuess: i == count - 1)) }
             }
         }
         return parts
@@ -232,12 +252,12 @@ public struct DASHManifest {
         }
         var parts: [StreamPlan.Part] = []
         if let i = list.all("Initialization").first {
-            let url = i.value("sourceURL").flatMap { URL(string: $0, relativeTo: base)?.absoluteURL } ?? base
+            let url = i.value("sourceURL").flatMap { Links.url($0, relativeTo: base) } ?? base
             parts.append(.init(url: url, range: range(i.value("range")), isHead: true))
         }
         let length = ((Double(list.value("duration") ?? "") ?? 0) / (Double(list.value("timescale") ?? "") ?? 1)).within(0...longest)
         for s in list.all("SegmentURL") {
-            let url = s.value("media").flatMap { URL(string: $0, relativeTo: base)?.absoluteURL } ?? base
+            let url = s.value("media").flatMap { Links.url($0, relativeTo: base) } ?? base
             parts.append(.init(url: url, range: range(s.value("mediaRange")), duration: length))
         }
         return parts
@@ -247,7 +267,7 @@ public struct DASHManifest {
 
     private static func base(_ e: XMLElement, _ parent: URL) -> URL {
         guard let text = e.all("BaseURL").first?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return parent }
-        return URL(string: text, relativeTo: parent)?.absoluteURL ?? parent
+        return Links.url(text, relativeTo: parent) ?? parent
     }
 
     private static func fraction(_ s: String) -> Double? {

@@ -173,6 +173,8 @@ actor EngineRoom {
         var isUnknownPage = false
         /// A bad connection or a busy server. Later it may well work.
         var isTemporary = false
+        /// What the server has answered instead, if that was the reason.
+        var code: Int?
 
         var asDownloadError: DownloadError { isTemporary ? .network(text) : .unsupported(text) }
     }
@@ -196,7 +198,7 @@ actor EngineRoom {
             try await ready()
             let work = SharedWork { () -> Data in
                 let result = try await Self.attempt(page, as: visitor) { try await Self.run(page, as: $0, ["-J", "--no-warnings", "--socket-timeout", "15"] + options, deadline: 120) }
-                guard result.status == 0, result.output.count > 2 else { throw Self.explain(result.errors) }
+                guard Self.isAnswer(result), result.output.count > 2 else { throw Self.explain(result.errors) }
                 return result.output
             }
             asking[key] = work
@@ -222,10 +224,29 @@ actor EngineRoom {
             return try await body(visitor)
         }
         let result = try await body(visitor)
-        if result.status == 0 || explain(result.errors).isUnknownPage { return result }
+        if isAnswer(result) || explain(result.errors).isUnknownPage { return result }
         // Cookies can also be in the way.
         let other = try await body(nil)
-        return other.status == 0 ? other : result
+        return isAnswer(other) ? other : result
+    }
+
+    /// Whether it has found something out. A photo among the videos of a post counts as a failure, but the videos are there all the same.
+    private static func isAnswer(_ result: Tool.Result) -> Bool {
+        if result.status == 0 { return true }
+        guard result.output.first == UInt8(ascii: "{"), let info = (try? JSONSerialization.jsonObject(with: result.output)) as? [String: Any] else { return false }
+        return [info["formats"], info["entries"]].contains { ($0 as? [Any])?.contains { ($0 as? [String: Any])?.isEmpty == false } == true }
+    }
+
+    /// What to ask when one video is wanted. A post on Instagram can begin with photos, and comes as a whole anyway.
+    static func oneVideo(on page: URL) -> [String] {
+        let isPost = ["instagram.com", "www.instagram.com"].contains(page.host?.lowercased()) && page.pathComponents.contains("p")
+        return ["--no-playlist", "--playlist-items", isPost ? "1:20" : "1"]
+    }
+
+    /// The first of several that there is something to play of, and its number on the page.
+    static func firstVideo(in answer: [String: Any]) -> (info: [String: Any], item: Int) {
+        let all = (answer["entries"] as? [Any] ?? []).enumerated().compactMap { n, e in (e as? [String: Any]).map { (info: $0, item: ($0["playlist_index"] as? NSNumber)?.intValue ?? n + 1) } }
+        return all.first { ($0.info["formats"] as? [Any])?.isEmpty == false } ?? all.first ?? (answer, 1)
     }
 
     static func isYouTube(_ page: URL) -> Bool { ["youtube.com", "youtu.be"].contains { page.host?.lowercased() == $0 || page.host?.lowercased().hasSuffix("." + $0) == true } }
@@ -311,11 +332,15 @@ actor EngineRoom {
 
     /// yt-dlp's last error line, without its prefixes.
     static func explain(_ errors: String) -> Problem {
-        guard let line = errors.split(whereSeparator: \.isNewline).last(where: { $0.contains("ERROR") }) else { return Problem(text: "This page couldn’t be read.") }
+        // Some of them go back to the beginning of the line first.
+        let lines = errors.replacingOccurrences(of: "\r", with: "").split(whereSeparator: \.isNewline).filter { $0.contains("ERROR") }
+        // What comes after this one is only that it couldn't go on.
+        guard let line = lines.last(where: { $0.contains("] Got error: ") }) ?? lines.last else { return Problem(text: "This page couldn’t be read.") }
         // It can repeat what a page says, at any length.
         var text = String(line.prefix(600))
         if let r = text.range(of: "ERROR: ") { text = String(text[r.upperBound...]) }
         if text.hasPrefix("["), let i = text.firstIndex(of: "]") { text = text[text.index(after: i)...].trimmingCharacters(in: .whitespaces) }
+        if text.hasPrefix("Got error: ") { text.removeFirst(11) }
         // The site's own number for the video.
         if let i = text.firstIndex(of: ":"), text[text.index(after: i)...].hasPrefix(" "), text[..<i].allSatisfy({ $0.isLetter || $0.isNumber || "-_".contains($0) }), text[..<i].count >= 6 || text[..<i].contains(where: \.isNumber) {
             text = String(text[text.index(i, offsetBy: 2)...])
@@ -323,11 +348,13 @@ actor EngineRoom {
         if text.contains("Unsupported URL") { return Problem(text: "No downloadable video was found on this page.", isUnknownPage: true) }
         // Vimeo, for one, checks whether it is talking to a browser. yt-dlp says that it takes a login, but in the browser everybody can watch. The extension sees what the browser gets.
         if text.contains("impersonat") || text.contains("TLS fingerprint") || text.contains("web client only works when logged-in") || text.localizedCaseInsensitiveContains("cloudflare") { return Problem(text: "This site only lets browsers in. Play the video in your browser, and click Download there.") }
-        let isTemporary = ["TransportError", "HTTP Error 5", "HTTP Error 429", "timed out", "Connection reset", "Connection refused", "Connection aborted", "getaddrinfo", "Failed to resolve", "nodename nor servname", "Network is unreachable", "IncompleteRead", "SSLError", "UNEXPECTED_EOF"].contains(where: line.prefix(4000).contains)
+        let start = String(line.prefix(4000)), code = start.range(of: #"(?<=HTTP Error )\d{3}"#, options: .regularExpression).flatMap { Int(start[$0]) }
+        // It only tries again what may work the next time, so what it has given up is still that.
+        let isTemporary = code.map { !DownloadError.http($0).isPermanent } ?? ["] Got error: ", "TransportError", "timed out", "Connection reset", "Connection refused", "Connection aborted", "Failed to establish a new connection", "getaddrinfo", "Failed to resolve", "nodename nor servname", "Network is unreachable", "IncompleteRead", "SSLError", "UNEXPECTED_EOF"].contains(where: start.contains)
         if text.localizedCaseInsensitiveContains("drm") { return Problem(text: DownloadError.protected.message) }
         // Its advice is for people who use it in Terminal.
-        for tail in ["; please report", ". Use --", " Use --", ". See  http", ". See http", ". Install ", " (caused by"] { if let r = text.range(of: tail) { text = String(text[..<r.lowerBound]) } }
-        return Problem(text: isTemporary ? "The site can’t be reached at the moment." : "The site says: " + String(text.prefix(220)), isTemporary: isTemporary)
+        for tail in ["; please report", ". Use --", " Use --", ". See  http", ". See http", ". Install ", " (caused by", ". Giving up after"] { if let r = text.range(of: tail) { text = String(text[..<r.lowerBound]) } }
+        return Problem(text: isTemporary ? "The site can’t be reached at the moment." : "The site says: " + String(text.prefix(220)), isTemporary: isTemporary, code: code)
     }
 }
 

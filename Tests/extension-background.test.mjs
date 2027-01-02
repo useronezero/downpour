@@ -182,6 +182,19 @@ test('in Firefox, a script is stopped before its request is sent', async () => {
   await go('/typed.zip', { originUrl: undefined }); assert.deepEqual([asked[0], b.told.findLast(m => m.type === 'download')].map(m => [m.page, m.referrer]), [[page, page], ['', '']]);
 });
 
+test('in Firefox, the app is asked once for each click, also if it says no', async () => {
+  const url = 'https://files.test/get/setup.zip', shape = 'files.test/get/setup.zip';
+  for (const kind of ['page', 'refused', 'other']) {
+    const b = await start({ isFirefox: true, saved: { firsts: { [shape]: 0 } }, app: m => m.type === 'download' ? { taken: false, kind } : {} }), sofar = async () => { await sleep(10); return [b.told.filter(m => m.type === 'download').length, b.saved.firsts[shape]]; };
+    const click = () => b.ask({ type: 'catch', url, isClick: true }), go = () => b.heard.onBeforeRequest[0]({ url, method: 'GET', type: 'main_frame', tabId: 1, originUrl: page });
+    assert.equal(await click(), false); assert.deepEqual([await go(), await sofar()], [{}, [1, 1]], `${kind}: the same once more`);
+    // The next time, it may have the file. That goes for a script as well, which is only heard of on the way there.
+    await go(); assert.deepEqual(await sofar(), [2, 2], `${kind}: a script`); await click(); assert.deepEqual(await sofar(), [3, 3], `${kind}: another click`);
+    // If it is a file after all, the app gets to ask for it exactly as the browser has.
+    await go(); await b.heard.onHeadersReceived[0]({ requestId: '1', url, method: 'GET', type: 'main_frame', tabId: 1, statusCode: 200, originUrl: page, responseHeaders: [{ name: 'Content-Type', value: 'application/zip' }] }); assert.equal((await sofar())[0], 4, `${kind}: a file`);
+  }
+});
+
 test('without the app, a private window’s download stays private', async () => {
   const tab = { id: 1, url: page, windowId: 5, incognito: true, cookieStoreId: 'firefox-private' }, link = { menuItemId: 'link', linkUrl: 'https://files.test/a.zip' };
   const chrome = await start({ app: null }); await chrome.fire('menu', link, tab);
@@ -333,6 +346,17 @@ test('a page that is loaded ahead brings along what it has found', async () => {
   assert.deepEqual(await listed(b), ['Download 0:06', 'Download 0:10']);
 });
 
+test('a player’s two playlists are one video, however long the browser takes to say whose they are', async () => {
+  const cdn = 'https://cdn.site.test/', app = m => m.type !== 'inspect' ? { taken: true } : { choices: m.url.includes('master') ? [720, 360].map(h => ({ label: `${h}p`, detail: '0:24', source: { hls: { playlist: `${cdn}first/${h}.m3u8` } } })) : m.kind === 'stream' ? [{ label: 'Video', detail: '0:24' }] : [] };
+  for (const ms of [0, 120]) {
+    const b = await start({ app, runs: async () => { await sleep(ms); return [{ frameId: 0, documentId: 'watch', result: 0 }]; } }), its = { documentId: 'watch', parentFrameId: -1 };
+    await b.load({ url: page, type: 'main_frame' }); await b.load({ url: film(1) }); await b.load({ url: 'https://site.test/next', type: 'main_frame' });
+    // The address of the second is a new one each time. Only that it was asked for right after the first says what it is.
+    await b.load({ url: cdn + 'master.m3u8', ...its }); await b.load({ url: cdn + 'second/720.m3u8', ...its }); await sleep(ms + 50);
+    assert.deepEqual(await listed(b, { duration: 24, age: 50 }), ['720p 0:24', '360p 0:24'], `after ${ms} ms`);
+  }
+});
+
 test('what a player’s own service worker fetches is for the page around it', async () => {
   const b = await start({ app: lasts({ 'https://player.test/a.m3u8': 6 }) }); await b.load({ url: 'https://player.test/embed', type: 'sub_frame', frameId: 7 }); await b.load({ url: 'https://player.test/a.m3u8', tabId: -1, frameId: -1, initiator: 'https://player.test' });
   assert.deepEqual(await listed(b), ['Download 0:06']);
@@ -415,6 +439,27 @@ test('what is switched while the app is closed holds when it is back', async () 
   assert.deepEqual(b.told.filter(m => m.type === 'settings').map(({ id, type, ...change }) => change), [{ captureOn: false }, { skipHost: 'bank.test' }]); assert.deepEqual(saved(), [false, ['shop.test', 'bank.test'], []]);
 });
 
+test('a frame that isn’t there yet doesn’t keep the links of the others', async () => {
+  const link = name => ({ url: `https://files.test/${name}.zip`, text: name }), never = new Promise(() => {}), real = globalThis.setTimeout;
+  const found = async hangs => {
+    // The browser waits until every frame has loaded, unless it is told not to. One that hangs says nothing even then.
+    const b = await start({ runs: async ({ target, injectImmediately, func }) => {
+      const id = target.frameIds?.[0] ?? +target.documentIds?.[0]; if (!injectImmediately || hangs && id !== 0) return never;
+      return (target.allFrames ? [0, 7] : [id]).map(frameId => ({ frameId, documentId: `${frameId}`, result: func.name === 'collect' ? [link(frameId ? 'inner' : 'own')] : [page, 5] }));
+    } });
+    await b.load({ url: 'https://player.test/embed', type: 'sub_frame', frameId: 7 });
+    globalThis.setTimeout = (f, ms, ...more) => real(f, ms / 20, ...more); // it would take some seconds
+    await b.fire('menu', { menuItemId: 'page' }, { id: 1, url: page, title: 'A film' });
+    for (let n = 0; n < 200 && !b.told.some(m => m.type === 'links'); n++) await sleep(10); globalThis.setTimeout = real; return b.told.find(m => m.type === 'links')?.links.map(l => l.text);
+  };
+  try { assert.deepEqual(await found(false), ['own', 'inner']); assert.deepEqual(await found(true), ['own']); } finally { globalThis.setTimeout = real; }
+});
+
+test('a page isn’t one of its own links, wherever in it the user is', async () => {
+  const b = await start({ runs: async ({ func }) => [{ frameId: 0, documentId: 'a', result: func.name === 'collect' ? [page, page + '?2', 'https://files.test/a.zip'].map(url => ({ url, text: '' })) : [page, 5] }] });
+  for (const url of [page, page + '#chapter-2']) { b.told.length = 0; await b.fire('menu', { menuItemId: 'page' }, { id: 1, url, title: 'A film' }); await sleep(20); assert.deepEqual(b.told.find(m => m.type === 'links')?.links.map(l => l.url), [page + '?2', 'https://files.test/a.zip'], url); }
+});
+
 test('a search goes on when only the address changes, but not when the user or another page does', async () => {
   const found = n => ({ items: [{ url: `https://site.test/files/${n}.zip`, way: 'link' }], frames: [] }), second = async during => {
     let birth = 5, digs = 0, woken, hasWoken = new Promise(r => { woken = r; });
@@ -441,6 +486,23 @@ test('the next page doesn’t scroll by itself, even if the browser hasn’t sai
   assert.deepEqual([woken, b.told.filter(m => m.type === 'find').map(m => m.done)], [0, [false, true]]);
 });
 
+test('a tab is heard again after a search, once what that has started is silent', async () => {
+  const real = globalThis.setTimeout, after = async ({ begins = true, plays = 1, sounds = 0, then = () => {} }) => {
+    // Something plays when nobody is looking any more: an advert that can be stopped, and perhaps another one after it, or a sound that can't.
+    const tab = { id: 1, url: page, title: 'A film', windowId: 1 }, did = [], b = await start({ tabs: [tab], runs: async ({ func }) => {
+      if (func.name === 'wake') return [{ frameId: 0, result: begins }];
+      if (func.name === 'stopSounds') { did.push('look'); tab.audible = sounds-- > 0; return [{ frameId: 0, result: false }, { frameId: 7, result: plays-- > 0 }]; }
+      return [{ frameId: 0, documentId: 'a', result: func.name === 'dig' ? { items: [], frames: [] } : func.name === 'digPlayers' ? [] : [page, 5] }];
+    } });
+    globalThis.chrome.tabs.update = async (_, { muted }) => { did.push(muted ? 'mute' : 'unmute'); tab.mutedInfo = { muted, extensionId: 'downpour' }; };
+    globalThis.setTimeout = (f, ms, ...more) => real(f, ms / 20, ...more); // it would take many seconds
+    try { b.fire('menu', { menuItemId: 'find' }, tab); for (let n = 0; n < 50 && !did.length; n++) await sleep(10); await then(b); for (let n = 0; n < 300 && !did.includes('unmute'); n++) await sleep(10); await sleep(200); return did.join(); } finally { globalThis.setTimeout = real; }
+  };
+  assert.equal(await after({ plays: 0 }), 'mute,look,unmute'); assert.equal(await after({}), 'mute,look,look,unmute'); assert.equal(await after({ plays: 2 }), 'mute,look,look,look,unmute');
+  assert.equal(await after({ plays: 0, sounds: 99 }), 'mute,look,look,look,look,unmute', 'not for ever'); assert.equal(await after({ begins: false }), 'mute,unmute', 'what the page does by itself is its own business');
+  assert.equal(await after({ then: async b => { await sleep(100); await b.ask({ type: 'theirs' }); } }), 'mute,unmute', 'what the user does all the more');
+});
+
 test('lets a tab be heard again that an update has left silent', async () => {
   const by = (id, extensionId) => ({ id, url: page, mutedInfo: { muted: true, extensionId } }), b = await start({ tabs: [by(1, 'downpour'), by(2, 'another'), by(3)] }); await sleep(10);
   assert.deepEqual(b.calls, [['update', 1, { muted: false }]]);
@@ -456,6 +518,15 @@ test('a film in a frame is called like the page that the frame is in', async () 
   const b = await start({ app: lasts({ [film]: 10 }), hears: (m, _, o) => m.type === 'who-plays' && o.frameId === 7 ? [{ n: 1, on: 'video', duration: 10, age: 100, title: 'Kaltura Embed Player iFrame', marks: [] }] : undefined }); await b.load({ url: frame.url, type: 'sub_frame', frameId: 7 }); await b.load({ url: film, frameId: 7, initiator: 'https://player.test' });
   const from = async (message, sender) => { const { groups: [g] } = (await b.connect(message, sender)).at(-1); await b.ask({ type: 'grab', ref: g.rows[0].ref }, sender); return b.told.filter(m => m.type === 'grab').at(-1).title; };
   assert.deepEqual([await from({ on: 'video', duration: 10, age: 100 }, frame), await from({ tabId: 1 }, popup)], ['A film', 'A film']);
+});
+
+test('a player in a frame is found, however many frames come before or after it', async () => {
+  const player = 'https://player.test/a.m3u8', hears = (m, _, o) => m.type === 'who-plays' && o.frameId === 7 ? [{ n: 1, on: 'video', duration: 6, title: 'Player', marks: [] }] : undefined;
+  for (const [before, after] of [[5, 0], [45, 0], [0, 45], [120, 120]]) {
+    const b = await start({ app: lasts({ [player]: 6, [film(2)]: 10 }), hears }), adverts = (from, n) => { for (let i = 0; i < n; i++) b.heard.onResponseStarted[0]({ requestId: `${from + i}`, url: `https://ads.test/${i}`, method: 'GET', type: 'sub_frame', tabId: 1, frameId: from + i, parentFrameId: 0, statusCode: 200, responseHeaders: [] }); };
+    await b.load({ url: film(2) }); adverts(100, before); await b.load({ url: 'https://player.test/embed', type: 'sub_frame', frameId: 7, parentFrameId: 0 }); await b.load({ url: player, frameId: 7, parentFrameId: 0 }); adverts(300, after); await sleep(20);
+    const { groups } = (await b.connect({ tabId: 1 }, popup)).at(-1); assert.deepEqual(groups.map(g => [g.who.lasts, g.who.title, g.who.place?.frame]).sort(), [['0:06', 'A film', 7], ['0:10', 'Another video on this page', undefined]], `${before} before, ${after} after`);
+  }
 });
 
 test('a page never hears of a picture in a frame, and the popup loads nothing for a private window', async () => {

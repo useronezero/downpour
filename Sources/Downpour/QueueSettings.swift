@@ -46,7 +46,9 @@ struct QueueSettings: View {
                     LabeledContent("Days") { days(q.schedule.days) }
                 }
             } footer: {
-                Text("“Download later” puts a download in the queue. A queue runs while this Mac is awake and Downpour is open." + (center.settings.staysAwake ? " If downloads are waiting and the Mac is plugged in, Downpour keeps it awake for the 12 hours before the start." : "")).modifier(Footnote())
+                let schedule = q.wrappedValue.schedule, stops = schedule.isOn && schedule.stop != nil
+                Text("“Download later” puts a download in the queue. A queue runs while this Mac is awake and Downpour is open." + (center.settings.staysAwake ? " If downloads are waiting and the Mac is plugged in, Downpour keeps it awake for the 12 hours before the start." : "")
+                    + (stops ? " Some servers only send files from the beginning. Those are finished even after the stop time." : "")).modifier(Footnote())
             }
             Section {
                 Toggle("Keep its files up to date", isOn: q.keepsUpToDate)

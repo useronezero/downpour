@@ -1,10 +1,11 @@
 // Runs the engine against hostile servers, several at a time. Usage: node run.mjs [name filter]
 // OWN=no does it without the engine's own connections, so that everything goes through URLSession.
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { serveFTP } from './ftp-server.mjs';
 import { slack } from '../slack.mjs';
 import { serve, Content } from './hostile-server.mjs';
@@ -34,12 +35,13 @@ function run(name, args, { killAfterBytes, env } = {}) {
       }, 50);
     }
     const guard = setTimeout(() => p.kill('SIGKILL'), 40000 * slack);
-    p.on('close', () => { clearTimeout(guard); running.delete(name); let r; try { r = JSON.parse(text); } catch { r = { result: 'killed', err }; } wires += r.wires ?? 0; resolve({ ...r, out }); });
+    p.on('close', () => { clearTimeout(guard); running.delete(name); let r; try { r = JSON.parse(text); } catch { r = { result: 'killed', err }; } wires += r.wires ?? 0; resolve({ err, ...r, out }); });
   });
 }
 const sha = f => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
 const check = (ok, why) => { if (!ok) throw new Error(why); };
 const same = (r, want) => { check(r.result === 'finished', r.result + ' ' + (r.err ?? '')); check(sha(r.out) === want, 'CONTENT DIFFERS'); };
+const until = async what => { for (const end = Date.now() + 30000 * slack; !what();) { check(Date.now() < end, `it never came to ${what}`); await new Promise(r => setTimeout(r, 10)); } };
 
 const tests = {
   async 'fast: 200 MB, no limits'() {
@@ -75,6 +77,51 @@ const tests = {
   async 'unknown size, chunked'() {
     const s = await serve({ size: 5 * MB + 123, chunked: true, noRange: true });
     same(await run('chunked', [s.url + '/f.bin']), s.sha());
+  },
+  /// The server is looking for the next file, or the Wi-Fi stutters. What can't be taken up again is worth waiting for, and nobody else may begin it a second time.
+  async 'a pause where everything comes in one go'() {
+    const none = { 'accept-ranges': 'none' }, all = await Promise.all([['chunked', { chunked: true }], ['chunked, one connection', { chunked: true }, '-n', '1'], ['until it hangs up', { chunked: 'not even' }], ['HTTP/2', { chunked: true, h2: true }], ['with a length', { headers: none }], ['nobody knows whether it can', {}, '-n', '1']].map(async ([name, more, ...args], i) => {
+      const s = await serve({ size: 4 * MB, noRange: true, pause: { at: 2 * MB, for: 4500 }, ...more }), r = await run(`pause1-${i}`, [s.url + '/f.bin', ...args]);
+      same(r, s.sha()); check(s.stats.log.length === 1 && s.stats.pauses === 1, `${name}: asked ${s.stats.log.length} times`); return `${name} ${r.seconds.toFixed(1)}s`;
+    }));
+    return all.join(', ');
+  },
+  async 'a connection that is dead, where everything comes in one go'() {
+    const all = await Promise.all([{ chunked: true }, { headers: { 'accept-ranges': 'none' } }].map(async (more, i) => {
+      const s = await serve({ size: 4 * MB, noRange: true, pause: { at: 2 * MB, for: 1e6, times: 1 }, ...more }), r = await run(`pause2-${i}`, [s.url + '/f.bin', '--pause', '1.5', '-n', '1']);
+      same(r, s.sha()); check(s.stats.log.length === 2, `asked ${s.stats.log.length} times`); return `${r.seconds.toFixed(1)}s`;
+    }));
+    // This one says that it can go on in the middle. So nobody has to wait for long, and nothing comes twice.
+    const s = await serve({ size: 4 * MB, lazyRange: true, pause: { at: 2 * MB, for: 1e6, times: 1 } }), r = await run('pause3', [s.url + '/f.bin', '--stall', '1', '-n', '1']);
+    same(r, s.sha()); check(s.stats.sent < 5 * MB && r.seconds < 20, `${s.stats.sent} bytes, ${r.seconds} s`); return `${all.join(', ')}, ${r.seconds.toFixed(1)}s`;
+  },
+  /// It says neither how much it will be nor, in the end, that this was all. Whether that is missing only shows in what becomes of the connection.
+  async 'a stream that breaks off is fetched again'() {
+    const all = await Promise.all([['http', {}], ['https', { tls: true }], ['twice', { breaksOff: [2 * MB, 1 * MB] }], ['as it is about to end', { breaksOff: [4 * MB - 1] }], ['hardly begun', { breaksOff: [70000] }], ['and the next answer takes its time', { latency: [0, 3000] }]].map(async ([name, more], i) => {
+      const s = await serve({ size: 4 * MB, chunked: true, noRange: true, breaksOff: [2 * MB], ...more }), r = await run(`broken${i}`, [s.url + '/f.bin']);
+      same(r, s.sha()); check(r.note === '' && s.stats.log.length === (more.breaksOff?.length ?? 1) + 1, `${name}: “${r.note}” after ${s.stats.log.length} tries`); return `${name} ${r.seconds.toFixed(1)}s`;
+    }));
+    return all.join(', ');
+  },
+  async 'a stream that is whole stays as it is'() {
+    // What the server does, whether anybody can know that this was all (or whether that depends on who is quicker), and how often it is asked for the file at most.
+    const ways = [['chunked', {}, true], ['chunked, https', { tls: true }, true], ['HTTP/2', { h2: true }, true], ['tiny', { size: 10 }, true], ['under a limit', { size: 2 * MB }, true, 1, '-l', String(4 * MB)], ['one that never answers such questions', { heads: 'hang' }, true], ['says that it will hang up', { closes: true }, false],
+      ['hanging up is all it says', { chunked: 'not even' }, false], ['always hangs up', { sloppy: 'always' }, null], ['https, always hangs up', { sloppy: 'always', tls: true }, null], ['hangs up although all is well', { sloppy: true }, null, 2], ['the same, and has enough of questions', { sloppy: true, heads: 'refused' }, null, 2], ['a part without an end', { secretSize: true, noRange: false, chunked: false }, true], ['packed', { gzip: true }, true]];
+    const all = await Promise.all(ways.map(async ([name, more, isSure, tries = 1, ...args], i) => {
+      const s = await serve({ size: 3 * MB, chunked: true, noRange: true, ...more }), r = await run(`whole${i}`, [s.url + '/f.bin', ...args]);
+      same(r, s.sha()); check(isSure === null || isSure === (r.note === ''), `${name}: “${r.note}”`); if (!more.gzip) check(s.stats.log.length <= tries, `${name}: asked ${s.stats.log.length} times`); check(r.seconds < 8 * slack, `${name}: took ${r.seconds}`); return `${name} ${r.seconds.toFixed(1)}s`;
+    }));
+    return all.join(', ');
+  },
+  async 'a stream that breaks off, and never comes whole'() {
+    const begins = (r, s, count) => { check(r.result === 'finished', r.result); check(r.received === count && sha(r.out) === crypto.createHash('sha256').update(new Content(s.size ?? 4 * MB).slice(0, count)).digest('hex'), `${r.received} bytes, or others`); check(r.note, 'not a word about it'); };
+    // Always in the same place, then the link is dead, then there is a page in place of the file, and then nobody answers any more.
+    const a = await serve({ size: 4 * MB, chunked: true, noRange: true, breaksOff: [2 * MB, 2 * MB, 2 * MB] }), b = await serve({ size: 4 * MB, chunked: true, noRange: true, breaksOff: [2 * MB], once: 403 }), c = await serve({ size: 4 * MB, chunked: true, noRange: true, breaksOff: [2 * MB], once: 'page' });
+    const [x, y, z] = await Promise.all([a, b, c].map((s, i) => run(`never${i}`, [s.url + '/f.bin'])));
+    begins(x, {}, 2 * MB); check(a.stats.log.length === 2, `asked ${a.stats.log.length} times`); begins(y, {}, 2 * MB); begins(z, {}, 2 * MB); check(x.note !== y.note, 'after the same place twice, nobody can say more than that');
+    // The longest counts, whichever that was.
+    const d = await Promise.all([[3, 1], [1, 3]].map(n => serve({ size: 4 * MB, chunked: true, noRange: true, breaksOff: n.map(m => m * MB), once: 403, times: 2 }))), both = await Promise.all(d.map((s, i) => run(`longest${i}`, [s.url + '/f.bin'])));
+    both.forEach(r => begins(r, {}, 3 * MB)); return `${x.note} / ${y.note}`;
   },
   async 'a link that only works once'() {
     const all = await Promise.all([['page', 10 * MB], [403, 10 * MB], ['hang', 10 * MB], ['page']].map(async ([once, perConn], i) => {
@@ -297,6 +344,22 @@ const tests = {
     const s = await serve({ size: 2 * MB, gzip: true });
     same(await run('gzip', [s.url + '/f.bin']), s.sha());
   },
+  async 'parts of a packed file'() {
+    // It is unpacked on the way, and its parts are numbered as if it weren't.
+    const text = Buffer.from(Array.from({ length: 60000 }, (_, i) => `line ${i}, ${(i * 7919) % 10007}\n`).join('')), packed = zlib.gzipSync(text), want = crypto.createHash('sha256').update(text).digest('hex');
+    check(packed.length < text.length * 0.6 && packed.length > 200000, 'no good');
+    for (const [name, ...args] of [['export.csv'], ['export.csv.gz', '-n', '1'], ['data.json', '-l', String(2 * MB)]]) { const s = await serve({ packed, type: 'text/csv' }), r = await run(name, [`${s.url}/${name}`, ...args]); same(r, want); check(r.note === '', r.note); }
+    // Many small ones at once keep the Mac so busy that it has unpacked them before anybody has looked at the answer.
+    const small = text.subarray(0, 100000), m = await serve({ packed: zlib.gzipSync(small), type: 'text/csv' }), sum = crypto.createHash('sha256').update(small).digest('hex');
+    (await Promise.all(Array.from({ length: 16 }, (_, i) => run(`small${i}.csv`, [m.url + '/small.csv'])))).forEach(r => same(r, sum));
+    // Many servers say that of archives as well, and macOS leaves those as they are. They still come in parts.
+    const t = await serve({ packed, type: 'application/x-gzip', encoding: 'x-gzip' }), u = await run('archive.tar.gz', [t.url + '/archive.tar.gz']);
+    same(u, crypto.createHash('sha256').update(packed).digest('hex')); check(u.resumable === true && u.total === packed.length, `${u.resumable}, ${u.total}`);
+    // What an older version has kept of it is cut off as well.
+    const s = await serve({ packed, type: 'text/csv' }), out = path.join(dir, 'kept.csv'); fs.writeFileSync(out + '.part', text.subarray(0, 100000));
+    fs.writeFileSync(out + '.state', JSON.stringify({ map: { total: packed.length, segments: [[0, packed.length, 100000]] }, etag: '"v1"', lastModified: 'Mon, 01 Jan 2024 00:00:00 GMT', finalURL: s.url + '/kept.csv' }));
+    same(await run('kept.csv', [s.url + '/kept.csv']), want);
+  },
   async 'mirrors disagree about ETag'() {
     const s = await serve({ size: 20 * MB, etagFlap: true, perConn: 2 * MB });
     const r = await run('etag', [s.url + '/f.bin']);
@@ -367,12 +430,17 @@ const tests = {
     return `${r.seconds.toFixed(1)}s instead of 24s, ${s.stats.peak} at once`;
   },
   async 'FTP: only two allowed'() {
-    const s = await serveFTP({ size: 6 * MB, perConn: 1 * MB, maxConn: 2 });
-    const r = await run('ftp2', [s.url + '/f.bin']);
-    same(r, s.sha()); check(s.stats.refused < 20, `${s.stats.refused} refusals`);
-    return `${r.seconds.toFixed(1)}s, ${s.stats.refused} refusals`;
+    const all = await Promise.all([false, true].map(async atDoor => {
+      const s = await serveFTP({ size: 6 * MB, perConn: 1 * MB, maxConn: 2, atDoor }), r = await run(`ftp2-${atDoor}`, [s.url + '/f.bin']);
+      same(r, s.sha()); check(s.stats.refused < 20, `${s.stats.refused} refusals`); return `${r.seconds.toFixed(1)}s, ${s.stats.refused} refusals`;
+    }));
+    return all.join(', ');
   },
-  async 'FTP: cannot start in the middle'() { const s = await serveFTP({ size: 5 * MB, noRest: true }); same(await run('ftprest', [s.url + '/f.bin']), s.sha()); },
+  async 'FTP: cannot start in the middle'() {
+    // That shows as soon as the second one comes. The first one goes on, and from then on everybody knows that a pause would cost all of it.
+    const s = await serveFTP({ size: 5 * MB, perConn: 3 * MB, noRest: true }), r = await run('ftprest', [s.url + '/f.bin']);
+    same(r, s.sha()); check(r.resumable === false && s.stats.ranges.length === 1, `${r.resumable}, asked ${s.stats.ranges.length} times`);
+  },
   async 'FTP: does not know the size'() { const s = await serveFTP({ size: 5 * MB, noSize: true }); same(await run('ftpsize', [s.url + '/f.bin']), s.sha()); },
   async 'FTP: connections keep dropping'() { const s = await serveFTP({ size: 12 * MB, drop: 0.5 }); same(await run('ftpdrop', [s.url + '/f.bin']), s.sha()); return `${s.stats.logins} logins`; },
   async 'FTP: must start again, and keeps being cut off'() {
@@ -389,7 +457,7 @@ const tests = {
   async 'FTP: password, and a missing file'() {
     const s = await serveFTP({ size: 2 * MB, login: 'bob:se cret' });
     same(await run('ftpauth', [s.url + '/f.bin', '--user', 'bob:se cret']), s.sha());
-    const a = await run('ftpauth2', [s.url + '/f.bin']); check(a.result.includes('authRequired'), a.result);
+    const a = await run('ftpauth2', [s.url + '/f.bin']); check(a.result.includes('authRequired') && s.stats.denied === 1, `${a.result} ${s.stats.denied}`);
     const b = await run('ftpgone', [s.url + '/other.bin', '--user', 'bob:se cret']); check(b.result.includes('http(404)') && b.seconds < 3, `${b.result} ${b.seconds}`);
   },
   async 'FTP: pause and resume'() {
@@ -403,7 +471,65 @@ const tests = {
   },
   async 'FTP: speed limit'() {
     const s = await serveFTP({ size: 8 * MB }); const r = await run('ftplimit', [s.url + '/f.bin', '-l', String(2 * MB)]);
-    same(r, s.sha()); check(r.seconds > 2.8 && r.seconds < 6 * slack, `took ${r.seconds}`); return `${(8 / r.seconds).toFixed(2)} MB/s`;
+    same(r, s.sha()); check(r.seconds > 2.8 && r.seconds < 6 * slack, `took ${r.seconds}`);
+    // What comes first is enough for eight seconds.
+    const a = await run('ftplimit2', [s.url + '/f.bin', '-l', '500', '--stop-after', '1000']); check(a.result === 'stopped' && a.seconds < 5 * slack, `a pause took ${a.seconds}`); return `${(8 / r.seconds).toFixed(2)} MB/s`;
+  },
+  async 'FTP: another version comes while it downloads'() {
+    // Everybody has to ask again, and is given the new one. Both together would be neither.
+    const one = async (name, size, o) => {
+      const s = await serveFTP({ size: 12 * MB, perConn: 1 * MB, ...o }), old = s.sha(), job = run(name, [s.url + '/f.bin']);
+      await until(() => s.stats.sent > 3 * MB); if (size) s.replace(size); s.cut();
+      return { ...await job, old };
+    };
+    const all = await Promise.all([['as large', 12 * MB], ['larger', 14 * MB], ['smaller', 1 * MB], ['without a date', 14 * MB, { noDate: true }]].map(async ([name, ...o]) => [name, await one('ftp ' + name, ...o)]));
+    for (const [name, r] of all) check(r.result.includes('fileChanged'), `${name}: ${r.result}`);
+    const r = await one('ftp the same', 0, { noDate: true }); same(r, r.old);
+  },
+  async 'FTP: whoever has begun gets the rest of the old version'() {
+    // One is done sooner, and would like to help the other. All it gets is the new version, so the other one goes on alone, and not only up to where the help has begun.
+    const s = await serveFTP({ size: 14 * MB, perConn: [5 * MB, 1.8 * MB] }), old = s.sha(), job = run('ftpold', [s.url + '/f.bin', '-n', '2']);
+    await until(() => s.stats.served >= 2); s.replace(); s.options.holds = isOld => isOld && s.stats.ended === 1; // or it might be there before that
+    const r = await job; same(r, old); check(s.stats.ranges.length > 2, 'nobody wanted to help'); return `${r.seconds.toFixed(1)}s, asked ${s.stats.ranges.length} times`;
+  },
+  async 'FTP: another version comes before anything has arrived'() {
+    const s = await serveFTP({ size: 6 * MB }); let n = 0;
+    s.options.asked = () => { if (!n++) s.replace(7 * MB); };
+    same(await run('ftpnew', [s.url + '/f.bin']), s.sha());
+  },
+  async 'FTP: everybody is cut off at once'() {
+    const s = await serveFTP({ size: 24 * MB, perConn: 1 * MB }), job = run('ftpcut', [s.url + '/f.bin']);
+    await until(() => s.stats.sent > 6 * MB); s.cut(); s.stats.peak = 0;
+    const r = await job; same(r, s.sha()); check(s.stats.peak >= 6, `only ${s.stats.peak} came back, ${r.seconds} s`);
+    return `${r.seconds.toFixed(1)}s, ${s.stats.peak} came back`;
+  },
+  async 'FTP: the Mac wakes up'() {
+    // All connections are replaced. But what comes in one go would have to begin again, and its connection may well have survived.
+    const s = await serveFTP({ size: 16 * MB, perConn: 1 * MB }), t = await serveFTP({ size: 6 * MB, perConn: 3 * MB, noSize: true });
+    const [a, b] = await Promise.all([run('ftpwake', [s.url + '/f.bin', '--wake-after', String(4 * MB)]), run('ftpwake2', [t.url + '/f.bin', '--wake-after', String(2 * MB)])]);
+    same(a, s.sha()); check(s.stats.logins > 10, `${s.stats.logins} logins`); same(b, t.sha()); check(t.stats.ranges.length === 1, `asked ${t.stats.ranges.length} times`);
+  },
+  async 'FTP: going on before anybody can be reached'() {
+    const s = await serveFTP({ size: 8 * MB, perConn: 1 * MB }), a = await run('ftpaway', [s.url + '/f.bin', '--stop-after', String(3 * MB)]); check(a.result === 'stopped', a.result);
+    const n = s.stats.ranges.length; s.options.isAway = true; setTimeout(() => { s.options.isAway = false; }, 4500);
+    // Nobody waits that long for a server that has never been there.
+    const [b, c] = await Promise.all([run('ftpaway', [s.url + '/f.bin', '--patience', '60']), run('ftpnohost', ['ftp://127.0.0.1:9/f.bin', '--patience', '60'])]);
+    same(b, s.sha()); check(!s.stats.ranges.slice(n).includes(0), 'it has begun again'); check(c.result.startsWith('failed: network') && c.seconds < 8 * slack, `${c.result} ${c.seconds}`);
+  },
+  async 'FTP: a full server that says so as if the password were wrong'() {
+    // At first, and after everybody has been cut off: it still counts those who have gone.
+    const o = { size: 6 * MB, perConn: 1 * MB, full: '530 Sorry, the maximum number of clients (8) from your host are already connected.' }, s = await serveFTP({ ...o, maxConn: -1 }), job = run('ftpfull', [s.url + '/f.bin']);
+    await until(() => s.stats.refused > 0); s.options.maxConn = 8; await until(() => s.stats.sent > 2 * MB);
+    s.options.maxConn = -1; s.cut(); const n = s.stats.refused; await until(() => s.stats.refused > n); s.options.maxConn = 8; same(await job, s.sha());
+    // One that lets in a single guest, and takes a moment to notice that it has left. Before the first one comes for the file, somebody has looked how large it is.
+    const t = await serveFTP({ ...o, size: 1 * MB, maxConn: 1, linger: 200 }); same(await run('ftpfull2', [t.url + '/f.bin']), t.sha()); check(t.stats.refused > 0, 'it never said that');
+  },
+  async 'FTP: a slow disk, and one that has gone'() {
+    // The app asks all the time how far it is. It mustn't have to wait until the disk has written down what came last, so this disk is only done once there is an answer.
+    const lib = path.join(dir, 'slow-disk.dylib'); execFileSync('clang', ['-dynamiclib', '-o', lib, path.join(import.meta.dirname, 'slow-disk.c')]);
+    const s = await serveFTP({ size: 4 * MB }), r = await run('ftpslow', [s.url + '/f.bin', '--timeline'], { env: { DYLD_INSERT_LIBRARIES: lib } });
+    same(r, s.sha()); check(/KB\/s/.test(r.err) && !r.err.includes('not a word'), r.err);
+    const gone = await run('ftpgonedisk', [s.url + '/f.bin'], { env: { DYLD_INSERT_LIBRARIES: lib, DISK_HAS_GONE: '1' } }); check(gone.result.includes('cannotWrite'), gone.result);
   },
   async 'https'() {
     const s = await serve({ size: 60 * MB, tls: true, perConn: 3 * MB }), r = await run('https', [s.url + '/f.bin']);

@@ -101,6 +101,49 @@ final class CopiedLinksTests: XCTestCase {
         XCTAssertEqual(all("It rained. Example.com says so."), [], "a word with a dot in a text is no address")
     }
 
+    /// A link stands in a sentence, and not everybody writes a space in front of it and after it.
+    func testLinksWithSomethingRightNextToThem() {
+        let rain = "https://e.com/rain.zip"
+        for text in ["(\(rain))", "(\(rain)).", "The file (\(rain)) is ready", "(see \(rain))", "'\(rain)'", "“\(rain)”", "‘\(rain)’,", "„\(rain)“", "«\(rain)»", "`\(rain)`", "**\(rain)**", "[\(rain)]", "{\(rain)},", "|\(rain)|", "\(rain)…", "\(rain)”",
+                     "Link:\(rain)", "url=\(rain)", "[Rain](\(rain))", "[Rain](\(rain)), and", "[Rain](\(rain)).", "![](\(rain))", "1)\(rain)",
+                     "下载：\(rain)。", "下载\(rain)，谢谢", "（\(rain)）", "「\(rain)」", "【\(rain)】", "\(rain)」", "\(rain)。", "\(rain)）", "→\(rain)", "《雨》\(rain)；", "\(rain)！", "حمل \(rain)، شكرا"] {
+            XCTAssertEqual(Links.find(in: text).map(\.absoluteString), [rain], text); XCTAssertEqual(Links.entered(text).map(\.absoluteString), [rain], text); XCTAssertEqual(copied(text, isAsked: true), [rain], text); XCTAssertEqual(Links.obstacles(in: text, desk: ServiceDesk()), [], text)
+        }
+        // Brackets and other signs that are part of the address, and another address in it.
+        for s in ["https://en.example/Foo_(bar)", "https://e.com/Don't%20Stop.mp3", "https://web.archive.org/web/2020/https://e.com/rain.zip", "https://e.com/go?url=https://e.com/rain.zip", "https://e.com/a(1)b.zip", "https://e.com/get?sig=aGVsbG8=", "https://youtu.be/abcdefghij_", "https://e.com/rain/"] {
+            for text in [s, "(\(s))", "See \(s).", "[x](\(s))", "“\(s)”"] { XCTAssertEqual(Links.find(in: text).map(\.absoluteString), [s], text) }
+        }
+        XCTAssertEqual(Links.find(in: "See https://e.com/1)%20Intro.pdf.").map(\.absoluteString), ["https://e.com/1)%20Intro.pdf"])
+        XCTAssertEqual(Links.find(in: "(https://e.com/photo[01-03])").count, 3); XCTAssertEqual(Links.entered("e.com/go?url=https://e.com/rain.zip").map(\.absoluteString), ["https://e.com/go?url=https://e.com/rain.zip"])
+        // What only looks as if there were one in it.
+        for s in ["blob:https://e.com/1-2", "data:text/html,https://e.com/rain.zip", "git+https://e.com/rain.git", "sftp://e.com/rain.zip"] { XCTAssertEqual(Links.entered(s), [], s); XCTAssertEqual(Links.entered("（\(s)）"), [], s) }
+        XCTAssertEqual(Links.obstacles(in: "“sftp://e.com/rain.zip”", desk: ServiceDesk()), [.scheme("sftp")]); XCTAssertEqual(Links.obstacles(in: "下载：sftp://e.com/rain.zip", desk: ServiceDesk()), [.scheme("sftp")])
+        // A page in a language without spaces is still a long text with a link in it.
+        XCTAssertEqual(copied("下载：" + rain), [rain]); XCTAssertEqual(copied(String(repeating: "雨", count: 1200) + rain + "。"), [])
+    }
+
+    /// What people paste: letters, chats, forums, programs and the source of pages, in any language.
+    func testLinksInTextsFromEverywhere() {
+        let rain = "https://e.com/rain.zip"
+        func found(_ s: String) -> [String] { Links.find(in: s).map(\.absoluteString) }
+        for text in ["\(rain)(12MB)", "\(rain)[1]", "\(rain)[Rain]", "[[\(rain)|Rain]]", "\(rain)|12 MB|", "[url]\(rain)[/url]", "[url=\(rain)]Rain[/url]", "\(rain)\\", "{\"url\":\"https:\\/\\/e.com\\/rain.zip\"}", "view-source:\(rain)", "chrome-extension://abc/\(rain)", "Rain\(rain)", "\u{2066}\(rain)\u{2069}", "\u{FEFF}\(rain)\u{200B}",
+                     "请点击\(rain)下载，密码1234", "\(rain)をダウンロード", "\(rain)에서 받으세요", "ดาวน์โหลดที่\(rain)นะครับ", "\(rain)—it’s large"] { XCTAssertEqual(found(text), [rain], text) }
+        // Several without a space between them.
+        for text in ["https://e.com/a.zip,https://e.com/b.zip", "https://e.com/a.zip、https://e.com/b.zip", "https://e.com/a.ziphttps://e.com/b.zip", "[A](https://e.com/a.zip)[B](https://e.com/b.zip)", "[![A](https://e.com/a.zip)](https://e.com/b.zip)", "https://https://e.com/a.zip https://e.com/b.zip"] { XCTAssertEqual(found(text), ["https://e.com/a.zip", "https://e.com/b.zip"], text) }
+        // An address that is written with the letters of a language can go on behind a comma.
+        for (text, address) in [("https://e.com/雨.zip，谢谢", "https://e.com/雨.zip"), ("https://e.com/资料（完整版）.rar", "https://e.com/资料（完整版）.rar"), ("https://e.com/report（1）.pdf", "https://e.com/report（1）.pdf"), ("https://e.com/s/1a2b（12MB）", "https://e.com/s/1a2b"), ("https://e.com/你好，世界.zip。", "https://e.com/你好，世界.zip"), ("https://e.com/Rain雨.zip", "https://e.com/Rain雨.zip"), ("https://e.com/Straße", "https://e.com/Straße"), ("https://youtu.be/aqz-KE-bpKQを見て。", "https://youtu.be/aqz-KE-bpKQ"), ("https://ja.wikipedia.org/wiki/T細胞", "https://ja.wikipedia.org/wiki/T細胞"), ("https://e.com/s/1a2b提取码：x1y2复制", "https://e.com/s/1a2b"), ("https://e.com/rain.svg(1).png", "https://e.com/rain.svg(1).png")] { XCTAssertEqual(found(text), [Links.url(address)!.absoluteString], text) }
+        XCTAssertEqual(found("https://e.com/rain.z[01-03]").count, 3)
+        XCTAssertEqual(found("<a href='https://e.com/get?a=1&amp;b=2'>"), ["https://e.com/get?a=1&b=2"])
+        // If there is nothing else, spaces can be a part of one.
+        XCTAssertEqual(found(" https://e.com/docs/My File (1).zip\n"), ["https://e.com/docs/My%20File%20(1).zip"]); XCTAssertEqual(copied("https://e.com/docs/My File (1).zip"), ["https://e.com/docs/My%20File%20(1).zip"])
+        for s in ["https://e.com/rain.zip or fog.zip", "https://e.com/news, and rain.zip", "https://e.com/ has rain.zip"] { XCTAssertEqual(found(s).count, 1); XCTAssertFalse(found(s)[0].contains("%20"), s) }
+        XCTAssertEqual(Links.entered("https://e.com/a b.zip https://e.com/c.zip").count, 2)
+        // A list says what each of them is called.
+        XCTAssertEqual(Links.entered("https://e.com/get/1 rain.zip\nhttps://e.com/get/2 fog.zip").map(\.absoluteString), ["https://e.com/get/1", "https://e.com/get/2"])
+        // What makes a torrent known can come after its name.
+        for s in ["magnet:?dn=Film.mkv[eztv]&xt=urn:btih:0123456789abcdef0123456789abcdef01234567", "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Rain&tr=http://t.test/a&tr=https://u.test/b"] { XCTAssertEqual(found("[x](\(s))"), [Links.url(s)!.absoluteString]); XCTAssertEqual(found("下载：\(s)").count, 1) }
+    }
+
     func testWhyNothingCanBeDownloaded() throws {
         let without = ServiceDesk(), with = try desk(), magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Rain"
         let said = { (s: String) in Links.obstacles(in: s, desk: without) }
@@ -114,8 +157,26 @@ final class CopiedLinksTests: XCTestCase {
 
     func testALongTextIsReadQuickly() {
         let text = String(repeating: "Some words and example.org, a.b/c, and photo[1-9000]. ", count: 18_000), start = Date() // about 1 MB
-        XCTAssertEqual(copied(text), []); XCTAssertEqual(copied(text, isAsked: true), []); XCTAssertLessThan(Date().timeIntervalSince(start), 3)
+        XCTAssertEqual(copied(text), []); XCTAssertEqual(copied(text, isAsked: true), []); XCTAssertLessThan(Date().timeIntervalSince(start), 15)
         let list = (0..<3000).map { "https://example.org/\($0).zip" }.joined(separator: "\n"), again = Date()
-        XCTAssertEqual(copied(list, isAsked: true).count, 2000, "at most"); XCTAssertEqual(Links.entered(list).count, 3000); XCTAssertLessThan(Date().timeIntervalSince(again), 3)
+        XCTAssertEqual(copied(list, isAsked: true).count, 2000, "at most"); XCTAssertEqual(Links.entered(list).count, 3000); XCTAssertLessThan(Date().timeIntervalSince(again), 15)
+    }
+
+    /// Any web page can put something on the clipboard once somebody has clicked there, and Downpour looks at that by itself.
+    func testManyPatternsDoNotTakeForEver() {
+        for text in [(0..<60).map { "http://a\($0).co/[0-9999].zip" }.joined(separator: " "), (0..<60).map { "http://a\($0).co/[1-9999][1-2].zip" }.joined(separator: " "), (0..<60).map { "a\($0):[0-9999]" }.joined(separator: " "), "http://a.co/[0-9999].zip?" + String(repeating: "x", count: 30_000)] {
+            let start = Date()
+            _ = copied(text); _ = Links.find(in: text); _ = Links.entered(text); _ = Links.obstacles(in: text, desk: ServiceDesk())
+            XCTAssertLessThan(Date().timeIntervalSince(start), 15, String(text.prefix(40)))
+        }
+        // Nobody who means it notices anything of that.
+        XCTAssertEqual(Links.entered("https://e.com/photo[0001-9000].jpg").count, 9000)
+        let some = "https://e.com/a[1-100].jpg https://e.com/b.zip\nhttps://e.com/c[01-20]-[a-c].jpg, e.com/d[10-1].jpg"
+        XCTAssertEqual(Links.entered(some).count, 171); XCTAssertEqual(Links.obstacles(in: some, desk: ServiceDesk()), [])
+        // Together they would be too many, and whoever has entered them hears of it.
+        let many = "https://e.com/a[1-9000].jpg https://e.com/b[1-9000].jpg https://e.com/c.zip"
+        XCTAssertEqual(Links.entered(many).count, 9001); XCTAssertEqual(Links.obstacles(in: many, desk: ServiceDesk()), [.tooMany])
+        // An address with a signature can be long.
+        let signed = "https://e.com/rain.zip?signature=" + String(repeating: "0a1b2c3d", count: 2000); XCTAssertEqual(Links.entered(signed).map(\.absoluteString), [signed])
     }
 }

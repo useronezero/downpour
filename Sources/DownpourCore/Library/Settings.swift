@@ -35,7 +35,7 @@ public struct Schedule: Codable, Equatable, Hashable, Sendable {
     public var stop: Int? = 7 * 60
     /// 1 is Sunday, as in Calendar.
     public var days: Set<Int> = [1, 2, 3, 4, 5, 6, 7]
-    /// Minutes between runs on the same day. Nil means one run.
+    /// Minutes between runs, until the stop time, or until midnight if there is none. Nil means one run.
     public var every: Int?
     public init() {}
 
@@ -49,34 +49,48 @@ public struct Schedule: Codable, Equatable, Hashable, Sendable {
 
     /// When the latest run was due to begin, if that was after `last` and no later than `now`.
     func start(after last: Date, until now: Date, calendar: Calendar = .current) -> Date? {
-        guard isOn, days.contains(calendar.component(.weekday, from: now)), let first = Self.time(start, on: now, calendar), first <= now else { return nil }
-        if let every, every > 0 {
-            let end = stop.flatMap { $0 > start ? Self.time($0, on: now, calendar) : nil } ?? .distantFuture, step = Double(every * 60)
-            let run = first.addingTimeInterval((min(now, end.addingTimeInterval(-1)).timeIntervalSince(first) / step).rounded(.down) * step)
-            return last < run ? run : nil
-        }
-        return last < first ? first : nil
+        latest(until: now, calendar) { day in
+            guard let first = Self.time(start, on: day, calendar), first <= now else { return nil }
+            guard let every, every > 0, let end = end(of: day, calendar) else { return first }
+            let step = Double(every * 60)
+            return first.addingTimeInterval(max(0, (min(now, end.addingTimeInterval(-1)).timeIntervalSince(first) / step).rounded(.down)) * step)
+        }.flatMap { last < $0 ? $0 : nil }
     }
 
     /// The same for when it was due to stop.
     func stop(after last: Date, until now: Date, calendar: Calendar = .current) -> Date? {
-        guard isOn, let stop, let t = Self.time(stop, on: now, calendar), last < t, t <= now else { return nil }
-        // A stop time that comes before the start time belongs to the run that began the day before.
-        let began = stop > start ? now : calendar.date(byAdding: .day, value: -1, to: now) ?? now
-        return days.contains(calendar.component(.weekday, from: began)) ? t : nil
+        stop == nil ? nil : latest(until: now, calendar) { end(of: $0, calendar) }.flatMap { last < $0 ? $0 : nil }
     }
 
     /// When the next run begins, if that is today or tomorrow.
     func next(after now: Date, calendar: Calendar = .current) -> Date? {
-        guard isOn, let tomorrow = calendar.date(byAdding: .day, value: 1, to: now) else { return nil }
-        for day in [now, tomorrow] where days.contains(calendar.component(.weekday, from: day)) {
+        guard isOn else { return nil }
+        // Yesterday's may still be at it.
+        for day in [-1, 0, 1].compactMap({ calendar.date(byAdding: .day, value: $0, to: now) }) where days.contains(calendar.component(.weekday, from: day)) {
             guard let first = Self.time(start, on: day, calendar) else { continue }
             if first > now { return first }
-            guard let every, every > 0 else { continue }
+            guard let every, every > 0, let end = end(of: day, calendar) else { continue }
             let step = Double(every * 60), run = first.addingTimeInterval(((now.timeIntervalSince(first) / step).rounded(.down) + 1) * step)
-            if run < stop.flatMap({ $0 > start ? Self.time($0, on: day, calendar) : nil }) ?? calendar.startOfDay(for: tomorrow) { return run }
+            if run < end { return run }
         }
         return nil
+    }
+
+    /// The last of these times that isn't still to come. A Mac can have been asleep for days, and a run can belong to the evening before.
+    /// - Parameter time: what belongs to the run that begins on this day.
+    private func latest(until now: Date, _ calendar: Calendar, _ time: (Date) -> Date?) -> Date? {
+        guard isOn else { return nil }
+        for back in 0...8 {
+            guard let day = calendar.date(byAdding: .day, value: -back, to: now), days.contains(calendar.component(.weekday, from: day)), let t = time(day), t <= now else { continue }
+            return t
+        }
+        return nil
+    }
+
+    /// When the run that begins on this day is over. With a stop time that isn't later than the start, that is on the day after it.
+    private func end(of day: Date, _ calendar: Calendar) -> Date? {
+        let next = calendar.date(byAdding: .day, value: 1, to: day) ?? day
+        return stop.map { Self.time($0, on: $0 > start ? day : next, calendar) } ?? calendar.startOfDay(for: next)
     }
 
     private static func time(_ minutes: Int, on day: Date, _ calendar: Calendar) -> Date? {
@@ -207,12 +221,36 @@ public struct Settings: Codable, Equatable, Sendable {
         script = try? c.decodeIfPresent(String.self, forKey: .script)
         proxy = try? c.decodeIfPresent(ProxySettings.self, forKey: .proxy)
         services = ServiceChoice.complete(services)
+        // What had been written there as "https://example.com/" or ".zip" was kept like that, and had no effect.
+        for i in sites.indices { sites[i].host = Self.host(in: sites[i].host) }
+        skipHosts = skipHosts.map(Self.host).filter { !$0.isEmpty }; skipExtensions = Self.types(in: skipExtensions.joined(separator: " "))
         if categories.isEmpty { categories = Category.defaults }
         // The one from before had a dot on it that looked like a message waiting.
         for i in categories.indices where categories[i].id == "programs" && categories[i].symbol == "app.badge" { categories[i].symbol = "macwindow" }
         if !categories.contains(where: { $0.id == Category.other.id }) { categories.append(.other) }
         if !queues.contains(where: { $0.id == Queue.main }) { queues.insert(Queue(id: Queue.main, name: "Main queue"), at: 0) }
     }
+
+    // MARK: What somebody has written
+
+    /// The websites in it. Some copy the address of a page, and others write "*.example.com" for everything that belongs to a site. Each name stands for all of
+    /// that anyway, and so that "www.example.com" does as well, it goes without the "www.".
+    public static func websites(in text: String) -> [String] {
+        unique(text.split { $0.isWhitespace || $0 == "," || $0 == ";" }.map { let name = host(in: String($0)); return name.hasPrefix("www.") ? String(name.dropFirst(4)) : name })
+    }
+
+    /// The types of files: "zip", ".zip" and "*.zip" are all the same.
+    public static func types(in text: String) -> [String] { unique(text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)) }
+
+    /// The name of a website the way browsers say it, with nothing around it. Empty if there is none that any site could have.
+    private static func host(in word: String) -> String {
+        var name = (URLComponents(string: word.contains("://") ? word : "https://" + word)?.encodedHost ?? word).lowercased()
+        while name.hasPrefix(".") || name.hasPrefix("*.") { name.removeFirst() }
+        while name.hasSuffix(".") { name.removeLast() }
+        return name.contains("*") ? "" : name
+    }
+
+    private static func unique(_ words: [String]) -> [String] { var seen = Set([""]); return words.filter { seen.insert($0).inserted } }
 
     // MARK: Queues
 
@@ -233,7 +271,7 @@ public struct Settings: Codable, Equatable, Sendable {
     // MARK: Types
 
     public func category(for name: String) -> Category {
-        let ext = (name as NSString).pathExtension.lowercased()
+        let ext = FileNaming.fileType(of: name)
         return categories.first { $0.extensions.contains(ext) } ?? categories.first { $0.id == Category.other.id } ?? .other
     }
 

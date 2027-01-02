@@ -4,7 +4,7 @@ import XCTest
 
 /// A small website, given as a list of pages. Records what was asked for.
 final class PageServer: @unchecked Sendable {
-    struct Reply { var type = "text/html; charset=utf-8"; var body: Data; var headers: [String: String] = [:]; var status = 200 }
+    struct Reply { var type = "text/html; charset=utf-8"; var body: Data; var headers: [String: String] = [:]; var status = 200; var length: Int? }
     private let listener: NWListener
     private let queue = DispatchQueue(label: "pages")
     private let replies: [String: Reply]
@@ -14,6 +14,9 @@ final class PageServer: @unchecked Sendable {
     private let needs: [String: String]
     /// How many requests it takes before it has time for them, not counting the first page.
     private var busyFor: Int
+    /// What to answer instead, going by the address and by how many have asked before.
+    var instead: ((_ path: String, _ before: Int) -> Reply?)? { get { lock.withLock { other } } set { lock.withLock { other = newValue } } }
+    private var other: ((String, Int) -> Reply?)?
     private var log: [String] = [], keys: [String] = [], pages: [String: String] = [:]
     var requests: [String] { lock.withLock { log } }
     /// The user names and passwords that were sent here.
@@ -50,6 +53,7 @@ final class PageServer: @unchecked Sendable {
             self.lock.withLock { self.log.append(path); if let key { self.keys.append(key) }; self.pages[path] = header("referer") ?? ""; self.jars[path, default: []].append(header("cookie") ?? "") }
             var r = self.replies[path] ?? Reply(body: Data("gone".utf8), status: 404)
             if let need = self.needs[path], header("cookie")?.contains(need) != true { r = Reply(body: Data("no".utf8), status: 403) }
+            if let other = self.instead?(path, self.requests.count - 1) { r = other }
             if self.busyFor > 0, path != "/" { self.busyFor -= 1; r = Reply(body: Data(), headers: ["Retry-After": "1"], status: 429) }
             if let login = self.login, key != login { r = Reply(body: Data("who are you".utf8), headers: ["WWW-Authenticate": "Basic realm=\"x\""], status: 401) }
             var body = r.body, extra = "", status = r.status
@@ -59,7 +63,7 @@ final class PageServer: @unchecked Sendable {
                 body = r.body.subdata(in: a..<b + 1); status = 206; extra = "Content-Range: bytes \(a)-\(b)/\(r.body.count)\r\n"
             }
             for (k, v) in r.headers { extra += "\(k): \(v)\r\n" }
-            let header = "HTTP/1.1 \(status) X\r\nContent-Type: \(r.type)\r\nContent-Length: \(body.count)\r\n\(extra)\r\n"
+            let header = "HTTP/1.1 \(status) X\r\nContent-Type: \(r.type)\r\nContent-Length: \(r.length ?? body.count)\r\n\(extra)\r\n"
             c.send(content: Data(header.utf8) + body, completion: .contentProcessed { _ in self.read(c, Data()) })
         }
     }
@@ -103,22 +107,55 @@ final class SiteTests: XCTestCase {
         XCTAssertEqual(latin, "café")
     }
 
+    /// Pages give the name of an old character set, and use what Windows has added to it. That is how browsers read them.
+    func testOldCharacterSets() throws {
+        func text(_ bytes: [UInt8], _ set: String) -> String { PageScan.text(of: Data(bytes), contentType: "text/html; charset=" + set) }
+        for (name, set, words) in [("Shift_JIS", CFStringEncodings.dosJapanese, "会社案内 ㈱山田 ① Ⅱ ㎡ № 髙 /~name/ \\"), ("gb2312", .GB_18030_2000, "中文 囧喆堃镕體 € —"), ("Big5", .big5_HKSCS_1999, "中文 碁銹裏恒粧嫺 ①"), ("EUC-KR", .dosKorean, "한국 똠뷁펲 \\"), ("iso-8859-9", .windowsLatin5, "“ığş” €")] {
+            let encoding = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(set.rawValue)))
+            XCTAssertEqual(PageScan.text(of: try XCTUnwrap(words.data(using: encoding)), contentType: "text/html; charset=" + name), words)
+            let page = "<html><head><script charset=\"utf-8\" src=a.js></script><meta http-equiv=Content-Type content=\"text/html; charset=\(name)\"><title>" + words
+            XCTAssertEqual(PageScan.text(of: try XCTUnwrap(page.data(using: encoding)), contentType: "text/html"), page)
+        }
+        XCTAssertEqual(text([0xB2, 0xF1, 0xAD, 0xEA, 0x20, 0xAD, 0xA1, 0xA1, 0xC1, 0x8E, 0xB1, 0x7E, 0xFC, 0xE2], "EUC-JP"), "会㈱ ①～ｱ~髙")
+        XCTAssertEqual(text([0x93, 0xE9, 0x94, 0x20, 0x80], "us-ascii"), "“é” €")
+
+        // Half a character, where a title has been cut short, costs only itself, and so does one that nobody knows.
+        XCTAssertEqual(text([0xD6, 0xD0, 0xD6, 0x3C, 0x2F, 0x61, 0x3E, 0xD6, 0xD0, 0xD6], "gb2312"), "中\u{FFFD}</a>中\u{FFFD}")
+        XCTAssertEqual(text([0xD6, 0xD0, 0xFF, 0xD6, 0xD0], "gb2312"), "中\u{FFFD}中")
+        XCTAssertEqual(text([0xB0, 0xA1, 0xA2, 0xE6, 0xB0, 0xA1, 0xB0, 0xA1, 0x20, 0x65, 0x6E, 0x64], "euc-kr"), "가\u{FFFD}가가 end")
+        XCTAssertEqual(text([0xB2, 0xF1, 0x8F, 0xB0, 0xA1, 0xB2, 0xF1, 0xB2], "euc-jp"), "会\u{FFFD}会\u{FFFD}")
+        XCTAssertEqual(text([0x93, 0x63, 0x81, 0xE9, 0x94, 0x80], "iso-8859-1"), "“c\u{FFFD}é”€")
+
+        // What is really UTF-8 stays that, whatever the page says.
+        for name in ["gb2312", "euc-jp", "big5", "euc-kr", "us-ascii", "utf8", "nonsense"] { XCTAssertEqual(text(Array("Grüße, 日本語のページ".utf8), name), "Grüße, 日本語のページ", name) }
+        XCTAssertEqual(text(Array("Grüße \u{FFFD}".utf8.dropLast()) + Array(" 日本".utf8), "utf8"), "Grüße \u{FFFD} 日本")
+        XCTAssertEqual(PageScan.text(of: try XCTUnwrap("<title>Größe</title>".data(using: .utf16)), contentType: "text/html"), "<title>Größe</title>")
+        XCTAssertEqual(PageScan.text(of: Data("<meta charset=unicode><title>Größe</title>".utf8), contentType: "text/html"), "<meta charset=unicode><title>Größe</title>")
+    }
+
     func testHowFarItGoes() {
         var plan = GrabPlan(start: URL(string: "https://www.example.co.uk/photos/2026/index.html")!)
         func may(_ s: String) -> Bool { plan.mayRead(URL(string: s)!) }
         plan.reach = .folder
         XCTAssertTrue(may("https://www.example.co.uk/photos/2026/may/") && !may("https://www.example.co.uk/photos/") && !may("https://www.example.co.uk/photos/20267/"))
+        XCTAssertTrue(may("https://www.example.co.uk/photos/2026/%93%FA.html") && !may("https://www.example.co.uk/%93%FA.html"))
         plan.start = URL(string: "https://www.example.co.uk/photos/2026/")!
         XCTAssertTrue(may("https://www.example.co.uk/photos/2026/may.html") && !may("https://www.example.co.uk/photos/other.html"))
         func page(_ s: String) -> Bool { GrabPlan.isPage(URL(string: "https://x.com/" + s)!) }
         XCTAssertTrue(page("24.04/") && page("releases/v1.2.3") && page("a.html") && page("about") && page("x.7z/"))
         XCTAssertFalse(page("a.7z") || page("song.mp3") || page("disk.iso"))
+        func guess(_ s: String) -> GrabPlan.Guess { GrabPlan.guess(URL(string: "https://x.com/" + s)!) }
+        for s in ["about", "24.04/", "a.html", "show.php?x=1", "wiki/File:Cat.jpg", "wiki/Datei:Katze.jpg", "a/b/blob/main/film.mp4"] { XCTAssertEqual(guess(s), .page, s) }
+        for s in ["wiki/Node.js", "wiki/Mr._Robot", "users/john.smith", "site/example.com", "releases/v1.2.3", "table.sas7bdat"] { XCTAssertEqual(guess(s), .either, s) }
+        for s in ["a.7z", "film.7z.001", "song.mp3", "main.css", "feed.rss", "12:30.jpg"] { XCTAssertEqual(guess(s), .file, s) }
         plan.reach = .site
         XCTAssertTrue(may("https://example.co.uk/x") && !may("https://files.example.co.uk/x") && !may("https://other.co.uk/"))
         plan.reach = .domain
         XCTAssertTrue(may("https://files.example.co.uk/x") && !may("https://other.co.uk/") && !may("https://notexample.co.uk/"))
         for s in ["/logout", "/users/sign_out", "/post?action=delete&id=3", "/cart/checkout", "/item/3/remove"] { XCTAssertTrue(SiteGrabber.isRisky(URL(string: "https://x.com" + s)!), s) }
         for s in ["/downloads/undeleted-scenes", "/blog/signs-of-life", "/removed-items-faq", "/blocks/lego"] { XCTAssertFalse(SiteGrabber.isRisky(URL(string: "https://x.com" + s)!), s) }
+        for s in ["/secure/Logout.jspa", "/posts/12.delete", "/DeleteIssue!default.jspa"] { XCTAssertTrue(SiteGrabber.isRisky(URL(string: "https://x.com" + s)!, asPage: true), s) }
+        for s in ["/wiki/Node.js", "/users/mark.smith", "/wiki/How_to_delete_old_photos_in_Node.js"] { XCTAssertFalse(SiteGrabber.isRisky(URL(string: "https://x.com" + s)!, asPage: true), s) }
     }
 
     private func grab(_ plan: GrabPlan) async throws -> (SiteGrabber.Progress, [SiteGrabber.Found]) {
@@ -206,6 +243,240 @@ final class SiteTests: XCTestCase {
         XCTAssertEqual(site.requests.count, asked, "nothing had to be fetched again")
     }
 
+    private func workFolder() -> URL {
+        let work = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: work) }
+        return work
+    }
+
+    /// Saves a site, and says how that ended.
+    private func save(_ plan: GrabPlan, in work: URL, patience: Double = 30) async -> (site: URL?, error: DownloadError?, job: SiteCopy) {
+        var options = EngineOptions()
+        options.patience = patience
+        let job = SiteCopy(spec: RequestSpec(url: plan.start), plan: plan, work: work, options: options, limiters: [])
+        do { return (try await job.run(), nil, job) } catch { return (nil, DownloadError(error), job) }
+    }
+
+    /// Where the pages of a copy lead to in the copy itself, although nothing is there.
+    private func deadEnds(in site: URL) throws -> [String] {
+        let home = URL(string: "https://copy.invalid/")!
+        return try FileManager.default.subpathsOfDirectory(atPath: site.path).filter { $0.hasSuffix(".html") }.flatMap { page in
+            PageScan.html(try String(contentsOf: site.appendingPathComponent(page), encoding: .utf8), at: home.appendingPathComponent(page)).references.map(\.url).filter { url in
+                var isFolder: ObjCBool = false
+                return url.host == home.host && !(FileManager.default.fileExists(atPath: site.path + url.path, isDirectory: &isFolder) && !isFolder.boolValue)
+            }.map { page + " → " + $0.path }
+        }
+    }
+
+    /// Writes down what an earlier version of the app has left behind: what it has noted about each address, and the pages as they came.
+    private func leave(_ items: [(url: URL, from: URL, kind: String, saved: String?)], in work: URL, pages: [String: String], files: [String] = []) throws {
+        func write(_ data: Data, _ path: String) throws {
+            let file = work.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: file)
+        }
+        for (path, text) in pages { try write(Data(text.utf8), "originals/" + path) }
+        for path in files { try write(Data(repeating: 7, count: 500), "site/" + path) }
+        let notes = items.map { i in "{\"url\":\"\(i.url)\",\"kind\":\"\(i.kind)\",\"depth\":0,\"from\":\"\(i.from)\",\"size\":9,\"isDone\":\(i.saved != nil)" + (i.saved.map { ",\"path\":\"\($0)\"" } ?? "") + "}" }
+        try write(Data("[\(notes.joined(separator: ","))]".utf8), "site.json")
+    }
+
+    /// On some sites, "/docs/report.pdf" is a file and "/docs/report.pdf/view" the page about it. On a disk, only one of them can have the name.
+    func testAFileWithPagesBelowIt() async throws {
+        let home = "<a href=/docs/report.pdf/view>Report</a><img src=/photo.jpg/images/small.jpeg><a href=/photo.jpg>Photo</a><a href=/docs/report.pdf>PDF</a><a href=/docs/a/b>B</a>"
+        let site = try PageServer([
+            "/": html(home), "/docs/report.pdf/view": html("<a href=/docs/report.pdf>PDF</a><a href=/>Home</a><a href=/docs/report.pdf/more>More</a>"), "/docs/report.pdf/more": html("More"), "/docs/a/b": html("B"),
+            "/docs/report.pdf": file(500, "application/pdf"), "/photo.jpg": file(900, "image/jpeg"), "/photo.jpg/images/small.jpeg": file(90, "image/jpeg"),
+        ])
+        var plan = GrabPlan(start: site.base.appendingPathComponent("/"))
+        plan.depth = 2
+        let (first, error, _) = await save(plan, in: workFolder())
+        XCTAssertNil(error)
+        let copy = try XCTUnwrap(first)
+        XCTAssertEqual(try deadEnds(in: copy), [])
+        let sizes = try FileManager.default.subpathsOfDirectory(atPath: copy.path).filter { !$0.hasSuffix(".html") }.compactMap { try copy.appendingPathComponent($0).resourceValues(forKeys: [.fileSizeKey]).fileSize }
+        XCTAssertEqual(sizes.sorted(), [90, 500, 900], "one of them has taken the place of another")
+        XCTAssertEqual(try String(contentsOf: copy.appendingPathComponent("127.0.0.1/index.html"), encoding: .utf8).components(separatedBy: "http://").count, 1, "nothing leads to the web")
+
+        // Everything had been fetched, and then it failed for good. And a file that nobody knows of is where the folder "a" should be.
+        let work = workFolder(), asked = site.requests.count
+        try leave([("/", "page", "/index.html"), ("/docs/report.pdf/view", "page", "/docs/report.pdf/view.html"), ("/docs/report.pdf", "other", "/docs/report.pdf"), ("/docs/a/b", "page", "/docs/a/b.html")].map { path, kind, saved in
+            let url = URL(string: site.base.absoluteString + path)!
+            return (url, url, kind, "127.0.0.1" + saved)
+        }, in: work, pages: ["127.0.0.1/index.html": home, "127.0.0.1/docs/report.pdf/view.html": "old", "127.0.0.1/docs/a/b.html": "B"], files: ["127.0.0.1/docs/report.pdf", "127.0.0.1/docs/a"])
+        plan.depth = 0
+        let (second, trouble, _) = await save(plan, in: work)
+        XCTAssertNil(trouble)
+        XCTAssertEqual(try deadEnds(in: XCTUnwrap(second)), [])
+        XCTAssertEqual(Array(site.requests.dropFirst(asked)), ["/docs/report.pdf/view"], "only what was in the way is fetched again")
+        XCTAssertTrue(try String(contentsOf: XCTUnwrap(second).appendingPathComponent("127.0.0.1/index.html"), encoding: .utf8).contains("href=\(site.base)/docs/a/b>"))
+    }
+
+    /// An old address that leads on to where the website is now. Later pages can lead away as well, but nobody follows them there.
+    func testAnAddressThatLeadsToAnotherSite() async throws {
+        let site = try PageServer([
+            "/": html("<title>New home</title><a href=/a>A</a><a href=/one.zip>One</a><a href=/away>Away</a>"), "/a": html("<a href=/b>B</a><a href=/two.zip>Two</a><a href=/>Home</a>"), "/b": html("<a href=/three.zip>Three</a>"),
+            "/far": html("<a href=/farther>Farther</a>"), "/farther": html("Too far"), "/one.zip": file(1000), "/two.zip": file(2000), "/three.zip": file(3000),
+        ])
+        let port = try XCTUnwrap(site.base.port)
+        site.instead = { path, _ in ["/old": "localhost", "/away": "[::1]"][path].map { .init(body: Data(), headers: ["Location": "http://\($0):\(port)\(path == "/old" ? "/" : "/far")"], status: 302) } }
+        var plan = GrabPlan(start: site.base.appendingPathComponent("old"))
+        plan.depth = 50
+        let (progress, found) = try await grab(plan)
+        XCTAssertEqual(progress.title, "New home")
+        XCTAssertEqual(Set(found.map(\.name)), ["one.zip", "two.zip", "three.zip"])
+        XCTAssertEqual(progress.pagesRead, 4, "the first page is read once, whatever its address")
+
+        let (copy, error, _) = await save(plan, in: workFolder())
+        XCTAssertNil(error)
+        let pages = try FileManager.default.contentsOfDirectory(atPath: XCTUnwrap(copy).appendingPathComponent("localhost").path)
+        XCTAssertEqual(pages.sorted(), ["a.html", "b.html", "index.html"])
+        XCTAssertTrue(try String(contentsOf: XCTUnwrap(copy).appendingPathComponent("localhost/a.html"), encoding: .utf8).contains("<a href=index.html>"))
+        XCTAssertFalse(site.requests.contains("/farther"))
+
+        // The app was ended when only the first page was there.
+        let work = workFolder(), new = URL(string: "http://localhost:\(port)/")!
+        try leave([(plan.start, new, "page", "localhost/index.html"), (new.appendingPathComponent("a"), new, "page", nil)], in: work, pages: ["localhost/index.html": "<a href=/a>A</a>"])
+        let (rest, trouble, _) = await save(plan, in: work)
+        XCTAssertNil(trouble)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: XCTUnwrap(rest).appendingPathComponent("localhost").path).sorted(), ["a.html", "b.html", "index.html"])
+
+        // "In this folder" means the folder that it leads to as well, but not all of a website whose front page is all that is left of it.
+        plan = GrabPlan(start: URL(string: "https://old.example/docs/guide.html")!)
+        plan.reach = .folder
+        func may(_ s: String) -> Bool { plan.mayRead(URL(string: s)!) }
+        plan.arrival = URL(string: "https://new.example/manual/en/index.html")!
+        XCTAssertTrue(may("https://new.example/manual/en/a.html") && may("https://old.example/docs/a.html") && !may("https://new.example/manual/") && !may("https://old.example/manual/en/a.html"))
+        plan.arrival = URL(string: "https://old.example/")!
+        XCTAssertTrue(may("https://old.example/docs/a.html") && !may("https://old.example/about"))
+    }
+
+    /// Nothing more comes, and nobody says so. That is noticed, but not when it is only the speed limit that holds something back.
+    func testSilenceOnAPage() async throws {
+        let film = file(3_000_000, "video/mp4")
+        let site = try PageServer(["/": html("<img src=/stuck.png><video src=/film.mp4></video>"), "/stuck.png": file(500, "image/png"), "/film.mp4": film])
+        nonisolated(unsafe) var asked = 0
+        site.instead = { path, _ in if path == "/stuck.png" { asked += 1 }; return path == "/stuck.png" && asked == 1 ? .init(type: "image/png", body: Data(count: 100), length: 500) : nil }
+        var options = EngineOptions()
+        options.stallTimeout = 1
+        let limiter = RateLimiter(bytesPerSecond: 100_000), plan = GrabPlan(start: site.base.appendingPathComponent("/"))
+        let job = SiteCopy(spec: RequestSpec(url: plan.start), plan: plan, work: workFolder(), options: options, limiters: [limiter]), saving = Task { try await job.run() }
+        func wait(for bytes: Int64) async throws { for _ in 0..<2000 where job.snapshot().received < bytes { try await Task.sleep(for: .milliseconds(10)) } }
+        try await wait(for: 60_000)
+        // Another download has just had a great deal, so this one has to wait for longer than anybody may be silent.
+        _ = limiter.charge(350_000)
+        try await wait(for: 200_000)
+        limiter.limit = 0
+        job.limitChanged()
+        let copy = try await saving.value
+        XCTAssertEqual(try Data(contentsOf: copy.appendingPathComponent("127.0.0.1/stuck.png")).count, 500)
+        XCTAssertEqual(try Data(contentsOf: copy.appendingPathComponent("127.0.0.1/film.mp4")).count, film.body.count)
+        XCTAssertEqual(site.requests.filter { $0 == "/film.mp4" }.count, 1, "took the limit for silence")
+    }
+
+    /// A large file on a page takes turns with everything else that arrives, instead of coming all at once and making the others wait until it has been paid for.
+    func testASiteKeepsToTheSpeedLimit() async throws {
+        let size = 3_000_000, site = try PageServer(["/": html("<video src=/film.mp4></video><video src=/radio></video>"), "/film.mp4": file(size, "video/mp4"), "/radio": .init(type: "video/mp4", body: Data(count: 100), length: 300 << 20)])
+        let limiter = RateLimiter(bytesPerSecond: 100_000), plan = GrabPlan(start: site.base.appendingPathComponent("/")), work = workFolder()
+        let job = SiteCopy(spec: RequestSpec(url: plan.start), plan: plan, work: work, options: .init(), limiters: [limiter])
+        let saving = Task { try await job.run() }
+        var longest = 0.0
+        for _ in 0..<1000 where job.snapshot().received < 100_000 { longest = max(longest, limiter.charge(0)); try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertLessThan(longest, 3, "what others have to wait for")
+        XCTAssertLessThan(job.snapshot().received, Int64(size))
+
+        // At this speed, the rest would take another half a minute.
+        limiter.limit = 0
+        job.limitChanged()
+        let began = monotonicNow(), copy = try await saving.value
+        XCTAssertLessThan(monotonicNow() - began, 15)
+        XCTAssertEqual(try Data(contentsOf: copy.appendingPathComponent("127.0.0.1/film.mp4")).count, size)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: copy.appendingPathComponent("127.0.0.1/radio").path), "far too large for a page")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: work.path).sorted(), ["originals", "site", "site.json"], "nothing is left over")
+    }
+
+    /// A home page with links to others, and a picture on each of those.
+    private func manyPages(_ count: Int, _ more: String = "") -> [String: PageServer.Reply] {
+        var all = ["/": html((1...count).map { "<a href=/p\($0)>\($0)</a>" }.joined() + more)]
+        for i in 1...count { all["/p\(i)"] = html("<a href=/>Home</a><img src=/i\(i).png>"); all["/i\(i).png"] = file(50, "image/png") }
+        return all
+    }
+    private static let no = PageServer.Reply(body: Data("no".utf8), status: 403)
+
+    /// A firewall has had enough after a few pages. What comes after that isn't missing, and can be fetched later.
+    func testASiteThatHasHadEnough() async throws {
+        let site = try PageServer(manyPages(20)), plan = GrabPlan(start: site.base.appendingPathComponent("/")), work = workFolder()
+        site.instead = { _, before in before >= 8 ? Self.no : nil }
+        let (none, error, _) = await save(plan, in: work, patience: 1)
+        XCTAssertNil(none)
+        XCTAssertLessThan(site.requests.count, 30, "went on asking")
+        guard case .network(let why)? = error else { return XCTFail("\(String(describing: error))") }
+        XCTAssertNotNil(why.range(of: #"^The website doesn’t give out any more for now\. \d+ of 21 pages are here\. Try again later"#, options: .regularExpression), why)
+        XCTAssertFalse(DownloadError.network(why).isPermanent, "a queue tries it again by itself")
+
+        site.instead = nil
+        let asked = site.requests.count, (copy, trouble, job) = await save(plan, in: work)
+        XCTAssertNil(trouble)
+        XCTAssertNil(job.snapshot().note)
+        XCTAssertFalse(site.requests.dropFirst(asked).contains("/"), "began again")
+        XCTAssertEqual(try deadEnds(in: XCTUnwrap(copy)), [])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: XCTUnwrap(copy).appendingPathComponent("127.0.0.1").path).count, 41)
+        XCTAssertFalse(try String(contentsOf: XCTUnwrap(copy).appendingPathComponent("127.0.0.1/index.html"), encoding: .utf8).contains("http://"), "a page is missing")
+    }
+
+    /// It only takes offence for a while. Then the copy waits, goes on more slowly, and is complete.
+    func testASiteThatNeedsABreak() async throws {
+        let site = try PageServer(manyPages(6)), plan = GrabPlan(start: site.base.appendingPathComponent("/"))
+        site.instead = { _, before in (2..<8).contains(before) ? Self.no : nil }
+        let (copy, error, job) = await save(plan, in: workFolder())
+        XCTAssertNil(error)
+        XCTAssertNil(job.snapshot().note)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: XCTUnwrap(copy).appendingPathComponent("127.0.0.1").path).count, 13)
+    }
+
+    /// Pages for members only, dead links and a picture that is missing are no reason to stop. What can't be read offline is said, and what isn't there at all isn't.
+    func testPagesThatNobodyGets() async throws {
+        let closed = (1...30).map { "<a href=/members/\($0)>\($0)</a><a href=/dead/\($0)>x</a>" }.joined() + "<img src=/members/me.png>"
+        let site = try PageServer(manyPages(5, closed)), plan = GrabPlan(start: site.base.appendingPathComponent("/"))
+        site.instead = { path, _ in path.hasPrefix("/members/") ? Self.no : nil }
+        let (copy, error, job) = await save(plan, in: workFolder(), patience: 1)
+        XCTAssertNil(error)
+        XCTAssertNotNil(copy)
+        XCTAssertEqual(job.snapshot().note, "30 of 36 pages couldn’t be saved. Links to them lead to the web.")
+        XCTAssertLessThan(site.requests.filter { $0 == "/" }.count, 8)
+        XCTAssertLessThan(site.requests.filter { $0.hasPrefix("/members/") }.count, 40)
+
+        // With a few of them, nobody has to find out anything.
+        let small = try PageServer(manyPages(3, "<a href=/members/1>1</a><a href=/dead>x</a>"))
+        small.instead = { path, before in path.hasPrefix("/members/") || before > 7 && path == "/" ? Self.no : nil }
+        let (_, trouble, other) = await save(GrabPlan(start: small.base.appendingPathComponent("/")), in: workFolder(), patience: 1)
+        XCTAssertNil(trouble)
+        XCTAssertEqual(other.snapshot().note, "1 of 5 pages couldn’t be saved. Links to it lead to the web.")
+    }
+
+    /// In the list, such a copy can be tried again, or the user makes do with what there is.
+    @MainActor func testMakingDoWithPartOfASite() async throws {
+        let site = try PageServer(manyPages(20)), home = workFolder(), center = DownloadCenter(home: home.appendingPathComponent("support"))
+        center.settings.folder = home.appendingPathComponent("Downloads").path
+        center.settings.queues[0].retries = 0
+        site.instead = { _, before in before >= 8 ? .init(body: Data(), headers: ["Retry-After": "900"], status: 429) : nil }
+        let plan = GrabPlan(start: site.base.appendingPathComponent("/")), d = center.add(.init(request: RequestSpec(url: plan.start), name: "Site", source: .site(plan: plan)))
+        func wait(_ done: () -> Bool) async throws { for _ in 0..<3000 where !done() { try await Task.sleep(for: .milliseconds(10)) } }
+        // In a queue, nobody waits for a quarter of an hour.
+        center.enqueue([d])
+        center.startQueue()
+        try await wait { d.status == .failed }
+        XCTAssertEqual(d.status, .failed)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: d.record.part.appendingPathComponent("site.json").path))
+        let asked = site.requests.count
+        center.makeDo(d)
+        try await wait { d.status == .finished && d.record.ready == nil }
+        XCTAssertEqual(d.status, .finished)
+        XCTAssertEqual(site.requests.count, asked)
+        XCTAssertTrue(d.record.note?.hasSuffix(" of 21 pages couldn’t be saved. Links to them lead to the web.") == true, d.record.note ?? "-")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: d.record.file.appendingPathComponent("127.0.0.1/index.html").path))
+    }
+
     func testNastyPagesDoNotTakeForEver() {
         let token = String(repeating: "aGVsbG8/d29ybGQ/", count: 400)
         let nasty = ["<script>x=\"https://cdn.example/\(token)\"</script>", "<style>" + String(repeating: "url(", count: 100_000), "<script>" + String(repeating: "http", count: 200_000) + "</script>",
@@ -234,6 +505,39 @@ final class SiteTests: XCTestCase {
         XCTAssertEqual(parts.map(\.name), ["film.7z.001"])
         XCTAssertFalse(site.requests.contains("/delete/photo.jpg"))
         XCTAssertEqual(site.referrers["/photo.jpg"], site.base.absoluteString + "/")
+    }
+
+    /// Where articles and people have pages, names with a dot in them are no files. And "/wiki/File:Cat.jpg" is a page about a picture.
+    func testPagesWithADotInTheirNames() async throws {
+        let links = ["/wiki/Node.js", "/wiki/Mr._Robot", "/users/john.smith", "/wiki/File:Cat.jpg", "/data/table.sas7bdat", "/data/more.sas7bdat", "/app.js", "/secure/Logout.jspa", "/posts/12.delete", "/files/slides.pdf"]
+        let site = try PageServer([
+            "/": html(links.map { "<a href=\($0)>x</a>" }.joined() + "<img src=/thumbs/Cat.jpg>"), "/wiki/Node.js": html("<a href=/node.zip>Zip</a><a href=/>Home</a>"), "/wiki/Mr._Robot": html("<a href=/users/jane.doe>Jane</a>"),
+            "/users/john.smith": html("John"), "/users/jane.doe": html("Jane"), "/wiki/File:Cat.jpg": html("<a href=/images/Cat.jpg>Original file</a>"), "/files/slides.pdf": html("Please sign in"), "/secure/Logout.jspa": html("Bye"), "/posts/12.delete": html("Gone"),
+            "/data/table.sas7bdat": file(5_000_000), "/data/more.sas7bdat": file(70), "/app.js": .init(type: "text/javascript", body: Data("1".utf8)), "/node.zip": file(900), "/images/Cat.jpg": file(800, "image/jpeg"), "/thumbs/Cat.jpg": file(80, "image/jpeg"),
+        ])
+        var plan = GrabPlan(start: site.base.appendingPathComponent("/"))
+        var (_, found) = try await grab(plan)
+        XCTAssertEqual(found.filter { !$0.isPage }.map(\.url.path).sorted(), ["/data/more.sas7bdat", "/data/table.sas7bdat", "/images/Cat.jpg", "/node.zip", "/posts/12.delete", "/secure/Logout.jspa", "/thumbs/Cat.jpg"])
+        XCTAssertEqual(Set(found.filter(\.isPage).map(\.url.path)), ["/users/jane.doe", "/files/slides.pdf"], "too far away to be read, and not what it is called")
+        XCTAssertEqual(found.first { $0.name == "table.sas7bdat" }?.size, 5_000_000)
+        plan.types = ["jpg"]
+        (_, found) = try await grab(plan)
+        XCTAssertEqual(found.map(\.url.path).sorted(), ["/images/Cat.jpg", "/thumbs/Cat.jpg"])
+        plan.depth = 0
+        (_, found) = try await grab(plan)
+        XCTAssertEqual(found.map(\.url.path), ["/thumbs/Cat.jpg"])
+
+        plan.depth = 1
+        let (copy, error, job) = await save(plan, in: workFolder())
+        XCTAssertNil(error)
+        let root = try XCTUnwrap(copy).appendingPathComponent("127.0.0.1")
+        func page(_ path: String) throws -> String { try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8) }
+        XCTAssertEqual(try deadEnds(in: XCTUnwrap(copy)), [])
+        for path in ["wiki/Node.js.html", "wiki/Mr._Robot.html", "users/john.smith.html"] { XCTAssertTrue(try page("index.html").contains("href=\(path)>"), path) }
+        XCTAssertTrue(try page("wiki/File_Cat.jpg.html").contains("href=../images/Cat.jpg>"))
+        XCTAssertTrue(try page("index.html").contains("href=\(site.base)/data/table.sas7bdat>"))
+        XCTAssertLessThan(job.snapshot().received, 1_000_000, "fetched a large file only to find out that it is one")
+        XCTAssertTrue(Set(site.requests).isDisjoint(with: ["/secure/Logout.jspa", "/posts/12.delete"]))
     }
 
     func testRelativePaths() {

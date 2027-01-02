@@ -24,14 +24,23 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
     private var most: Int
     private var wanted: Int
     private var growAt = 0.0
+    /// The most that have been getting something at the same time.
+    private var proven = 0
     /// How often the file had to be begun from its first byte, on servers that can't do otherwise.
     private var starts = 0
+    /// How often there was another version of it before anything had arrived.
+    private var renewals = 0
+    /// Somebody has been given another version. From then on, whoever is still getting this one is left in peace.
+    private var isOutdated = false
     private var isRunning = false
     private var phase = JobPhase.idle
     private var modified: String?
     private var canResume = true
+    /// Whether anything has ever come from the middle of the file.
+    private var hasSkipped = false
     /// The server wouldn't tell the size, so whether the file exists only shows when it arrives.
     private var isBlind = false
+    private var isReady = false
     private var meter = SpeedMeter()
     private var failures = 0
     private var lastProblem: DownloadError?
@@ -65,7 +74,10 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
 
     public func setConnections(_ count: Int) { lock.withLock { most = max(1, min(Self.limit, count)); wanted = most } }
     public func limitChanged() {}
-    public func reconnect() { lock.withLock { workers.forEach { $0.isCancelled = true } } }
+    public func reconnect() {
+        // What can only come in one go would have to begin again. If that connection is dead, it won't be long until somebody notices.
+        lock.withLock { if map != nil, canResume { workers.forEach { $0.isCancelled = true } } }
+    }
 
     public func snapshot() -> JobSnapshot {
         lock.withLock {
@@ -94,16 +106,18 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
         }
         var id = 0
         while true {
-            enum Step { case wait, more, done, stop, fail(DownloadError) }
+            enum Step { case wait, more, again, done, stop, fail(DownloadError) }
             let step: Step = lock.withLock {
                 let now = monotonicNow()
                 workers.forEach { $0.meter.sample($0.bytes, at: now) }
                 if !isRunning { return .stop }
                 if map?.isComplete == true, workers.isEmpty { return .done }
+                // Nothing of the old version is there yet, so it may as well be the new one.
+                if lastProblem == .fileChanged, workers.isEmpty, map?.received == 0, renewals < 3 { renewals += 1; lastProblem = nil; failures = 0; isOutdated = false; file = nil; return .again }
                 if let lastProblem, workers.isEmpty, lastProblem.isPermanent || failures > 8 && now - lastNews > options.patience || starts > 5 { return .fail(lastProblem) }
                 // One too many may have been a passing problem. Try again now and then.
                 if wanted < most, now > growAt { wanted += 1; growAt = now + 10 }
-                if map?.isComplete != true, workers.count < (map == nil || !canResume ? 1 : wanted), failures == 0 || workers.isEmpty { return .more }
+                if map?.isComplete != true, workers.count < (map == nil || !canResume ? 1 : wanted), failures == 0 && !isOutdated || workers.isEmpty { return .more }
                 return .wait
             }
             switch step {
@@ -113,10 +127,10 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
                 while lock.withLock({ !workers.isEmpty }) { Thread.sleep(forTimeInterval: 0.02) }
                 return end(.stopped)
             case .fail(let error): return end(.failed(error))
+            case .again: if case .failure(let error) = prepare() { return end(.failed(error)) }
             case .more:
-                let pause = lock.withLock { failures == 0 ? 0 : min(20, 0.5 * pow(2, Double(failures - 1))) }
-                let until = monotonicNow() + pause
-                while monotonicNow() < until, lock.withLock({ isRunning }) { Thread.sleep(forTimeInterval: 0.05) }
+                let count = lock.withLock { failures }
+                if count > 0, !rest(after: count) { lock.withLock { failures = 1 } }
                 id += 1
                 let w = Worker(id: id, job: self)
                 lock.withLock { workers.append(w) }
@@ -128,19 +142,33 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
         }
     }
 
+    /// Waits before another try, longer and longer. Without a network, only until there is one again, and that isn't the server's fault.
+    /// - Returns: false if there was no network.
+    private func rest(after failures: Int) -> Bool {
+        let isOnline = Reachability.shared.isOnline, until = monotonicNow() + (isOnline ? min(20, 0.5 * pow(2, Double(failures - 1))) : 20)
+        lock.withLock { phase = isOnline ? .retrying : .offline }
+        while monotonicNow() < until, lock.withLock({ isRunning }), isOnline || !Reachability.shared.isOnline { Thread.sleep(forTimeInterval: 0.05) }
+        if !isOnline { lock.withLock { phase = .connecting; lastNews = monotonicNow() } }
+        return isOnline
+    }
+
     private func end(_ last: JobPhase) {
+        var last = last
+        // A slow disk needs seconds to write down what came last. Whoever asks how far it is mustn't have to wait for that.
+        if last == .finished {
+            let (target, size) = lock.withLock { (file, map?.total ?? streamed) }
+            target?.truncate(to: size)
+            if target?.barrier() == false { last = .failed(.cannotWrite(String(cString: strerror(EIO)))) }
+        }
         // A disk that takes nothing any more may not have what it got just before that either.
         if case .failed(.cannotWrite) = last {} else if last != .finished { save() }
-        let (waiting, size): ([() -> Void], Int64) = lock.withLock {
-            let size = map?.total ?? streamed
-            if last == .finished { file?.truncate(to: size); file?.barrier() }
+        let waiting: [() -> Void] = lock.withLock {
             file = nil
             phase = last
             isRunning = false
             defer { stopping = [] }
-            return (stopping, size)
+            return stopping
         }
-        _ = size
         if last == .finished { try? FileManager.default.removeItem(at: state) }
         waiting.forEach { $0() }
         if case .failed(let error) = last { onEvent?(.failed(error)) }
@@ -149,26 +177,31 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
 
     /// Finds out how large the file is, and what is left of an earlier try.
     private func prepare() -> Result<Void, DownloadError> {
-        var look = ftp_result()
-        for attempt in 0..<4 {
+        // What is there already can be seen, even if it takes a while to reach the server. If that is everything, nobody has to be asked.
+        if let saved = leftover() { lock.withLock { (map, modified) = (saved.map, saved.lastModified) }; if saved.map.isComplete { return .success(()) } }
+        var look = ftp_result(), tries = 0
+        while true {
             guard lock.withLock({ isRunning }) else { return .success(()) }
             look = fetch(from: 0, count: -1, onlyLook: true, Worker(id: 0, job: self))
             if look.code == 0 || error(for: look).isPermanent { break }
-            Thread.sleep(forTimeInterval: 0.5 * pow(2, Double(attempt)))
+            tries += 1
+            // Nobody should have to wait an hour to learn that a server doesn't exist. But one that has sent something before may only be away for a while.
+            guard tries < 4 || lock.withLock({ map != nil && monotonicNow() - lastNews < options.patience }) else { break }
+            if !rest(after: tries) { tries = 0 }
         }
-        var saved = (try? Data(contentsOf: state)).flatMap { try? JSONDecoder().decode(SegmentedDownload.SavedState.self, from: $0) }
-        let continues = saved?.keepOnly(whatIsIn: part) == true
-        if look.code == FTP_NO_SUCH_FILE, continues { return .failure(.linkExpired(404)) }
+        // That may have taken hours, so look again.
+        let saved = leftover()
+        if look.code == FTP_NO_SUCH_FILE, saved != nil { return .failure(.linkExpired(404)) }
         if look.code == FTP_NO_SUCH_FILE {
             // It may only mean that the server doesn't answer such questions. Ask for the file itself.
-            do { let opened = try PartFile(url: part, size: nil, startOver: true); lock.withLock { file = opened; isBlind = true } } catch { return .failure(DownloadError(error)) }
+            do { let opened = try PartFile(url: part, size: nil, startOver: true); lock.withLock { map = nil; file = opened; isBlind = true } } catch { return .failure(DownloadError(error)) }
             return .success(())
         }
         guard look.code == 0 else { return lock.withLock { isRunning } ? .failure(error(for: look)) : .success(()) }
         let date = look.modified > 0 ? "\(look.modified)" : nil, size = look.size >= 0 ? look.size : nil
 
         do {
-            if continues, let saved {
+            if let saved {
                 guard size == saved.map.total, saved.lastModified == nil || date == nil || saved.lastModified == date || options.ignoresDates else { return .failure(.fileChanged) }
                 let opened = try PartFile(url: part, size: size, startOver: false)
                 lock.withLock { map = saved.map; file = opened }
@@ -179,17 +212,24 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
         } catch { return .failure(DownloadError(error)) }
         lock.withLock {
             if let file, map != nil { SegmentedDownload.keepTogether(&map!, in: file, options) }
-            modified = date
+            modified = date ?? saved?.lastModified
             phase = .downloading
+            lastNews = monotonicNow()
         }
         onEvent?(.ready(ResourceInfo(finalURL: spec.url, total: size, mime: nil, dispositionName: nil, etag: nil, lastModified: date)))
         return .success(())
     }
 
+    /// What is there from an earlier try.
+    private func leftover() -> SegmentedDownload.SavedState? {
+        guard var saved = (try? Data(contentsOf: state)).flatMap({ try? JSONDecoder().decode(SegmentedDownload.SavedState.self, from: $0) }), saved.keepOnly(whatIsIn: part) else { return nil }
+        return saved
+    }
+
     private func save() {
         let (current, target, date) = lock.withLock { lastSave = monotonicNow(); return (canResume ? map : nil, file, modified) }
-        guard let current, current.received > 0 else { return }
-        if target?.barrier() != false, let data = try? JSONEncoder().encode(SegmentedDownload.SavedState(map: current, etag: nil, lastModified: date, finalURL: spec.url)) { try? data.write(to: state, options: .atomic) }
+        guard let current, let target, current.received > 0 else { return }
+        if target.barrier(), let data = try? JSONEncoder().encode(SegmentedDownload.SavedState(map: current, etag: nil, lastModified: date, finalURL: spec.url)) { try? data.write(to: state, options: .atomic) }
     }
 
     // MARK: - One connection
@@ -201,7 +241,10 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
         var bytes: Int64 = 0
         var meter = SpeedMeter()
         var isCancelled = false
+        /// Up to where it has asked. Its range can end before that by now.
+        var end: Int64 = 0
         // Only used by its own thread.
+        var begin: Int64 = 0
         var position: Int64 = 0
         var problem: DownloadError?
         let session = ftp_open()
@@ -226,17 +269,19 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
                 }
                 map!.release(w.id)
                 let speeds = Dictionary(uniqueKeysWithValues: workers.map { ($0.id, $0.meter.rate) })
-                guard let claim = map!.claim(by: w.id, minSplit: 1 << 20, speedOf: { speeds[$0].flatMap { $0 > 0 ? $0 : nil } }) else { return .nothing }
+                // Nobody can help those who are still getting an old version.
+                guard let claim = map!.claim(by: w.id, minSplit: 1 << 20, delay: isOutdated ? .infinity : 0, speedOf: { speeds[$0].flatMap { $0 > 0 ? $0 : nil } }) else { return .nothing }
+                w.end = claim.segment.end
                 return .range(claim.segment.written, claim.segment.end - claim.segment.written)
             }
             let result: ftp_result
             switch next {
             case .nothing: return
             case .whole:
-                w.position = 0
+                (w.begin, w.position) = (0, 0)
                 result = fetch(from: 0, count: -1, onlyLook: false, w)
             case .range(let from, let count):
-                w.position = from
+                (w.begin, w.position) = (from, from)
                 result = fetch(from: from, count: count, onlyLook: false, w)
             }
             let isFinished: Bool = lock.withLock {
@@ -251,14 +296,18 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
             let isOver = lock.withLock { !isRunning || w.isCancelled }
             if isOver { return }
             lock.withLock {
-                // As long as others are getting through, this only means one connection too many.
-                if workers.count > 1 { wanted = max(1, workers.count - 1); growAt = monotonicNow() + 10; return }
-                if result.code == FTP_NO_RESUME, canResume {
-                    // Then all of it has to come in one go.
-                    canResume = false
-                    return
-                }
-                lastProblem = w.problem ?? error(for: result)
+                // If several fail in the same moment, one of them has to be the last.
+                map?.release(w.id)
+                workers.removeAll { $0 === w }
+                map?.takeBack { id in workers.first { $0.id == id }?.end ?? 0 }
+                if result.has_changed { isOutdated = true }
+                // If nothing has ever come from the middle, the server can't do that, and all of it has to come in one go. Whoever has begun at the front goes on just like that.
+                if result.code == FTP_NO_RESUME, canResume, workers.isEmpty || !hasSkipped && result.reply >= 500 { canResume = false; return }
+                // As long as others are getting through, this only means one connection too many. Or there is a new version of the file, and they still get the old one.
+                if !workers.isEmpty { wanted = min(wanted, workers.count); growAt = monotonicNow() + 10; return }
+                // Nobody is, so it wasn't that.
+                wanted = max(wanted, min(most, proven))
+                lastProblem = w.problem ?? (result.has_changed ? .fileChanged : error(for: result, wasIn: true))
                 failures = w.bytes > 0 ? 1 : failures + 1
             }
             return
@@ -270,9 +319,9 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
         let proxy = options.proxy?.address
         return withExtendedLifetime(w) {
             spec.url.absoluteString.withCString { url in with(user) { user in with(password) { password in with(proxy) { proxy in
-                // A server that can't start in the middle is asked for everything from the beginning.
-                let isWhole = !lock.withLock({ canResume }) || count < 0
-                var request = ftp_request(session: w.session, url: url, user: user, password: password, proxy: proxy, from: from, count: isWhole ? -1 : count, only_look: onlyLook, skip_size: lock.withLock { isBlind }, patience: 25,
+                // Whatever comes as a whole may have another date, but not another size.
+                let size = onlyLook ? nil : lock.withLock { map?.total }, date = count < 0 || options.ignoresDates ? nil : lock.withLock { modified }.flatMap(Int64.init)
+                var request = ftp_request(session: w.session, url: url, user: user, password: password, proxy: proxy, from: from, count: count, size: size ?? -1, modified: date ?? -1, only_look: onlyLook, skip_size: lock.withLock { isBlind }, patience: 25,
                     receive: { data, n, context in Unmanaged<Worker>.fromOpaque(context!).takeUnretainedValue().take(data!, n) },
                     go_on: { context in let w = Unmanaged<Worker>.fromOpaque(context!).takeUnretainedValue(); return w.job.lock.withLock { w.job.isRunning && !w.isCancelled } },
                     context: Unmanaged.passUnretained(w).toOpaque())
@@ -296,31 +345,45 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
             w.problem = DownloadError(error)
             return false
         }
-        if w.position == 0, lock.withLock({ defer { if isBlind { phase = .downloading } }; return isBlind && phase == .connecting }) {
+        if w.position == 0, lock.withLock({ defer { isReady = true }; return isBlind && !isReady }) {
             onEvent?(.ready(ResourceInfo(finalURL: spec.url, total: nil, mime: nil, dispositionName: nil, etag: nil, lastModified: nil)))
         }
         w.position += Int64(count)
         let isDone: Bool = lock.withLock {
+            if w.bytes == 0 { proven = max(proven, workers.count { $0.bytes > 0 } + 1) }
             w.bytes += Int64(count)
             lastNews = monotonicNow()
+            phase = .downloading
+            if w.begin > 0 { hasSkipped = true }
+            // It isn't one that only sends a little and then hangs up, so the others can come back.
+            if w.bytes >= options.minSplit { failures = 0; lastProblem = nil }
             guard map != nil else { streamed += Int64(count); return false }
             return map!.commit(for: w.id)
         }
-        let wait = limiters.map { $0.charge(count) }.max() ?? 0
-        if wait > 0 { Thread.sleep(forTimeInterval: min(wait, 10)) }
+        let until = monotonicNow() + min(limiters.map { $0.charge(count) }.max() ?? 0, 10)
+        // Bit by bit, so that neither a pause nor whoever takes the limit away has to wait for it.
+        while case let wait = until - monotonicNow(), wait > 0, limiters.contains(where: { $0.limit > 0 }), lock.withLock({ isRunning && !w.isCancelled }) { Thread.sleep(forTimeInterval: min(wait, 0.1)) }
         // Someone else has taken over the rest of this range.
         return !(isDone && count < n)
     }
 
-    private func error(for r: ftp_result) -> DownloadError {
-        var r = r
-        let message = withUnsafeBytes(of: &r.message) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+    /// - Parameter wasIn: whether the server has accepted the name and the password a moment ago, so that it can't be that.
+    private func error(for r: ftp_result, wasIn: Bool = false) -> DownloadError {
+        func text<T>(_ letters: T) -> String { withUnsafeBytes(of: letters) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) } }
+        let message = text(r.message), isFull = Self.isFull(text(r.refusal)), full = DownloadError.network("The server is full. Trying again later may help.")
         switch r.code {
-        case FTP_LOGIN_DENIED: return r.reply == 421 ? .network("The server is full. Trying again later may help.") : .authRequired(nil)
+        case FTP_LOGIN_DENIED: return r.reply == 421 || isFull || wasIn ? full : .authRequired(nil)
         case FTP_NO_SUCH_FILE: return .http(404)
         case FTP_ACCESS_DENIED: return r.reply == 550 ? .http(404) : .network(message)
-        default: return r.reply == 550 ? .http(404) : .network(message)
+        default: return r.reply == 550 ? .http(404) : isFull ? full : .network(message)
         }
+    }
+
+    /// Some servers have the same number for having too many guests as for a wrong password. Only the words next to it tell the two apart.
+    static func isFull(_ refusal: String) -> Bool {
+        let words = refusal.lowercased()
+        func has(_ some: String...) -> Bool { some.contains { words.contains($0) } }
+        return has("too many", "maximum", "max ", "connect more than", "no more than", "already logged in", "already connected") && has("client", "user", "connect", "session", "login", "logged in") && !has("attempt", "tries", "fail", "incorrect", "password")
     }
 }
 

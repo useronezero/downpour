@@ -145,7 +145,9 @@ enum Browsers {
         try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
     }
 
-    static var bundledVersion: String? { Bundle.main.url(forResource: "Extension", withExtension: nil).flatMap(version) }
+    /// The one that browsers load, which this app has put into their folder. What is inside the app can be a newer one already, if somebody has replaced
+    /// it while it is open. Browsers only get that once it has been opened again.
+    static var bundledVersion: String? { version(of: extensionFolder) ?? Bundle.main.url(forResource: "Extension", withExtension: nil).flatMap(version) }
 
     private static func version(of folder: URL) -> String? { said("version", in: folder) }
     /// What an extension says about itself.
@@ -332,7 +334,7 @@ final class BrowserLink {
                 take(offer, continuing: center.claimFreshLink(offer))
             }
         case "magnet":
-            guard let text = m["url"] as? String, text.utf8.count < 32_768, let url = URL(string: text), url.isMagnet, center.desk.isOpen else { return client.send(["type": "answer", "id": m["id"] ?? NSNull(), "taken": false]) }
+            guard let text = m["url"] as? String, text.utf8.count < 32_768, let url = Links.url(text), url.isMagnet, center.desk.isOpen else { return client.send(["type": "answer", "id": m["id"] ?? NSNull(), "taken": false]) }
             take(DownloadCenter.Offer(request: RequestSpec(url: url), page: page(m)), continuing: nil)
         case "inspect": return inspect(m, client)
         #if DEBUG
@@ -341,6 +343,11 @@ final class BrowserLink {
             let updater = windows.updater
             updater.check()
             Task { while updater.state == .looking { try? await Task.sleep(for: .milliseconds(50)) }; updater.install(); while case .fetching = updater.state { try? await Task.sleep(for: .milliseconds(50)) }; Trace.note("update \(updater.state)") }
+        case "test-look": windows.updater.check(quietly: true)
+        case "test-show-update": Main.delegate.checkForUpdates()
+        case "test-voices":
+            Task { client.send(["type": "answer", "id": m["id"] ?? NSNull(), "says": await Snapshots.voices(in: windows.open[m["window"] as? String ?? ""]?.contentView, pressing: m["press"] as? String, within: 0.1), "state": "\(windows.updater.state)", "offered": windows.updater.offered ?? NSNull()]) }
+            return
         case "test-quit": Power.quit()
         case "test-card": return client.send(["type": "answer", "id": m["id"] ?? NSNull()].merging(windows.tryCard(m["name"] as? String ?? "", m["do"] as? String, as: m["as"] as? String, in: (m["in"] as? String).map { URL(fileURLWithPath: $0) })) { $1 })
         case "test-finder": return client.send(["type": "answer", "id": m["id"] ?? NSNull()].merging(windows.tryFinder(on: m["page"] as? String, m["do"] as? String)) { $1 })
@@ -351,6 +358,7 @@ final class BrowserLink {
             center.settings.watchClipboard = m["watches"] as? Bool ?? false
             return client.send(["type": "answer", "id": m["id"] ?? NSNull(), "address": Clipboard.address(center) ?? NSNull()])
         case "test-add": return client.send(["type": "answer", "id": m["id"] ?? NSNull()].merging(windows.tryAdd(m["do"] as? String, m["text"] as? String)) { $1 })
+        case "test-list": windows.main.test(m["do"] as? String, m["names"] as? [String] ?? [], in: (m["in"] as? String).map { URL(fileURLWithPath: $0) })
         case "test-message": Main.delegate.answer(center.visible.first { $0.record.name == m["name"] as? String }?.id)
         case "test-await": center.downloads.filter { $0.record.error?.needsFreshLink == true }.forEach(center.awaitLink)
         case "test-engine":
@@ -375,14 +383,14 @@ final class BrowserLink {
     }
 
     private func request(_ m: [String: Any], url: String? = nil) -> RequestSpec? {
-        guard let text = url ?? m["url"] as? String, let url = URL(string: text), Links.schemes.contains(url.scheme?.lowercased() ?? ""), url.host != nil else { return nil }
+        guard let text = url ?? m["url"] as? String, let url = Links.url(text), Links.schemes.contains(url.scheme?.lowercased() ?? ""), url.host != nil else { return nil }
         let cookies = (m["cookies"] as? [[String: Any]] ?? []).compactMap { c -> BrowserCookie? in
             guard let name = c["name"] as? String, let value = c["value"] as? String, let domain = c["domain"] as? String else { return nil }
             return BrowserCookie(name: name, value: value, domain: domain, path: c["path"] as? String ?? "/", secure: c["secure"] as? Bool ?? false, hostOnly: c["hostOnly"] as? Bool ?? true)
         }
         // What the browser has sent itself is right as it is. The page something was chosen from is not meant for
         // every server in full.
-        let from = m["referrer"] as? String, referrer = m["exact"] as? Bool == true ? from : from.flatMap(URL.init(string:)).flatMap { RequestSpec.referrer(from: $0, to: url) }
+        let from = m["referrer"] as? String, referrer = m["exact"] as? Bool == true ? from : from.flatMap { Links.url($0) }.flatMap { RequestSpec.referrer(from: $0, to: url) }
         var r = RequestSpec(url: url, referrer: referrer, userAgent: m["userAgent"] as? String, headers: m["headers"] as? [String: String] ?? [:], cookies: cookies)
         r.others = (m["keys"] as? [[String: Any]] ?? []).prefix(20).compactMap { k in web(k["url"]).map { .init(url: $0, headers: k["headers"] as? [String: String] ?? [:]) } }
         return r
@@ -390,7 +398,7 @@ final class BrowserLink {
 
     private func page(_ m: [String: Any]) -> URL? { web(m["page"]) }
     private func web(_ v: Any?) -> URL? {
-        guard let text = v as? String, text.utf8.count <= 16_384, let url = URL(string: text), ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else { return nil }
+        guard let text = v as? String, text.utf8.count <= 16_384, let url = Links.url(text), ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else { return nil }
         return url
     }
     private func number(_ v: Any?) -> Int64? { (v as? NSNumber).map(\.int64Value).flatMap { $0 > 0 ? $0 : nil } }

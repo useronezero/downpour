@@ -20,6 +20,8 @@ typedef struct {
     const char *proxy;     // may be NULL
     int64_t from;          // where to start
     int64_t count;         // how many bytes, or -1 for everything
+    int64_t size;          // how large the whole file has to be, or -1. Nothing is fetched of any other version
+    int64_t modified;      // the same for its date
     bool only_look;        // find out the size and date, and fetch nothing
     bool skip_size;        // don't ask for the size, for servers that answer as if the file didn't exist
     int patience;          // seconds without any data before giving up
@@ -36,7 +38,9 @@ typedef struct {
     long reply;            // the server's last answer, such as 550
     int64_t size;          // -1 if unknown
     int64_t modified;      // seconds since 1970, or -1
+    bool has_changed;      // the server has another version than the one that was asked for
     char message[256];
+    char refusal[512];     // what the server has said when it last turned something down
 } ftp_result;
 
 ftp_result ftp_fetch(const ftp_request *request);

@@ -2,7 +2,7 @@ import DownpourCore
 import Foundation
 
 // downpour-cli <url> -o <file> [-n connections] [-l bytes/s] [--header k=v] [--cookie n=v@domain]
-//   [--stop-after bytes] [--user u:p] [--timeline]
+//   [--stop-after bytes] [--wake-after bytes] [--user u:p] [--timeline]
 // Prints one line of JSON when done. Used by the test suite.
 
 var args = Array(CommandLine.arguments.dropFirst())
@@ -20,10 +20,12 @@ func flag(_ name: String) -> Bool {
 var options = EngineOptions()
 if let n = option("-n").flatMap(Int.init) { options.connections = n }
 if let n = option("--stall").flatMap(Double.init) { options.stallTimeout = n }
+if let n = option("--pause").flatMap(Double.init) { options.longestPause = n }
 if let n = option("--attempts").flatMap(Int.init) { options.maxAttempts = n }
 if let n = option("--patience").flatMap(Double.init) { options.patience = n }
 let limit = option("-l").flatMap(Int64.init) ?? 0
 let stopAfter = option("--stop-after").flatMap(Int64.init)
+var wakeAfter = option("--wake-after").flatMap(Int64.init) // from then on, it is as if the Mac had just woken up
 let output = URL(fileURLWithPath: option("-o") ?? "download.out")
 let timeline = flag("--timeline")
 var headers: [String: String] = [:]
@@ -34,7 +36,7 @@ while let c = option("--cookie") {
     cookies.append(BrowserCookie(name: String(p[0]), value: String(p[1]), domain: String(at[1])))
 }
 let user = option("--user")?.split(separator: ":", maxSplits: 1).map(String.init)
-guard let raw = args.first, let url = URL(string: raw) else { print("usage: downpour-cli <url> -o <file>"); exit(2) }
+guard let raw = args.first, let url = Links.url(raw) else { print("usage: downpour-cli <url> -o <file>"); exit(2) }
 
 let referrer = headers.removeValue(forKey: "Referer")
 let spec = RequestSpec(url: url, referrer: referrer, headers: headers, cookies: cookies, username: user?.first, password: user?.last)
@@ -51,6 +53,7 @@ if let depth = option("--grab").flatMap(Int.init) {
         let (progress, news) = grabber.news()
         news.forEach { files[$0.id] = $0 }
         if progress.isDone {
+            files = files.filter { !$0.value.isPage }
             files.values.sorted { $0.id < $1.id }.forEach { print("\($0.name) | \($0.size ?? -1) | \($0.text ?? "-") | \($0.url)") }
             print("\(progress.pagesRead) pages, \(files.count) files, title: \(progress.title ?? "-")" + (progress.problem.map { ", problem: \($0)" } ?? ""))
             exit(0)
@@ -136,6 +139,7 @@ timer.setEventHandler {
         before = Dictionary(s.connections.map { ($0.id, $0.received) }) { $1 }
         FileHandle.standardError.write(Data(String(format: "%5.1fs %9lld %8.0f KB/s  %@  %@\n", Date().timeIntervalSince(started), s.received, s.speed / 1000, each, "\(s.phase)").utf8))
     }
+    if let at = wakeAfter, s.received >= at { wakeAfter = nil; job.reconnect() }
     if let stopAfter, s.received >= stopAfter { timer.cancel(); job.stop { report("stopped") } }
 }
 timer.resume()

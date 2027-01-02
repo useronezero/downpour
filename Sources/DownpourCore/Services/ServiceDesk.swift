@@ -41,7 +41,7 @@ public final class ServiceDesk: @unchecked Sendable {
     private let lock = NSLock()
     // Guarded by `lock`.
     private var order: [ServiceID] = []
-    private var keys: [ServiceID: @Sendable () -> String?] = [:]
+    private var keys: [ServiceID: @Sendable () throws -> String?] = [:]
     private var clients: [ServiceID: any LinkService] = [:]
     private var proxy: ProxySettings?
     private var tables: [ServiceID: Table] = [:]
@@ -52,6 +52,8 @@ public final class ServiceDesk: @unchecked Sendable {
     /// How long to wait before the next try, where the first one has brought no list.
     private var pauses: [ServiceID: TimeInterval] = [:]
     var firstPause: TimeInterval = 30
+    /// How long the pauses of a download are, compared with what they should be. The tests don't have that much time.
+    var tempo = 1.0
 
     private let file: URL?
     private let writer = DispatchQueue(label: "downpour.hosts", qos: .utility)
@@ -80,8 +82,8 @@ public final class ServiceDesk: @unchecked Sendable {
     // MARK: - Who there is
 
     /// - Parameter services: those that are in use, in the user's order, each with a way to get its key. That is only used when
-    ///   there is something to do for the service: after an update of the app, macOS asks the user about the keychain.
-    public func use(_ services: [(id: ServiceID, key: @Sendable () -> String?)], proxy: ProxySettings?) {
+    ///   there is something to do for the service: after an update of the app, macOS asks the user about the keychain. It throws if they say no.
+    public func use(_ services: [(id: ServiceID, key: @Sendable () throws -> String?)], proxy: ProxySettings?) {
         lock.withLock {
             order = services.map(\.id)
             keys = Dictionary(services.map { ($0.id, $0.key) }) { a, _ in a }
@@ -100,11 +102,15 @@ public final class ServiceDesk: @unchecked Sendable {
     public var isOpen: Bool { lock.withLock { !order.isEmpty } }
     public var inUse: [ServiceID] { lock.withLock { order } }
     /// Nil if the service isn't in use, or its key can't be had.
-    func client(_ id: ServiceID) -> (any LinkService)? {
+    func client(_ id: ServiceID) -> (any LinkService)? { try? client(for: id) }
+    /// - Throws: why its key can't be had.
+    func client(for id: ServiceID) throws -> any LinkService {
         let (known, key, proxy) = lock.withLock { (clients[id], keys[id], self.proxy) }
         if let known { return known }
-        guard let key = key?(), !key.isEmpty else { return nil }
-        let new = make(id, key, proxy)
+        let text: String?
+        do { text = try key?() } catch { throw ServiceProblem(.key, "macOS didn’t let Downpour read its key. Choose “Always Allow” when it asks.") }
+        guard let text, !text.isEmpty else { throw ServiceProblem(.key, "There is no key for it in your keychain any more. Enter it again.") }
+        let new = make(id, text, proxy)
         lock.withLock { if keys[id] != nil { clients[id] = new } }
         return new
     }
@@ -112,6 +118,11 @@ public final class ServiceDesk: @unchecked Sendable {
     /// Finds out whether a key works, before it is saved.
     public func check(_ id: ServiceID, key: String, proxy: ProxySettings?) async -> Result<ServiceAccount, ServiceRefusal> {
         do { return .success(try await make(id, key, proxy).account()) }
+        catch { return .failure(ServiceRefusal(id, error)) }
+    }
+    /// How the account of a service in use is doing.
+    public func check(_ id: ServiceID) async -> Result<ServiceAccount, ServiceRefusal> {
+        do { return .success(try await client(for: id).account()) }
         catch { return .failure(ServiceRefusal(id, error)) }
     }
 
@@ -318,13 +329,15 @@ public struct ServiceRefusal: Error, Equatable, Sendable {
 
     init(_ id: ServiceID, _ error: Error) {
         let p = error as? ServiceProblem ?? ServiceProblem(.network), name = id.name
+        // Where Downpour knows more about it than the service says, it has a sentence of its own.
+        let own = p.words.flatMap { $0.hasPrefix(name) ? $0 : nil }
         isAboutAccount = [.key, .premium].contains(p.kind)
         message = switch p.kind {
         case .key: p.words.map { "\(name): \($0)" } ?? "\(name) doesn’t accept this key."
         case .premium: "This \(name) account isn’t premium, or not any more."
-        case .unsupported: "\(name) can’t fetch this."
+        case .unsupported: own ?? "\(name) can’t fetch this."
         case .hostDown: "\(name) can’t reach this site right now."
-        case .gone: "\(name) says that the file isn’t there any more."
+        case .gone: own ?? "\(name) says that the file isn’t there any more."
         case .hostLimit: "\(name) has reached its limit for this site today."
         case .limit: "Your \(name) account has reached its limit for now."
         case .tooFast: "\(name) wants a break: there were too many requests."

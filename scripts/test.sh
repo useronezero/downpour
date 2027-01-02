@@ -36,6 +36,7 @@ together "full disks of the other kind" 'DOWNPOUR_TEST_VOLUME="$T/apfs" xcrun xc
 together "engine, part 1" 'node Tests/engine/run.mjs 1/2' "engine, part 2" 'node Tests/engine/run.mjs 2/2' "extension rules" 'node --test Tests/extension-*.test.mjs'
 together "engine with URLSession only, part 1" 'OWN=no node Tests/engine/run.mjs 1/2' "engine with URLSession only, part 2" 'OWN=no node Tests/engine/run.mjs 2/2'
 together "connections in a storm" 'Tests/engine/storm.sh'
+together "installing in the Terminal" 'node Tests/app/install.mjs'
 together "video" 'node Tests/media/run.mjs "$T/video"' "video behind pages" 'node Tests/media/page.mjs "$T/video"'
 together "results window" 'node Tests/app/find.mjs "$T/Downpour.app"' "results window with the real search" 'FINDER=real node Tests/app/find.mjs "$T/Downpour.app"' \
   "updates, part 1" 'node Tests/app/run.mjs "$T/Downpour.app" 1/2' "updates, part 2" 'node Tests/app/run.mjs "$T/Downpour.app" 2/2'

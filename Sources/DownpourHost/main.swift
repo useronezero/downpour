@@ -167,26 +167,32 @@ func lookForApp() {
     }
 }
 
-while let header = readExactly(4) {
+/// Passes the next message from the browser on to the app. Returns false once there are no more.
+func passOn() -> Bool {
+    guard let header = readExactly(4) else { return false }
     let length = header.withUnsafeBytes { Int(UInt32(littleEndian: $0.loadUnaligned(as: UInt32.self))) }
-    guard length > 0, length < 64 << 20, let body = readExactly(length) else { break }
+    guard length > 0, length < 64 << 20, let body = readExactly(length) else { return false }
     guard var message = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
         // The browser would wait for an answer in vain. The number that it waits for is the last thing in the message.
         let end = String(decoding: body.suffix(60), as: UTF8.self)
         if let id = end.firstMatch(of: #/"id":"([\d-]{1,40})"\}$/#)?.1 { toBrowser(["type": "answer", "id": String(id), "taken": false]) }
-        continue
+        return true
     }
     if message["type"] as? String == "hello", let browserName { message["browser"] = browserName }
     // Re-encoding guarantees there are no line breaks in it.
-    guard var line = try? JSONSerialization.data(withJSONObject: message) else { continue }
+    guard var line = try? JSONSerialization.data(withJSONObject: message) else { return true }
     line.append(10)
     let type = message["type"] as? String ?? "", isIntroduction = introduction.contains(type)
     let alreadyConnected = state.withLock { if isIntroduction { said[type] = line }; return app != nil }
     guard let fd = reachApp(openIfNeeded: message["open"] as? Bool ?? false) else {
         sayOffline(message["id"])
         waitForApp()
-        continue
+        return true
     }
-    if isIntroduction, !alreadyConnected { continue } // already said on connecting
+    if isIntroduction, !alreadyConnected { return true } // already said on connecting
     if !writeAll(fd, line) { sayOffline(message["id"]) }
+    return true
 }
+
+// The browser keeps this open for as long as it is open itself, often for weeks. What a message has taken of the memory is only given back after its turn.
+while autoreleasepool(invoking: passOn) {}

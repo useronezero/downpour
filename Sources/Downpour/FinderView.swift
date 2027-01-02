@@ -196,9 +196,9 @@ final class FinderModel {
         takeKeyboard()
         showsCurrent = false
         if count == 2 {
+            // One that is on its way already isn't wanted a second time. The first click can have been on the arrow, which isn't there any more.
+            if let d = download(of: id) { list.tick([id], false); return showProgress(d) }
             list.tick([id], !list.ticked.contains(id)) // as it was before the first click
-            // One that is on its way already isn't wanted a second time.
-            if let d = download(of: id) { return showProgress(d) }
             return download([id], .atOnce)
         }
         guard count < 2 else { return }

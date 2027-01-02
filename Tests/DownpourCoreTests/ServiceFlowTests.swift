@@ -201,6 +201,35 @@ final class ServiceFlowTests: XCTestCase {
         c.confirm(e, name: "My song", folder: home.appendingPathComponent("Downloads"), later: false, files: ["Rain songs/b.mp3"]); try await until { e.status == .finished && e.record.ready == nil }; XCTAssertEqual(e.record.name, "My song.mp3")
     }
 
+    /// If Real-Debrid has fewer links than there are files, nobody knows in which folders they were, and of some not even what they are called. It was told what to fetch, so it is what
+    /// the user has chosen.
+    func testWhatWasChosenArrivesWhateverItIsCalledThen() async throws {
+        let server = try MiniServer(size: 200_000), c = try await center([.realDebrid]); first.addresses = [server.url]
+        let all = [remote("Rain songs/Side A/1.mp3", "1"), remote("Rain songs/Side B/2.mp3", "2"), remote("Rain songs/3.mp3", "3"), remote("Rain songs/4.mp3", "4"), remote("Rain songs/cover.jpg", "5")]
+        let links = [remote("Rain songs/3.mp3", "a"), remote("Rain songs/2.mp3", "b"), RemoteFile(id: "c", path: "Rain songs/Rain songs (3)", size: nil, ticket: "t1", isNamed: false)]
+        first.toTorrent = [.success(.choice(ticket: "t1", all)), .success(.ready(ticket: "t1", links))]
+        let d = c.add(offer(magnet), provisional: true); c.begin(d); try await until { d.contents.count == 5 }
+        c.confirm(d, name: d.record.name, folder: home.appendingPathComponent("Downloads"), later: false, files: all.dropLast().map(\.path)); try await until { d.status == .finished && d.record.ready == nil }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: d.record.file.path).sorted(), ["2.mp3", "3.mp3", "Rain songs (3)"])
+    }
+
+    /// Somebody has thrown the key out of their keychain. They should hear about that, and not that nobody can do it.
+    func testAKeyThatIsNotThere() async throws {
+        let c = try await center([.realDebrid]); c.serviceKey = { _ in nil }
+        for url in [magnet, link] {
+            let d = c.add(offer(url)); c.begin(d); try await until { d.status == .failed }
+            XCTAssertEqual(d.record.error, .service("Real-Debrid: There is no key for it in your keychain any more. Enter it again."))
+        }
+        XCTAssertEqual(first.calls, [])
+        // It is there, but the user has told macOS not to give it out. Whoever else can do it does it.
+        c.serviceKey = { _ in throw CocoaError(.userCancelled) }
+        let d = c.add(offer(magnet)); c.begin(d); try await until { d.status == .failed }
+        XCTAssertEqual(d.record.error, .service("Real-Debrid: macOS didn’t let Downpour read its key. Choose “Always Allow” when it asks."))
+        let server = try MiniServer(size: 100_000), both = try await center(); (second.toLink, second.addresses) = ([.success(.ready(ticket: "", [remote("A.zip")]))], [server.url])
+        both.serviceKey = { id in if id == .realDebrid { throw CocoaError(.userCancelled) }; return "key" }
+        let e = both.add(offer(link)); both.begin(e); try await until { [.finished, .failed].contains(e.status) && e.record.ready == nil }; XCTAssertEqual(e.status, .finished, "\(String(describing: e.record.error))")
+    }
+
     func testATorrentFileBecomesWhatItHolds() async throws {
         let server = try MiniServer(size: 200_000), torrent = Data("d8:announce3:abce".utf8), c = try await center([.realDebrid])
         first.toTorrent = [.success(.ready(ticket: "t1", [remote("Two/a.txt", "1", 200_000), remote("Two/b.txt", "2", 200_000)]))]; first.addresses = [server.url]

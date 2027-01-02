@@ -56,7 +56,27 @@ final class StatusItem: NSObject, NSPopoverDelegate {
 
 /// When the panel was opened. Files are moved and deleted without anybody telling Downpour, so it looks for them each time.
 @MainActor @Observable
-final class PanelVisit { var began = Date() }
+final class PanelVisit {
+    var began = Date()
+    /// Those that weren't where they had been put, when somebody last looked.
+    private(set) var gone = Set<UUID>()
+    @ObservationIgnored private var isLooking = false
+
+    /// Looks for the files that have come last, until there are enough. A disk in the network can take minutes to answer, and the app doesn't wait for that.
+    func look(for list: [Download]) async {
+        guard !isLooking else { return }
+        isLooking = true
+        let files = list.map { ($0.id, $0.record.file.path) }
+        gone = await withCheckedContinuation { c in
+            DispatchQueue.global(qos: .userInitiated).async {
+                var gone = Set<UUID>(), there = 0
+                for (id, path) in files where there < MenuBarPanel.most { if FileManager.default.fileExists(atPath: path) { there += 1 } else { gone.insert(id) } }
+                c.resume(returning: gone)
+            }
+        }
+        isLooking = false
+    }
+}
 
 struct MenuBarPanel: View {
     let center: DownloadCenter
@@ -64,13 +84,13 @@ struct MenuBarPanel: View {
     var visit = PanelVisit()
     let close: () -> Void
 
-    /// The files that have come last and are still where they were put.
-    private var latest: [Download] {
-        _ = visit.began
+    nonisolated static let most = 5
+    /// The files that have come last, and those of them that are still where they were put.
+    private var arrived: [Download] {
         func date(_ d: Download) -> Date { d.record.finished ?? d.record.added }
-        let all = center.visible.filter { $0.status == .finished && $0.record.ready == nil }.sorted { date($0) > date($1) }
-        return Array(all.lazy.filter { FileManager.default.fileExists(atPath: $0.record.file.path) }.prefix(5))
+        return center.visible.filter { $0.status == .finished && $0.record.ready == nil }.sorted { date($0) > date($1) }
     }
+    private var latest: [Download] { Array(arrived.lazy.filter { !visit.gone.contains($0.id) }.prefix(Self.most)) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -113,6 +133,7 @@ struct MenuBarPanel: View {
         }
         .frame(width: 340)
         .tint(Palette.water)
+        .task(id: visit.began) { await visit.look(for: arrived) }
     }
 
     private struct Row: View {

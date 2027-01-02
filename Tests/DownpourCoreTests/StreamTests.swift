@@ -154,11 +154,109 @@ final class StreamTests: XCTestCase {
     }
 
     /// What it should be in the end.
-    private func joined(_ clip: Clip) throws -> Data {
+    private func joined(_ clip: Clip, without missing: Int? = nil) throws -> Data {
         let work = home.appendingPathComponent("expected"), whole = home.appendingPathComponent("whole.mp4")
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
-        try clip.whole.write(to: whole)
+        try (0..<12).filter { $0 != missing }.reduce(clip.files["head.mp4"]!) { $0 + clip.files["\($1).m4s"]! }.write(to: whole)
         return try Data(contentsOf: MP4Joiner.join([whole], in: work))
+    }
+
+    /// Storage that doesn't let strangers look around says the same when there is nothing as when somebody mustn't have it. But everything else comes.
+    func testAPieceThatIsRefusedForGood() async throws {
+        let film = Clip(seed: 8), rest = try joined(film, without: 5), folder = home!
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for status in [403, 410] {
+                let server = try PageServer(film.replies(at: "film").merging(["/film/5.m4s": .init(body: Data("no".utf8), status: status)]) { $1 }), list = server.base.appendingPathComponent("film/list.m3u8")
+                group.addTask {
+                    let job = StreamDownload(spec: RequestSpec(url: list), source: .hls(playlist: list, audio: nil), work: folder.appendingPathComponent("\(status)")), file = try await job.run()
+                    XCTAssertEqual(try Data(contentsOf: file), rest, "\(status)")
+                    XCTAssertEqual(job.snapshot().note, "One of 13 pieces isn’t on the server any more, so there is a short gap.", "\(status)")
+                    XCTAssertGreaterThan(server.requests.count { $0.hasSuffix("m3u8") }, 1, "\(status): a new look could have helped")
+                }
+            }
+            try await group.waitForAll()
+        }
+    }
+
+    /// An address can expire when nearly everything is there. That little is no reason to do without it, because a new one brings the rest.
+    func testAnAddressThatExpiresAtTheEnd() async throws {
+        let film = Clip(seed: 9), whole = try joined(film), work = home.appendingPathComponent("work")
+        nonisolated(unsafe) var left = 12 // the opening, and all but one
+        let server = try FlexServer { q in
+            if q.path.hasSuffix("m3u8") { return .init(status: 200, body: film.files["list.m3u8"]!) }
+            left -= 1
+            return left < 0 ? .init(status: 403) : .init(status: 200, body: film.files[String(q.path.dropFirst())]!)
+        }, list = server.url("/list.m3u8")
+        func fetch() async throws -> URL { try await StreamDownload(spec: RequestSpec(url: list), source: .hls(playlist: list, audio: nil), work: work).run() }
+        do { _ = try await fetch(); XCTFail("one is missing") } catch { XCTAssertEqual(error as? DownloadError, .linkExpired(403)) }
+        let before = server.log.count
+        left = .max
+        let file = try await fetch()
+        XCTAssertEqual(try Data(contentsOf: file), whole)
+        XCTAssertEqual(server.log.dropFirst(before).count { !$0.path.hasSuffix("m3u8") }, 2, "the one that was missing, and one to compare")
+    }
+
+    /// Every look at the playlist gives new addresses, but they don't last long. What has been asked for before comes from a cache, which doesn't care.
+    func testAddressesThatExpireAgainAndAgain() async throws {
+        let film = Clip(seed: 11), whole = try joined(film), work = home.appendingPathComponent("work")
+        nonisolated(unsafe) var looks = 0, left = 0, cache = Set<String>()
+        let server = try FlexServer { q in
+            let name = String(q.path.dropFirst().prefix { $0 != "?" }), file = film.files[name]!
+            if name == "list.m3u8" {
+                looks += 1
+                left = [7, 5, 12][min(looks, 3) - 1] // the opening and six, all but one of the others, and then as many as anybody wants
+                return .init(status: 200, body: Data(String(decoding: file, as: UTF8.self).replacingOccurrences(of: "m4s", with: "m4s?\(looks)").utf8))
+            }
+            if !cache.contains(name) { guard left > 0, name == "head.mp4" || q.path.hasSuffix("?\(looks)") else { return .init(status: 403) }; left -= 1; cache.insert(name) }
+            return .init(status: 200, body: file)
+        }, list = server.url("/list.m3u8"), job = StreamDownload(spec: RequestSpec(url: list), source: .hls(playlist: list, audio: nil), work: work), file = try await job.run()
+        XCTAssertEqual(try Data(contentsOf: file), whole)
+        XCTAssertNil(job.snapshot().note)
+        XCTAssertEqual(looks, 3)
+    }
+
+    private func manifest(_ seconds: String, _ inside: String = "duration='4'/>") -> PageServer.Reply {
+        .init(type: "application/dash+xml", body: Data("<MPD mediaPresentationDuration='PT\(seconds)S'><Period><AdaptationSet mimeType='video/mp4'><SegmentTemplate timescale='30' startNumber='0' initialization='head.mp4' media='$Number$.m4s' \(inside)<Representation id='v' bandwidth='9'/></AdaptationSet></Period></MPD>".utf8))
+    }
+
+    /// Some manifests only say how long a piece is. Picture and sound hardly ever end at the very same moment, so one of them can have a piece less than it seems.
+    func testAPieceThatWasNeverThere() async throws {
+        let film = Clip(seed: 7), whole = try joined(film), folder = home!
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for status in [404, 403, 410] {
+                let server = try PageServer(film.replies(at: "film").merging(["/film/m.mpd": manifest("1.65"), "/film/12.m4s": .init(body: Data("no".utf8), status: status)]) { $1 }), url = server.base.appendingPathComponent("film/m.mpd")
+                group.addTask {
+                    let job = StreamDownload(spec: RequestSpec(url: url), source: .dash(manifest: url, video: "v", audio: nil), work: folder.appendingPathComponent("\(status)")), file = try await job.run()
+                    XCTAssertEqual(try Data(contentsOf: file), whole, "\(status)")
+                    XCTAssertNil(job.snapshot().note, "\(status): nothing is missing")
+                    XCTAssertTrue(server.requests.contains("/film/12.m4s"), "it could have been there")
+                }
+            }
+            try await group.waitForAll()
+        }
+    }
+
+    /// A site can pack a video anew, with other names for everything. A film without its sound is worth less than a word about that.
+    func testAManifestWithOtherNames() async throws {
+        let server = try PageServer(Clip(seed: 12).replies(at: "film").merging(["/film/m.mpd": manifest("1.6")]) { $1 }), url = server.base.appendingPathComponent("film/m.mpd")
+        for (video, audio) in [("v", "a"), ("w", nil), (nil, "a")] as [(String?, String?)] {
+            do { let file = try await StreamDownload(spec: RequestSpec(url: url), source: .dash(manifest: url, video: video, audio: audio), work: home.appendingPathComponent("work")).run(); XCTFail("made \(file.lastPathComponent)") } catch { XCTAssertEqual(error as? DownloadError, StreamPlan.gone) }
+        }
+        XCTAssertFalse(server.requests.contains { $0.hasSuffix(".m4s") })
+    }
+
+    /// Earlier versions sometimes counted one piece more. What they have begun goes on all the same.
+    func testGoingOnWithOnePieceLess() async throws {
+        let film = Clip(seed: 10), work = home.appendingPathComponent("work"), server = try PageServer(film.replies(at: "film").merging(film.replies(at: "old", until: 8)) { a, _ in a }.merging(["/old/m.mpd": manifest("1.6", "><SegmentTimeline><S t='0' d='4' r='12'/></SegmentTimeline></SegmentTemplate>"), "/film/m.mpd": manifest("1.6")]) { $1 })
+        func job(_ folder: String) -> StreamDownload { let url = server.base.appendingPathComponent(folder + "/m.mpd"); return StreamDownload(spec: RequestSpec(url: url), source: .dash(manifest: url, video: "v", audio: nil), work: work) }
+        let first = job("old")
+        first.start()
+        let there = Int64((0..<8).reduce(film.files["head.mp4"]!.count) { $0 + film.files["\($1).m4s"]!.count })
+        try await see("what there is") { first.snapshot().received >= there }
+        await withCheckedContinuation { c in first.stop { c.resume() } }
+        let file = try await job("film").run()
+        XCTAssertEqual(try Data(contentsOf: file), try joined(film))
+        XCTAssertEqual(server.requests.count { $0.hasPrefix("/film/") && $0.hasSuffix(".m4s") }, 5, "four that were missing, and one to compare")
     }
 
     /// The opening of a video says how the rest is packed. With that of another quality, the whole film would be rubbish.
@@ -250,6 +348,51 @@ final class StreamTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: list[1].record.file), sound)
         XCTAssertEqual(list[0].status, .paused)
         XCTAssertEqual(asked, 1)
+    }
+
+    /// Without a network, it waits for as long as that takes. If there is one, and the site can't be reached, only for a while.
+    func testYtDlpWaitsForTheNetwork() async throws {
+        defer { Reachability.shared.become(true) }
+        func fetch(_ name: String) -> Task<Void, Error> {
+            let track = StreamPlan.Track(isVideo: true, request: RequestSpec(url: page), parts: [], container: "mp4", id: "v")
+            let job = ToolDownload(page: page, item: 1, as: RequestSpec(url: page), [track], to: [home.appendingPathComponent(name)], work: home.appendingPathComponent(name + "-work"), connections: 4, proxy: nil, limiters: [], patience: 0.5)
+            return Task { try await job.run() }
+        }
+        let refusal = "printf 'ERROR: \\r[download] Got error: [Errno 61] Connection refused. Giving up after 10 retries\\nERROR: fragment 1 not found, unable to continue\\n' >&2; exit 1"
+        try pretend("while [ $# -gt 0 ]; do if [ \"$1\" = -o ]; then to=\"${2%%%*}v.mp4\"; fi; shift; done\nif [ $n -lt 3 ]; then \(refusal); fi\necho film > \"$to\"; echo \"FILE|v|$to\"")
+        // macOS says what there is as soon as anybody wants to know, and would get in the way later.
+        _ = Reachability.shared.isOnline
+        try await Task.sleep(for: .milliseconds(300))
+        Reachability.shared.become(false)
+        let patient = fetch("patient.mp4")
+        try await see("the first try") { Reachability.shared.become(false); return asked == 1 }
+        for _ in 0..<10 { Reachability.shared.become(false); try await Task.sleep(for: .milliseconds(100)) }
+        XCTAssertEqual(asked, 1)
+        Reachability.shared.become(true)
+        try await see("the second try") { asked == 2 }
+        // This one counts, and there is nobody who would wait any longer. Or the third one brings it.
+        _ = try? await patient.value
+        try pretend(refusal)
+        do { try await fetch("never.mp4").value; XCTFail("there is nothing") } catch { XCTAssertEqual(error as? DownloadError, .network("The site can’t be reached at the moment.")) }
+        XCTAssertLessThan(asked, 4)
+    }
+
+    /// For a photo, the engine has nothing but an error. The videos in the same post are there all the same.
+    func testAPostWithPhotosInIt() async throws {
+        let who = RequestSpec(url: page, cookies: [.init(name: "login", value: "x", domain: "site.example")]), error = "echo 'ERROR: [Instagram] C1: No video formats found!' >&2\nexit 1"
+        func read(_ path: String) async throws -> [String: Any] { try await EngineRoom.shared.read(page.appendingPathComponent(path), as: who, []) }
+        try pretend("echo '{\"entries\":[null,{\"id\":\"b\",\"formats\":[{\"url\":\"https://cdn.example/b.mp4\"}]},null]}'\n" + error)
+        let (info, item) = EngineRoom.firstVideo(in: try await read("mixed"))
+        XCTAssertEqual(info["id"] as? String, "b")
+        XCTAssertEqual(item, 2)
+        XCTAssertEqual(asked, 1, "a stranger wouldn't get to see more")
+        for (path, nothing) in [("none", "null"), ("photos", "{\"entries\":[null,null]}")] {
+            try pretend("echo '\(nothing)'\n" + error)
+            do { _ = try await read(path); XCTFail(path) } catch { XCTAssertEqual((error as? EngineRoom.Problem)?.text, "The site says: No video formats found!") }
+            XCTAssertEqual(asked, 2, "the cookies could be in the way")
+        }
+        XCTAssertEqual(EngineRoom.oneVideo(on: URL(string: "https://www.instagram.com/me/p/C1/")!).last, "1:20")
+        XCTAssertEqual(EngineRoom.oneVideo(on: URL(string: "https://www.instagram.com/reel/C1/")!).last, "1")
     }
 
     /// For a video that was found on a page, "1080p" is what the user would like. What it has is only known now.
