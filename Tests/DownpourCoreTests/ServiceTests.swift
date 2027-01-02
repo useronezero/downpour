@@ -731,6 +731,26 @@ final class ServiceTests: XCTestCase {
         XCTAssertEqual(desk.questions.count, 3)
     }
 
+    /// Whoever has been paused or removed doesn't want a turn any more. The others don't have to wait for it.
+    func testThoseWhoLeaveTheLine() async throws {
+        let turns = Turns()
+        try await turns.take("a", every: 2)
+        let begun = Date(), waiting = (0..<5).map { _ in Task { try await turns.take("a", every: 2) } }
+        try await Task.sleep(for: .milliseconds(200))
+        waiting.forEach { $0.cancel() }
+        for t in waiting { do { try await t.value; XCTFail("had a turn") } catch { XCTAssertTrue(error is CancellationError) } }
+        try await turns.take("a", every: 2)
+        XCTAssertLessThan(Date().timeIntervalSince(begun), 7, "waited for those who had gone")
+        // Everybody else goes in the order in which they have come, and never two at once. On the main actor, they really come one after the other.
+        let order = Order(), since = Date()
+        let line = (0..<4).map { n in Task { @MainActor in try await turns.take("b", every: 0.4); await order.add(n) } }
+        for t in line { try await t.value }
+        let (who, when) = await (order.who, order.when)
+        XCTAssertEqual(who, [0, 1, 2, 3])
+        for (n, at) in when.enumerated() { XCTAssertGreaterThan(at.timeIntervalSince(since), 0.4 * Double(n) - 0.05) }
+    }
+    private actor Order { var who: [Int] = [], when: [Date] = []; func add(_ n: Int) { who.append(n); when.append(Date()) } }
+
     func testTorrentsOfAllDebrid() async throws {
         let state: (String) -> PreparedServer.Reply = { .init(stringLiteral: #"{"status":"success","data":{"magnets":{"id":123456,\#($0)}}}"#) }
         let (ad, desk) = try ask(.allDebrid, [

@@ -246,11 +246,15 @@ extension TorrentSource {
 
 /// Keeps things apart that a service doesn't want too soon after each other. The first one doesn't have to wait.
 actor Turns {
-    private var free: [String: Date] = [:]
+    private var free: [String: ContinuousClock.Instant] = [:], line: [String: [UUID]] = [:]
+    /// Everybody in the order in which they have come. Whoever gives up waiting leaves the line, and takes no turn.
     func take(_ name: String, every seconds: Double) async throws {
-        let now = Date(), turn = max(now, free[name] ?? now)
-        free[name] = turn.addingTimeInterval(seconds)
-        if turn > now { try await Task.sleep(for: .seconds(turn.timeIntervalSince(now))) }
+        let me = UUID()
+        line[name, default: []].append(me)
+        defer { line[name]?.removeAll { $0 == me } }
+        try Task.checkCancellation()
+        while let at = free[name], at > .now || line[name]?.first != me { try await Task.sleep(until: max(at, .now + .milliseconds(50)), clock: .continuous) }
+        free[name] = .now + .seconds(seconds)
     }
 }
 
