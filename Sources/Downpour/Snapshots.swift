@@ -348,10 +348,12 @@ enum Snapshots {
 
         // Some of this one is there when the disk gets full. That there is room in the folder where it will go in the end is of no use to the rest.
         c.remove([large], deleteFiles: false); try? FileManager.default.removeItem(at: disk.appendingPathComponent("Compressed/Season archive.7z")); w.closeCard(large)
-        let moved = c.add(.init(request: RequestSpec(url: URL(string: base + "/slow?size=30000000&pace=0.05&n=3")!), name: "Season 3.7z")); c.begin(moved); w.showProgress(moved)
+        // With one connection, it grows from the front to the back. With several, it would take up nearly all of its room on such a disk right away.
+        let moved = c.add(.init(request: RequestSpec(url: URL(string: base + "/slow?size=30000000&pace=0.5&n=3")!), name: "Season 3.7z")); c.setConnections(1, for: moved); c.begin(moved); w.showProgress(moved)
         for _ in 0..<100 where moved.received < 1_500_000 { await wait(0.1) }
-        c.pause(moved); await wait(0.5)
-        // On such a disk, the file keeps the room that it has been given for the rest. A copy of it has none.
+        c.pause(moved); for _ in 0..<100 where moved.phase != .stopped { await wait(0.1) }
+        await wait(0.5)
+        // It also keeps the room that it has been given for the rest. A copy of it has none.
         let unfinished = moved.record.part, copy = unfinished.appendingPathExtension("copy")
         try? FileManager.default.copyItem(at: unfinished, to: copy); try? FileManager.default.removeItem(at: unfinished); try? FileManager.default.moveItem(at: copy, to: unfinished)
         try? Data(count: max(0, Int(DownloadCenter.room(in: disk)?.now ?? 0) - 3_000_000)).write(to: ballast)
@@ -359,6 +361,7 @@ enum Snapshots {
         for _ in 0..<60 where moved.lacksRoom == nil { await wait(0.1) }
         await check("one that is under way needs room where it is", moved.lacksRoom != nil && moved.received > 0 && says(moved).contains("Make some room, and it goes on where it is"), (moved.status, moved.received, says(moved)))
         c.remove([moved], deleteFiles: false); w.closeCard(moved); try? FileManager.default.removeItem(at: ballast)
+        for _ in 0..<100 where (DownloadCenter.room(in: disk)?.now ?? 0) < 50_000_000 { await wait(0.1) }
 
         // There would be enough for this one, but not next to another one that is under way.
         let first = c.add(.init(request: RequestSpec(url: URL(string: base + "/slow?size=40000000&pace=0.01")!), name: "Season 1.7z")); c.begin(first)
