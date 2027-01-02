@@ -171,7 +171,7 @@ extension Download {
 
     /// The icon Finder would show for this file, before it exists.
     @MainActor var icon: NSImage {
-        if status == .finished, record.ready == nil, let own = IconCache.own(record.file) { return own }
+        if status == .finished, record.ready == nil, let own = IconCache.own(self) { return own }
         // These end up as folders. What was in a torrent is only known until the app is closed.
         if case .site = record.source { return NSWorkspace.shared.icon(for: .folder) }
         if case .zip(let entries) = record.source, entries.count > 1 { return NSWorkspace.shared.icon(for: .folder) }
@@ -220,12 +220,11 @@ import UniformTypeIdentifiers
         return icon
     }
 
-    private static var files: [String: FileIcon] = [:]
-    /// The icon of a file that is here, such as an app. Nil if it isn't, or if nobody knows yet. Whoever shows it hears of it when that changes.
-    static func own(_ file: URL) -> NSImage? {
-        if files.count > 200 { files = [:] }
-        let icon = files[file.path] ?? FileIcon(file.path)
-        files[file.path] = icon
+    /// What its file looks like, if that isn't like any other of its type. Nil also if it is gone, or if nobody knows yet. Whoever shows it hears of it when
+    /// that changes.
+    static func own(_ d: Download) -> NSImage? {
+        let path = d.record.file.path, icon = (d.picture as? FileIcon).flatMap { $0.path == path ? $0 : nil } ?? FileIcon(path)
+        d.picture = icon
         icon.look()
         return icon.image
     }
@@ -235,7 +234,8 @@ import UniformTypeIdentifiers
 @MainActor @Observable
 private final class FileIcon {
     private(set) var image: NSImage?
-    private let path: String, queue: DispatchQueue
+    let path: String
+    private let queue: DispatchQueue
     /// When the file was last changed in any way, which it also is by getting another icon.
     @ObservationIgnored private var changed: Date?
     @ObservationIgnored private var isLooking = false
@@ -256,12 +256,24 @@ private final class FileIcon {
         guard !isLooking else { isAsked = true; return }
         (isLooking, isAsked) = (true, false)
         queue.async { [path, changed] in
-            let now = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.attributeModificationDateKey]).attributeModificationDate, new = now == nil || now == changed ? nil : Self.draw(path)
+            let now = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.attributeModificationDateKey]).attributeModificationDate, new = now == nil || now == changed ? nil : Self.picture(of: path)
             DispatchQueue.main.async { MainActor.assumeIsolated {
-                if now != changed { (self.changed, self.image) = (now, new) }
+                if now != changed { self.changed = now; if self.image !== new { self.image = new } } // whoever shows it draws it again then, even if it is the same
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { MainActor.assumeIsolated { self.isLooking = false; if self.isAsked { self.look() } } }
             } }
         }
+    }
+
+    private nonisolated static let folder = NSWorkspace.shared.icon(for: .folder)
+
+    /// Nearly all files look like any other of their type. Those share one picture, or each would take 50 kB. What doesn't is an app, a program without an
+    /// extension, or something that has been given another icon.
+    private nonisolated static func picture(of path: String) -> NSImage? {
+        let file = URL(fileURLWithPath: path), v = try? file.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey, .isExecutableKey]), isFolder = v?.isDirectory == true
+        var info = [UInt8](repeating: 0, count: 32)
+        let isGiven = getxattr(path, "com.apple.FinderInfo", &info, 32, 0, 0) > 8 && info[8] & 4 != 0
+        if isGiven || (isFolder ? v?.isPackage == true : file.pathExtension.isEmpty && v?.isExecutable == true) { return draw(path) }
+        return isFolder ? folder : nil
     }
 
     /// In the sizes that it is shown in. The icon that macOS gives out would only ask the disk while it is being drawn.
