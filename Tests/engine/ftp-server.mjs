@@ -6,6 +6,7 @@ export function serveFTP(o) {
   const content = new Content(o.size ?? 0, 5);
   const stats = { logins: 0, denied: 0, active: 0, peak: 0, refused: 0, sent: 0, ranges: [] }, sockets = new Set();
   const server = net.createServer(control => {
+    if (o.isAway) return control.destroy();
     let data, offset = 0, user = '', isIn = false, buffer = '';
     const say = s => control.write(s + '\r\n');
     // Some go on counting those who have left for a while.

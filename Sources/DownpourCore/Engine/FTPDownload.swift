@@ -32,6 +32,7 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
     private var canResume = true
     /// The server wouldn't tell the size, so whether the file exists only shows when it arrives.
     private var isBlind = false
+    private var isReady = false
     private var meter = SpeedMeter()
     private var failures = 0
     private var lastProblem: DownloadError?
@@ -114,9 +115,8 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
                 return end(.stopped)
             case .fail(let error): return end(.failed(error))
             case .more:
-                let pause = lock.withLock { failures == 0 ? 0 : min(20, 0.5 * pow(2, Double(failures - 1))) }
-                let until = monotonicNow() + pause
-                while monotonicNow() < until, lock.withLock({ isRunning }) { Thread.sleep(forTimeInterval: 0.05) }
+                let count = lock.withLock { failures }
+                if count > 0, !rest(after: count) { lock.withLock { failures = 1 } }
                 id += 1
                 let w = Worker(id: id, job: self)
                 lock.withLock { workers.append(w) }
@@ -126,6 +126,16 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
             }
             if lock.withLock({ monotonicNow() - lastSave > 2 }) { save() }
         }
+    }
+
+    /// Waits before another try, longer and longer. Without a network, only until there is one again, and that isn't the server's fault.
+    /// - Returns: false if there was no network.
+    private func rest(after failures: Int) -> Bool {
+        let isOnline = Reachability.shared.isOnline, until = monotonicNow() + (isOnline ? min(20, 0.5 * pow(2, Double(failures - 1))) : 20)
+        lock.withLock { phase = isOnline ? .retrying : .offline }
+        while monotonicNow() < until, lock.withLock({ isRunning }), isOnline || !Reachability.shared.isOnline { Thread.sleep(forTimeInterval: 0.05) }
+        if !isOnline { lock.withLock { phase = .connecting; lastNews = monotonicNow() } }
+        return isOnline
     }
 
     private func end(_ last: JobPhase) {
@@ -153,26 +163,31 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
 
     /// Finds out how large the file is, and what is left of an earlier try.
     private func prepare() -> Result<Void, DownloadError> {
-        var look = ftp_result()
-        for attempt in 0..<4 {
+        // What is there already can be seen, even if it takes a while to reach the server. If that is everything, nobody has to be asked.
+        if let saved = leftover() { lock.withLock { (map, modified) = (saved.map, saved.lastModified) }; if saved.map.isComplete { return .success(()) } }
+        var look = ftp_result(), tries = 0
+        while true {
             guard lock.withLock({ isRunning }) else { return .success(()) }
             look = fetch(from: 0, count: -1, onlyLook: true, Worker(id: 0, job: self))
             if look.code == 0 || error(for: look).isPermanent { break }
-            Thread.sleep(forTimeInterval: 0.5 * pow(2, Double(attempt)))
+            tries += 1
+            // Nobody should have to wait an hour to learn that a server doesn't exist. But one that has sent something before may only be away for a while.
+            guard tries < 4 || lock.withLock({ map != nil && monotonicNow() - lastNews < options.patience }) else { break }
+            if !rest(after: tries) { tries = 0 }
         }
-        var saved = (try? Data(contentsOf: state)).flatMap { try? JSONDecoder().decode(SegmentedDownload.SavedState.self, from: $0) }
-        let continues = saved?.keepOnly(whatIsIn: part) == true
-        if look.code == FTP_NO_SUCH_FILE, continues { return .failure(.linkExpired(404)) }
+        // That may have taken hours, so look again.
+        let saved = leftover()
+        if look.code == FTP_NO_SUCH_FILE, saved != nil { return .failure(.linkExpired(404)) }
         if look.code == FTP_NO_SUCH_FILE {
             // It may only mean that the server doesn't answer such questions. Ask for the file itself.
-            do { let opened = try PartFile(url: part, size: nil, startOver: true); lock.withLock { file = opened; isBlind = true } } catch { return .failure(DownloadError(error)) }
+            do { let opened = try PartFile(url: part, size: nil, startOver: true); lock.withLock { map = nil; file = opened; isBlind = true } } catch { return .failure(DownloadError(error)) }
             return .success(())
         }
         guard look.code == 0 else { return lock.withLock { isRunning } ? .failure(error(for: look)) : .success(()) }
         let date = look.modified > 0 ? "\(look.modified)" : nil, size = look.size >= 0 ? look.size : nil
 
         do {
-            if continues, let saved {
+            if let saved {
                 guard size == saved.map.total, saved.lastModified == nil || date == nil || saved.lastModified == date || options.ignoresDates else { return .failure(.fileChanged) }
                 let opened = try PartFile(url: part, size: size, startOver: false)
                 lock.withLock { map = saved.map; file = opened }
@@ -185,15 +200,22 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
             if let file, map != nil { SegmentedDownload.keepTogether(&map!, in: file, options) }
             modified = date
             phase = .downloading
+            lastNews = monotonicNow()
         }
         onEvent?(.ready(ResourceInfo(finalURL: spec.url, total: size, mime: nil, dispositionName: nil, etag: nil, lastModified: date)))
         return .success(())
     }
 
+    /// What is there from an earlier try.
+    private func leftover() -> SegmentedDownload.SavedState? {
+        guard var saved = (try? Data(contentsOf: state)).flatMap({ try? JSONDecoder().decode(SegmentedDownload.SavedState.self, from: $0) }), saved.keepOnly(whatIsIn: part) else { return nil }
+        return saved
+    }
+
     private func save() {
         let (current, target, date) = lock.withLock { lastSave = monotonicNow(); return (canResume ? map : nil, file, modified) }
-        guard let current, current.received > 0 else { return }
-        if target?.barrier() != false, let data = try? JSONEncoder().encode(SegmentedDownload.SavedState(map: current, etag: nil, lastModified: date, finalURL: spec.url)) { try? data.write(to: state, options: .atomic) }
+        guard let current, let target, current.received > 0 else { return }
+        if target.barrier(), let data = try? JSONEncoder().encode(SegmentedDownload.SavedState(map: current, etag: nil, lastModified: date, finalURL: spec.url)) { try? data.write(to: state, options: .atomic) }
     }
 
     // MARK: - One connection
@@ -300,13 +322,14 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
             w.problem = DownloadError(error)
             return false
         }
-        if w.position == 0, lock.withLock({ defer { if isBlind { phase = .downloading } }; return isBlind && phase == .connecting }) {
+        if w.position == 0, lock.withLock({ defer { isReady = true }; return isBlind && !isReady }) {
             onEvent?(.ready(ResourceInfo(finalURL: spec.url, total: nil, mime: nil, dispositionName: nil, etag: nil, lastModified: nil)))
         }
         w.position += Int64(count)
         let isDone: Bool = lock.withLock {
             w.bytes += Int64(count)
             lastNews = monotonicNow()
+            phase = .downloading
             guard map != nil else { streamed += Int64(count); return false }
             return map!.commit(for: w.id)
         }

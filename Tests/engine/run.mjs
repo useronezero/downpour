@@ -407,6 +407,13 @@ const tests = {
     const s = await serveFTP({ size: 8 * MB }); const r = await run('ftplimit', [s.url + '/f.bin', '-l', String(2 * MB)]);
     same(r, s.sha()); check(r.seconds > 2.8 && r.seconds < 6 * slack, `took ${r.seconds}`); return `${(8 / r.seconds).toFixed(2)} MB/s`;
   },
+  async 'FTP: going on before anybody can be reached'() {
+    const s = await serveFTP({ size: 8 * MB, perConn: 1 * MB }), a = await run('ftpaway', [s.url + '/f.bin', '--stop-after', String(3 * MB)]); check(a.result === 'stopped', a.result);
+    const n = s.stats.ranges.length; s.options.isAway = true; setTimeout(() => { s.options.isAway = false; }, 4500);
+    // Nobody waits that long for a server that has never been there.
+    const [b, c] = await Promise.all([run('ftpaway', [s.url + '/f.bin', '--patience', '60']), run('ftpnohost', ['ftp://127.0.0.1:9/f.bin', '--patience', '60'])]);
+    same(b, s.sha()); check(!s.stats.ranges.slice(n).includes(0), 'it has begun again'); check(c.result.startsWith('failed: network') && c.seconds < 8 * slack, `${c.result} ${c.seconds}`);
+  },
   async 'FTP: a full server that says so as if the password were wrong'() {
     // At first, and after everybody has been cut off: it still counts those who have gone.
     const o = { size: 6 * MB, perConn: 1 * MB, full: '530 Sorry, the maximum number of clients (8) from your host are already connected.' }, s = await serveFTP({ ...o, maxConn: -1 }), job = run('ftpfull', [s.url + '/f.bin']);
