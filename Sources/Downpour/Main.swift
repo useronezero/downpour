@@ -10,7 +10,9 @@ struct Main {
         if CommandLine.arguments.contains(trial) { exit(0) }
         // Downpour opens its windows itself. After a crash, macOS would first ask whether to open them again, and until somebody
         // answers, nothing would be downloaded.
-        UserDefaults.standard.register(defaults: ["ApplePersistenceIgnoreState": true])
+        // It would also let Downpour nap as soon as no window is open. On a busy Mac, a click in the browser then got its answer only after the browser had given
+        // up. This doesn't keep the Mac awake.
+        UserDefaults.standard.register(defaults: ["ApplePersistenceIgnoreState": true, "NSAppSleepDisabled": true])
         let app = NSApplication.shared
         app.delegate = delegate
         app.setActivationPolicy(Snapshots.isRunning ? .accessory : .regular)
