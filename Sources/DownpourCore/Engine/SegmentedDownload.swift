@@ -36,6 +36,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     private var kept: Int64?
     private var seams: [Seam] = []
     private var tail: Data?
+    /// What the end of the file was the first time, while somebody fetches it once more.
+    private var formerTail: Data?
     private var repairCount = 0
     private var wireCount = 0
     private var published = JobSnapshot()
@@ -102,6 +104,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     private var tailTries = 0
     private var tailAt = 0.0
     private static let mostTailTries = 5
+    /// The last range has disagreed with the end of the file, which has been asked for once more because of that.
+    private var hasAskedAgain = false
     private var completeSince: Double?
     private var mismatches = 0
     /// How much had to be thrown away because of them, and how much was there when that was last little compared with what has come.
@@ -328,7 +332,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         lock.withLock {
             if let old = kept { kept = max(old, streamed) }
             map = nil; file = nil; streamed = 0; streamer = nil; seams = []
-            if !inOneGo { tail = nil }
+            tail = inOneGo ? tail ?? formerTail : nil
+            formerTail = nil
         }
         askedForTail = inOneGo
         completeSince = nil
@@ -397,7 +402,10 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
 
     /// Whether it is possible to ask for the end of the file, and worth it. Where there is only one connection, its turn comes when it has nothing else to do, and only if the
     /// server can do that.
-    private var canCheckEnd: Bool { ranges != .no && (options.connections > 1 || completeSince != nil && canGoOn) && lock.withLock { map?.total ?? 0 } >= 64 << 10 }
+    private var canCheckEnd: Bool {
+        let (total, isInDoubt) = lock.withLock { (map?.total ?? 0, formerTail != nil) }
+        return (ranges != .no || inOneGo && isInDoubt) && (options.connections > 1 || completeSince != nil && (canGoOn || isInDoubt)) && total >= 64 << 10
+    }
 
     /// Fetches the end of the file. Besides checking the last range, the answer shows whether a server
     /// that sent the whole file when asked for "everything from 0" can do ranges after all.
@@ -484,7 +492,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     }
 
     private func open(_ c: Connection, from: Int64, to: Int64?, isTail: Bool) {
-        let r = request(from: from, to: to)
+        let r = request(from: from, to: to, isTail: isTail)
         c.open(r, from: from, to: to, isTail: isTail, overWire: to != nil && mayUseWire(for: r, c))
     }
 
@@ -581,8 +589,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     /// Going straight to where the redirects led avoids repeating them for every connection.
     private var target: URL { skipRedirectShortcut ? spec.url : (info?.finalURL ?? saved?.finalURL ?? spec.url) }
 
-    private func request(from: Int64, to: Int64?) -> URLRequest {
-        let range = sendRangeHeader ? "bytes=\(from)-\(to.map { String($0 - 1) } ?? "")" : nil
+    private func request(from: Int64, to: Int64?, isTail: Bool = false) -> URLRequest {
+        let range = sendRangeHeader || isTail ? "bytes=\(from)-\(to.map { String($0 - 1) } ?? "")" : nil
         return visitor.urlRequest(to: target, range: range)
     }
 
@@ -669,11 +677,12 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         if c.isTail {
             let whole = lock.withLock { map?.total }
             let r = ContentRange(http.value(forHTTPHeaderField: "Content-Range"))
-            let ok = http.statusCode == 206 && r?.start == c.from && (r?.total == nil || r?.total == whole) && !Self.isPacked(http)
+            let isPart = http.statusCode == 206 && r?.start == c.from && (r?.total == nil || r?.total == whole) && !Self.isPacked(http)
             let isBusy = Self.isBusy(http)
-            if ranges == .unknown, ok || !isBusy { ranges = ok ? .yes : .no }
-            if !ok, !isBusy { c.failure = .cannotResume }
-            return ok
+            if ranges == .unknown, isPart || !isBusy { ranges = isPart ? .yes : .no }
+            if !isPart, !isBusy { c.failure = .cannotResume }
+            // That of another version would make ours look damaged. So it is asked again later.
+            return isPart && info.map { isOther(ResourceInfo(http), than: $0, lenient: true) } != true
         }
 
         // Nobody may replace what has come before with a page, or with a few words about why there is nothing more.
@@ -1016,8 +1025,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
 
     /// Compares every join whose two sides are both in the file.
     private func checkSeams() {
-        let (ready, target): ([Seam], PartFile?) = lock.withLock {
-            guard let map else { return ([], nil) }
+        let (ready, target, total): ([Seam], PartFile?, Int64) = lock.withLock {
+            guard let map else { return ([], nil, 0) }
             var ready: [Seam] = []
             for i in seams.indices where !seams[i].isChecked {
                 if seams[i].bytes.isEmpty { // the end of the file
@@ -1028,9 +1037,10 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
                 seams[i].isChecked = true
                 ready.append(seams[i])
             }
-            return (ready, file)
+            return (ready, file, map.total)
         }
         for s in ready where target?.matches(s.bytes, at: s.at) == false {
+            if s.suspect.upperBound == total, asksForEndAgain() { continue }
             let lost = lock.withLock { () -> Int64 in
                 let before = map?.received ?? 0
                 map?.discard(s.suspect)
@@ -1040,6 +1050,20 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             guard mismatch(lost) else { return }
             saveAtOnce()
         }
+    }
+
+    /// The end of the file came all alone, and can be as wrong as anything else. If the last range disagrees with it, the end comes once more before that is
+    /// thrown away. It is only a few kilobytes, and the range can be all of the file.
+    /// - Returns: whether it does. Not twice in a row: then it is the range.
+    private func asksForEndAgain() -> Bool {
+        hasAskedAgain.toggle()
+        guard hasAskedAgain else { return false }
+        lock.withLock {
+            (formerTail, tail) = (tail, nil)
+            for i in seams.indices where seams[i].suspect.upperBound == map?.total { seams[i].bytes = Data(); seams[i].isChecked = false }
+        }
+        (askedForTail, tailTries, tailAt, completeSince) = (false, 0, 0, nil)
+        return true
     }
 
     /// These bytes are about to be replaced, so joins that were compared with them have to be compared
@@ -1084,7 +1108,10 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         // wait for ever.
         let isComing = connections.contains { $0.isTail && $0.isBusy } || !askedForTail && canCheckEnd
         let waiting = lock.withLock { seams.contains { !$0.isChecked } } && isComing && now - completeSince! < 4
-        if !waiting { finish() }
+        if waiting { return }
+        // It doesn't come again. Then what it was the first time counts.
+        if lock.withLock({ guard let formerTail else { return false }; (tail, self.formerTail) = (formerTail, nil); return true }) { askedForTail = true; return finishIfSound() }
+        finish()
     }
 
     fileprivate func ended(_ c: Connection, error: Error?) {
@@ -1097,7 +1124,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         if c.isTail {
             c.isTail = false
             let bytes = c.takeCollected()
-            if bytes.count == Int(Self.overlap) { lock.withLock { tail = bytes } }
+            if bytes.count == Int(Self.overlap) { lock.withLock { (tail, formerTail) = (bytes, nil) } }
             // Stopped, broken off, or a server that is busy: that is no answer. And without one, nobody would notice that the end of
             // the file has arrived damaged.
             // So it is asked again, after longer and longer pauses as long as there is something else to do.

@@ -197,6 +197,37 @@ final class OneGoTests: XCTestCase {
         }
     }
 
+    /// The last bytes of the file come all alone, and nobody can say whether they are right. If they are the ones that are wrong, that mustn't cost everything else.
+    func testAWrongEnd() async throws {
+        for connections in [1, 4, 16] {
+            let server = try RawServer(size: 3_000_000), body = server.body, end = body.count - 8192
+            nonisolated(unsafe) var times = 0
+            server.answer = { r in
+                guard r.range == end..<body.count else { return [.say(r.part)] }
+                times += 1
+                return [.say(r.head() + (times == 1 ? Data(r.body.map { $0 ^ 0x5A }) : r.body))]
+            }
+            let run = Run(server.url, part, state) { $0.connections = connections }, said = try await run.end
+            XCTAssertEqual(said, "finished", "\(connections)"); XCTAssertTrue(got == body); XCTAssertEqual(times, 2)
+            XCTAssertEqual(run.job.repairs, 0, "something else was thrown away for it"); XCTAssertTrue(server.requests.allSatisfy { $0.head.contains("Range: bytes=") }, "everything was")
+        }
+    }
+
+    /// Somebody puts a new file on the server in the middle of it. There is no ETag to tell, so the parts don't fit, and it comes in one go. But the end is still that of the old one.
+    func testAnotherFileHalfWay() async throws {
+        let server = try RawServer(size: 6_000_000), old = server.body, new = Data(server.body.reversed())
+        nonisolated(unsafe) var after = 0 // how many have asked since somebody has got the end
+        server.answer = { r in
+            if after > 0 || r.range.lowerBound == old.count - 8192 { after += 1 }
+            let isNew = after > 3, body = isNew ? new : old, date = "Last-Modified: \(isNew ? "Tue, 02" : "Mon, 01") Jan 2024 00:00:00 GMT\r\n"
+            guard r.head.contains("Range: bytes=") else { return [.say(Self.head(body.count, date) + body)] }
+            return [.say(Data("HTTP/1.1 206 Partial Content\r\nContent-Length: \(r.range.count)\r\nContent-Range: bytes \(r.range.lowerBound)-\(r.range.upperBound - 1)/\(body.count)\r\n\(date)\r\n".utf8) + body[r.range.lowerBound..<r.range.upperBound])]
+        }
+        // In small pieces, as under a speed limit. So the end comes early.
+        let run = Run(server.url, part, state) { $0.largestRequest = 200_000 }, said = try await run.end
+        XCTAssertEqual(said, "finished"); XCTAssertTrue(got == new, got == old ? "the old one" : "a mixture"); XCTAssertLessThan(server.requests.count { !$0.head.contains("Range: bytes=") }, 4, "it has come again and again")
+    }
+
     /// With one connection, nobody has a neighbour, so the end is all there is to compare with. Only where that costs nobody anything.
     func testDamageWithOneConnection() async throws {
         for (name, isDamaged, hasRanges, requests) in [("damaged", true, true, 4...5), ("sound", false, true, 2...2), ("no ranges", false, false, 1...1)] {
