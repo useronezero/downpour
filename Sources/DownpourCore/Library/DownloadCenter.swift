@@ -292,8 +292,10 @@ public final class DownloadCenter {
 
     /// What a download will be called if somebody types this. It keeps its type, unless they have typed another.
     public func name(of d: Download, typed: String) -> String {
+        // Once a link service has said that there is only one file, that one says what it is.
+        if let only = d.contents.first, d.contents.count == 1, typed != d.record.name { return FileNaming.renaming((only.path as NSString).lastPathComponent, to: typed, types: settings.categories) }
         // A torrent, a website and a choice out of a ZIP can all be folders, where a dot means nothing.
-        d.record.source?.isVideo == false ? typed : FileNaming.renaming(d.record.name, to: typed, types: settings.categories)
+        return d.record.source?.isVideo == false ? typed : FileNaming.renaming(d.record.name, to: typed, types: settings.categories)
     }
 
     /// The user agreed to a provisional download, perhaps with changes.
@@ -587,9 +589,8 @@ public final class DownloadCenter {
         if case .service(let order) = d.record.source, order.isTorrent, !isFolder(file) {
             // One file goes by its own name and not by that of the torrent, unless the user has given it another.
             let own = file.lastPathComponent, ending = (own as NSString).pathExtension
-            if nameIsGuess(d) || d.record.name == d.suggested { d.record.name = own }
-            else if !ending.isEmpty, (d.record.name as NSString).pathExtension.lowercased() != ending.lowercased() { d.record.name += "." + ending }
-            d.record.category = settings.category(for: d.record.name).id
+            if nameIsGuess(d) || d.record.name == d.suggested { call(d, own) }
+            else if !ending.isEmpty, (d.record.name as NSString).pathExtension.lowercased() != ending.lowercased() { call(d, d.record.name + "." + ending) }
         }
         d.record.ready = file
         dirty = true
@@ -597,6 +598,14 @@ public final class DownloadCenter {
         advance(d.record.queue)
         // Only now: moving the file belongs to it.
         updateActivity()
+    }
+
+    /// Now that it is known what kind of file it is. The folder follows from that, unless the user has chosen another.
+    private func call(_ d: Download, _ name: String) {
+        let goesByType = d.record.folder == settings.folder(for: settings.category(id: d.record.category))
+        d.record.name = name
+        d.record.category = settings.category(for: name).id
+        if goesByType { d.record.folder = settings.folder(for: settings.category(id: d.record.category)) }
     }
 
     /// Names promised to files that are still on their way to their folder.
@@ -607,6 +616,11 @@ public final class DownloadCenter {
     /// Moves a complete file to where the user wants it.
     private func settle(_ d: Download) {
         guard let file = d.record.ready, destinations[d.id] == nil else { return }
+        if case .service(let order) = d.record.source, !order.isTorrent, !isFolder(file) {
+            // The address at a file host rarely says what the file is, and somebody may have typed a name before the service has said it.
+            let name = FileNaming.sanitize(FileNaming.renaming(file.lastPathComponent, to: d.record.name, types: settings.categories))
+            if name != d.record.name { call(d, name) }
+        }
         let wanted = d.record.file, folder = d.record.folder, isFolder = isFolder(file)
         let replaces = d.record.replaces?.path.lowercased() == wanted.path.lowercased(), staysCurrent = d.record.source == nil && d.record.inQueue && settings.queue(d.record.queue).keepsUpToDate // as in `lookForChanges`
         let taken = Set(destinations.values.map { $0.path.lowercased() })
@@ -936,6 +950,7 @@ public final class DownloadCenter {
     private func rename(_ d: Download, to name: String, isGuess: Bool) {
         let clean = FileNaming.sanitize(name), goesByType = isGuess && d.record.folder == settings.folder(for: settings.category(id: d.record.category))
         d.record.needsTitle = false
+        if !isGuess { d.typed = nil }
         guard clean != d.record.name else { return }
         if d.status == .finished {
             let target = FileNaming.unique(clean, in: d.record.folder)

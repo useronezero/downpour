@@ -413,6 +413,59 @@ final class ServiceTroubleTests: XCTestCase {
         XCTAssertEqual(service.calls.filter { $0 == "add magnet" }.count, 1, "in the user's list at the service it is there twice now: \(service.calls)")
     }
 
+    // MARK: Names
+
+    /// The address of a file host says nothing about the file, and the service may need a while. Whoever types a name in the meantime doesn't lose the type by that, and it goes where such files go.
+    func testANewNameKeepsTheTypeOfAFileFromAService() async throws {
+        let body = Self.noise(60_000, 1), server = try FlexServer { FlexServer.file(body, $0) }, c = try await center { $0.sortByCategory = true }, downloads = home.appendingPathComponent("Downloads")
+        service.toAddress = { _, _ in DirectAddress(url: server.url()) }
+        func ask(_ files: [String], isReady: @escaping () -> Bool) -> Download {
+            service.toLink = { _ in isReady() ? .ready(ticket: "", files.enumerated().map { RemoteFile(id: "\($0)", path: $1, size: 60_000) }) : .working(ticket: "w", .init(stage: .fetching, pause: 0.1)) }
+            let d = c.add(.init(request: RequestSpec(url: link)), provisional: true); c.begin(d); return d
+        }
+        func place(_ d: Download) async throws -> String { try await until { self.isOver(d) }; XCTAssertEqual(d.status, .finished, "\(String(describing: d.record.error))"); return String(d.record.file.path.dropFirst(downloads.path.count + 1)) }
+        tempo = 0.1; c.desk.tempo = 0.1
+        // Typed after the service has answered, and before that.
+        let known = ask(["Rain.zip"]) { true }
+        try await until { known.contents.count == 1 && known.record.name == "Rain.zip" }
+        XCTAssertEqual(c.name(of: known, typed: "Lisbon with Eva"), "Lisbon with Eva.zip")
+        c.confirm(known, name: "Lisbon with Eva", folder: known.record.folder, later: false)
+        let first = try await place(known); XCTAssertEqual(first, "Compressed/Lisbon with Eva.zip")
+        for (typed, files, expected) in [("Tax form 12.2025", ["export.tar.gz"], "Compressed/Tax form 12.2025.tar.gz"), ("notes.txt", ["Rain.zip"], "Documents/notes.txt"), ("Sounds 12.2025", ["a.mp3", "b.mp3"], "Sounds 12.2025")] {
+            var isReady = false
+            let d = ask(files) { isReady }
+            try await until { d.live.phase == .processing("Real-Debrid is fetching it") }
+            c.confirm(d, name: typed, folder: c.settings.folder(for: c.settings.category(for: typed)), later: false)
+            isReady = true
+            let there = try await place(d); XCTAssertEqual(there, expected)
+        }
+        // A torrent with a single file is no folder either, whether that file is here already or nobody has looked yet.
+        service.toTorrent = { _ in .ready(ticket: "t1", [RemoteFile(id: "1", path: "Rain/Rain.zip", size: 60_000, ticket: "t1")]) }
+        for (typed, isHere) in [("Marsh", false), ("Heath 12.2025", true)] {
+            let d = c.add(.init(request: RequestSpec(url: magnet)), provisional: true)
+            if isHere { c.begin(d); try await until { d.status == .finished } }
+            c.confirm(d, name: typed, folder: c.settings.folder(for: c.settings.category(for: c.name(of: d, typed: typed))), later: false)
+            let there = try await place(d); XCTAssertEqual(there, "Compressed/\(typed).zip")
+        }
+    }
+
+    /// No service can fetch it, but the host lets everybody have it. Then it is the host that says what it is.
+    func testTheTypeOfAFileThatComesTheOrdinaryWay() async throws {
+        let body = Self.noise(60_000, 1), host = try FlexServer { q in var r = FlexServer.file(body, q); r.headers["Content-Disposition"] = "attachment; filename=\"Rain.zip\""; return r }
+        service.known = [ServiceHost(name: "hoster", domains: ["127.0.0.1"], patterns: ["127\\.0\\.0\\.1.*/file/[a-z0-9]+"]), ServiceHost(name: "other", domains: ["hoster.test"], patterns: ["hoster\\.test/file/[a-zA-Z0-9]+"])]
+        let c = try await center { $0.sortByCategory = true }
+        for (typed, expected) in [(nil, "Rain.zip"), ("Lisbon with Eva", "Lisbon with Eva.zip")] as [(String?, String)] {
+            let d = c.add(.init(request: RequestSpec(url: host.url("/file/abc123"))), provisional: true)
+            XCTAssertNotNil(d.record.source, "not for a service")
+            c.confirm(d, name: typed ?? d.record.name, folder: d.record.folder, later: false)
+            try await until { self.isOver(d) }
+            XCTAssertEqual(d.status, .finished, "\(String(describing: d.record.error))"); XCTAssertEqual(d.record.file.path, home.appendingPathComponent("Downloads/Compressed/" + expected).path)
+            XCTAssertEqual(d.record.note, "Real-Debrid can’t fetch this. It was downloaded the ordinary way.")
+        }
+    }
+
+    // MARK: When something goes wrong on the way
+
     /// A service has many servers for its files. One of them doesn't answer, and the next address leads to another.
     func testAServerThatNobodyCanReach() async throws {
         let body = Self.noise(400_000, 1), server = try FlexServer { FlexServer.file(body, $0) }

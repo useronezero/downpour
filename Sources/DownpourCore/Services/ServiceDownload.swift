@@ -44,6 +44,8 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
     /// The last address was of no use, or there was none.
     private var isInVain = false
     private var isAnnounced = false, remark: String?
+    /// What the file is called at the host, if it comes from there.
+    private var given: String?
     /// Which files the user wants, by their paths, once they have said so. Nil for all.
     private var wanted: [String]?, isDecided: Bool
 
@@ -501,12 +503,15 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
         do {
             let file = try await job.run { [self] info in
                 if info.mime?.lowercased().contains("html") == true { throw failure }
-                lock.withLock { phase = .downloading; remark = reason.map { $0.message + " It was downloaded the ordinary way." } }
+                lock.withLock { phase = .downloading; remark = reason.map { $0.message + " It was downloaded the ordinary way." }; given = info.suggestedName }
                 announce(info.suggestedName)
             }
+            // The host says more than the link about what it is.
+            let place = lock.withLock { given }.map { folder.appendingPathComponent(FileNaming.sanitize($0)) } ?? target
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            try FileManager.default.moveItem(at: file, to: target)
-            return target
+            try? FileManager.default.removeItem(at: place)
+            try FileManager.default.moveItem(at: file, to: place)
+            return place
         } catch is DownloadError { throw failure }
     }
 

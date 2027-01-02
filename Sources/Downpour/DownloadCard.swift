@@ -94,7 +94,11 @@ struct DownloadCard: View {
         .onChange(of: stage) { state.question = nil }
         // Somebody may be emptying the Trash at this moment, so it looks again and again.
         .task(id: tightPlace) { while let place = tightPlace, !Task.isCancelled { room = await Room.look(in: place); try? await Task.sleep(for: .seconds(2)) } }
-        .onChange(of: d.contents, initial: true) { wanted = Set(d.contents.map(\.path)) }
+        .onChange(of: d.contents, initial: true) {
+            wanted = Set(d.contents.map(\.path))
+            // Only now it is known what kind of file has that name.
+            if nameIsMine { follow() }
+        }
     }
 
     // MARK: Top
