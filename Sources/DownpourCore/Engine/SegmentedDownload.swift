@@ -829,6 +829,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             guard file.matches(Data(data.prefix(skip)), at: start) else { c.cancel(.mismatch); return }
             if skip == data.count { return }
             lock.lock()
+            guard map != nil else { lock.unlock(); return } // everything has begun again meanwhile
         }
 
         let position = start + Int64(skip)
