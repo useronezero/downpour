@@ -157,7 +157,7 @@
 
   // ------------------------------------------------------------ Players on the page
 
-  const players = new Map(); // video or audio element → how much of it can be seen, in square points
+  const players = new Map(); // video or audio element → how much of it can be seen, 1 for all of it
   const unwanted = new WeakSet(), greeted = new WeakSet(); // where the button is hidden, and where it has been in full
   let player = null, pointed = null; // the one that has the button, and the last one the pointer was on
   let bar = null, dismissed = ''; // what to show at the bottom of the page instead, and the page where that isn't wanted
@@ -210,18 +210,20 @@
       || o.localName === 'img' && /jpe?g/i.test(o.currentSrc) || /jpe?g/i.test(s.backgroundImage) && /cover|contain|100%/.test(s.backgroundSize)) && opacityOf(o) > .8);
   }
 
-  const cut = new WeakMap(); // player → how much of its sides the boxes around it cut off
+  const cut = new WeakMap(); // player → how much of its width the boxes around it cut off on each side
   function boxOf(m) {
-    const { left, right, top, bottom } = m.getBoundingClientRect(), [l, r] = cut.get(m) ?? [0, 0];
-    return { left: left + l, right: right - r, top, bottom, width: right - left - l - r, height: bottom - top };
+    const { left, right, top, bottom, width } = m.getBoundingClientRect(), [l, r] = (cut.get(m) ?? [0, 0]).map(share => share * width);
+    return { left: left + l, right: right - r, top, bottom, width: width - l - r, height: bottom - top };
   }
+  /** How much of a player can be seen, in square points. One that grows where it is may show as much of itself as before, and then nothing says that it is larger. */
+  const areaOf = m => { const { width, height } = m.getBoundingClientRect(); return players.get(m) * width * height; };
 
   /** Whether the user can see a player: enough of it, not see-through, and not covered by something else. */
   function isSeen(m) {
     const b = boxOf(m), left = Math.max(0, b.left), top = Math.max(0, b.top), width = Math.min(innerWidth, b.right) - left, height = Math.min(innerHeight, b.bottom) - top;
     if (m.localName === 'audio') return width > 40 && height > 10;
     // There has to be room for the button.
-    if (width < 130 || height < 56 || players.get(m) < Math.min(.2 * b.width * b.height, 40000)) return false;
+    if (width < 130 || height < 56 || areaOf(m) < Math.min(.2 * b.width * b.height, 40000)) return false;
     if (m.checkVisibility && !m.checkVisibility({ opacityProperty: true, visibilityProperty: true, checkOpacity: true, checkVisibilityCSS: true })) return false;
     if (opacityOf(m) < .2) return false;
     if (getComputedStyle(m).pointerEvents === 'none') return true; // then there is no telling what is on top of it
@@ -230,9 +232,9 @@
   }
 
   const watcher = new IntersectionObserver(entries => {
-    for (const { target, boundingClientRect: b, intersectionRect: r } of entries) if (players.has(target)) {
-      players.set(target, r.width * r.height);
-      cut.set(target, r.width ? [r.left - b.left, b.right - r.right] : [0, 0]);
+    for (const { target, intersectionRatio, boundingClientRect: b, intersectionRect: r } of entries) if (players.has(target)) {
+      players.set(target, intersectionRatio);
+      cut.set(target, r.width ? [(r.left - b.left) / b.width, (b.right - r.right) / b.width] : [0, 0]);
     }
     pause = 500;
     choose();
@@ -296,7 +298,7 @@
   function follow(x, y, path) {
     last = performance.now();
     const m = playerAt(x, y, path);
-    if (m && m !== pointed) { pointed = m; pause = 500; meet(m); players.set(m, players.get(m) || 1e6); choose(); }
+    if (m && m !== pointed) { pointed = m; pause = 500; meet(m); players.set(m, players.get(m) || 1); choose(); }
     else if (!m && pointed !== player) pointed = null;
     if (!host?.isConnected) return;
     // The page could have moved the player, covered it, or shown its own controls where the button is.
@@ -326,7 +328,7 @@
     if (document.fullscreenElement) return hide();
     const here = [...players.keys()].filter(m => players.get(m) && fits(m, true));
     if (allowed === undefined && (here.length || bar)) return ask();
-    const worth = m => players.get(m) * (m.paused ? 1 : 1000) * (m === player ? 1.2 : 1);
+    const worth = m => areaOf(m) * (m.paused ? 1 : 1000) * (m === player ? 1.2 : 1);
     if (!allowed || !here.includes(pointed)) pointed = null;
     const all = allowed ? here.filter(m => m === pointed || fits(m)).sort((a, b) => (b === pointed) - (a === pointed) || worth(b) - worth(a)).slice(0, 5) : [], best = all.find(isSeen) ?? null;
     // Players fade in, and what is on top of them goes away. A page can also take them all out. Nothing says so.

@@ -163,6 +163,8 @@ const site = http.createServer(async (req, res) => {
     // The page has something of its own where the button would be. The film behind a front page only gets one when it is pointed at.
     case '/share': return html(page(`<div style="position:relative;width:640px;height:360px"><video id=v width=640 height=360 autoplay muted src=/video/src720.mp4?share></video><button id=share style="position:absolute;top:0;right:0;width:44px;height:44px;margin:4px" onclick="window.shared = (window.shared ?? 0) + 1">S</button></div>`));
     case '/hero': return html(page(`<button id=nav style="position:fixed;top:4px;right:4px;width:44px;height:44px;margin:0;z-index:9">N</button><video id=v autoplay muted loop src=/video/src720.mp4?hero style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover"></video>`));
+    // A tile that the page makes larger where it is, one that has no height at first, and one of which a box shows next to nothing.
+    case '/grows': return html(page(`<style>body{margin:8px}#box{width:${u.search === '?cut' ? 140 : 980}px;height:${u.search === '?cut' ? 60 : 560}px;overflow:hidden}</style><div id=box><video id=v width=${u.search === '?cut' ? 640 : 240} height=${u.search === '?cut' ? 360 : u.search === '?flat' ? 0 : 135} ${u.search === '?flat' ? 'preload=metadata' : 'autoplay'} muted controls loop src=/video/src720.mp4?grows=${u.search.slice(1)}></video></div>`));
     case '/unseen': return html(page(`<div style="position:relative;width:640px;height:360px"><video id=v width=640 height=360 autoplay muted src="/video/src720.mp4?unseen=${u.search.slice(1)}" style="${u.search === '?faint' ? 'opacity:0' : ''}"></video>${u.search === '?sheet' ? '<div style="position:absolute;inset:0;background:#fff">An article to read</div>' : ''}</div>`));
     case '/spy': return html(`<script>window.heard = []; for (const t of ['pointerover', 'pointerenter', 'pointermove', 'pointerdown', 'pointerup', 'mouseover', 'mousemove', 'mousedown', 'mouseup', 'click', 'wheel', 'keydown', 'keyup', 'focusin']) for (const place of [window, document]) place.addEventListener(t, e => { if (e.target.localName === 'downpour-button') heard.push(t); }, true);</script>` + page(`<video id=v width=640 height=360 autoplay muted controls src=/video/src720.mp4?spy></video>`));
     case '/posts': return html(page(`${[1, 2, 3].map(n => `<article style="height:420px"><video id=v${n} width=600 height=338 controls muted preload=metadata src=/video/src360.mp4?post=${n}></video></article>`).join('')}<video id=small width=200 height=112 controls muted preload=metadata src=/video/src360.mp4?post=small></video>`));
@@ -564,6 +566,13 @@ const tests = {
   async 'no button where no video can be seen'() {
     const faint = await front(base + '/unseen?faint'), sheet = await front(base + '/unseen?sheet'); await see(faint, 'the bar', s => s.kind === 'bar'); await see(sheet, 'the bar', s => s.kind === 'bar');
     await faint.evaluate(`v.style.opacity = 1`); await see(faint, 'the button, now that it can be seen', s => s.kind === 'button', 4); await faint.close(); await sheet.close();
+  },
+  async 'the button stays on a video that the page makes larger'() {
+    const [tile, flat, cut] = await Promise.all(['tile', 'flat', 'cut'].map(n => front(`${base}/grows?${n}`))), grow = p => p.evaluate(`void (v.style.width = '960px', v.style.height = '540px')`);
+    await see(tile, 'the button on the small one', s => s.kind === 'button'); await grow(tile); await see(tile, 'the button in its new corner', s => s.kind === 'button' && s.at.right > 900);
+    await sleep(2500); const s = await look(tile); check(s?.kind === 'button' && isOn(s.at, await boxOf(tile, 'v')), 'it didn’t stay: ' + JSON.stringify(s)); await tile.close();
+    await until('the video without a height', () => flat.evaluate('v.readyState > 0')); await sleep(300); await grow(flat); await sleep(300); await flat.evaluate('v.play()'); await see(flat, 'the button on it', s => s.kind === 'button', 5); await flat.close();
+    await see(cut, 'the bar, as hardly any of it can be seen', s => s.kind === 'bar'); await cut.close();
   },
   async 'the page hears nothing of what the user does with the button'() {
     const p = await front(base + '/spy'), s = await see(p, 'the button', s => s.kind === 'button'); await p.move(s.at.left + 20, s.at.top + 16); await choose(p, '.main'); await see(p, 'the menu', s => s.rows.length && !/Looking/.test(s.menu));
