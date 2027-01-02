@@ -119,6 +119,18 @@ final class PartFileTests: XCTestCase {
         }
     }
 
+    /// A film can come in a single piece, which is written all at once. macOS takes no more than 2 GB at a time. This goes to places that take everything and
+    /// give nothing but zeros, so that no disk has to.
+    func testMoreThanFitsIntoOneWrite() throws {
+        let size = Int(Int32.max) + 5000, zeros = try folder().appendingPathComponent("zeros"), fd = open(zeros.path, O_RDWR | O_CREAT, 0o644)
+        ftruncate(fd, off_t(size)); close(fd)
+        let film = try Data(contentsOf: zeros, options: .alwaysMapped), nowhere = try PartFile(url: URL(fileURLWithPath: "/dev/zero"), size: nil, startOver: false)
+        XCTAssertEqual(film.count, size)
+        XCTAssertNoThrow(try nowhere.write(film, skip: 10, count: size - 10, at: 10))
+        XCTAssertTrue(nowhere.matches(film, at: 0), "the same, but it has more than can be read at once")
+        XCTAssertFalse(nowhere.matches(film.prefix(5 << 20) + Data([1]), at: 0))
+    }
+
     /// Somebody who waits for the disk wants to know that.
     func testADiskThatCannotKeepUp() throws {
         let file = try PartFile(url: folder().appendingPathComponent("a"), size: 1000, startOver: true), done = expectation(description: "both")

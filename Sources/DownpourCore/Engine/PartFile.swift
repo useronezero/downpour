@@ -150,6 +150,9 @@ final class PartFile {
         (try? URL(fileURLWithPath: folder.path).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage) ?? 0
     }
 
+    /// How much is written or read at once. macOS refuses 2 GB and more.
+    private static let most = 16 << 20
+
     private func put(_ data: Data, skip: Int, count: Int, at offset: Int64) throws {
         var skip = skip
         var left = count
@@ -162,7 +165,7 @@ final class PartFile {
             var pointer = bytes + unwanted
             var n = min(range.length - unwanted, left)
             while n > 0 {
-                let round = self.reservation?.rounds ?? 0, written = pwrite(self.fd, pointer, n, position)
+                let round = self.reservation?.rounds ?? 0, written = pwrite(self.fd, pointer, min(n, Self.most), position)
                 if written < 0 {
                     let why = errno
                     if why == EINTR || why == ENOSPC && (self.reservation?.makeRoom(for: self.fd, since: round) == true || self.waitsForRoom()) { continue }
@@ -183,10 +186,13 @@ final class PartFile {
 
     /// Whether the file has exactly these bytes at this position.
     func matches(_ bytes: Data, at offset: Int64) -> Bool {
-        guard !bytes.isEmpty else { return true }
-        var stored = [UInt8](repeating: 0, count: bytes.count)
-        guard pread(fd, &stored, stored.count, offset) == stored.count else { return false }
-        return bytes.elementsEqual(stored)
+        var stored = [UInt8](repeating: 0, count: min(bytes.count, Self.most)), done = 0
+        while done < bytes.count {
+            let n = min(stored.count, bytes.count - done)
+            guard pread(fd, &stored, n, offset + Int64(done)) == n, bytes.dropFirst(done).prefix(n).withUnsafeBytes({ memcmp($0.baseAddress!, stored, n) }) == 0 else { return false }
+            done += n
+        }
+        return true
     }
 
     /// What is there, to be changed and put back.
