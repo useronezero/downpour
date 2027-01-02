@@ -590,7 +590,7 @@ Object.assign(tests, {
     try {
       const chrome = browser('Chrome', 'of a copy'); await known('Chrome, Chrome');
       // From here on, it has nothing more to say. What it has said about itself has to come from the helper.
-      a.kill(); await until('the browser to hear of it', () => chrome.heard.some(m => m.type === 'offline' && !m.isGone)); a = await again(a); await known('Chrome, Chrome'); check(chrome.heard.at(-1).type === 'welcome', JSON.stringify(chrome.heard));
+      a.kill(); await until('the browser to hear of it', () => chrome.heard.some(m => m.type === 'offline' && !m.isGone)); a = await again(a); await known('Chrome, Chrome'); await until('a welcome', () => chrome.heard.at(-1).type === 'welcome');
       // This one is opened while there is no app, and waits for it.
       a.kill(); await sleep(500); const brave = browser('Brave', 'of a copy'); await until('it to hear that there is no app', () => brave.heard.some(m => m.type === 'offline')); await sleep(1000); a = await again(a); await known('Brave,Chrome, Brave,Chrome');
       a.kill(); await until('the app to be gone', () => chrome.heard.at(-1).type === 'offline'); fs.renameSync(a.app, a.app + '.gone'); chrome.hello(); await until('the browser to hear that there is none any more', () => chrome.heard.at(-1).isGone);
