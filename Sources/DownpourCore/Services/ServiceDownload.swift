@@ -533,7 +533,7 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
                 lock.withLock { parts[n].received = got; isInVain = true }
                 switch e {
                 // To TorBox, an address that has expired is a bad request, and so is one that is so new that its servers haven't heard of it. They have in a second.
-                case .http(400) where address.isSecret == true && Date().timeIntervalSince(asked) < 60: early = address
+                case .http(400) where address.isSecret == true && Date().timeIntervalSince(asked) < 60, .linkExpired(400) where address.isSecret == true && Date().timeIntervalSince(asked) < 60: early = address
                 // Each of them has its own way to say that an address is too old. For TorBox, it is 400. And somebody who doesn't answer isn't the only one they have.
                 case .http, .linkExpired, .authRequired, .cannotResume, .insecure, .network, .sizeMismatch: break
                 case .fileChanged where got < 1 << 20:

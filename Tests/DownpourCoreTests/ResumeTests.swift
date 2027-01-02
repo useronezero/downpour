@@ -51,6 +51,23 @@ final class ResumeTests: XCTestCase {
         }
     }
 
+    /// Servers have several ways to say that a link has run out. Only where a password would help does anybody have to be asked for one.
+    func testALinkThatHasRunOut() async throws {
+        let server = try RawServer(size: 3_000_000), there = try await begin(server), mine = [part, state]
+        for (name, status, says, user, wanted) in [("forbidden", "403 Forbidden", "", nil, "linkExpired(403)"), ("a token", "401 Unauthorized", "WWW-Authenticate: Bearer\r\n", nil, "linkExpired(401)"), ("no word about how", "401 Unauthorized", "", nil, "linkExpired(401)"), ("a bad request", "400 Bad Request", "", nil, "linkExpired(400)"), ("a password", "401 Unauthorized", "WWW-Authenticate: Basic realm=\"x\"\r\n", nil, "authRequired"), ("one that is no longer there", "401 Unauthorized", "", "bob", "authRequired")] as [(String, String, String, String?, String)] {
+            server.answer = { _ in Self.say(status, says) }
+            let its = ["part", "state"].map { folder.appendingPathComponent("\(name).\($0)") }
+            for (a, b) in zip(mine, its) { try FileManager.default.copyItem(at: a, to: b) }
+            let end = try await Run(server.url, its[0], its[1], user: user) { $0.connections = 4 }.end
+            XCTAssertTrue(end.hasPrefix(wanted), "\(name): \(end)"); XCTAssertEqual(SegmentedDownload.received(its[1]), there, name)
+            // At the very beginning, a new link is no use.
+            if wanted.hasPrefix("linkExpired(4"), wanted != "linkExpired(403)" {
+                let end = try await Run(server.url, folder.appendingPathComponent("\(name).new"), folder.appendingPathComponent("\(name).new.state")).end
+                XCTAssertTrue(end.hasPrefix(status.hasPrefix("401") ? "authRequired" : "http(400)"), "\(name): \(end)")
+            }
+        }
+    }
+
     /// One of several servers behind a name, or a cache that has to fetch the file first, may send all of it once. Others call an error a success. The next answer is right again,
     /// or the one after that, however long they take.
     func testAllOfItInPlaceOfTheRest() async throws {

@@ -17,9 +17,9 @@ final class OneGoTests: XCTestCase {
     final class Run: @unchecked Sendable {
         let job: SegmentedDownload
         private let answer = Answer<String>()
-        init(_ url: URL, _ part: URL, _ state: URL, _ change: (inout EngineOptions) -> Void = { _ in }) {
+        init(_ url: URL, _ part: URL, _ state: URL, user: String? = nil, _ change: (inout EngineOptions) -> Void = { _ in }) {
             var options = EngineOptions(); change(&options)
-            job = SegmentedDownload(spec: RequestSpec(url: url, userAgent: "Mozilla/5.0 (Test)"), part: part, state: state, options: options)
+            job = SegmentedDownload(spec: RequestSpec(url: url, userAgent: "Mozilla/5.0 (Test)", username: user), part: part, state: state, options: options)
             job.onEvent = { [answer] in switch $0 { case .ready: break; case .finished: answer.give(.success("finished")); case .failed(let e): answer.give(.success("\(e)")) } }
             job.start()
         }
@@ -236,6 +236,43 @@ final class OneGoTests: XCTestCase {
         // In small pieces, as under a speed limit. So the end comes early.
         let run = Run(server.url, part, state) { $0.largestRequest = 200_000 }, said = try await run.end
         XCTAssertEqual(said, "finished"); XCTAssertTrue(got == new, got == old ? "the old one" : "a mixture"); XCTAssertLessThan(server.requests.count { !$0.head.contains("Range: bytes=") }, 4, "it has come again and again")
+    }
+
+    /// A web application makes the report anew for everybody who asks, with a number of its own in it. Then the end of it never fits, and yet, nothing is damaged. But it has to be one
+    /// of them from the beginning to the end.
+    func testMadeAnewForEverybody() async throws {
+        // Where the number is, whether each has a date and a tag of its own, and whether everything longer arrives damaged as well.
+        for (name, size, places, hasVersions, isDamaged) in [("small", 150_000, [149_860], false, false), ("large", 3_000_000, [2_999_860], false, false), ("all over it", 3_000_000, (0..<30).map { $0 * 100_000 + 50 } + (1...60).map { 3_000_000 - $0 * 120 }, false, false), ("each with a version of its own", 3_000_000, [2_999_860], true, false), ("damaged", 150_000, [149_860], false, true)] {
+            let server = try RawServer(size: size), plain = server.body
+            func copy(_ n: Int) -> Data { var d = plain; for p in places { d.replaceSubrange(p..<p + 16, with: Data((0..<16).map { UInt8(48 + (n * 7919 + $0 * $0 * n) % 10) })) }; return d }
+            server.answer = { r in
+                let isPart = r.head.contains("Range: bytes="), its = hasVersions ? "ETag: \"\(r.number)\"\r\nLast-Modified: Mon, 01 Jan 2024 00:\(10 + r.number % 50):00 GMT\r\n" : "", body = copy(r.number)[r.range]
+                let sent = isDamaged && body.count > 100_000 ? (body.prefix(65_536) + body).prefix(body.count) : body
+                return [.say(Data("HTTP/1.1 \(isPart ? "206 Partial Content" : "200 OK")\r\nContent-Length: \(body.count)\r\n\(isPart ? "Content-Range: bytes \(r.range.lowerBound)-\(r.range.upperBound - 1)/\(size)\r\n" : "")\(its)\r\n".utf8) + sent)]
+            }
+            let end = try await Run(server.url, part, state) { $0.connections = 4 }.end, asked = server.requests.count
+            XCTAssertEqual(end, isDamaged ? "damaged" : "finished", name)
+            if !isDamaged { XCTAssertTrue((1...asked).contains { copy($0) == got }, "\(name): parts of several of them"); XCTAssertLessThan(asked, 20, name) }
+            try? FileManager.default.removeItem(at: part); try? FileManager.default.removeItem(at: state)
+        }
+    }
+
+    /// What passes for another copy of the same file, and what doesn't.
+    func testWhatIsAnotherCopy() {
+        var g = SystemRandomNumberGenerator()
+        func noise(_ n: Int) -> [UInt8] { (0..<n).map { _ in UInt8.random(in: 0...255, using: &g) } }
+        let plain = noise(8192)
+        func copy(_ places: [Int]) -> [UInt8] { var d = plain; for p in places { d.replaceSubrange(p..<p + 32, with: noise(32)) }; return d }
+        for places in [[8052], [0], [8160], [100, 4000, 8000], Array(stride(from: 0, to: 8100, by: 100))] { XCTAssertTrue(SegmentedDownload.areCopies(copy(places), copy(places), copy(places)), "\(places)") }
+        let (one, other) = (copy([8052]), copy([8052]))
+        var wrong = copy([8052]); wrong[300] ^= 1
+        XCTAssertFalse(SegmentedDownload.areCopies(wrong, one, other), "a single byte somewhere else")
+        XCTAssertFalse(SegmentedDownload.areCopies(Array(plain.dropFirst(64)) + noise(64), one, other), "moved")
+        // One of the two is the one that has been damaged, and ours as well, in the same place.
+        let damaged = Array(plain.prefix(4000)) + plain.dropFirst(4016) + noise(16)
+        XCTAssertFalse(SegmentedDownload.areCopies(Array(plain.prefix(5000)) + noise(3192), plain, damaged))
+        XCTAssertFalse(SegmentedDownload.areCopies(noise(8192), noise(8192), noise(8192)), "nothing in common")
+        XCTAssertFalse(SegmentedDownload.areCopies(one, other, other), "the two agree, so ours is wrong")
     }
 
     /// With one connection, nobody has a neighbour, so the end is all there is to compare with. Only where that costs nobody anything.
