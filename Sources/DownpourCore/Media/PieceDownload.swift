@@ -26,7 +26,7 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     private let keys: KeyCache
     /// The tracks of which some pieces are only encrypted inside. In those, every piece is looked at.
     private let isInside: [Bool]
-    private let began = monotonicNow(), patience: Double
+    private let began = monotonicNow(), patience: Double, isRenewed: Bool, pause: Double
 
     private let lock = NSLock()
     // Guarded by `lock`.
@@ -35,8 +35,8 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     private var pieces: [[Piece]] = []
     /// How many of each track are in its file, or never will be.
     private var added: [Int] = []
-    /// How many are still to be fetched.
-    private var left = 0
+    /// How many are still to be fetched, and whether any has come since everything was looked up.
+    private var left = 0, hasNews = false
     private var received: Int64 = 0
     private var meter = SpeedMeter()
     private var trouble: [Place: Trouble] = [:]
@@ -55,15 +55,20 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     /// - Parameters:
     ///   - tracks: all for the same visitor.
     ///   - patience: see `EngineOptions`.
-    init(_ tracks: [StreamPlan.Track], work: URL, connections: Int, proxy: ProxySettings?, limiters: [RateLimiter], patience: Double = 180) {
-        self.tracks = tracks; self.work = work; self.connections = connections; self.proxy = proxy; self.limiters = limiters; self.patience = patience
+    ///   - isRenewed: see `StreamPlan`.
+    ///   - pause: half of what a piece has to wait after it has failed for the first time. It is twice as long every time. Tests are in a hurry.
+    init(_ tracks: [StreamPlan.Track], work: URL, connections: Int, proxy: ProxySettings?, limiters: [RateLimiter], patience: Double = 180, isRenewed: Bool = false, pause: Double = 0.25) {
+        self.tracks = tracks; self.work = work; self.connections = connections; self.proxy = proxy; self.limiters = limiters; self.patience = patience; self.isRenewed = isRenewed; self.pause = pause
         parts = tracks.map { $0.parts ?? [] }
         isInside = parts.map { $0.contains { $0.key?.method.isInside == true } }
         keys = KeyCache(Fetcher(tracks[0].request, proxy: proxy))
     }
 
     /// How many pieces the server didn't have, and of how many.
-    var lost: (Int, of: Int) { lock.withLock { let all = pieces.joined(); return (all.count { $0 == .missing }, all.count) } }
+    var lost: (Int, of: Int) { lock.withLock { (pieces.indices.reduce(0) { $0 + lost(in: $1) }, pieces.joined().count) } }
+    /// With the lock.
+    private func lost(in t: Int) -> Int { pieces[t].count { $0 == .missing } }
+    private func mostLost(in t: Int) -> Int { max(1, parts[t].count / 100) }
 
     func setConnections(_ count: Int) { lock.withLock { connections = count } }
     func limitChanged() { lock.withLock { workers }.forEach { $0.goOn() } }
@@ -268,7 +273,7 @@ final class PieceDownload: PartJob, @unchecked Sendable {
                     }
                 }
                 lock.withLock {
-                    pieces[place.track][place.index] = .here(size); trouble[place] = nil; left -= 1
+                    pieces[place.track][place.index] = .here(size); trouble[place] = nil; left -= 1; hasNews = true
                     if !parts[place.track][place.index].isHead { hear() }
                 }
             } catch {
@@ -329,7 +334,7 @@ final class PieceDownload: PartJob, @unchecked Sendable {
         var t = trouble[place] ?? Trouble()
         t.tries += 1
         if came { t.spoiled += 1 }
-        t.again = now + min(10, 0.25 * pow(2, Double(t.tries)))
+        t.again = now + min(10, pause * pow(2, Double(t.tries)))
         trouble[place] = t
         // There is always another piece to ask for. So when nobody gets anything any more, all of them have a break, and a longer one every time.
         // Otherwise a server that is busy, or has had enough, would be asked for one after the other as fast as it can say no.
@@ -341,11 +346,16 @@ final class PieceDownload: PartJob, @unchecked Sendable {
         let othersWork = alive.map { now - $0 < 3 } ?? false
         switch e {
         case .http(404) where canDoWithout(place): return t.tries > 3
-        case .http:
+        case .http(let code):
+            // Some say so when a piece is gone, and others when an address has expired. Then a new one brings it. So it is only given up at the very end, when
+            // everything has just been looked up again, and that hasn't helped.
+            let mayBeGone = [403, 410].contains(code) && canDoWithout(place)
+            if mayBeGone, isRenewed, !hasNews, isNearlyDone { return t.tries > 3 }
             proven = max(proven, workers.count { $0.isReceiving })
             allowed = max(1, othersWork ? min(allowed, proven) : allowed / 2)
             growAt = now + 8
-            if othersWork, t.tries < 8 { return false }
+            // If it is just this one, it can wait for the others. Whoever begins anew throws away what is on its way.
+            if othersWork, t.tries < 8 || mayBeGone && areFew(in: place.track) { return false }
         case .network, .sizeMismatch:
             // For about a minute, it has come every time and was never any good. It would go on like that for ever.
             if t.spoiled > 9 { if canDoWithout(place) { return true }; throw e }
@@ -357,11 +367,15 @@ final class PieceDownload: PartJob, @unchecked Sendable {
         return false
     }
 
+    /// Whether only so few fail again and again that one could do without them. With the lock.
+    private func areFew(in t: Int) -> Bool { lost(in: t) + trouble.count { $0.key.track == t && $0.value.tries > 3 } <= mostLost(in: t) }
+    /// Whether no more is missing than that, in any of the tracks. With the lock.
+    private var isNearlyDone: Bool { pieces.indices.allSatisfy { t in pieces[t].count { Self.sum([$0]) == 0 } <= mostLost(in: t) } }
+
     /// One lost piece is a small jump in the picture. Many means something is wrong. With the lock.
     private func goWithout(_ place: Place, or error: Error) throws {
-        let list = pieces[place.track]
-        guard list[place.index] == .waiting else { return } // somebody else has it by now
-        guard list.count(where: { $0 == .missing }) < max(1, list.count / 100) else { throw error }
+        guard pieces[place.track][place.index] == .waiting else { return } // somebody else has it by now
+        guard lost(in: place.track) < mostLost(in: place.track) else { throw error }
         pieces[place.track][place.index] = .missing
         trouble[place] = nil
         left -= 1

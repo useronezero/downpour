@@ -107,6 +107,27 @@ final class EndTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: files[0]), clip)
     }
 
+    /// A piece that is gone is refused again and again, and on a slow line that is known long before the others are there. Whoever begins anew because of it throws
+    /// away what is on its way, and may never get anywhere.
+    func testOnePieceThatIsRefusedDoesNotStopTheOthers() async throws {
+        let server = try RawServer(size: 250_000), refusal = Data("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".utf8), all: Int64 = 5_000 + 10 * 75_000 + 3 * 250_000
+        nonisolated(unsafe) var asked = 0, why: Error?
+        server.speed = 50_000
+        // A small one, ten that take a second or two, so that many are at work at once, and three that take much longer. The one that is gone is in between.
+        server.answer = { r in
+            let n = Int(r.head.dropFirst(5).prefix { $0.isNumber })!, body = r.body.prefix(n == 0 ? 5_000 : n < 11 ? 75_000 : 250_000)
+            if n == 11 { asked += 1; return asked < 3 ? [.wait(0.5), .say(refusal)] : [.say(refusal)] }
+            return [.say(Data("HTTP/1.1 200 OK\r\nContent-Length: \(body.count)\r\n\r\n".utf8) + body)]
+        }
+        let parts = (0..<15).map { StreamPlan.Part(url: server.url.deletingLastPathComponent().appendingPathComponent("\($0).ts"), duration: 1) }
+        let job = PieceDownload([.init(isVideo: true, request: RequestSpec(url: server.url), parts: parts, container: "ts", id: "x")], work: folder, connections: 16, proxy: nil, limiters: [], pause: 0.005)
+        let task = Task { do { _ = try await job.run {} } catch { why = error } }, end = Date().addingTimeInterval(60)
+        while why == nil, job.snapshot().received < all, Date() < end { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertNil(why); XCTAssertEqual(job.snapshot().received, all); XCTAssertGreaterThan(asked, 8)
+        task.cancel()
+        await task.value
+    }
+
     /// Of a stream, there is always another piece to ask for. That is no reason to ask for one after the other as fast as the server can say no.
     func testAServerThatSaysNoIsLeftInPeace() async throws {
         for status in [503, 403] {

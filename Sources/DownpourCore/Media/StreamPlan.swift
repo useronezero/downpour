@@ -66,6 +66,8 @@ struct StreamPlan: Equatable {
     var title: String?
     /// What the user should know, because they had chosen something else.
     var note: String?
+    /// It was looked up once more, because somebody had been turned away.
+    var isRenewed = false
 }
 
 /// Small requests: playlists, manifests and keys.

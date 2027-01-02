@@ -116,7 +116,8 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
         while true {
             lock.withLock { phase = .connecting }
             do {
-                let plan = try await StreamPlan.make(source, as: spec, isFresh: isFresh, proxy: options.proxy)
+                var plan = try await StreamPlan.make(source, as: spec, isFresh: isFresh, proxy: options.proxy)
+                plan.isRenewed = isFresh
                 try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
                 if isPage { try "\(plan.format)\n\(plan.quality)".write(to: choice, atomically: true, encoding: .utf8) }
                 lock.withLock { note = plan.note ?? note; title = plan.title }
@@ -155,7 +156,7 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
             let group = whole.filter { !isThere($0) }, made: [URL]
             if group.isEmpty { continue }
             if tracks[group[0]].parts == nil { made = [try await fetchFile(tracks[group[0]], n)] } else {
-                let job = PieceDownload(group.map { tracks[$0] }, work: work, connections: lock.withLock { connections }, proxy: options.proxy, limiters: limiters, patience: options.patience)
+                let job = PieceDownload(group.map { tracks[$0] }, work: work, connections: lock.withLock { connections }, proxy: options.proxy, limiters: limiters, patience: options.patience, isRenewed: plan.isRenewed)
                 lock.withLock { current = (n, job) }
                 made = try await job.run { [self] in
                     let s = job.snapshot()
