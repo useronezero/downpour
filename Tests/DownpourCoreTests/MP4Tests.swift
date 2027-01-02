@@ -401,6 +401,35 @@ final class MP4Tests: XCTestCase {
         }
     }
 
+    /// Recorders that write down every moment at once can't tell yet how long it is, and some say: for no time at all. That is no reason to fill every blink with a thousand
+    /// moments of silence, each as long as nothing.
+    func testSoundThatLastsForNoTime() throws {
+        let silence = MP4Joiner.silence(for: 2)!
+        var sound = Reel.sound(count: 301)
+        sound.kind = aac
+        /// What is heard, when every moment begins at this time and says that it is this long.
+        func heard(_ perPiece: Int = 1, _ moment: (Int) -> (Int64, Int64)) throws -> [Data] {
+            sound.perPiece = perPiece
+            for i in sound.moments.indices { (sound.moments[i].time, sound.moments[i].length) = moment(i) }
+            return try joined(Reel.picture().inPieces, sound.inPieces).tracks[1].data
+        }
+        let all = sound.moments.map(\.data)
+        // This is how ffmpeg writes them: always two at the same time, and only one of them knows how long it is.
+        func pair(_ i: Int) -> (Int64, Int64) { i == 0 ? (0, 3840) : (4864 + Int64((i - 1) / 2) * 2048, i % 2 == 1 ? 0 : 1024) }
+        XCTAssertEqual(try heard(1, pair), all)
+        XCTAssertEqual(try heard { (Int64($0 / 2) * 2048, $0 % 2 == 0 ? 1024 : 0) }, all)
+        // Nobody knows it, or only the first one, or only the last one of a piece doesn't.
+        for first in [0, 3840] as [Int64] { XCTAssertEqual(try heard { $0 == 0 ? (0, first) : (max(first, 1024) + Int64($0 - 1) * 1024, 0) }, all, "\(first)") }
+        for none in [0, 1] as [Int64] { XCTAssertEqual(try heard(20) { (Int64($0) * 1024, $0 % 20 == 19 ? none : 1024) }, all, "\(none)") }
+        // Where something is really missing, there is silence, and as much of it as always.
+        sound.missing = Set(100..<194)
+        for (name, moment) in [("pairs", pair), ("none", { (Int64($0) * 1024, 0) }), ("all", { (Int64($0) * 1024, 1024) })] as [(String, (Int) -> (Int64, Int64))] {
+            let data = try heard(1, moment)
+            XCTAssertEqual(data.filter { $0 != silence }, sound.left.map(\.data), name)
+            XCTAssertEqual(data.count { $0 == silence }, 94, name)
+        }
+    }
+
     func testDescriptionsStayAsTheyAre() throws {
         var picture = Reel.picture(), sound = Reel.sound()
         picture.kind = Reel.entry("av01", el("av1C", Data([0x81, 9, 0x4C, 0])) + el("colr", Data("nclx".utf8) + Data([0, 9, 0, 16, 0, 9, 0])) + el("mdcv", Data(repeating: 3, count: 24)))
