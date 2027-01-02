@@ -338,6 +338,22 @@ final class FinderTests: XCTestCase {
         XCTAssertEqual(itself.map(\.name), ["letter.docx"], "the address is a file and not a page")
     }
 
+    /// The address says that it is a film, or the page does, and what comes is a playlist.
+    func testAPlaylistThatIsCalledAFilm() async throws {
+        let list = "application/vnd.apple.mpegurl"
+        let site = try PageServer(["/": html("<title>Rain</title><video src='/hls?file=movie.mp4'></video><video><source src='/play/7' type='video/mp4'></video><video src='/get?file=clip.mp4'></video>"), "/hls?file=movie.mp4": text(Self.inner, list),
+                                   "/play/7": text(Self.master, list), "/play/720.m3u8": text(Self.inner, list), "/get?file=clip.mp4": file("video/mp4")])
+        func at(_ path: String) -> URL { URL(string: site.base.absoluteString + path)! }
+        let f = finder(at("/")), (progress, left, _) = try await finish(f)
+        XCTAssertEqual(Set(left.map { [$0.url.path] + $0.choices.map(\.label) }), [["/hls", "Video"], ["/play/7", "720p", "360p"], ["/get"]])
+        XCTAssertTrue(left.allSatisfy { $0.kind == .video && $0.name.hasSuffix(".mp4") }, "\(left.map(\.name))")
+        XCTAssertNil(progress.note)
+        // Nothing brings the film back that it isn't.
+        f.add([Lead(url: at("/hls?file=movie.mp4"), way: .file, headers: ["Accept": "video/*"]), Lead(url: at("/play/7"), way: .link, text: "Play")], cookies: [.init(name: "login", value: "x", domain: "127.0.0.1")])
+        let (_, more, _) = try await finish(f)
+        XCTAssertTrue(more.allSatisfy { find in left.contains { $0.id == find.id } }, "\(more.map(\.name))")
+    }
+
     func testListsEveryFileOnce() async throws {
         let photo = file("image/jpeg")
         let site = try PageServer([

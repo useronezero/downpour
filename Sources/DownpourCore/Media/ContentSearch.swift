@@ -892,7 +892,7 @@ final class ContentSearch: @unchecked Sendable {
                 finds.change(id) { $0.kind = verdict.kind; $0.size = info.total ?? $0.size; $0.request = request }
                 let key = ContentFinder.key(info.finalURL)
                 if let other = finds.place(of: key), other != id { finds.join(id, to: other) } else { finds.alias(key, of: id) }
-            case .playlist(let answer): finds.lose(id); put(.inspect(tip, answer), .playlists)
+            case .playlist(let answer): finds.giveUp(id); put(.inspect(tip, answer), .playlists)
             case .gone, .page, .refused:
                 guard let spare = finds.fallBack(id) else { if case .refused = outcome { finds.lose(id, isRefused: true) } else { finds.lose(id) }; return }
                 // The original isn't where it should be, so the version on the page has to do.

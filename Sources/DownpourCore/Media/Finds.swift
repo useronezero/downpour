@@ -215,6 +215,12 @@ struct Finds {
         followUp(id)
     }
 
+    /// It is something else than it seemed, and will be added as that. So its addresses have to be free, and it never comes back.
+    mutating func giveUp(_ id: Int) {
+        lose(id)
+        places = places.filter { $0.value != id }
+    }
+
     /// It is there after all.
     mutating func regain(_ id: Int) {
         guard notes[id].isMissing else { return }
