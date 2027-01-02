@@ -202,8 +202,7 @@ public enum FileNaming {
     /// becomes "Lisbon with Eva.zip", and "Tax form 12.2025" becomes "Tax form 12.2025.pdf". Whoever types the ending of another type wants that.
     /// - Parameter types: what counts as one, apart from those that macOS knows.
     public static func renaming(_ name: String, to typed: String, types: [Category] = Category.defaults) -> String {
-        // Slashes are punctuation, not folders.
-        let new = typed.replacingOccurrences(of: "/", with: "-").trimmingCharacters(in: .whitespacesAndNewlines), ending = ending(of: name)
+        let new = flat(typed).trimmingCharacters(in: .whitespacesAndNewlines), ending = ending(of: name)
         // They have taken everything away but the ending.
         if new.allSatisfy({ ". ".contains($0) }) || new == "." + (ending ?? "") { return name }
         guard let ending, !isWish(fileType(of: new), for: fileType(of: name), types), !new.lowercased().hasSuffix("." + ending.lowercased()) else { return new }
@@ -219,6 +218,9 @@ public enum FileNaming {
         guard let type = UTType(filenameExtension: new), type.isDeclared else { return false }
         return ContentFinder.kinds[old] == nil || type.conforms(to: .text) && UTType(filenameExtension: old)?.conforms(to: .text) == true
     }
+
+    /// A title, or what somebody has typed. Slashes of both kinds are punctuation there. In what a server sends, they stand between folders.
+    public static func flat(_ title: String) -> String { String(title.map { $0 == "/" || $0 == "\\" ? "-" : $0 }) }
 
     /// Makes a name safe to use as a single path component.
     public static func sanitize(_ raw: String) -> String {

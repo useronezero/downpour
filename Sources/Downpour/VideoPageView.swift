@@ -70,9 +70,7 @@ struct VideoPageView: View {
     }
 
     private func take(_ c: MediaChoice, _ title: String?) {
-        // Slashes in a title are punctuation, not folders.
-        let name = (title ?? page.host ?? "Video").replacingOccurrences(of: "/", with: "-") + "." + c.ext
-        let d = center.add(.init(request: RequestSpec(url: c.url), name: name, size: c.size, source: c.source, page: page), provisional: true)
+        let d = center.add(.init(request: RequestSpec(url: c.url), name: ContentFinder.file(title ?? page.host ?? "Video", c.ext), size: c.size, source: c.source, page: page), provisional: true)
         close()
         center.begin(d)
         windows.ask(about: d)

@@ -531,9 +531,7 @@ final class BrowserLink {
               // As the browser has written it. In the other one, a "[" has made "%2520" of "%20".
               let request = request(m, url: (json as? [String: Any])?["url"] as? String) else { return }
         let title = (m["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Video"
-        // Slashes in a title are punctuation, not folders.
-        let name = title.replacingOccurrences(of: "/", with: "-") + "." + choice.ext
-        let offer = DownloadCenter.Offer(request: request, name: name, size: choice.size, source: choice.source, page: page(m))
+        let offer = DownloadCenter.Offer(request: request, name: ContentFinder.file(title, choice.ext), size: choice.size, source: choice.source, page: page(m))
         // An ordinary file can be what a download with a dead link is waiting for. Only that has nothing but its address to pass on.
         take(offer, continuing: center.claimStream(offer) ?? (choice.source == nil ? center.claimFreshLink(offer) : nil))
     }

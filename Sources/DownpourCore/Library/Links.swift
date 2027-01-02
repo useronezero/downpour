@@ -228,7 +228,7 @@ public enum Links {
                 let file = ContentFinder.file(behind: url)
                 return .init(request: RequestSpec(url: file ?? url), page: file == nil ? nil : url)
             }
-            return .init(request: RequestSpec(url: url), name: (text.flatMap { $0.count > 2 ? $0.replacingOccurrences(of: "/", with: "-") : nil } ?? "Video") + ".mp4", source: .tool(page: url, format: "", quality: "best", ext: "mp4"), page: url, needsTitle: true)
+            return .init(request: RequestSpec(url: url), name: (text.flatMap { $0.count > 2 ? FileNaming.flat($0) : nil } ?? "Video") + ".mp4", source: .tool(page: url, format: "", quality: "best", ext: "mp4"), page: url, needsTitle: true)
         }
         /// What to call it before anybody has asked for it.
         public var name: String {

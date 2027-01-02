@@ -386,7 +386,7 @@ public final class DownloadCenter {
         // Once a link service has said that there is only one file, that one says what it is.
         if let only = d.contents.first, d.contents.count == 1, typed != d.record.name { return FileNaming.renaming((only.path as NSString).lastPathComponent, to: typed, types: settings.categories) }
         // A torrent, a website and a choice out of a ZIP can all be folders, where a dot means nothing.
-        return d.record.source?.isVideo == false ? typed : FileNaming.renaming(d.record.name, to: typed, types: settings.categories)
+        return d.record.source?.isVideo == false ? FileNaming.flat(typed) : FileNaming.renaming(d.record.name, to: typed, types: settings.categories)
     }
 
     /// The user agreed to a provisional download, perhaps with changes.
@@ -514,7 +514,7 @@ public final class DownloadCenter {
         if entries.count == 1 { return FileNaming.sanitize(FileNaming.renaming(entries[0].name, to: new, types: settings.categories)) }
         // “Tool.app.zip” has an app in it. A folder called “Tool.app” would be taken for that, and couldn’t be opened.
         if folder.lowercased().hasSuffix(".app"), !entries.contains(where: { $0.path.hasPrefix("Contents/") }) { folder.removeLast(4) }
-        return new.allSatisfy { ". ".contains($0) } ? folder : FileNaming.sanitize(new.replacingOccurrences(of: "/", with: "-"))
+        return new.allSatisfy { ". ".contains($0) } ? folder : FileNaming.sanitize(FileNaming.flat(new))
     }
 
     /// What is in an archive that is on its way. Some servers count the connections, and the download usually has all that there are. So for as long as this takes,

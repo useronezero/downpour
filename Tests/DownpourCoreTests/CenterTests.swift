@@ -347,7 +347,7 @@ final class CenterTests: XCTestCase {
         XCTAssertEqual(known.record.name, "Holidays.zip")
         // What a dot means in the name of a folder is not for Downpour to say.
         let magnet = c.add(.init(request: RequestSpec(url: URL(string: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Sounds.of.the.marsh")!)), provisional: true)
-        XCTAssertEqual(c.name(of: magnet, typed: "Marsh"), "Marsh")
+        XCTAssertEqual(c.name(of: magnet, typed: "Marsh"), "Marsh"); XCTAssertEqual(c.name(of: magnet, typed: "AC/DC Live 12/2026"), "AC-DC Live 12-2026"); XCTAssertEqual(c.name(of: magnet, typed: "Trip\\Rome"), "Trip-Rome")
         // A video keeps its type, too, or the sound of one would end up as a film.
         let list = URL(string: "https://site.example/list.m3u8")!, film = c.add(.init(request: RequestSpec(url: list), name: "Lecture.m4a", source: .hls(playlist: list, audio: nil)), provisional: true)
         XCTAssertEqual(c.name(of: film, typed: "Lecture 12.2025"), "Lecture 12.2025.m4a")

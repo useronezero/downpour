@@ -118,6 +118,8 @@ final class ParsingTests: XCTestCase {
                                   ("notes.txt", "notes.txt"), ("Trip.vsix", "Trip.vsix"), ("Trip.cbz", "Trip.cbz"),
                                   // Words can end like one by chance.
                                   ("Intro to Node.js", "Intro to Node.js.zip"), ("Our trip to the U.S", "Our trip to the U.S.zip"),
+                                  // Here, slashes are no folders.
+                                  ("Trip\\Rome", "Trip-Rome.zip"), ("AC/DC 12/2026", "AC-DC 12-2026.zip"),
                                   // Only the ending is left, or not even that.
                                   ("", "export_2025-11(3).zip"), (".zip", "export_2025-11(3).zip"), (" . ", "export_2025-11(3).zip")] { XCTAssertEqual(name(typed), expected, typed) }
         for (old, typed, expected) in [("trip.mp4", "Intro to Node.js", "Intro to Node.js.mp4"), ("trip.mp4", "Our trip to the U.S", "Our trip to the U.S.mp4"), ("song.mp3", "R.E.M", "R.E.M.mp3"), ("trip.mp4", "The master.key", "The master.key.mp4"), ("talk.pdf", "Washington D.C", "Washington D.C.pdf"), ("photo.jpg", "Call at 9 a.m", "Call at 9 a.m.jpg"),
@@ -132,6 +134,13 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(name("", for: "README"), "README")
 
         for (name, stem) in [("One window.dmg", "One window"), ("photos.tar.gz", "photos"), ("a.7z.001", "a"), ("report 12.2025", "report 12.2025"), ("README", "README"), (".zip", ".zip")] { XCTAssertEqual(FileNaming.stem(of: name), stem) }
+    }
+
+    func testNamesFromTitles() {
+        for (title, expected) in [("How to use \\n in Python", "How to use -n in Python.mp4"), ("AC/DC Live 12/2026", "AC-DC Live 12-2026.mp4"), ("...", "download.mp4"), ("Rain.", "Rain.mp4")] { XCTAssertEqual(ContentFinder.file(title, "mp4"), expected) }
+        XCTAssertEqual(Links.Copied(url: URL(string: "https://www.youtube.com/watch?v=aqz-KE-bpKQ")!, text: "Use \\n/\\t").offer.name, "Use -n--t.mp4")
+        // What a server sends is another matter.
+        XCTAssertEqual(FileNaming.sanitize("C:\\Users\\me\\rain.zip"), "rain.zip")
     }
 
     func testUniqueNames() throws {
