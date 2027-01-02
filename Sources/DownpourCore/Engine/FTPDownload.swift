@@ -24,6 +24,8 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
     private var most: Int
     private var wanted: Int
     private var growAt = 0.0
+    /// The most that have been getting something at the same time.
+    private var proven = 0
     /// How often the file had to be begun from its first byte, on servers that can't do otherwise.
     private var starts = 0
     private var isRunning = false
@@ -277,8 +279,13 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
             let isOver = lock.withLock { !isRunning || w.isCancelled }
             if isOver { return }
             lock.withLock {
+                // If several fail in the same moment, one of them has to be the last.
+                map?.release(w.id)
+                workers.removeAll { $0 === w }
                 // As long as others are getting through, this only means one connection too many.
-                if workers.count > 1 { wanted = max(1, workers.count - 1); growAt = monotonicNow() + 10; return }
+                if !workers.isEmpty { wanted = min(wanted, workers.count); growAt = monotonicNow() + 10; return }
+                // Nobody is, so it wasn't that.
+                wanted = max(wanted, min(most, proven))
                 if result.code == FTP_NO_RESUME, canResume {
                     // Then all of it has to come in one go.
                     canResume = false
@@ -327,9 +334,12 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
         }
         w.position += Int64(count)
         let isDone: Bool = lock.withLock {
+            if w.bytes == 0 { proven = max(proven, workers.count { $0.bytes > 0 } + 1) }
             w.bytes += Int64(count)
             lastNews = monotonicNow()
             phase = .downloading
+            // It isn't one that only sends a little and then hangs up, so the others can come back.
+            if w.bytes >= options.minSplit { failures = 0; lastProblem = nil }
             guard map != nil else { streamed += Int64(count); return false }
             return map!.commit(for: w.id)
         }

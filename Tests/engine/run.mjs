@@ -407,6 +407,12 @@ const tests = {
     const s = await serveFTP({ size: 8 * MB }); const r = await run('ftplimit', [s.url + '/f.bin', '-l', String(2 * MB)]);
     same(r, s.sha()); check(r.seconds > 2.8 && r.seconds < 6 * slack, `took ${r.seconds}`); return `${(8 / r.seconds).toFixed(2)} MB/s`;
   },
+  async 'FTP: everybody is cut off at once'() {
+    const s = await serveFTP({ size: 24 * MB, perConn: 1 * MB }), job = run('ftpcut', [s.url + '/f.bin']);
+    await until(() => s.stats.sent > 6 * MB); s.cut(); s.stats.peak = 0;
+    const r = await job; same(r, s.sha()); check(s.stats.peak >= 6, `only ${s.stats.peak} came back, ${r.seconds} s`);
+    return `${r.seconds.toFixed(1)}s, ${s.stats.peak} came back`;
+  },
   async 'FTP: going on before anybody can be reached'() {
     const s = await serveFTP({ size: 8 * MB, perConn: 1 * MB }), a = await run('ftpaway', [s.url + '/f.bin', '--stop-after', String(3 * MB)]); check(a.result === 'stopped', a.result);
     const n = s.stats.ranges.length; s.options.isAway = true; setTimeout(() => { s.options.isAway = false; }, 4500);
