@@ -638,6 +638,56 @@ final class ServiceTroubleTests: XCTestCase {
         XCTAssertEqual(service.calls.last { $0.hasPrefix("open") }, "open \(link.absoluteString) sesame")
     }
 
+    /// A service isn't allowed to give out one file of a torrent, or has lost it. The others have nothing to do with that.
+    func testOneFileThatAServiceRefuses() async throws {
+        let body = Self.noise(200_000, 1), server = try FlexServer { FlexServer.file(body, $0) }, all = (1...6).map { RemoteFile(id: "\($0)", path: "Rain/\($0).bin", size: 200_000, ticket: "t1") }
+        tempo = 0.002
+        let c = try await center()
+        service.toTorrent = { _ in .ready(ticket: "t1", all) }
+        func looks() -> Int { service.calls.filter { $0.hasPrefix("look") }.count }
+        for (refused, kind, error, note) in [(["2"], .blocked, nil, "One file is missing. Real-Debrid isn’t allowed to fetch it."), (["1", "4"], .gone, nil, "2 files are missing. Real-Debrid didn’t have them."),
+                                             (all.map(\.id), .blocked, .service("Real-Debrid isn’t allowed to fetch this."), nil), (["1"], .later, .service("Real-Debrid couldn’t do it right now."), nil)] as [([String], ServiceProblem.Kind, DownloadError?, String?)] {
+            service.toAddress = { f, _ in if refused.contains(f.id) { throw ServiceProblem(kind) }; return DirectAddress(url: server.url("/" + f.id)) }
+            let d = c.add(.init(request: RequestSpec(url: magnet))), before = looks(); c.begin(d)
+            try await until { self.isOver(d) }
+            XCTAssertEqual(d.status, error == nil ? .finished : .failed, "\(refused)"); XCTAssertEqual(d.record.error, error); XCTAssertEqual(d.record.note, note)
+            let there = error == nil ? inside(d) : ((try? FileManager.default.contentsOfDirectory(atPath: d.record.part.appendingPathComponent("files").path)) ?? []).sorted()
+            XCTAssertEqual(there, all.filter { !refused.contains($0.id) }.map { $0.id + ".bin" }, "\(refused)")
+            if kind == .gone { XCTAssertEqual(looks(), before + 2, "it may only have been taken out of the list there") }
+        }
+    }
+
+    /// The same, but somebody else has it. Or it only isn't in the list at the service any more, and then that gets it anew.
+    func testOneFileThatComesFromSomewhereElse() async throws {
+        let body = Self.noise(200_000, 1), server = try FlexServer { FlexServer.file(body, $0) }, all = (1...4).map { RemoteFile(id: "\($0)", path: "Rain/\($0).bin", size: 200_000, ticket: "t1") }, second = Played(.torBox)
+        (other, tempo) = (second, 0.002)
+        let c = try await center()
+        for s in [service!, second] { s.toTorrent = { _ in .ready(ticket: "t1", all) } }
+        service.toAddress = { f, _ in if f.id == "2" { throw ServiceProblem(.blocked) }; return DirectAddress(url: server.url("/" + f.id)) }
+        second.toAddress = { f, _ in DirectAddress(url: server.url("/" + f.id)) }
+        let d = c.add(.init(request: RequestSpec(url: magnet))); c.begin(d)
+        try await until { self.isOver(d) }
+        XCTAssertEqual(d.status, .finished, "\(String(describing: d.record.error))"); XCTAssertEqual(inside(d).count, 4); XCTAssertNil(d.record.note)
+        XCTAssertEqual(second.calls.filter { $0.hasPrefix("address") }, ["address 2"])
+        // That one can't be reached, or would have to fetch all of it first. Nobody waits for hours for the sake of one file.
+        for isBusy in [false, true] {
+            second.toTorrent = { _ in if isBusy { return .working(ticket: "t2", .init(stage: .fetching, share: 0.01, pause: 0.1)) }; throw ServiceProblem(.network) }
+            let d = c.add(.init(request: RequestSpec(url: magnet))); c.begin(d)
+            try await until { self.isOver(d) }
+            XCTAssertEqual(d.status, .finished, "\(String(describing: d.record.error))"); XCTAssertEqual(inside(d).count, 3); XCTAssertEqual(d.record.note, "One file is missing. Real-Debrid isn’t allowed to fetch it.")
+            XCTAssertEqual(second.calls.contains("remove t2"), isBusy, "it doesn't stay in the list there")
+        }
+
+        let old = service.calls.count
+        func isNew() -> Bool { service.calls.dropFirst(old).contains("add magnet") }
+        var hasLooked = false
+        service.toTorrent = { _ in defer { hasLooked = true }; if hasLooked, !isNew() { throw ServiceProblem(.gone) }; return .ready(ticket: "t1", all) }
+        service.toAddress = { f, _ in if f.id != "1", !isNew() { throw ServiceProblem(.gone) }; return DirectAddress(url: server.url("/" + f.id)) }
+        let e = try torrent(#"{"service":"real-debrid","ticket":"t0","files":[]}"#, in: c), asked = second.calls.count; c.begin(e)
+        try await until { self.isOver(e) }
+        XCTAssertEqual(e.status, .finished, "\(String(describing: e.record.error))"); XCTAssertEqual(inside(e).count, 4); XCTAssertNil(e.record.note); XCTAssertEqual(second.calls.count, asked)
+    }
+
     /// Whoever has the address of a file at a service can fetch it, so none of them is written down.
     func testAddressesAreNotWrittenDown() async throws {
         let body = Self.noise(400_000, 1), server = try FlexServer { FlexServer.file(body, $0, speed: 50_000) }, c = try await center()

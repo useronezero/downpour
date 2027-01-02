@@ -43,6 +43,10 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
     private var most: [Int: Int] = [:]
     /// The last address was of no use, or there was none.
     private var isInVain = false
+    /// Files that it hasn't worked with yet, although that may still change. The others don't wait for them.
+    private var stubborn = Set<URL>()
+    /// The service has given out all but a few files. For those, others are only asked whether they have them ready.
+    private var isMostlyHere = false
     private var isAnnounced = false, remark: String?
     /// What the file is called at the host, if it comes from there.
     private var given: String?
@@ -127,6 +131,8 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
     static func torrentFile(in work: URL) -> URL { work.appendingPathComponent("source.torrent") }
 
     private func save(_ note: Note) {
+        // After a restart, the one that has given out most of it goes on.
+        if lock.withLock({ isMostlyHere }) { return }
         var note = note
         // Addresses don't last, and are nobody else's business.
         for i in note.files.indices { note.files[i].address = nil }
@@ -140,23 +146,30 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
         var note = (try? Data(contentsOf: noteFile)).flatMap { try? JSONDecoder().decode(Note.self, from: $0) } ?? Note()
         var refused: [ServiceID: ServiceProblem] = [:], arrived: Int64 = 0
+        // What to do with what there is, if nobody has the rest. And who has been asked once more whether they still have it.
+        var makeDo: (() -> URL)?, asked = Set<ServiceID>()
         while true {
             if let id = try await obtain(&note, &refused), let client = desk.client(id) {
-                do { return try await fetch(note, from: client) } catch let p as ServiceProblem {
+                var some: (() -> URL)?
+                do { return try await fetch(note, from: client, &some) } catch let p as ServiceProblem {
                     // For a file in a folder, it only says so now.
                     if p.kind == .password { throw DownloadError.passwordRequired }
-                    // It had the file, but doesn't give it out. Perhaps the next one does.
-                    desk.note(p, from: id, about: link)
-                    refused[id] = p
-                    if !Self.passing.contains(p.kind) { note = Note() }
                     lock.withLock {
                         let now = parts.reduce(Int64(0)) { $0.plus($1.received) }
                         if now - arrived > 1 << 20 { setbacks.count = 0 }
                         arrived = now
                     }
+                    // Perhaps somebody has cleared the list there. Then the service gets it anew.
+                    if p.kind == .gone, note.files.count > 1, asked.insert(id).inserted { continue }
+                    // It had the file, but doesn't give it out. Perhaps the next one does.
+                    desk.note(p, from: id, about: link)
+                    refused[id] = p
+                    if !Self.passing.contains(p.kind) { note = Note() }
+                    if let some { makeDo = some; lock.withLock { isMostlyHere = true } }
                     continue
                 }
             }
+            if let makeDo { return makeDo() }
             if desk.inUse.isEmpty { throw DownloadError.service(order.isTorrent ? "Torrents need a link service, such as Real-Debrid or TorBox. You can add yours in the settings." : "No link service is set up any more.") }
             // Some of the reasons pass by themselves.
             let passing = refused.filter { Self.passing.contains($0.value.kind) }
@@ -248,6 +261,7 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
             answer = try await client.look(atTorrent: note.ticket!)
         }
         var misses = 0
+        let began = monotonicNow()
         while true {
             try Task.checkCancellation()
             var ticket = "", pause = 0.0
@@ -267,6 +281,10 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
                 note.isTold = true
                 save(note)
             case .working(let t, let w):
+                if lock.withLock({ isMostlyHere }), monotonicNow() - began > 60 * desk.tempo {
+                    if order.isTorrent { try? await client.remove(t) }
+                    throw ServiceProblem(.gone)
+                }
                 (ticket, note.ticket, pause) = (t, t, w.pause)
                 lock.withLock { setbacks.count = 0 }
                 if let name = w.name, !name.isEmpty { note.name = name }
@@ -319,7 +337,7 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
         return known
     }
 
-    private func say(_ text: String, _ share: Double? = nil, _ pace: Double? = nil) { lock.withLock { phase = .processing(text); isWaiting = true; self.share = share; self.pace = pace } }
+    private func say(_ text: String, _ share: Double? = nil, _ pace: Double? = nil) { lock.withLock { phase = .processing(text); isWaiting = true; self.share = isMostlyHere ? nil : share; self.pace = pace } }
 
     private static func words(_ w: ServiceAnswer.Work, _ name: String) -> String {
         switch w.stage {
@@ -358,8 +376,9 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
 
     // MARK: - Fetching
 
+    /// - Parameter some: what to do with what there is, if that isn't all, and nobody else has the others.
     /// - Returns: the file, or a folder if there are several.
-    private func fetch(_ note: Note, from client: any LinkService) async throws -> URL {
+    private func fetch(_ note: Note, from client: any LinkService, _ some: inout (() -> URL)?) async throws -> URL {
         // A service that never asks which files are wanted has all of them.
         if note.files.count > 1 { try await untilDecided() }
         let files = try chosen(from: note.files, isTold: note.isTold == true), top = files.count > 1 ? Self.commonFolder(files.map(\.path)) : nil
@@ -385,31 +404,55 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
         let places = targets, needed = files.indices.filter { !isThere($0) }.reduce(Int64(0)) { $0.plus(files[$1].size ?? 0) }
         if needed > 0 { try PartFile.makeSure(of: needed - lock.withLock { parts.reduce(0) { $0.plus($1.received) } }, in: work) }
 
-        var left = files.indices.filter { !isThere($0) }[...]
+        let late = lock.withLock { stubborn }
+        var left = (files.indices.filter { !isThere($0) && !late.contains(targets[$0]) } + files.indices.filter { !isThere($0) && late.contains(targets[$0]) })[...]
+        var refusals: [ServiceProblem] = []
         if let first = left.popFirst() {
             // Where a service allows only a few connections for a file, several files are fetched side by side.
-            let allowed = Answer<Int>()
-            try await withThrowingTaskGroup(of: Void.self) { group in
-                group.addTask { [self] in try await fetch(files[first], to: places[first], first, from: client) { allowed.give(.success($0 ?? .max)) } }
-                var lanes = 1
+            let allowed = Answer<Int>(), isOne = files.count == 1
+            try await withThrowingTaskGroup(of: ServiceProblem?.self) { group in
+                group.addTask { [self] in try await get(files[first], to: places[first], first, isOne: isOne, from: client) { allowed.give(.success($0 ?? .max)) } }
+                var lanes = 1, since = monotonicNow()
                 if !left.isEmpty, let each = try? await withCheckedThrowingContinuation({ allowed.wait($0) }) {
                     lanes = min(3, max(1, lock.withLock { options.connections } / max(1, each)))
                 }
-                while lanes > 1, let next = left.popFirst() { lanes -= 1; group.addTask { [self] in try await fetch(files[next], to: places[next], next, from: client) } }
-                while try await group.next() != nil { if let next = left.popFirst() { group.addTask { [self] in try await fetch(files[next], to: places[next], next, from: client) } } }
+                while lanes > 1, let next = left.popFirst() { lanes -= 1; group.addTask { [self] in try await get(files[next], to: places[next], next, isOne: isOne, from: client) } }
+                while let refusal = try await group.next() {
+                    if let refusal { refusals.append(refusal) } else { since = monotonicNow() }
+                    // When there has been nothing but refusals for a minute, it isn't about single files.
+                    if refusals.isEmpty || monotonicNow() - since < 60, let next = left.popFirst() { group.addTask { [self] in try await get(files[next], to: places[next], next, isOne: isOne, from: client) } }
+                }
             }
         }
-        // Now that all of them are there, each gets the name that it has brought.
-        for n in files.indices where files[n].isNamed == false {
-            guard let own = try? String(contentsOf: name(targets[n]), encoding: .utf8) else { continue }
-            let place = FileNaming.unique(own, in: targets[n].deletingLastPathComponent())
-            if (try? FileManager.default.moveItem(at: targets[n], to: place)) != nil { targets[n] = place }
+        let end = { [self] () -> URL in
+            let lost = files.indices.filter { !isThere($0) }.count
+            // Now that nothing more will come, each gets the name that it has brought.
+            for n in files.indices where files[n].isNamed == false {
+                guard let own = try? String(contentsOf: name(targets[n]), encoding: .utf8) else { continue }
+                let place = FileNaming.unique(own, in: targets[n].deletingLastPathComponent())
+                if (try? FileManager.default.moveItem(at: targets[n], to: place)) != nil { targets[n] = place }
+            }
+            // If the service has packed some of it, nobody can tell from the number.
+            let isPacked = targets.contains { RealDebrid.isArchive(RemoteFile(id: "", path: $0.lastPathComponent, size: nil), of: all) }, count = lost + (isPacked ? 0 : max(0, missing))
+            if count > 0 {
+                let why = count == lost && refusals.allSatisfy { $0.kind == .blocked } ? "isn’t allowed to fetch" : "didn’t have"
+                lock.withLock { remark = (count == 1 ? "One file is missing. \(client.id.name) \(why) it." : "\(count) files are missing. \(client.id.name) \(why) them.") }
+            }
+            return files.count == 1 ? targets[0] : folder
         }
-        // If the service has packed some of it, nobody can tell from the number.
-        if missing > 0, !targets.contains(where: { RealDebrid.isArchive(RemoteFile(id: "", path: $0.lastPathComponent, size: nil), of: all) }) {
-            lock.withLock { remark = (missing == 1 ? "One file is missing. \(client.id.name) didn’t have it." : "\(missing) files are missing. \(client.id.name) didn’t have them.") }
+        guard let why = refusals.first(where: { $0.kind == .gone }) ?? refusals.first else { return end() }
+        if left.isEmpty, files.indices.contains(where: isThere) { some = end }
+        throw why
+    }
+
+    /// - Returns: why the service doesn't give out this one. If there are others, those may be another matter.
+    private func get(_ f: RemoteFile, to target: URL, _ n: Int, isOne: Bool, from client: any LinkService, onAddress: (Int?) -> Void = { _ in }) async throws -> ServiceProblem? {
+        do { try await fetch(f, to: target, n, from: client, onAddress: onAddress) } catch let p as ServiceProblem where !isOne {
+            if [.gone, .blocked, .unsupported].contains(p.kind) { return p }
+            lock.withLock { _ = stubborn.insert(target) }
+            throw p
         }
-        return files.count == 1 ? targets[0] : folder
+        return nil
     }
 
     private func part(_ target: URL) -> URL { work.appendingPathComponent("part-\(mark(target)).part") }
