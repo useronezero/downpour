@@ -4,8 +4,9 @@ import XCTest
 
 /// A web server that does what a test says, and remembers what it was asked.
 final class FlexServer: @unchecked Sendable {
-    struct Question { var path: String; var headers: [String: String]; var from: Int; var to: Int?; var number: Int }
-    struct Reply { var status = 206; var headers: [String: String] = [:]; var body = Data(); var speed = 0; var type = "application/octet-stream" }
+    struct Question { var path: String; var headers: [String: String]; var from: Int; var to: Int?; var number: Int; var isHead = false }
+    /// - Parameter saysSize: if it doesn't, all of it has come when the server hangs up.
+    struct Reply { var status = 206; var headers: [String: String] = [:]; var body = Data(); var speed = 0; var type = "application/octet-stream"; var saysSize = true }
     private let listener: NWListener, queue = DispatchQueue(label: "flex"), lock = NSLock()
     private var _log: [Question] = [], _active = 0, _peak = 0
     private let answer: (Question) -> Reply
@@ -36,16 +37,16 @@ final class FlexServer: @unchecked Sendable {
             guard let stop = all.range(of: Data("\r\n\r\n".utf8)) else { return end ? c.cancel() : self.read(c, all) }
             let lines = String(decoding: all[..<stop.lowerBound], as: UTF8.self).components(separatedBy: "\r\n")
             let headers = Dictionary(lines.dropFirst().compactMap { l in l.firstIndex(of: ":").map { (l[..<$0].lowercased(), l[l.index(after: $0)...].trimmingCharacters(in: .whitespaces)) } }) { a, _ in a }
-            var q = Question(path: lines[0].components(separatedBy: " ")[1], headers: headers, from: 0, to: nil, number: 0)
+            var q = Question(path: lines[0].components(separatedBy: " ")[1], headers: headers, from: 0, to: nil, number: 0, isHead: lines[0].hasPrefix("HEAD"))
             if let r = headers["range"]?.dropFirst(6).split(separator: "-", omittingEmptySubsequences: false) { q.from = Int(r[0])!; q.to = Int(r[1]) }
             self.lock.withLock { q.number = self._log.count; self._log.append(q); self._active += 1; self._peak = max(self._peak, self._active) }
             let r = self.answer(q)
-            let head = "HTTP/1.1 \(r.status) X\r\nContent-Type: \(r.type)\r\nContent-Length: \(r.body.count)\r\n" + r.headers.map { "\($0): \($1)\r\n" }.joined() + "\r\n"
+            let head = "HTTP/1.1 \(r.status) X\r\nContent-Type: \(r.type)\r\n\(r.saysSize ? "Content-Length: \(r.body.count)" : "Connection: close")\r\n" + r.headers.map { "\($0): \($1)\r\n" }.joined() + "\r\n"
             c.send(content: Data(head.utf8), completion: .contentProcessed { _ in self.send(c, r, 0) })
         }
     }
     private func send(_ c: NWConnection, _ r: Reply, _ from: Int) {
-        guard from < r.body.count else { lock.withLock { _active -= 1 }; return read(c, Data()) }
+        guard from < r.body.count else { lock.withLock { _active -= 1 }; return r.saysSize ? read(c, Data()) : c.send(content: nil, contentContext: .finalMessage, completion: .idempotent) }
         let n = min(r.body.count - from, r.speed > 0 ? max(1024, r.speed / 50) : 1 << 20)
         c.send(content: r.body.subdata(in: from..<from + n), completion: .contentProcessed { [weak self] e in
             guard let self else { return c.cancel() }
@@ -414,6 +415,20 @@ final class ServiceTroubleTests: XCTestCase {
     }
 
     // MARK: Names
+
+    /// The server doesn't say how large the file is, so nobody knows whether that was all. Unless the service has said it.
+    func testAServerThatDoesNotSayHowMuchThereIs() async throws {
+        let body = Self.noise(200_000, 1), server = try FlexServer { q in q.isHead ? .init(status: 404) : .init(status: 200, body: body, saysSize: false) }, doubt = "The server didn’t say how large this file is, so Downpour can’t tell whether it’s complete."
+        service.known = [ServiceHost(name: "hoster", domains: ["127.0.0.1"], patterns: ["127\\.0\\.0\\.1.*/file/[a-z0-9]+"]), ServiceHost(name: "other", domains: ["hoster.test"], patterns: ["hoster\\.test/file/[a-zA-Z0-9]+"])]
+        service.toAddress = { _, _ in DirectAddress(url: server.url()) }
+        let c = try await center()
+        for (size, note) in [(200_000, nil), (nil, doubt), (0, "Real-Debrid can’t fetch this. It was downloaded the ordinary way. " + doubt)] as [(Int64?, String?)] {
+            service.toLink = { _ in if size == 0 { throw ServiceProblem(.unsupported) }; return .ready(ticket: "", [RemoteFile(id: "1", path: "One.bin", size: size)]) }
+            let d = c.add(.init(request: RequestSpec(url: size == 0 ? server.url("/file/abc123") : link))); c.begin(d)
+            try await until { self.isOver(d) }
+            XCTAssertEqual(d.status, .finished, "\(String(describing: d.record.error))"); XCTAssertTrue((try? Data(contentsOf: d.record.file)) == body); XCTAssertEqual(d.record.note, note)
+        }
+    }
 
     /// The address of a file host says nothing about the file, and the service may need a while. Whoever types a name in the meantime doesn't lose the type by that, and it goes where such files go.
     func testANewNameKeepsTheTypeOfAFileFromAService() async throws {

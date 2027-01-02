@@ -518,10 +518,15 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
                     lock.withLock { parts[n].total = info.total ?? parts[n].total }
                 }
                 // The address can be there before the file is. Then nothing comes.
-                if (address.size ?? f.size ?? 0) > 0, (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int64) == 0 { throw DownloadError.http(503) }
+                let size = try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int64, due = address.size ?? f.size ?? 0
+                if due > 0, size == 0 { throw DownloadError.http(503) }
                 try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try FileManager.default.moveItem(at: file, to: target)
-                lock.withLock { parts[n] = Self.expected(f, target, received: 0) }
+                lock.withLock {
+                    parts[n] = Self.expected(f, target, received: 0)
+                    // The server may not have said whether that is all. Often the service has.
+                    if size != due, let doubt = job.snapshot().note { remark = parts.count == 1 ? doubt : "“\(target.lastPathComponent)”: \(doubt)" }
+                }
                 return
             } catch let e as DownloadError {
                 let got = job.snapshot().received
@@ -572,6 +577,7 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
                 lock.withLock { phase = .downloading; remark = reason.map { $0.message + " It was downloaded the ordinary way." }; given = info.suggestedName }
                 announce(info.suggestedName)
             }
+            if let doubt = job.snapshot().note { lock.withLock { remark = (remark.map { $0 + " " } ?? "") + doubt } }
             // The host says more than the link about what it is.
             let place = lock.withLock { given }.map { folder.appendingPathComponent(FileNaming.sanitize($0)) } ?? target
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
