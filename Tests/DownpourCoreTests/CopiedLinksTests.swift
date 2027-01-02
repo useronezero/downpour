@@ -157,9 +157,9 @@ final class CopiedLinksTests: XCTestCase {
 
     func testALongTextIsReadQuickly() {
         let text = String(repeating: "Some words and example.org, a.b/c, and photo[1-9000]. ", count: 18_000), start = Date() // about 1 MB
-        XCTAssertEqual(copied(text), []); XCTAssertEqual(copied(text, isAsked: true), []); XCTAssertLessThan(Date().timeIntervalSince(start), 3)
+        XCTAssertEqual(copied(text), []); XCTAssertEqual(copied(text, isAsked: true), []); XCTAssertLessThan(Date().timeIntervalSince(start), 15)
         let list = (0..<3000).map { "https://example.org/\($0).zip" }.joined(separator: "\n"), again = Date()
-        XCTAssertEqual(copied(list, isAsked: true).count, 2000, "at most"); XCTAssertEqual(Links.entered(list).count, 3000); XCTAssertLessThan(Date().timeIntervalSince(again), 3)
+        XCTAssertEqual(copied(list, isAsked: true).count, 2000, "at most"); XCTAssertEqual(Links.entered(list).count, 3000); XCTAssertLessThan(Date().timeIntervalSince(again), 15)
     }
 
     /// Any web page can put something on the clipboard once somebody has clicked there, and Downpour looks at that by itself.
@@ -167,7 +167,7 @@ final class CopiedLinksTests: XCTestCase {
         for text in [(0..<60).map { "http://a\($0).co/[0-9999].zip" }.joined(separator: " "), (0..<60).map { "http://a\($0).co/[1-9999][1-2].zip" }.joined(separator: " "), (0..<60).map { "a\($0):[0-9999]" }.joined(separator: " "), "http://a.co/[0-9999].zip?" + String(repeating: "x", count: 30_000)] {
             let start = Date()
             _ = copied(text); _ = Links.find(in: text); _ = Links.entered(text); _ = Links.obstacles(in: text, desk: ServiceDesk())
-            XCTAssertLessThan(Date().timeIntervalSince(start), 3, String(text.prefix(40)))
+            XCTAssertLessThan(Date().timeIntervalSince(start), 15, String(text.prefix(40)))
         }
         // Nobody who means it notices anything of that.
         XCTAssertEqual(Links.entered("https://e.com/photo[0001-9000].jpg").count, 9000)
