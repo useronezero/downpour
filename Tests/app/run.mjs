@@ -455,7 +455,7 @@ Object.assign(tests, {
     try {
       // It starts over as soon as it hears of the new version. The click that it was asking about would come back as a second download.
       say({ type: 'hello', browser: 'Chrome', version: '0.9.0' }); say({ type: 'download', id: '1', url: s.url('first.zip') });
-      await until('the answer', () => heard.some(m => m.type === 'answer')); check(heard[0].type === 'welcome' && heard[0].captureOn && !told().length, JSON.stringify(heard));
+      await until('the answer', () => heard.some(m => m.type === 'answer')); check(heard.find(m => m.type === 'welcome')?.captureOn && !told().length, JSON.stringify(heard)); // the settings can come before that, while the app is still starting
       await sleep(2000); say({ type: 'settings', id: '2' }); await sleep(2000); check(!told().length, 'too early');
       await until('the new version', () => told().length, 4); await sleep(3500); check(told().join() === bundled, told().join());
       heard.length = 0; say({ type: 'hello', browser: 'Chrome', version: bundled }); await until('a welcome', () => told().join() === bundled);
