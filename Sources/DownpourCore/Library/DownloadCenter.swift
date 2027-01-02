@@ -214,6 +214,7 @@ public final class DownloadCenter {
     private func clearStreams() {
         let leftovers = leftovers
         DispatchQueue.global(qos: .utility).async { leftovers.halves.forEach { try? FileManager.default.removeItem(at: $0) }; leftovers.works.forEach(Self.clear) }
+        markWhatIsThere()
         if !noted.isEmpty { dirty = true }
         let known = Set(downloads.flatMap { [$0.record.part.lastPathComponent, state($0).lastPathComponent] })
         // What was in a list that couldn't be read may still be wanted.
@@ -232,6 +233,13 @@ public final class DownloadCenter {
     @ObservationIgnored private var noted = Set<UUID>()
     /// What a crash has left behind: half copies on other disks, and the folders of what has arrived.
     @ObservationIgnored private var leftovers: (halves: [URL], works: [URL]) = ([], [])
+    /// What was found in its place. Up to version 1.4.0, it was only marked there, and the app may have ended before that.
+    @ObservationIgnored private var found: [(file: URL, source: URL, page: URL?)] = []
+    private func markWhatIsThere() {
+        let list = found
+        found = []
+        DispatchQueue.global(qos: .userInitiated).async { for f in list { Provenance.mark(f.file, source: f.source, page: f.page, onlyIfMissing: true) } }
+    }
 
     /// Finds out what had become of them when the app ended without a word. Nothing is changed on the disk here, because another copy of the app may be
     /// running.
@@ -262,6 +270,7 @@ public final class DownloadCenter {
         d.record.error = nil
         d.record.after = .nothing
         d.record.folder = target.deletingLastPathComponent()
+        found.append((target, d.record.request.url, d.record.page ?? d.record.request.referrer.flatMap(URL.init(string:))))
         put(d, target, SavedFile(target))
     }
 
@@ -550,7 +559,7 @@ public final class DownloadCenter {
         // Everything is there. Only moving it to its folder went wrong. Unless the disk has gone at that moment, and lost what came last.
         if let file = d.record.ready, FileManager.default.fileExists(atPath: file.path), d.record.source != nil || PartFile.gaps(in: file).isEmpty { d.record.status = .finished; d.record.error = nil; return settle(d) }
         // Or it hadn't, and only the list didn't hear of it.
-        if let file = d.record.ready, !FileManager.default.fileExists(atPath: file.path), let there = SavedFile(d.record.file), there.size == d.record.total, !isTaken(d) { dirty = true; return hasArrived(d, at: d.record.file) }
+        if let file = d.record.ready, !FileManager.default.fileExists(atPath: file.path), let there = SavedFile(d.record.file), there.size == d.record.total, !isTaken(d) { dirty = true; hasArrived(d, at: d.record.file); return markWhatIsThere() }
         if noted.remove(d.id) != nil { try? FileManager.default.removeItem(at: state(d)) }
         if dataLimitUntil != nil, !d.isProvisional {
             d.record.waitsForData = true
@@ -892,8 +901,7 @@ public final class DownloadCenter {
                     else { do { try trash(target) } catch { target = free } }
                 }
                 Way(from: file, to: target).note(at: note)
-                try Self.moveSafely(file, to: target, id: id)
-                Provenance.mark(target, source: source, page: page)
+                try Self.moveSafely(file, to: target, id: id) { Provenance.mark($0, source: source, page: page) }
                 if let work { Self.clear(work) }
             } catch { problem = error.localizedDescription }
             let saved = problem == nil ? SavedFile(target) : nil, size = problem == nil && isFolder ? Self.size(ofFolder: target) : nil
@@ -950,10 +958,14 @@ public final class DownloadCenter {
     }
 
     /// A move to another disk is a copy. If that is cut short, there must be no half file that looks whole.
-    /// - Parameter id: gives the copy a name of its own while it is under way. Several can be.
-    nonisolated static func moveSafely(_ file: URL, to target: URL, id: UUID) throws {
+    /// - Parameters:
+    ///   - id: gives the copy a name of its own while it is under way. Several can be.
+    ///   - mark: tells macOS that it is from the internet. It has to know that before anybody can find it under its name. Otherwise it would open a program
+    ///     without asking, and for good if the app ended or the disk went away before that was done.
+    nonisolated static func moveSafely(_ file: URL, to target: URL, id: UUID, mark: (URL) -> Void = { _ in }) throws {
         let fm = FileManager.default
         if volume(file) == volume(target.deletingLastPathComponent()) {
+            mark(file)
             try fm.moveItem(at: file, to: target)
             // Another disk may be pulled out as soon as we say that it is there. Until then, it would still have its old name.
             if volume(target) != homeDisk { _ = isWrittenOut(target) }
@@ -963,6 +975,7 @@ public final class DownloadCenter {
         try? fm.removeItem(at: onTheWay)
         do {
             try fm.copyItem(at: file, to: onTheWay)
+            mark(onTheWay)
             // First what is in it, and then its name. Otherwise, half of it could look like all of it.
             guard isWrittenOut(onTheWay) else { throw CocoaError(.fileWriteUnknown) }
             try fm.moveItem(at: onTheWay, to: target)
@@ -2065,7 +2078,12 @@ public final class DownloadCenter {
 /// Marks files the way browsers do, so macOS checks downloaded apps before opening them and Finder can
 /// show where a file came from.
 enum Provenance {
-    static func mark(_ file: URL, source: URL, page: URL?) {
+    /// - Parameter onlyIfMissing: leaves what is marked as it is. Somebody may have agreed to open it by now.
+    static func mark(_ file: URL, source: URL, page: URL?, onlyIfMissing: Bool = false) {
+        func put(on file: URL, _ source: URL, _ page: URL?) {
+            if onlyIfMissing, getxattr(file.path, "com.apple.quarantine", nil, 0, 0, 0) > 0 { return }
+            Self.put(on: file, source, page)
+        }
         put(on: file, source, page)
         guard (try? file.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return }
         let inside = FileManager.default.enumerator(at: file, includingPropertiesForKeys: [.isSymbolicLinkKey])

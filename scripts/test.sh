@@ -3,11 +3,13 @@
 # run in every browser that is installed, with throwaway profiles. BROWSERS=no leaves them out.
 cd "$(dirname "$0")/.."; T="$(mktemp -d)"; export TEST_TMP="$T"
 # A second, small disk, for moving files between disks and filling one up.
-DISK="$T/disk"; mkdir "$DISK" "$T/apfs"
+DISK="$T/disk"; mkdir "$DISK" "$T/apfs" "$T/exfat"
 hdiutil create -quiet -size 60m -fs HFS+ -volname "Downpour tests" "$T/disk.dmg" 2>/dev/null && hdiutil attach -quiet "$T/disk.dmg" -nobrowse -mountpoint "$DISK" 2>/dev/null && export DOWNPOUR_TEST_VOLUME="$DISK"
 # And one of the kind that Macs have inside, which can leave gaps in files.
 hdiutil create -quiet -size 60m -fs APFS -volname "Downpour tests" "$T/apfs.dmg" 2>/dev/null && hdiutil attach -quiet "$T/apfs.dmg" -nobrowse -mountpoint "$T/apfs" 2>/dev/null
-trap 'set +e; hdiutil detach -quiet -force "$DISK" 2>/dev/null; hdiutil detach -quiet -force "$T/apfs" 2>/dev/null; chmod -R -N "$T" 2>/dev/null; chmod -R u+rwx "$T" 2>/dev/null; rm -rf "$T"' EXIT
+# And a USB stick.
+hdiutil create -quiet -size 60m -fs ExFAT -volname "DOWNPOUR" "$T/exfat.dmg" 2>/dev/null && hdiutil attach -quiet "$T/exfat.dmg" -nobrowse -mountpoint "$T/exfat" 2>/dev/null
+trap 'set +e; for d in "$DISK" "$T/apfs" "$T/exfat"; do hdiutil detach -quiet -force "$d" 2>/dev/null; done; chmod -R -N "$T" 2>/dev/null; chmod -R u+rwx "$T" 2>/dev/null; rm -rf "$T"' EXIT
 swift build --build-tests 2>&1 | grep -E "error:|Build complete" || exit 1
 Tests/media/make-fixtures.sh "$T/video" || exit 1
 ENGINE=no scripts/build-app.sh debug "$T" 2>&1 | grep Built || exit 1
@@ -32,7 +34,8 @@ units() {
 }
 export -f units
 together "unit tests" units
-together "full disks of the other kind" 'DOWNPOUR_TEST_VOLUME="$T/apfs" xcrun xctest -XCTest DownpourCoreTests.PartFileTests,DownpourCoreTests.CenterTests/testAnotherDiskAndAFullOne,DownpourCoreTests.CenterTests/testWhatHasArrivedIsReallyOnTheDisk,DownpourCoreTests.StreamTests/testNoRoomForASecondCopy .build/debug/DownpourCoreTests.xctest'
+together "full disks of the other kind" 'DOWNPOUR_TEST_VOLUME="$T/apfs" xcrun xctest -XCTest DownpourCoreTests.PartFileTests,DownpourCoreTests.CenterTests/testAnotherDiskAndAFullOne,DownpourCoreTests.CenterTests/testWhatHasArrivedIsReallyOnTheDisk,DownpourCoreTests.StreamTests/testNoRoomForASecondCopy .build/debug/DownpourCoreTests.xctest' \
+  "a USB stick" 'DOWNPOUR_TEST_VOLUME="$T/exfat" xcrun xctest -XCTest DownpourCoreTests.PartFileTests/testItKnowsWhereItIs,DownpourCoreTests.CenterTests/testWhatHasArrivedIsReallyOnTheDisk .build/debug/DownpourCoreTests.xctest'
 together "engine, part 1" 'node Tests/engine/run.mjs 1/2' "engine, part 2" 'node Tests/engine/run.mjs 2/2' "extension rules" 'node --test Tests/extension-*.test.mjs'
 together "engine with URLSession only, part 1" 'OWN=no node Tests/engine/run.mjs 1/2' "engine with URLSession only, part 2" 'OWN=no node Tests/engine/run.mjs 2/2'
 together "connections in a storm" 'Tests/engine/storm.sh'

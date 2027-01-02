@@ -67,16 +67,23 @@ final class PartFile {
     /// that.
     /// - Parameter last: where it was before.
     func place(after last: URL) -> Place {
-        var mine = stat(), path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        var mine = stat(), disk = statfs()
         func isMine(_ path: String) -> Bool { var there = stat(); return stat(path, &there) == 0 && there.st_ino == mine.st_ino && there.st_dev == mine.st_dev }
+        func name() -> String? {
+            var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+            return fcntl(fd, F_GETPATH, &path) == 0 ? path.withUnsafeBytes { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) } : nil
+        }
         // A disk that has gone knows nothing any more.
         guard fstat(fd, &mine) == 0 else { return .at(last) }
         if countsNames, mine.st_nlink == 0 { return .deleted }
-        guard !isMine(last.path), fcntl(fd, F_GETPATH, &path) == 0 else { return .at(last) }
-        let now = path.withUnsafeBytes { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        guard !isMine(last.path), let now = name() else { return .at(last) }
         // Nobody may look in there, not even for a file of their own.
         if now.contains("/.Trash/") || now.contains("/.Trashes/") { return .inTrash }
-        return .at(isMine(now) ? URL(fileURLWithPath: now, isDirectory: false) : last)
+        if isMine(now) { return .at(URL(fileURLWithPath: now, isDirectory: false)) }
+        // exFAT and FAT, as on most of the disks that people plug in, always say one. There it is gone if its last name leads nowhere, and is still its last
+        // name. On a shared disk, somebody else may have given it another one.
+        let isGone = access(now, F_OK) != 0 && errno == ENOENT && name() == now && fstatfs(fd, &disk) == 0 && disk.f_flags & UInt32(MNT_LOCAL) != 0
+        return isGone ? .deleted : .at(last)
     }
 
     /// Each disk has its own, so that one that doesn't answer any more only keeps those waiting that need it.
