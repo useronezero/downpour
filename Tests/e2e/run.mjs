@@ -163,6 +163,8 @@ const site = http.createServer(async (req, res) => {
     // The page has something of its own where the button would be. The film behind a front page only gets one when it is pointed at.
     case '/share': return html(page(`<div style="position:relative;width:640px;height:360px"><video id=v width=640 height=360 autoplay muted src=/video/src720.mp4?share></video><button id=share style="position:absolute;top:0;right:0;width:44px;height:44px;margin:4px" onclick="window.shared = (window.shared ?? 0) + 1">S</button></div>`));
     case '/hero': return html(page(`<button id=nav style="position:fixed;top:4px;right:4px;width:44px;height:44px;margin:0;z-index:9">N</button><video id=v autoplay muted loop src=/video/src720.mp4?hero style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover"></video>`));
+    // A tile that the page makes larger where it is, one that has no height at first, and one of which a box shows next to nothing.
+    case '/grows': return html(page(`<style>body{margin:8px}#box{width:${u.search === '?cut' ? 140 : 980}px;height:${u.search === '?cut' ? 60 : 560}px;overflow:hidden}</style><div id=box><video id=v width=${u.search === '?cut' ? 640 : 240} height=${u.search === '?cut' ? 360 : u.search === '?flat' ? 0 : 135} ${u.search === '?flat' ? 'preload=metadata' : 'autoplay'} muted controls loop src=/video/src720.mp4?grows=${u.search.slice(1)}></video></div>`));
     case '/unseen': return html(page(`<div style="position:relative;width:640px;height:360px"><video id=v width=640 height=360 autoplay muted src="/video/src720.mp4?unseen=${u.search.slice(1)}" style="${u.search === '?faint' ? 'opacity:0' : ''}"></video>${u.search === '?sheet' ? '<div style="position:absolute;inset:0;background:#fff">An article to read</div>' : ''}</div>`));
     case '/spy': return html(`<script>window.heard = []; for (const t of ['pointerover', 'pointerenter', 'pointermove', 'pointerdown', 'pointerup', 'mouseover', 'mousemove', 'mousedown', 'mouseup', 'click', 'wheel', 'keydown', 'keyup', 'focusin']) for (const place of [window, document]) place.addEventListener(t, e => { if (e.target.localName === 'downpour-button') heard.push(t); }, true);</script>` + page(`<video id=v width=640 height=360 autoplay muted controls src=/video/src720.mp4?spy></video>`));
     case '/posts': return html(page(`${[1, 2, 3].map(n => `<article style="height:420px"><video id=v${n} width=600 height=338 controls muted preload=metadata src=/video/src360.mp4?post=${n}></video></article>`).join('')}<video id=small width=200 height=112 controls muted preload=metadata src=/video/src360.mp4?post=small></video>`));
@@ -189,6 +191,7 @@ const site = http.createServer(async (req, res) => {
       '?dialog': page(`<dialog id=d><my-player></my-player></dialog><script>customElements.define('my-player', class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = '${film}'; } }); d.showModal()</script>`),
       '?cover': page(`<div id=box style="position:relative;width:600px;height:340px">${film}<div id=cover style="position:absolute;inset:0"><div style="height:100%;background:#000"></div></div></div>`),
       '?zoom': page(`<style>html{zoom:1.5}</style>${film}`), '?box': page(`<style>#box{position:fixed;inset:0;background:#eee;transition:opacity .3s,visibility .3s}.closed{opacity:0;visibility:hidden}</style>Words<div id=box>${film}</div>`) }[u.search]); }
+    case '/written': return html(page(`<iframe id=f width=640 height=400 frameborder=0></iframe><script>{ const d = f.contentDocument; d.open(); d.write('<body style="margin:0"><video width=600 height=338 autoplay muted controls src="/video/src360.mp4?written"></video>'); d.close(); }</script>`));
     case '/closed': return html(page(`<div id=corner></div><script>corner.attachShadow({ mode: 'closed' }).innerHTML = '<video width=640 height=360 autoplay muted controls src=/video/src720.mp4?closed></video>'</script>`));
     case '/radio': return html(page(`<h2>Radio</h2><script>const a = new Audio('/video/sound.m4a?radio'); a.play()</script>`, 'Radio'));
     case '/podcast': return html(page(`<audio id=a controls src=/video/sound.m4a></audio>`, 'Podcast'));
@@ -227,6 +230,10 @@ const site = http.createServer(async (req, res) => {
       v.onplay = () => fetch('/video/enc/index.m3u8'); new IntersectionObserver(([e]) => { if (e.isIntersecting && end.id) { end.removeAttribute('id'); document.body.insertAdjacentHTML('beforeend', '<a href=/files/' + ['wo', 'ken'].join('') + '.zip>What the scrolling woke</a>'); } }).observe(end)</script>`, 'Deep'), { 'set-cookie': 'theme=dark; Path=/' });
     case '/inner': return html(page(`<a href=/files/inner.zip>The storm of April</a><script>fetch('/films.json?inner')</script>`));
     case '/lazy': return html(page(`<a href=/files/lazy.zip>The storm of May</a>`));
+    // One of its frames never comes, and one not before somebody scrolls there.
+    case '/unfinished': return html(page(`<a href=/files/near.zip>near</a><iframe src="http://localhost:${port}/inner" width=300 height=100></iframe><div style="height:4000px"></div><iframe loading=lazy src="http://localhost:${port}/lazy" width=300 height=100></iframe>
+      <script>onload = () => document.body.append(Object.assign(document.createElement('iframe'), { src: '/never' }))</script>`, 'Unfinished'));
+    case '/never': return;
     case '/embeds': return html(page(`<a href=/files/fine.zip>fine</a><a href="http://youtube.localhost:${port}/watch?v=1">theirs</a><iframe src="http://youtube.localhost:${port}/closed" width=700 height=420></iframe><script>fetch('/video/ts/master.m3u8')</script>`, 'Embeds'));
     // A playlist that comes with a pass, without which there are no pieces. And one that is dressed up as a style sheet.
     case '/guard': return html(page(`<video id=v width=640 height=360 autoplay muted controls src=/video/src360.mp4?guard${u.search.slice(1)}></video><script>fetch('${u.search ? '/dressed/style.css' : '/guarded/720.m3u8'}')</script>`, 'Guarded'));
@@ -362,6 +369,7 @@ const tests = {
   async 'a page with the name of a file opens as usual'() {
     const p = await browser.page(base + '/buttons?page'); await p.click('#tab'); await until('the new tab', async () => (await tabs()).includes(base + '/pages/tab.exe'));
     await p.click('#page'); await until('the page', () => p.evaluate(`location.pathname === '/pages/setup.exe' && /All about it/.test(document.body.innerText)`)); check(!fs.readdirSync(ours).some(n => /\.exe/.test(n)), 'saved a page');
+    for (const n of ['setup', 'tab']) { const asked = told('download').filter(m => m.url === `${base}/pages/${n}.exe`).length; check(asked === 1, `the app was asked ${asked} times about ${n}.exe`); }
   },
   async 'what the page does with a click itself is up to the page'() {
     const e = await browser.page(base + '/leave?text'); await e.click('#text'); // the cursor goes there, and that is all
@@ -413,6 +421,13 @@ const tests = {
   async 'the helper answers even to what it can’t read'() {
     const p = spawn(path.join(home, 'downpour-host'), [], { env: { ...process.env, DOWNPOUR_HOME: home } }), text = Buffer.from('{"type":"find","title":"half of \\ud83d","id":"17-3"}'), size = Buffer.alloc(4); size.writeUInt32LE(text.length);
     let said = ''; p.stdout.on('data', d => said += d); p.stdin.write(Buffer.concat([size, text])); await until('an answer', () => /"id":"17-3"/.test(said) && /"taken":false/.test(said), 4).finally(() => p.kill());
+  },
+  async 'the helper gives back the memory that a message has taken, and goes when the browser does'() {
+    const nobody = path.join(dir, 'nobody'); fs.mkdirSync(nobody); // there is no app, so it answers everything itself
+    const p = spawn(path.join(home, 'downpour-host'), [], { env: { ...process.env, ...world, DOWNPOUR_HOME: nobody, DOWNPOUR_TRACE: trace } }), text = Buffer.from(JSON.stringify({ type: 'inspect', cookies: Array.from({ length: 100 }, (_, i) => ({ name: 'c' + i, value: 'x'.repeat(200) })), id: '17-4' })), size = Buffer.alloc(4); size.writeUInt32LE(text.length);
+    let said = ''; p.stdout.on('data', d => said += d); const answers = () => said.split('17-4').length - 1;
+    const pass = async n => { const all = answers() + n; p.stdin.write(Buffer.concat(Array(n).fill([size, text]).flat())); await until('the answers', () => answers() === all); return +execFileSync('ps', ['-o', 'rss=', '-p', `${p.pid}`]) / 1000; };
+    try { const first = await pass(200), later = await pass(1000); check(later - first < 15, `${first} MB after 200 messages, and ${later} MB after 1200`); p.stdin.end(); await until('it to go', () => p.exitCode === 0, 4); return `${later.toFixed()} MB`; } finally { p.kill(); }
   },
   async 'a new link from the browser continues an old download'() {
     await tellApp({ type: 'add', url: `${base}/dying/big.zip` }); const saved = () => JSON.parse(fs.readFileSync(path.join(home, 'downloads.json'))).find(d => d.name === 'big.zip');
@@ -504,6 +519,15 @@ const tests = {
     check(isOn((await button(z)).at, await boxOf(z, 'v')), 'not on the video'); await z.close();
     await button(b); await b.evaluate(`(() => { v.pause(); box.className = 'closed'; })()`); await until('it to go', async () => (await look(b))?.kind !== 'button', 5); await b.close();
   },
+  async 'a page that writes itself anew gets a button that works, and its links are caught'() {
+    const p = await front(base + '/share?anew'), names = ['anew-1.zip', 'anew-2.zip'], body = `<video id=v width=640 height=360 autoplay muted controls src=/video/src720.mp4?anew></video>${names.map((n, i) => `<a id=link${i} href=/files/${n}>${n}</a>`).join('')}`;
+    await see(p, 'the button', s => s.kind === 'button'); await choose(p, '.main'); await see(p, 'the menu', s => s.menu); await p.evaluate(`void (document.open(), document.write('${body}'), document.close())`); await until('the new film', () => p.evaluate('v.currentTime > 0'));
+    const s = await see(p, 'the button on that', s => s.kind === 'button' && !s.menu); check(isOn(s.at, await boxOf(p, 'v')), 'somewhere else: ' + JSON.stringify(s.at)); await choose(p, '.main'); await see(p, 'its menu', s => s.rows.some(r => /^src720\.mp4/.test(r))); await press(p, 5, 5);
+    for (const [i, n] of names.entries()) { await p.click('#link' + i); await goesToDownpour(n, file(n, 3 * MB)); check(!byBrowser('/files/' + n), 'the browser was first'); } await p.close();
+    // Old embeds are written into a frame that was empty.
+    const q = await front(base + '/written'), f = await boxOf(q, 'f'), isThere = (x, y) => q.evaluate(`f.contentDocument.elementFromPoint(${x}, ${y})?.localName === 'downpour-button'`);
+    await until('the button in the frame', () => isThere(572, 28)); await sleep(300); await press(q, f.left + 572, f.top + 28); await until('its menu', () => isThere(450, 100), 4); await q.close();
+  },
   async 'a player in a closed corner gets the button too'() {
     const p = await front(base + '/closed'), s = await see(p, 'the button', s => s.kind === 'button'); check(isOn(s.at, await boxOf(p, 'corner')), JSON.stringify(s.at)); await p.close();
     const q = await front(base + '/podcast'), a = await boxOf(q, 'a'), t = await see(q, 'the button', s => s.kind === 'button'); check(t.at.left >= a.right && t.at.top > a.top && t.at.bottom < a.bottom, 'not beside the audio player: ' + JSON.stringify([a, t.at])); await shot(q, 'audio'); await q.close();
@@ -553,9 +577,22 @@ const tests = {
     const faint = await front(base + '/unseen?faint'), sheet = await front(base + '/unseen?sheet'); await see(faint, 'the bar', s => s.kind === 'bar'); await see(sheet, 'the bar', s => s.kind === 'bar');
     await faint.evaluate(`v.style.opacity = 1`); await see(faint, 'the button, now that it can be seen', s => s.kind === 'button', 4); await faint.close(); await sheet.close();
   },
+  async 'the button stays on a video that the page makes larger'() {
+    const [tile, flat, cut] = await Promise.all(['tile', 'flat', 'cut'].map(n => front(`${base}/grows?${n}`))), grow = p => p.evaluate(`void (v.style.width = '960px', v.style.height = '540px')`);
+    await see(tile, 'the button on the small one', s => s.kind === 'button'); await grow(tile); await see(tile, 'the button in its new corner', s => s.kind === 'button' && s.at.right > 900);
+    await sleep(2500); const s = await look(tile); check(s?.kind === 'button' && isOn(s.at, await boxOf(tile, 'v')), 'it didn’t stay: ' + JSON.stringify(s)); await tile.close();
+    await until('the video without a height', () => flat.evaluate('v.readyState > 0')); await sleep(300); await grow(flat); await sleep(300); await flat.evaluate('v.play()'); await see(flat, 'the button on it', s => s.kind === 'button', 5); await flat.close();
+    await see(cut, 'the bar, as hardly any of it can be seen', s => s.kind === 'bar'); await cut.close();
+  },
   async 'the page hears nothing of what the user does with the button'() {
     const p = await front(base + '/spy'), s = await see(p, 'the button', s => s.kind === 'button'); await p.move(s.at.left + 20, s.at.top + 16); await choose(p, '.main'); await see(p, 'the menu', s => s.rows.length && !/Looking/.test(s.menu));
-    const heard = await p.evaluate('window.heard'); check(!heard.length, 'heard ' + heard.join()); await p.close();
+    const heard = await p.evaluate('window.heard'); check(!heard.length, 'heard ' + heard.join());
+    // Nor does the page have to put up with every little movement of the mouse, which browsers only send if somebody listens for that.
+    if (!isFirefox) {
+      let ours; browser.onEvent(m => { if (m.sessionId === p.sessionId && m.method === 'Runtime.executionContextCreated' && m.params.context.auxData.type === 'isolated') ours = m.params.context.id; }); await p.run('Runtime.enable'); await until('the extension’s side of the page', () => ours);
+      const { result } = await p.run('Runtime.evaluate', { expression: 'window', contextId: ours }), { listeners } = await p.run('DOMDebugger.getEventListeners', { objectId: result.objectId }), types = new Set(listeners.map(l => l.type)); check(types.has('pointermove') && !types.has('pointerrawupdate'), 'listens for ' + [...types].join());
+    }
+    await p.close();
   },
   async 'a feed without end lets go of its videos'() {
     if (isFirefox) return 'only in Chrome: Firefox can’t be told to clean up';
@@ -710,11 +747,13 @@ const tests = {
     copy('Two and three', '<p><a href="https://example.org/two.zip">Two</a> and <a href="https://hoster.test/file/three333">three</a> and <a href="https://example.org/about">more</a></p>'); await until('a card', () => cards().at(-1) === 'card https://example.org/two.zip https://hoster.test/file/three333');
   },
   async 'links on a page open the chooser'() {
-    await browser.page(base + '/');
-    const tab = await worker.evaluate(`chrome.tabs.query({}).then(l => l.find(t => t.url === '${base}/').id)`);
-    const popup = await browser.page(`chrome-extension://${id}/popup.html?tab=${tab}`);
-    await sleep(700); await popup.evaluate(`document.getElementById('links').click()`);
-    await until('the window', () => /window Downloads on “Test page”/.test(fs.readFileSync(trace, 'utf8')));
+    for (const [address, title] of [['/', 'Test page'], ['/unfinished', 'Unfinished']]) {
+      await browser.page(base + address); const tab = await worker.evaluate(`chrome.tabs.query({}).then(l => l.find(t => t.url === '${base}${address}').id)`);
+      const popup = await browser.page(`chrome-extension://${id}/popup.html?tab=${tab}`);
+      await sleep(700); await popup.evaluate(`document.getElementById('links').click()`);
+      await until('the window', () => fs.readFileSync(trace, 'utf8').includes(`window Downloads on “${title}”`));
+    }
+    const { links } = told('links').find(m => m.title === 'Unfinished'); check(links.map(l => l.url).join() === `${base}/files/near.zip,http://localhost:${port}/files/inner.zip`, JSON.stringify(links));
   },
   async 'a whole website, from the popup'() {
     const p = await browser.page(base + '/');
