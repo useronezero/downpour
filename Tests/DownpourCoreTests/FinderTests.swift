@@ -1,3 +1,4 @@
+import Network
 import os
 import XCTest
 import os
@@ -1196,6 +1197,22 @@ final class FinderTests: XCTestCase {
         XCTAssertEqual(finds.news().filter { $0.id != 1 }.map { [$0.id, $0.heir] }, [[0, 2], [2, nil]])
     }
 
+    /// One quality of a stream can be in the list by itself when its overview comes, which then has its place and its name.
+    func testAnOverviewThatComesLate() {
+        var finds = Finds(most: 100)
+        func add(_ path: String, inner: [String] = []) -> Int? {
+            let url = URL(string: "https://a.com/" + path)!
+            return finds.add(Found(id: 0, kind: .video, name: "Rain.mp4", url: url, page: url, request: RequestSpec(url: url)), .init(tip: Tip(url: url, way: .stream, page: url), origin: .stream, inner: Set(inner.map { "a.com/" + $0 }), isAsked: true), or: (path.components(separatedBy: "/")[0]) + ".mp4")
+        }
+        XCTAssertEqual(add("marsh/720.m3u8"), 0)
+        XCTAssertEqual(finds.news().map(\.name), ["Rain.mp4"])
+        XCTAssertEqual(add("marsh/master.m3u8", inner: ["marsh/1080.m3u8", "marsh/720.m3u8"]), 1)
+        XCTAssertEqual(finds.news().map { [$0.name, $0.isGone ? "gone" : "", $0.heir.map(String.init) ?? ""] }, [["Rain.mp4", "gone", "1"], ["Rain.mp4", "", ""]])
+        // Another stream has no claim to it.
+        XCTAssertEqual(add("bridge/master.m3u8", inner: ["bridge/720.m3u8"]), 2)
+        XCTAssertEqual(finds.news().map(\.name), ["bridge.mp4"])
+    }
+
     func testOnePictureInManySizes() async throws {
         let photo = file("image/jpeg", 90_000), widths = [320, 640, 960, 1280, 1920]
         var replies: [String: PageServer.Reply] = [:], body = "<title>P</title>"
@@ -1446,6 +1463,30 @@ final class FinderTests: XCTestCase {
             XCTAssertEqual(last.left, [])
             XCTAssertEqual(last.progress.note?.contains("there may be more files"), true, "\(n)")
         }
+    }
+
+    /// One server takes the call and then says nothing. A video that has been read already doesn't have to wait for that.
+    func testAStreamNextToASilentServer() async throws {
+        let silent = try NWListener(using: .tcp, on: .any), ready = expectation(description: "a port")
+        silent.stateUpdateHandler = { if case .ready = $0 { ready.fulfill() } }
+        silent.newConnectionHandler = { $0.start(queue: .global()) }
+        silent.start(queue: .global())
+        defer { silent.cancel() }
+        await fulfillment(of: [ready], timeout: 20)
+        let site = try PageServer(["/": html("<title>Film</title><video src=/good.m3u8></video><video src='http://127.0.0.1:\(silent.port!.rawValue)/never.m3u8'></video>"), "/good.m3u8": text(Self.inner, "application/vnd.apple.mpegurl")]), page = site.base.appendingPathComponent("/")
+        let f = finder(page), begun = Date()
+        f.start()
+        var (progress, found) = f.news()
+        while found.isEmpty, !progress.isDone { try await Task.sleep(for: .milliseconds(20)); (progress, found) = f.news() }
+        XCTAssertEqual(found.map(\.name), ["Film.mp4"])
+        XCTAssertFalse(progress.isDone, "after \(Date().timeIntervalSince(begun)) s")
+        f.stop()
+        // Somebody has had enough of waiting. What has been interrupted goes on the next time.
+        let g = finder(page)
+        found = []
+        for round in 1...20 where found.isEmpty { g.start(); try await Task.sleep(for: .milliseconds(100 * round)); g.stop(); found = g.news().1 }
+        XCTAssertEqual(found.map(\.name), ["Film.mp4"])
+        XCTAssertTrue(g.news().0.isDone)
     }
 
     /// Larger versions are written in the page, but they aren't on the server any more. Whichever turns up first, the one that

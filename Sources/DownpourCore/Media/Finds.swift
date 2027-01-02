@@ -123,7 +123,8 @@ struct Finds {
         guard places[key] == nil, !isFull else { return nil }
         var find = find, note = note
         find.id = id
-        if let other, seats[find.name]?.isEmpty == false, seats[other]?.isEmpty != false { find.name = other }
+        // The qualities of a stream make room for it, and that goes for the name as well.
+        if let other, seats[find.name]?.contains(where: { note.inner.isEmpty || !note.inner.contains(ContentFinder.key(list[$0].url)) }) == true, seats[other]?.isEmpty != false { find.name = other }
         note.name = find.name
         list.append(find)
         notes.append(note)

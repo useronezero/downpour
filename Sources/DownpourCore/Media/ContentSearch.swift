@@ -109,7 +109,7 @@ final class ContentSearch: @unchecked Sendable {
     /// of the most telling way in which it has come.
     private var seen: [String: Int] = [:]
     private var hearsay: [String: Int] = [:]
-    /// Playlists of a single quality. They wait here until it is clear that there is no overview with them in it.
+    /// Playlists of a single quality. They wait here for a moment, because there may be an overview with them in it.
     private var singles: [(Found, Finds.Note)] = []
     /// How often something was done, and how often it will have been in the end.
     private var done: [String: Int] = [:]
@@ -176,6 +176,7 @@ final class ContentSearch: @unchecked Sendable {
             guard isOn else { return [] }
             isOn = false
             progress.isDone = true
+            listSingles()
             // What is interrupted now has to be done again if this goes on.
             for (lane, chore, _) in running.values { lines[lane.rawValue].add(chore, 0) }
             defer { running = [:] }
@@ -235,10 +236,7 @@ final class ContentSearch: @unchecked Sendable {
     private func pump() {
         lock.withLock {
             guard isOn else { return }
-            if lines[Lane.playlists.rawValue].isEmpty, !running.values.contains(where: { $0.lane == .playlists }) {
-                for (find, note) in singles { add(find, note, or: ownName(find)) }
-                singles = []
-            }
+            if lines[Lane.playlists.rawValue].isEmpty, !running.values.contains(where: { $0.lane == .playlists }) { listSingles() }
             finds.settle()
             finds.takeBack().forEach(check)
             for lane in Lane.allCases {
@@ -1027,9 +1025,20 @@ final class ContentSearch: @unchecked Sendable {
         let sources = stream.pieces + stream.inner.prefix(50), find = self.stream(tip, at: address, choices, spec(for: tip, led: address, all: sources))
         var note = Finds.Note(tip: tip, origin: .stream, inner: Set(stream.inner.prefix(500).map(ContentFinder.key)), marks: Set(stream.pieces.map(ContentFinder.trail)), doors: Set(stream.inner.prefix(200).map(ContentFinder.trail)), sources: sources)
         note.isAsked = true
-        lock.withLock {
-            if stream.inner.isEmpty { singles.append((find, note)) } else if let id = add(find, note, or: ownName(find)) { finds.alias(ContentFinder.key(address), of: id) }
+        guard stream.inner.isEmpty else { return lock.withLock { if let id = add(find, note, or: ownName(find)) { finds.alias(ContentFinder.key(address), of: id) } } }
+        lock.withLock { singles.append((find, note)) }
+        // Another playlist may be on a server that doesn't answer, and it takes half a minute to find that out.
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            self?.lock.withLock { self?.listSingles(find.url) }
         }
+    }
+
+    /// - Parameter only: just this one, if it is still waiting. With the lock.
+    private func listSingles(_ only: URL? = nil) {
+        let all = singles
+        singles = only == nil ? [] : all.filter { $0.0.url != only }
+        for (find, note) in all where only == nil || find.url == only { add(find, note, or: ownName(find)) }
     }
 
     /// Lists a stream that nobody has read. Once the user wants it, the engine finds out what is in it.
