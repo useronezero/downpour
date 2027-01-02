@@ -524,7 +524,7 @@ struct DownloadCard: View {
         else if d.canResume {
             let title = d.status == .failed ? "Try again" : "Resume"
             // The same link won't do, or the user wants another one. Then the way on is further up.
-            if d.record.error?.needsFreshLink == true || d.isRefused || d.wantsPassword || d.lacksRoom != nil && !isWorthATry || state.isUpdatingLink { Button(title) { center.begin(d) } } else { primary(title) { center.begin(d) } }
+            if d.record.error?.needsFreshLink == true || d.isRefused || d.wantsPassword || d.lacksRoom != nil && !isWorthATry || state.isUpdatingLink { Button(title) { state.isUpdatingLink = false; center.begin(d) } } else { primary(title) { center.begin(d) } }
         }
     }
 

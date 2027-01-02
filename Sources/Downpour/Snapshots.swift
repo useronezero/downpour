@@ -289,6 +289,21 @@ enum Snapshots {
         await type(base + "/slow?size=40000000&pace=0.1&new", in: dying); await press("\r", 36, in: dying); await wait(1)
         await check("and it goes on from where it was", dying.isProvisional && dying.isRunning && dying.received >= had && titles(dying) == "Choose…, Cancel, Download later, Download", (dying.status, dying.received, had, titles(dying))); w.closeCard(dying)
 
+        // Somebody wants a new link for one that is in the list, and clicks it in their browser.
+        func address(_ n: Int) -> String { base + "/slow?size=40000000&pace=0.1&film=\(n)" }
+        let film = c.add(.init(request: RequestSpec(url: URL(string: address(1))!), name: "film.mkv", page: URL(string: base + "/page"))); c.begin(film); w.showProgress(film)
+        for _ in 0..<60 where film.received == 0 { await wait(0.1) }
+        c.pause(film); await wait(0.5); w.updateLink(film)
+        await check("a window asks for a new link if somebody wants that", titles(film).contains("Continue (off)"), titles(film))
+        // What “Open web page” does, without a browser.
+        c.awaitLink(for: film)
+        if let line = browserIsConnected(app) {
+            _ = "{\"type\":\"download\",\"id\":\"1\",\"url\":\"\(address(2))\",\"name\":\"film.mkv\",\"size\":40000000}\n".withCString { write(line, $0, strlen($0)) }
+            for _ in 0..<60 where !film.isRunning { await wait(0.1) }
+            await check("and no more once the browser has sent it", film.isRunning && film.record.request.url.absoluteString == address(2) && !titles(film).contains("Continue"), titles(film)); close(line)
+        } else { print("FAIL no line to the app") }
+        c.remove([film], deleteFiles: false); w.closeCard(film)
+
         // A folder where nothing can be saved, as on a disk that isn't there, and then another one.
         let locked = DownloadCenter.defaultHome.appendingPathComponent("locked"), compressed = c.settings.categories.firstIndex { $0.id == "compressed" }!
         try? FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o555])

@@ -414,7 +414,7 @@ final class BrowserLink {
             return present(d)
         }
         questions[d.id] = Question(client: client, id: id, url: request.url, mime: m["mime"] as? String, size: offer.size, isFreshLink: fresh != nil, isFirst: isFirst)
-        if fresh != nil { windows.showProgress(d, takesKeyboard: false) } else { center.begin(d) }
+        if fresh != nil { windows.showRenewed(d) } else { center.begin(d) }
         // The browser won't wait for ever before asking its own questions. If it hasn't started yet, there is more time.
         DispatchQueue.main.asyncAfter(deadline: .now() + (isFirst ? 15 : 11)) { [weak self] in MainActor.assumeIsolated { self?.decline(d, "The server didn’t answer in time.", .late) } }
     }
@@ -523,7 +523,7 @@ final class BrowserLink {
         guard let old else { return fetch() }
         // If it turns out to be something else, that something is what the user wanted.
         otherwise[old.id] = fetch
-        windows.showProgress(old, takesKeyboard: false)
+        windows.showRenewed(old)
     }
 
     /// Everything on a page. Returns false if there is no window for it, so the browser needn't go on.

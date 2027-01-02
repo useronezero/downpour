@@ -203,6 +203,11 @@ final class WindowManager: NSObject, NSWindowDelegate {
         showProgress(d)
         cards[d.id]?.isUpdatingLink = true
     }
+    /// It goes on with another link, so its window doesn't have to ask for one any more. If that is no good either, the download itself says so.
+    func showRenewed(_ d: Download) {
+        cards[d.id]?.isUpdatingLink = false
+        showProgress(d, takesKeyboard: false)
+    }
 
     private func showCard(_ d: Download, floating: Bool, takesKeyboard: Bool = true) {
         let key = "card-\(d.id)", state = cards[d.id] ?? CardState(d)
