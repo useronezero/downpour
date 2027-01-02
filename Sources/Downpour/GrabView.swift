@@ -72,13 +72,15 @@ struct GrabView: View {
     }
 
     private var url: URL? { Links.typed(address) }
+    /// In bytes. Somebody can type any number, and it is still there the next time.
+    private var smallest: Int64 { Int64(min(max(minimum, 0), 1_000_000_000)) * 1000 }
 
     private var plan: GrabPlan? {
         guard let url else { return nil }
         var p = GrabPlan(start: url)
         p.depth = depth
         p.reach = reach
-        p.minimum = Int64(minimum) * 1000
+        p.minimum = smallest
         p.types = Set(center.settings.categories.filter { types.contains($0.id) }.flatMap(\.extensions))
         if depth > 3 { p.mostPages = 5000 }
         return p
@@ -164,7 +166,7 @@ struct GrabView: View {
     // MARK: Files
 
     /// Files that turned out to be too small, or no files, aren't shown at all.
-    private var shown: [GrabModel.Row] { model.rows.filter { !$0.isHidden && $0.found.size.map { $0 >= Int64(minimum) * 1000 } ?? true } }
+    private var shown: [GrabModel.Row] { let smallest = smallest; return model.rows.filter { !$0.isHidden && $0.found.size.map { $0 >= smallest } ?? true } }
     private var picked: [GrabModel.Row] { shown.filter { model.chosen.contains($0.id) } }
 
     @ViewBuilder private var results: some View {
