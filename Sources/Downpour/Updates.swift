@@ -195,15 +195,25 @@ enum Installer {
         let system = URL(fileURLWithPath: "/Applications"), own = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications")
         let folder = practice.map { URL(fileURLWithPath: $0) } ?? (FileManager.default.isWritableFile(atPath: system.path) ? system : own), target = folder.appendingPathComponent("Downpour.app")
         guard here.resolvingSymlinksInPath().path != target.resolvingSymlinksInPath().path else { return false } // it is there already
+        let this = version(of: here) ?? "0", newer = version(of: target).flatMap { GitHubRelease.isNewer($0, than: this) ? $0 : nil }
         let a = NSAlert()
-        a.messageText = "Move Downpour to your Applications folder?"
-        a.informativeText = "Your browser can only find it there. Downpour then opens from its new place."
-        a.addButton(withTitle: "Move and open")
-        a.addButton(withTitle: "Quit")
-        if practice == nil {
-            NSApp.activate()
-            guard a.runModal() == .alertFirstButtonReturn else { exit(0) }
+        if let newer {
+            // This is probably the disk image from back then, which somebody has opened by mistake.
+            a.messageText = "A newer Downpour is in your Applications folder already"
+            a.informativeText = "That one is \(newer), and this one is \(this)."
+            ["Open \(newer)", "Replace it with \(this)", "Quit"].forEach { a.addButton(withTitle: $0) }
+        } else {
+            a.messageText = "Move Downpour to your Applications folder?"
+            a.informativeText = "Your browser can only find it there. Downpour then opens from its new place."
+            ["Move and open", "Quit"].forEach { a.addButton(withTitle: $0) }
         }
+        var answer = NSApplication.ModalResponse.alertFirstButtonReturn
+        if practice == nil { NSApp.activate(); answer = a.runModal() } else if newer != nil {
+            Trace.note("asks \(a.messageText)")
+            if ProcessInfo.processInfo.environment["DOWNPOUR_ANSWER"] == "yes" { answer = .alertSecondButtonReturn }
+        }
+        if newer != nil, answer == .alertFirstButtonReturn { restart(target); return true }
+        guard answer == (newer == nil ? .alertFirstButtonReturn : .alertSecondButtonReturn) else { exit(0) }
         // An older copy that is still open would carry on, and send the new one away again.
         let others = practice != nil ? [] : NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "").filter { $0 != .current }
         others.forEach { $0.terminate() }
@@ -232,6 +242,8 @@ enum Installer {
         restart(target)
         return true
     }
+
+    private static func version(of app: URL) -> String? { NSDictionary(contentsOf: app.appendingPathComponent("Contents/Info.plist"))?["CFBundleShortVersionString"] as? String }
 
     static func unpack(_ zip: URL, in folder: URL) async throws -> URL {
         let out = folder.appendingPathComponent("new", isDirectory: true)
