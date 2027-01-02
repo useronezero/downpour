@@ -61,13 +61,24 @@ public struct GrabPlan: Codable, Equatable, Sendable {
 
     private static func bare(_ host: String) -> String { host.hasPrefix("www.") ? String(host.dropFirst(4)) : host }
 
-    /// "files.example.co.uk" → "example.co.uk".
+    /// "files.example.co.uk" → "example.co.uk". "anna.github.io" stays as it is.
     static func domain(_ host: String) -> String {
         let parts = host.split(separator: ".")
         guard parts.count > 2, !parts.allSatisfy({ $0.allSatisfy(\.isNumber) }) else { return host }
-        let isDouble = parts.last!.count == 2 && ["co", "com", "org", "net", "ac", "gov", "edu"].contains(String(parts[parts.count - 2]))
-        return parts.suffix(isDouble ? 3 : 2).joined(separator: ".")
+        let country = String(parts.last!), second = String(parts[parts.count - 2])
+        var count = country.count == 2 && (["co", "com", "org", "net", "ac", "gov", "edu"].contains(second) || registries[country]?.contains(second) == true) ? 3 : 2
+        // "blogspot.com" and "blogspot.co.uk"
+        if parts.count > count, parts[parts.count - count] == "blogspot" || hosters.contains(parts.suffix(count).joined(separator: ".")) { count += 1 }
+        return parts.suffix(count).joined(separator: ".")
     }
+    /// Below these, everybody can have a name, as below "co.uk". Only the more common ones, and only where nobody else could be called that.
+    private static let registries: [String: Set<String>] = ["jp": "ad ed go gr lg ne or", "uk": "ltd me nhs plc police sch", "fr": "asso gouv nom prd tm", "kr": "es go hs kg mil ms ne or pe re sc", "br": "adv art blog eco eng ind inf jus leg med mil mp nom pro tur tv wiki",
+        "au": "asn id", "nz": "cri geek gen govt health iwi kiwi maori mil parliament school", "za": "law mil nom school web", "in": "firm gen ind mil nic res", "id": "biz desa go mil my or ponpes sch web", "il": "idf k12 muni", "tr": "av bbs bel biz dr gen info k12 kep mil name pol tel tsk tv web",
+        "mx": "gob", "ar": "gob int mil musica tur", "cl": "gob mil", "pe": "gob mil nom", "ve": "gob info web", "ec": "gob mil", "gt": "gob", "bo": "gob", "uy": "gub mil", "py": "mil", "cr": "ed fi go or sa", "es": "gob nom", "pt": "int nome publ", "at": "gv or", "pl": "biz info waw",
+        "tw": "idv mil", "hk": "idv", "sg": "per", "my": "mil name", "th": "go in mi or", "vn": "biz health info int name pro", "ph": "mil ngo", "ua": "in kiev lviv", "ru": "msk pp spb", "hu": "info priv sport tm", "ke": "go me ne or sc", "tz": "go me ne or sc", "ug": "go ne or sc", "ng": "mil name sch",
+        "ir": "id sch", "sa": "med pub sch", "ae": "mil sch"].mapValues { Set($0.split(separator: " ").map(String.init)) }
+    /// Everybody has a home there as well.
+    private static let hosters: Set<String> = ["github.io", "gitlab.io", "bitbucket.io", "codeberg.page", "readthedocs.io", "pages.dev", "workers.dev", "vercel.app", "netlify.app", "herokuapp.com", "web.app", "firebaseapp.com", "glitch.me", "neocities.org", "wixsite.com", "webflow.io", "altervista.org"]
 
     /// Whether an address probably leads to another page rather than to a file. "24.04/" and "v1.2.3" only look as
     /// if they had an extension.

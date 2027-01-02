@@ -572,6 +572,17 @@ final class SiteTests: XCTestCase {
         XCTAssertTrue(Set(site.requests).isDisjoint(with: ["/secure/Logout.jspa", "/posts/12.delete"]))
     }
 
+    /// Two people at github.io have nothing to do with each other, and neither have two clubs below or.jp.
+    func testWhatIsOneWebsite() {
+        for (host, home) in ["www.rowing.or.jp": "rowing.or.jp", "files.club.me.uk": "club.me.uk", "anna.github.io": "anna.github.io", "cdn.example.gouv.fr": "example.gouv.fr", "x.school.sch.uk": "school.sch.uk", "a.b.example.co.uk": "example.co.uk", "files.example.de": "example.de",
+                             "www.example.com": "example.com", "me.uk.example.com": "example.com", "www.ad.nl": "ad.nl", "go.example.it": "example.it", "anna.blogspot.com": "anna.blogspot.com", "www.anna.blogspot.co.uk": "anna.blogspot.co.uk", "github.io": "github.io", "www.gob.mx": "www.gob.mx", "127.0.0.1": "127.0.0.1", "localhost": "localhost"] {
+            XCTAssertEqual(GrabPlan.domain(host), home)
+        }
+        var plan = GrabPlan(start: URL(string: "https://www.rowing.or.jp/")!)
+        plan.reach = .domain
+        XCTAssertTrue(plan.mayRead(URL(string: "https://files.rowing.or.jp/a")!) && !plan.mayRead(URL(string: "https://www.chess.or.jp/a")!))
+    }
+
     /// "/blob/13/report.pdf" is a page about the file at one website, and the file itself at another. The same goes for a name with a colon in it.
     func testFilesAtAddressesOfPages() async throws {
         let site = try PageServer([
