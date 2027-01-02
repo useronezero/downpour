@@ -95,6 +95,9 @@ const site = http.createServer(async (req, res) => {
       <a id=read href=/leaflet.pdf>Leaflet</a><a id=keep href=/leaflet.pdf?keep>Download the leaflet</a><a id=page href=/pages/setup.exe>about</a><a id=tab target=_blank href=/pages/tab.exe>about, in a tab</a><a id=once href=/ticket?id=1>ticket</a>
       <a id=handled href=/files/handled.zip onclick="event.preventDefault(); window.handled = true">handled</a><iframe id=inner src="http://localhost:${port}/inner" width=300 height=120></iframe>`, 'Buttons'));
     case '/countdown': return html(page(`<p>Your download will start soon.</p><script>onload = () => setTimeout(() => { location.href = '/files/countdown.zip'; }, 500)</script>`));
+    // Two pages that Chrome loads before anybody goes there. One begins its download at once, the other as soon as somebody sees it.
+    case '/hub': return html(page(`<h2>Hub</h2><script type=speculationrules>{"prerender":[{"source":"list","urls":["/ahead?now","/ahead?later"],"eagerness":"immediate"}]}</script>`, 'Hub'));
+    case '/ahead': return html(page(`<p>Your download will start in a moment.</p><script>{ const go = () => { location.href = '/files/ahead-${u.search.slice(1)}.zip'; }; ${u.search === '?now' ? 'go()' : `document.prerendering ? document.addEventListener('prerenderingchange', () => setTimeout(go, 300)) : setTimeout(go, 300)`}; }</script>`, 'Ahead'));
     case '/leave': return html(page(`<a id=file href=/slow/left.zip>file</a><a id=second href=/slow/second.zip>second</a><a id=on href=/two?left>on</a><p contenteditable>Here is <a id=text target=_blank href=/files/text.zip>a file</a>, and that is all.</p><a id=spa href=/picky/spa.zip onclick="setTimeout(() => history.pushState({}, '', '/leave/thanks'), 100)">spa</a>`, 'Leave'));
     case '/slow/left.zip': case '/slow/second.zip': await sleep(1500); return sendFile(req, res, file(path.basename(u.pathname), 1 * MB), path.basename(u.pathname));
     case '/picky/spa.zip': await sleep(500); if (req.headers['sec-fetch-mode']) return sendFile(req, res, file('spa.zip', 1 * MB), 'spa.zip'); res.writeHead(403); return res.end();
@@ -329,6 +332,11 @@ const within = async (p, tag, f, ...args) => {
   const r = await p.run('Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: `function(...args) { return (${f})(this, ...args); }`, arguments: args.map(value => ({ value })), returnByValue: true });
   if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description); return r.result.value;
 };
+/** Evaluates something on the extension's own side of a page, of which the page knows nothing. Only in Chrome. */
+async function ourSide(p, expression) {
+  let contextId; browser.onEvent(m => { if (m.sessionId === p.sessionId && m.method === 'Runtime.executionContextCreated' && m.params.context.auxData.type === 'isolated') contextId = m.params.context.id; });
+  await p.run('Runtime.disable'); await p.run('Runtime.enable'); await until('the extension’s side of the page', () => contextId); return p.run('Runtime.evaluate', { expression, contextId });
+}
 /** What the user sees of it: { kind: 'button' | 'bar', small, says, rows, menu, at }, or null. */
 const look = p => inside(p, `root => {
   const wrap = root.querySelector('.wrap'), b = root.querySelector('.pill').getBoundingClientRect(); if (!wrap.classList.contains('on')) return null;
@@ -381,6 +389,18 @@ const tests = {
   },
   async 'a page that starts one download after another has to ask the browser'() {
     if (isFirefox) return 'only Chrome asks'; await browser.page(base + '/greedy'); await until('the second', () => byBrowser('/files/greedy2.zip')); check(!byBrowser('/files/greedy1.zip'), 'the browser was first');
+  },
+  async 'a page that Chrome loads ahead downloads nothing before somebody goes there'() {
+    if (isFirefox) return 'only Chrome does that';
+    const first = n => seen.find(s => s.path === `/files/ahead-${n}.zip`)?.headers['sec-fetch-mode'] ? 'browser' : 'app', p = await browser.page(base + '/two?ahead'), leave = n => p.evaluate(`void (location.href = '/files/ahead-${n}.zip')`);
+    await ourSide(p, `Object.defineProperty(document, 'prerendering', { value: true, configurable: true })`); await leave('unseen'); await until('the browser to be asked', () => seen.some(s => s.path === '/files/ahead-unseen.zip')); check(first('unseen') === 'browser', 'downloads for somebody who isn’t there');
+    // Now somebody goes there, and it is a page like any other.
+    await ourSide(p, `delete document.prerendering`); await leave('seen'); await goesToDownpour('ahead-seen.zip', file('ahead-seen.zip', 3 * MB)); check(first('seen') === 'app', 'the browser was first'); await p.close();
+    // Chrome itself doesn't always do it: not on a slow network, and not in tabs that are being watched. So nobody looks at this one.
+    const tab = await worker.evaluate(`chrome.tabs.create({ url: '${base}/hub' }).then(t => t.id)`), isAhead = n => seen.some(s => s.url === '/ahead?' + n && /prerender/.test(s.headers['sec-purpose']));
+    for (let n = 0; n < 50 && !(isAhead('now') && isAhead('later')); n++) await sleep(100); if (!isAhead('now') || !isAhead('later')) return 'though Chrome itself has loaded nothing this time';
+    await sleep(2000); check(!['now', 'later'].some(n => seen.some(s => s.path === `/files/ahead-${n}.zip` && !s.headers['sec-fetch-mode'])), 'downloads what nobody has asked for');
+    for (const n of ['later', 'now']) { await worker.evaluate(`void chrome.tabs.update(${tab}, { url: '${base}/ahead?${n}' })`); await goesToDownpour(`ahead-${n}.zip`, file(`ahead-${n}.zip`, 3 * MB)); } await worker.evaluate(`chrome.tabs.remove(${tab})`); return 'and so it was with two that Chrome has loaded';
   },
   async 'a link works again when the user comes back, and with others beside it'() {
     const p = await browser.page(base + '/leave'), notes = () => p.evaluate(`document.querySelectorAll('downpour-note').length`), asked = () => seen.filter(s => s.path === '/slow/left.zip').length; await p.click('#file'); await sleep(700); await p.click('#on'); await until('the other page', () => p.evaluate(`location.pathname === '/two'`)); await landed(ours, 'left.zip');
@@ -592,8 +612,7 @@ const tests = {
     const heard = await p.evaluate('window.heard'); check(!heard.length, 'heard ' + heard.join());
     // Nor does the page have to put up with every little movement of the mouse, which browsers only send if somebody listens for that.
     if (!isFirefox) {
-      let ours; browser.onEvent(m => { if (m.sessionId === p.sessionId && m.method === 'Runtime.executionContextCreated' && m.params.context.auxData.type === 'isolated') ours = m.params.context.id; }); await p.run('Runtime.enable'); await until('the extension’s side of the page', () => ours);
-      const { result } = await p.run('Runtime.evaluate', { expression: 'window', contextId: ours }), { listeners } = await p.run('DOMDebugger.getEventListeners', { objectId: result.objectId }), types = new Set(listeners.map(l => l.type)); check(types.has('pointermove') && !types.has('pointerrawupdate'), 'listens for ' + [...types].join());
+      const { result } = await ourSide(p, 'window'), { listeners } = await p.run('DOMDebugger.getEventListeners', { objectId: result.objectId }), types = new Set(listeners.map(l => l.type)); check(types.has('pointermove') && !types.has('pointerrawupdate'), 'listens for ' + [...types].join());
     }
     await p.close();
   },

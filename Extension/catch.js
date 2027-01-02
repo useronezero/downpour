@@ -54,6 +54,7 @@
 
   /** Whether the app is to have this. The browser then has to be stopped at once, although nobody knows yet how it ends. */
   function isTaken(url, name) {
+    if (document.prerendering) return false; // the browser has only loaded this page in case somebody goes there
     if (isStill(passing, url)) { passing.delete(url); return false; }
     if (isStill(asked, url)) return true; // a double click
     const isClick = performance.now() - clicked.time < 4000, link = isClick && clicked.link?.href === url ? clicked.link : undefined;
