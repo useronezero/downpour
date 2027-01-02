@@ -26,7 +26,7 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     private let keys: KeyCache
     /// The tracks of which some pieces are only encrypted inside. In those, every piece is looked at.
     private let isInside: [Bool]
-    private let began = monotonicNow(), patience: Double, isRenewed: Bool, pause: Double
+    private let patience: Double, isRenewed: Bool, pause: Double
 
     private let lock = NSLock()
     // Guarded by `lock`.
@@ -44,6 +44,8 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     private var habits = Set<PieceCheck.Flaw>()
     /// When something useful last came, from anywhere.
     private var alive: Double?
+    /// For how long nothing has come since then. The time without a network doesn't count, because that is nobody's fault.
+    private var silence = 0.0, tickedAt = monotonicNow()
     /// How many connections the server puts up with, as far as we know. The first one has to work before others join.
     private var allowed = 1, proven = 1, growAt = 0.0
     private var isOffline = false
@@ -110,6 +112,8 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     private func tick() {
         lock.withLock {
             let now = monotonicNow()
+            if Reachability.shared.isOnline { silence += now - tickedAt }
+            tickedAt = now
             meter.sample(received, at: now)
             workers.forEach { $0.meter.sample($0.bytes, at: now); $0.look(at: now) }
             proven = max(proven, workers.count { $0.isReceiving })
@@ -295,7 +299,7 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     private func hear() {
         if alive == nil { allowed = Self.most }
         alive = monotonicNow()
-        inVain = 0; breaks = 0; breakUntil = 0
+        inVain = 0; breaks = 0; breakUntil = 0; silence = 0
     }
 
     /// Waits until there is something to do. Nil once everything is there.
@@ -365,7 +369,7 @@ final class PieceDownload: PartJob, @unchecked Sendable {
         }
         // As long as the regular engine would keep trying. Nobody wants to wait minutes for a server that doesn't exist.
         let most = switch e { case .network, .http(429), .http(503): patience; default: 180.0 }
-        if e.isPermanent || t.tries > 3 && now - (alive ?? began) > (received > 0 ? most : 10) { throw e }
+        if e.isPermanent || t.tries > 3 && silence > (received > 0 ? most : 10) { throw e }
         return false
     }
 

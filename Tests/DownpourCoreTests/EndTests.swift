@@ -107,6 +107,28 @@ final class EndTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: files[0]), clip)
     }
 
+    /// When a router starts again, the network is back some time before the Internet is. However long it was gone, that doesn't count as an attempt.
+    func testTheTimeWithoutANetworkIsNobodysFault() async throws {
+        let piece = Data(repeating: 200, count: 100_000), patience = 5.0
+        nonisolated(unsafe) var given = 0, refused = 0, why: Error?
+        // After three pieces, four others are refused three times each. Once the network is back, three of them are refused once more, and then everything comes.
+        let server = try FlexServer { _ in if given > 2, refused < 15 { refused += 1; return .init(status: 503) }; given += 1; return .init(status: 200, body: piece) }
+        let job = PieceDownload([.init(isVideo: true, request: RequestSpec(url: server.url()), parts: (0..<30).map { .init(url: server.url("/\($0).ts"), duration: 1) }, container: "ts", id: "x")], work: folder, connections: 1, proxy: nil, limiters: [RateLimiter(bytesPerSecond: 1 << 30)], patience: patience) // with a limit, every piece is only asked for once
+        let task = Task { do { _ = try await job.run {} } catch { why = error } }, end = Date().addingTimeInterval(40)
+        func wait(_ done: () -> Bool) async throws { while !done(), why == nil, Date() < end { try await Task.sleep(for: .milliseconds(20)) } }
+        try await wait { given > 2 }
+        let last = Date()
+        try await wait { refused > 11 }
+        defer { Reachability.shared.become(true) }
+        try await wait { Reachability.shared.become(false); return Date().timeIntervalSince(last) > patience + 0.5 }
+        Reachability.shared.become(true)
+        try await wait { job.snapshot().received > 1_500_000 }
+        XCTAssertNil(why)
+        XCTAssertGreaterThan(job.snapshot().received, 1_500_000); XCTAssertEqual(refused, 15)
+        task.cancel()
+        await task.value
+    }
+
     /// A piece that is gone is refused again and again, and on a slow line that is known long before the others are there. Whoever begins anew because of it throws
     /// away what is on its way, and may never get anywhere.
     func testOnePieceThatIsRefusedDoesNotStopTheOthers() async throws {
