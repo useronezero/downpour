@@ -79,4 +79,24 @@ final class OneGoTests: XCTestCase {
         let end = try await run.end
         XCTAssertEqual(end, "finished"); XCTAssertEqual(try Data(contentsOf: part).count, body.count); XCTAssertTrue(try Data(contentsOf: part) == body)
     }
+
+    // MARK: - Damage
+
+    /// Nearly everything arrives damaged, so it comes in one go at last, with only its last bytes to compare. They are still there if that breaks off once.
+    func testABreakDoesNotMakeDamageLookSound() async throws {
+        for isSoundLater in [false, true] {
+            let server = try RawServer(size: 3_000_000), body = server.body
+            nonisolated(unsafe) var whole = 0
+            server.answer = { r in
+                let isWhole = !r.head.contains("Range: bytes="), part = body[r.range.lowerBound..<r.range.upperBound], head = isWhole ? Self.head(body.count) : r.head()
+                if isWhole { whole += 1 }
+                // The first 64 KB come twice, and then the length is used up.
+                let bad = part.count > 100_000 && !(isWhole && isSoundLater && whole > 1) ? (part.prefix(65_343) + part).prefix(part.count) : part
+                return isWhole && whole == 1 ? [.say(head + bad.prefix(1_000_000)), .hangUp] : [.say(head + bad)]
+            }
+            let run = Run(server.url, part, state), end = try await run.end
+            XCTAssertEqual(end, isSoundLater ? "finished" : "damaged"); if isSoundLater { XCTAssertTrue(got == body) }
+            XCTAssertGreaterThan(whole, 1)
+        }
+    }
 }

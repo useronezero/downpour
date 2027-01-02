@@ -285,14 +285,15 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         onEvent?(.finished(partURL))
     }
 
-    /// Forgets everything received so far. Only when it cannot be continued.
-    private func startOver(keepingTail: Bool = false) {
+    /// Forgets everything received so far. Only when it cannot be continued. If the file comes in one go because its parts didn't fit together, its end stays:
+    /// nobody could fetch that any more, and there is nothing else to compare with.
+    private func startOver() {
         replaceConnections()
         lock.withLock {
             map = nil; file = nil; streamed = 0; streamer = nil; seams = []
-            if !keepingTail { tail = nil }
+            if !inOneGo { tail = nil }
         }
-        askedForTail = keepingTail
+        askedForTail = inOneGo
         completeSince = nil
         saved = nil
         info = nil
@@ -957,7 +958,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         if !inOneGo, mismatches <= 24 || mismatches <= 48 && lock.withLock({ tail == nil }) { return true }
         if inOneGo, mismatches > 8 { fatal(.damaged); return false }
         if !inOneGo { mismatches = 0; inOneGo = true }
-        startOver(keepingTail: true)
+        startOver()
         sendRangeHeader = false
         queue.async { self.fill() }
         return false
