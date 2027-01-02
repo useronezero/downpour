@@ -275,7 +275,7 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
                 (ticket, note.ticket) = (t, t)
                 learn(files, called: note.name)
                 save(note)
-                let chosen = try await choice(of: files)
+                let chosen = try await choice(of: files, at: client.id)
                 say("\(client.id.name) is getting ready")
                 try await client.choose(chosen.map(\.id), of: t)
                 note.isTold = true
@@ -313,9 +313,9 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
     }
 
     /// Which files the service is to fetch. As long as the user is being asked, this waits for them.
-    private func choice(of files: [RemoteFile]) async throws -> [RemoteFile] {
+    private func choice(of files: [RemoteFile], at id: ServiceID) async throws -> [RemoteFile] {
         try await untilDecided()
-        return try chosen(from: files, isTold: false)
+        return try chosen(from: files, isTold: false, at: id)
     }
     private func untilDecided() async throws {
         guard !lock.withLock({ isDecided }) else { return }
@@ -325,7 +325,7 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
         while !lock.withLock({ isDecided }) { try await Task.sleep(for: .milliseconds(200)) }
     }
 
-    private func chosen(from files: [RemoteFile], isTold: Bool) throws -> [RemoteFile] {
+    private func chosen(from files: [RemoteFile], isTold: Bool, at id: ServiceID) throws -> [RemoteFile] {
         guard let wanted = lock.withLock({ wanted }) else { return files }
         func name(_ path: String) -> String { (path as NSString).lastPathComponent }
         let paths = Set(wanted), some = files.filter { paths.contains($0.path) }
@@ -333,7 +333,8 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
         let names = Set(wanted.map(name)), known = some.isEmpty ? files.filter { names.contains(name($0.path)) } : some
         // Whoever was told has nothing else. What isn't recognised then is called differently there, or has no name yet.
         if isTold, known.count < wanted.count { return files }
-        guard !known.isEmpty else { throw DownloadError.unsupported("The chosen files aren’t there any more.") }
+        // The next one may have them.
+        guard !known.isEmpty else { throw ServiceProblem(.unsupported, "\(id.name) doesn’t have the files that you’ve chosen.") }
         return known
     }
 
@@ -381,8 +382,10 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
     private func fetch(_ note: Note, from client: any LinkService, _ some: inout (() -> URL)?) async throws -> URL {
         // A service that never asks which files are wanted has all of them.
         if note.files.count > 1 { try await untilDecided() }
-        let files = try chosen(from: note.files, isTold: note.isTold == true), top = files.count > 1 ? Self.commonFolder(files.map(\.path)) : nil
-        let all = note.all ?? [], missing = ((try? chosen(from: all, isTold: note.isTold == true).count) ?? 0) - files.count
+        let files = try chosen(from: note.files, isTold: note.isTold == true, at: client.id), top = files.count > 1 ? Self.commonFolder(files.map(\.path)) : nil
+        let all = note.all ?? [], due = (try? chosen(from: all, isTold: note.isTold == true, at: client.id).count) ?? 0
+        // Whoever was told packs them as it likes. Anybody else has all that it lists.
+        let missing = max(due, note.isTold == true ? 0 : lock.withLock { wanted?.count ?? 0 }) - files.count
         var taken = Set<String>()
         var targets = files.map { f -> URL in
             // The path is from outside, so each part of it is made safe.

@@ -688,6 +688,23 @@ final class ServiceTroubleTests: XCTestCase {
         XCTAssertEqual(e.status, .finished, "\(String(describing: e.record.error))"); XCTAssertEqual(inside(e).count, 4); XCTAssertNil(e.record.note); XCTAssertEqual(second.calls.count, asked)
     }
 
+    /// The first service can't tell which files were chosen, because they have other names there. Perhaps the next one can.
+    func testTheNextServiceIsAskedForTheChosenFiles() async throws {
+        let body = Self.noise(200_000, 1), server = try FlexServer { FlexServer.file(body, $0) }, second = Played(.torBox)
+        (other, tempo) = (second, 0.02)
+        let c = try await center()
+        for s in [service!, second] { s.toAddress = { _, _ in DirectAddress(url: server.url()) } }
+        service.toTorrent = { _ in .ready(ticket: "t1", [RemoteFile(id: "1", path: "a.bin", size: 200_000, ticket: "t1")]) }
+        for (names, note, error) in [(["One", "Two", "Three"], nil, nil), (["Two", "Three"], "One file is missing. TorBox didn’t have it.", nil), (["Three"], nil, .service("Real-Debrid doesn’t have the files that you’ve chosen."))] as [([String], String?, DownloadError?)] {
+            second.toTorrent = { _ in .ready(ticket: "t1", names.map { RemoteFile(id: $0, path: "Rain/\($0).bin", size: 200_000, ticket: "t1") }) }
+            let d = c.add(.init(request: RequestSpec(url: magnet)))
+            if case .service(var order) = d.record.source { order.files = ["Rain/One.bin", "Rain/Two.bin"]; d.record.source = .service(order: order) }
+            c.begin(d)
+            try await until { self.isOver(d) }
+            XCTAssertEqual(d.status, error == nil ? .finished : .failed, "\(names)"); XCTAssertEqual(d.record.error, error); XCTAssertEqual(d.record.note, note)
+        }
+    }
+
     /// Whoever has the address of a file at a service can fetch it, so none of them is written down.
     func testAddressesAreNotWrittenDown() async throws {
         let body = Self.noise(400_000, 1), server = try FlexServer { FlexServer.file(body, $0, speed: 50_000) }, c = try await center()
