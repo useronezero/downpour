@@ -561,6 +561,8 @@ final class CenterTests: XCTestCase {
         // An older version has taken that for a failure.
         try list { $0.status = .failed; $0.ready = d.record.part; $0.error = .cannotWrite("it isn’t there") }
         let healed = DownloadCenter(home: crashed)
+        // It has to have begun before it can end. Otherwise it would only begin then, and save its own list in here while the next one is at work.
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
         healed.begin(healed.downloads[0])
         try await wait(20, "the end") { healed.downloads[0].status == .failed || healed.downloads[0].status == .finished && healed.downloads[0].record.ready == nil }
         XCTAssertEqual(healed.downloads[0].status, .finished, healed.downloads[0].record.error?.message ?? ""); XCTAssertEqual(isIn(films), ["file.zip"])
