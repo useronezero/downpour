@@ -173,6 +173,8 @@ public struct EngineOptions: Sendable {
     public var hasWorked = false
     /// Continue even if the server now gives the file another date.
     public var ignoresDates = false
+    /// Continue even if it gives it another ETag as well, because the user has said that it is the same file.
+    public var goesOnAnyway = false
     /// The most to ask for at a time. Some servers are slow for those who want more.
     public var largestRequest: Int64?
     /// The address has something in it that is worth more than the file. What is written down about an unfinished download leaves that out.

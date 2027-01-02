@@ -89,16 +89,16 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     private var answerTimes: [Double] = []
     /// The same for connections that were already open, which saves them the handshakes.
     private var quickAnswerTimes: [Double] = []
-    /// Since when only web pages, or all of the file, have come in place of the rest of it.
-    private var politeSince: Double?
+    /// Since when only web pages, or all of the file, have come in place of the rest of it, and how often it was all of it.
+    private var politeSince: Double?, wholes = 0
     /// Another version of the file than ours, if that is all that there has been lately: how often in a row, and since when.
     private var otherVersion: (said: ResourceInfo, times: Int, since: Double)?
     private var everAnswered = false
     /// Whether the name that asks first has got the file before, and whether that one has only been hung up on this time.
     private var isNameGood = false, wasHungUpOn = false
     private var nextTry: Double?
-    /// The file seems to have changed, and somebody has looked what there is now.
-    private var hasLooked = false
+    /// How often the file has seemed to be another one, and somebody has looked what there is now.
+    private var looks = 0
     /// The last bytes of the file are fetched separately, to check the range that has no neighbour.
     private var askedForTail = false
     private var tailTries = 0
@@ -711,7 +711,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             if ranges == .unknown, isPart || !isBusy { ranges = isPart ? .yes : .no }
             if !isPart, !isBusy { c.failure = .cannotResume }
             // That of another version would make ours look damaged. So it is asked again later.
-            return isPart && info.map { isOther(ResourceInfo(http), than: $0, lenient: true) } != true
+            return isPart && info?.differs(from: ResourceInfo(http), lenient: true) != true
         }
 
         // Nobody may replace what has come before with a page, or with a few words about why there is nothing more.
@@ -782,9 +782,9 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         if validated {
             // Mirrors behind one name often disagree about ETags for identical files, so an ETag
             // alone doesn't disqualify a connection. A different date as well does.
-            if let info, isOther(candidate, than: info, lenient: true) { c.failure = refused(candidate); return false }
+            if let info, info.differs(from: candidate, lenient: true) { c.failure = refused(candidate); return false }
         } else {
-            if let saved, isOther(candidate, than: ResourceInfo(saved)) { c.failure = .fileChanged; return false }
+            if isOther(candidate) { c.failure = .fileChanged; return false }
             c.failure = reopen(candidate, size: expected)
             guard c.failure == nil else { return false }
         }
@@ -793,9 +793,9 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         return true
     }
 
-    /// Whether the server says that this is another version of the file. Many make up an ETag out of the date and the size, so both are new when somebody has
-    /// only put the same file there again. The user can say so, and then only the size counts, and what is compared where the parts meet.
-    private func isOther(_ now: ResourceInfo, than known: ResourceInfo, lenient: Bool = false) -> Bool { !options.ignoresDates && known.differs(from: now, lenient: lenient) }
+    /// Whether the server says that this is another version than the one of which there is a part. Many make up an ETag out of the date and the size, so both are
+    /// new when somebody has only put the same file there again. The user can say so, and then only the size counts, and what is compared where the parts meet.
+    private func isOther(_ now: ResourceInfo) -> Bool { !options.goesOnAnyway && saved.map { ResourceInfo($0).differs(from: now, lenient: options.ignoresDates) } ?? false }
 
     /// Somebody has got another version than the others. Where several servers share a name, the right one has its turn again before long. But if nobody gets
     /// anything else any more, the file has been replaced, and it is for the user to say whether it goes on.
@@ -828,7 +828,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         let isPage = isPageInstead(candidate.mime)
 
         // It was never more than a hope that this could go on, or hardly anything is lost. So it begins again, and this is already the beginning.
-        if !validated, let old = saved, old.isProven.map({ !$0 }) ?? (old.map.received < 4 << 20), !isPage, candidate.total == old.map.total, !isOther(candidate, than: ResourceInfo(old)) {
+        if !validated, let old = saved, old.isProven.map({ !$0 }) ?? (old.map.received < 4 << 20), !isPage, candidate.total == old.map.total, !isOther(candidate) {
             removeSavedState()
             saved = nil
             lock.withLock { map = nil }
@@ -854,8 +854,10 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             // It has given out parts before. One of several servers behind a name, or a cache that hasn't got the file yet, may not do that just now. Unless a new link
             // leads to something else.
             politeSince = politeSince ?? now
+            wholes += 1
             let isOurs = options.hasWorked || candidate.total == nil || candidate.total == saved.map.total
-            c.failure = isOurs && now - politeSince! < options.stallTimeout * 0.7 ? .http(503) : .cannotResume
+            // Some take long to answer, so the time alone says nothing.
+            c.failure = isOurs && (wholes < 4 || now - politeSince! < options.stallTimeout * 0.7) ? .http(503) : .cannotResume
         } else {
             ranges = .no
             c.failure = .network("The connection was lost.")
@@ -1406,7 +1408,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             if case .http(let code) = error, [401, 403, 404, 410].contains(code), lock.withLock({ (map?.received ?? 0) > 0 }) {
                 return fatal(.linkExpired(code))
             }
-            if error == .fileChanged, !hasLooked { return look() }
+            if error == .fileChanged { return look() }
             return fatal(error)
         }
 
@@ -1426,13 +1428,13 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     /// A link that has expired often leads to a page where people can log in. Where that is a file as well, asking for what comes after its end gets the same answer
     /// as if ours had become shorter. But with a new link, ours goes on, and nothing of it is lost.
     private func look() {
-        hasLooked = true
+        looks += 1
         nextTry = .infinity
-        Task { [weak self, visitor, proxy = options.proxy] in
+        Task { [weak self, visitor, proxy = options.proxy, looks] in
             var mime: String?, code = 0
             do { mime = try await Probe.look(visitor, proxy: proxy, timeout: 10).mime } catch DownloadError.http(let status) { code = status } catch {}
             self?.queue.async { [weak self, mime, code] in
-                guard let self, running, nextTry == .infinity else { return }
+                guard let self, running, looks == self.looks, nextTry == .infinity else { return } // or something has come up meanwhile
                 fatal(isPageInstead(mime) ? .linkExpired(403) : [401, 403, 404, 410].contains(code) ? .linkExpired(code) : .fileChanged)
             }
         }
@@ -1639,8 +1641,8 @@ private final class Connection: NSObject, URLSessionDataDelegate, WireUser, @unc
     private var requestEnd: Int64?
     private var collected: Data?
     private var throttle = 0.0
-    /// Which version of HTTP the last answer came in, and when its last byte did.
-    private var version: String?, endedAt: Date?
+    /// Which version of HTTP the last answer came in, when its last byte did, and how many there were on the way, where they may have been packed.
+    private var version: String?, endedAt: Date?, carried: Int64 = 0
     private let interrupt = DispatchSemaphore(value: 0)
 
     init(index: Int, job: SegmentedDownload, cookies: Cookies, proxy: ProxySettings?, pump: Pump) {
@@ -1748,6 +1750,7 @@ private final class Connection: NSObject, URLSessionDataDelegate, WireUser, @unc
     func close() {
         isSleeping = false
         session?.invalidateAndCancel()
+        session = nil // whoever still wants to ask something over it would crash
         wire?.close()
         interrupt.signal()
     }
@@ -1795,13 +1798,15 @@ private final class Connection: NSObject, URLSessionDataDelegate, WireUser, @unc
     /// Asks the server for next to nothing, and looks whether that goes over the connection that the last answer came over.
     /// - Parameter then: called on the job's queue. Nil if that says nothing.
     func isStillThere(_ then: @escaping (Bool?) -> Void) {
-        // With a low speed limit, the end has been waiting here for a while, and no server keeps a connection for ever that nobody uses.
-        let isLate = own.withLock { endedAt }.map { Date().timeIntervalSince($0) > 3 } ?? true
+        // No server keeps a connection for ever that nobody uses, and with many of them, it is for five seconds. Over a slow line, it is done long before the last
+        // megabytes have got here, and with a low speed limit, they have been waiting here as well.
+        let (ended, size) = own.withLock { (endedAt, carried) }, took = monotonicNow() - firstAnsweredAt
+        let isLate = took * min(1, 4e6 / Double(max(1, size))) > 3 || ended.map { Date().timeIntervalSince($0) > 3 } ?? true
         askForNothing { [self] isThere, answer in
             guard isThere == false, !isLate, Reachability.shared.isOnline else { return then(isThere == true ? true : nil) }
             guard let answer, !Self.saysGoodbye(answer) else { return then(false) }
-            // Some servers hang up after everything, without a word. Then it says nothing either.
-            askForNothing { isThere, _ in then(isThere == false ? nil : false) }
+            // Some servers hang up after everything, without a word. Then it says nothing either. That takes a moment to arrive.
+            jobQueue.asyncAfter(deadline: .now() + 0.3) { [self] in askForNothing { isThere, _ in then(isThere == false ? nil : false) } }
         }
     }
 
@@ -1861,7 +1866,7 @@ private final class Connection: NSObject, URLSessionDataDelegate, WireUser, @unc
     func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
         let last = metrics.transactionMetrics.last
         Wire.Habits.current.learn(from: last?.request, of: task.originalRequest)
-        own.withLock { (version, endedAt) = (last?.networkProtocolName, last?.responseEndDate) }
+        own.withLock { (version, endedAt, carried) = (last?.networkProtocolName, last?.responseEndDate, last?.countOfResponseBodyBytesReceived ?? 0) }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
