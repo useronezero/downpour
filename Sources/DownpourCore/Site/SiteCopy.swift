@@ -7,7 +7,6 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
     var onEvent: ((JobEvent) -> Void)?
 
     private let spec: RequestSpec
-    private let plan: GrabPlan
     private let work: URL
     private let limiters: [RateLimiter]
     private let session: URLSession
@@ -31,6 +30,7 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
 
     private let lock = NSLock()
     // Guarded by `lock`.
+    private var plan: GrabPlan
     private var items: [Item] = []
     private var places: [URL: Int] = [:]
     /// Lowercase, because Mac disks don't tell "A" from "a".
@@ -138,6 +138,7 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
             folders = Set(taken.flatMap(Self.folders))
             received = items.reduce(0) { $0 + $1.size }
             waiting = items.indices.filter { !items[$0].isDone }
+            if items[0].path != nil, let address = items[0].from { arrive(at: address) }
         }
 
         try await withThrowingTaskGroup(of: Void.self) { group in
@@ -156,6 +157,12 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
             try "<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0; url=\(target)\"><a href=\"\(target)\">Open the site</a>\n".write(to: start, atomically: true, encoding: .utf8)
         }
         return folder
+    }
+
+    /// The address that was typed can lead on to another website, and then that is the one that is meant. With the lock.
+    private func arrive(at address: URL) {
+        plan.arrival = address
+        if places[address] == nil { places[address] = 0 }
     }
 
     private func keepFetching(_ worker: Int) async throws {
@@ -262,6 +269,7 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
         let isPage = item.kind == .page && type?.lowercased().contains("html") != false
         let path = claimPath(address, type: isPage ? "text/html" : type, isStyle: item.kind == .style)
         let isText = isPage || item.kind == .style, target = (isText ? originals : folder).appendingPathComponent(path)
+        if index == 0 { lock.withLock { arrive(at: address) } }
         do {
             try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
             if isText {

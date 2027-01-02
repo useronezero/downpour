@@ -14,6 +14,9 @@ final class PageServer: @unchecked Sendable {
     private let needs: [String: String]
     /// How many requests it takes before it has time for them, not counting the first page.
     private var busyFor: Int
+    /// What to answer instead, going by the address and by how many have asked before.
+    var instead: ((_ path: String, _ before: Int) -> Reply?)? { get { lock.withLock { other } } set { lock.withLock { other = newValue } } }
+    private var other: ((String, Int) -> Reply?)?
     private var log: [String] = [], keys: [String] = [], pages: [String: String] = [:]
     var requests: [String] { lock.withLock { log } }
     /// The user names and passwords that were sent here.
@@ -50,6 +53,7 @@ final class PageServer: @unchecked Sendable {
             self.lock.withLock { self.log.append(path); if let key { self.keys.append(key) }; self.pages[path] = header("referer") ?? ""; self.jars[path, default: []].append(header("cookie") ?? "") }
             var r = self.replies[path] ?? Reply(body: Data("gone".utf8), status: 404)
             if let need = self.needs[path], header("cookie")?.contains(need) != true { r = Reply(body: Data("no".utf8), status: 403) }
+            if let other = self.instead?(path, self.requests.count - 1) { r = other }
             if self.busyFor > 0, path != "/" { self.busyFor -= 1; r = Reply(body: Data(), headers: ["Retry-After": "1"], status: 429) }
             if let login = self.login, key != login { r = Reply(body: Data("who are you".utf8), headers: ["WWW-Authenticate": "Basic realm=\"x\""], status: 401) }
             var body = r.body, extra = "", status = r.status
@@ -298,6 +302,45 @@ final class SiteTests: XCTestCase {
         XCTAssertEqual(try deadEnds(in: XCTUnwrap(second)), [])
         XCTAssertEqual(Array(site.requests.dropFirst(asked)), ["/docs/report.pdf/view"], "only what was in the way is fetched again")
         XCTAssertTrue(try String(contentsOf: XCTUnwrap(second).appendingPathComponent("127.0.0.1/index.html"), encoding: .utf8).contains("href=\(site.base)/docs/a/b>"))
+    }
+
+    /// An old address that leads on to where the website is now. Later pages can lead away as well, but nobody follows them there.
+    func testAnAddressThatLeadsToAnotherSite() async throws {
+        let site = try PageServer([
+            "/": html("<title>New home</title><a href=/a>A</a><a href=/one.zip>One</a><a href=/away>Away</a>"), "/a": html("<a href=/b>B</a><a href=/two.zip>Two</a><a href=/>Home</a>"), "/b": html("<a href=/three.zip>Three</a>"),
+            "/far": html("<a href=/farther>Farther</a>"), "/farther": html("Too far"), "/one.zip": file(1000), "/two.zip": file(2000), "/three.zip": file(3000),
+        ])
+        let port = try XCTUnwrap(site.base.port)
+        site.instead = { path, _ in ["/old": "localhost", "/away": "[::1]"][path].map { .init(body: Data(), headers: ["Location": "http://\($0):\(port)\(path == "/old" ? "/" : "/far")"], status: 302) } }
+        var plan = GrabPlan(start: site.base.appendingPathComponent("old"))
+        plan.depth = 50
+        let (progress, found) = try await grab(plan)
+        XCTAssertEqual(progress.title, "New home")
+        XCTAssertEqual(Set(found.map(\.name)), ["one.zip", "two.zip", "three.zip"])
+        XCTAssertEqual(progress.pagesRead, 4, "the first page is read once, whatever its address")
+
+        let (copy, error, _) = await save(plan, in: workFolder())
+        XCTAssertNil(error)
+        let pages = try FileManager.default.contentsOfDirectory(atPath: XCTUnwrap(copy).appendingPathComponent("localhost").path)
+        XCTAssertEqual(pages.sorted(), ["a.html", "b.html", "index.html"])
+        XCTAssertTrue(try String(contentsOf: XCTUnwrap(copy).appendingPathComponent("localhost/a.html"), encoding: .utf8).contains("<a href=index.html>"))
+        XCTAssertFalse(site.requests.contains("/farther"))
+
+        // The app was ended when only the first page was there.
+        let work = workFolder(), new = URL(string: "http://localhost:\(port)/")!
+        try leave([(plan.start, new, "page", "localhost/index.html"), (new.appendingPathComponent("a"), new, "page", nil)], in: work, pages: ["localhost/index.html": "<a href=/a>A</a>"])
+        let (rest, trouble, _) = await save(plan, in: work)
+        XCTAssertNil(trouble)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: XCTUnwrap(rest).appendingPathComponent("localhost").path).sorted(), ["a.html", "b.html", "index.html"])
+
+        // "In this folder" means the folder that it leads to as well, but not all of a website whose front page is all that is left of it.
+        plan = GrabPlan(start: URL(string: "https://old.example/docs/guide.html")!)
+        plan.reach = .folder
+        func may(_ s: String) -> Bool { plan.mayRead(URL(string: s)!) }
+        plan.arrival = URL(string: "https://new.example/manual/en/index.html")!
+        XCTAssertTrue(may("https://new.example/manual/en/a.html") && may("https://old.example/docs/a.html") && !may("https://new.example/manual/") && !may("https://old.example/manual/en/a.html"))
+        plan.arrival = URL(string: "https://old.example/")!
+        XCTAssertTrue(may("https://old.example/docs/a.html") && !may("https://old.example/about"))
     }
 
     func testNastyPagesDoNotTakeForEver() {

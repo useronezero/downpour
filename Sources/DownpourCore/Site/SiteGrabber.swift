@@ -13,6 +13,8 @@ public struct GrabPlan: Codable, Equatable, Sendable {
     }
 
     public var start: URL
+    /// Where the first page really is, if its address leads on to another one, such as the new home of a website that has moved. Nobody knows that before it has been read.
+    var arrival: URL?
     /// How many links away from the first page to go. 0 reads only that page.
     public var depth = 1
     public var reach = Reach.site
@@ -27,10 +29,17 @@ public struct GrabPlan: Codable, Equatable, Sendable {
     public init(start: URL) { self.start = start }
 
     func mayRead(_ url: URL) -> Bool {
-        let host = url.host?.lowercased() ?? "", home = start.host?.lowercased() ?? ""
+        if isWithin(url, start) { return true }
+        // An address that only leads back to the front page of the same website doesn't open up all of it.
+        guard let arrival, !isWithin(start, arrival) else { return false }
+        return isWithin(url, arrival)
+    }
+
+    private func isWithin(_ url: URL, _ first: URL) -> Bool {
+        let host = url.host?.lowercased() ?? "", home = first.host?.lowercased() ?? ""
         switch reach {
         case .folder:
-            let folder = start.hasDirectoryPath || start.path.isEmpty ? start.path : (start.path as NSString).deletingLastPathComponent
+            let folder = first.hasDirectoryPath || first.path.isEmpty ? first.path : (first.path as NSString).deletingLastPathComponent
             func slashed(_ s: String) -> String { s.hasSuffix("/") ? s : s + "/" }
             // If the name of a page isn't written in UTF-8, as on many old sites, there seems to be no path.
             let path = url.path.isEmpty ? url.path(percentEncoded: true) : url.path
@@ -140,6 +149,7 @@ public final class SiteGrabber: @unchecked Sendable {
     private struct Read: Sendable { var stop: Stop; var page: PageScan.Page?; var address: URL; var file: ResourceInfo?; var problem: DownloadError? }
 
     private func run() async {
+        var plan = plan
         var waiting = [Stop(url: plan.start, from: nil, depth: 0, text: nil)], next = 0
         var known: Set<URL> = [plan.start], files = Set<URL>()
         var read = 0
@@ -151,12 +161,14 @@ public final class SiteGrabber: @unchecked Sendable {
                     let stop = waiting[next]
                     next += 1
                     active += 1
-                    group.addTask { [weak self] in await self?.read(stop) }
+                    group.addTask { [weak self, plan] in await self?.read(stop, plan) }
                 }
                 guard active > 0, let result = await group.next() else { break }
                 active -= 1
                 guard let r = result else { continue }
                 read += 1
+                // Only the first page decides where the website is. A later one can lead anywhere.
+                if r.stop.from == nil { plan.arrival = r.address; known.insert(r.address) }
 
                 if let file = r.file, files.insert(r.stop.url).inserted, plan.wants(file.suggestedName) {
                     // It didn't look like a file, but that is what came back.
@@ -194,7 +206,7 @@ public final class SiteGrabber: @unchecked Sendable {
         }
     }
 
-    private func read(_ stop: Stop) async -> Read? {
+    private func read(_ stop: Stop, _ plan: GrabPlan) async -> Read? {
         var request = spec.urlRequest(to: stop.url)
         request.timeoutInterval = 12
         request.setValue("text/html,application/xhtml+xml,*/*;q=0.8", forHTTPHeaderField: "Accept")
