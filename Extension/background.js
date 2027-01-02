@@ -20,7 +20,7 @@ const now = () => performance.timeOrigin + performance.now(); // fine enough to 
 // ---------------------------------------------------------------- Settings
 
 let settings = { ...defaults };
-const ready = chrome.storage.local.get('settings').then(s => { settings = { ...defaults, ...s.settings }; });
+const ready = chrome.storage.local.get('settings').then(s => { settings = { ...defaults, ...s.settings }; listenForNames(); });
 
 function learn(m) {
   for (const key of Object.keys(defaults)) if (key in m) settings[key] = m[key];
@@ -28,6 +28,7 @@ function learn(m) {
   action.setIcon({ path: { 16: 'icons/16.png', 32: 'icons/32.png' } });
   action.setTitle({ title: settings.captureOn ? 'Downpour' : 'Downpour (not taking over downloads)' });
   for (const tabId of caught.keys()) changed(tabId);
+  listenForNames();
 }
 
 /** Something that the user has switched here. While the app is closed, it is kept, and counts for more than what the app says then. */
@@ -291,15 +292,28 @@ const saveHere = (url, tab) => isFirefox ? chrome.downloads.download({ url, inco
 // This event holds the browser's own download at the point where it is about to be named. It is only
 // cancelled once the app confirms that it can fetch the same file. If anything goes wrong, the browser
 // simply carries on, so a download is never lost.
-if (!isFirefox) chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+const naming = chrome.downloads.onDeterminingFilename;
+let asking = 0; // about how many of them the app is being asked
+function beforeNaming(item, suggest) {
+  asking++;
   takeOver(item).catch(() => false).then(async taken => {
     if (taken) await chrome.downloads.erase({ id: item.id }).catch(() => {});
     // What is gone needs no name any more, and Chrome would note that as an error. The user can have cancelled it as well.
     const [left] = await chrome.downloads.search({ id: item.id, state: 'in_progress' }).catch(() => [item]);
     if (left) try { suggest(); } catch {}
-  });
+  }).finally(() => { asking--; listenForNames(); });
   return true;
-});
+}
+naming?.addListener(beforeNaming); // from the very beginning, as this script can have been woken for it
+
+/**
+ * Chrome forgets what other extensions want their files to be called as long as anybody listens to that event. So nobody does while nothing is taken over
+ * here anyway. That has to wait until the app has answered, because Chrome names a file at once when the last one stops listening.
+ */
+function listenForNames() {
+  const isNeeded = settings.captureOn || asking > 0;
+  if (naming && isNeeded !== naming.hasListener(beforeNaming)) naming[isNeeded ? 'addListener' : 'removeListener'](beforeNaming);
+}
 
 async function takeOver(item) {
   await ready;

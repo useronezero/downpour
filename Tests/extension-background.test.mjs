@@ -266,6 +266,17 @@ test('what another extension downloads is left to that', async () => {
   assert.deepEqual([b.told.filter(m => m.type === 'download').length, b.calls, named], [0, [], 1]);
 });
 
+test('while nothing is taken over here, other extensions can say what their files are called', async () => {
+  // Chrome forgets that as long as anybody listens for the names.
+  let done; const b = await start({ app: m => m.type === 'download' ? new Promise(r => { done = r; }) : {} }), listens = () => !!b.heard.naming?.length, turn = async captureOn => { await b.ask({ type: 'set', values: { captureOn } }, popup); return listens(); };
+  assert.deepEqual([listens(), await turn(false), await turn(true)], [true, false, true]);
+  // If nobody listens any more while the app is still thinking, Chrome gives the file its name at once, and then both of them save it.
+  let named = 0; await b.name({ id: 1, url: 'https://files.test/a.zip', filename: 'a.zip' }, () => { named++; }); assert.deepEqual([await turn(false), named], [true, 0]);
+  done({ taken: false }); await sleep(20); assert.deepEqual([listens(), named], [false, 1]);
+  // When it is woken, this only hears a moment later that it is switched off, and then from the app that it isn't any more.
+  const c = await start({ saved: { settings: { captureOn: false } }, welcome: { captureOn: false } }); assert.ok(!c.heard.naming?.length); const d = await start({ saved: { settings: { captureOn: false } } }); assert.equal(d.heard.naming.length, 1);
+});
+
 test('a private window changes nothing in what is remembered', async () => {
   const saved = { firsts: { 'site.test/get/*': 1 } }, tab = { id: 1, url: page, windowId: 5, incognito: true }, from = { url: page, frameId: 0, tab };
   for (const answer of [{ taken: true }, { taken: false, kind: 'page' }]) { const b = await start({ saved, app: () => answer, tabs: [tab] }); await b.ask({ type: 'catch', url: 'https://site.test/get/7', isClick: true }, from); await sleep(20); assert.deepEqual(saved.firsts, { 'site.test/get/*': 1 }); }

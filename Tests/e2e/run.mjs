@@ -820,8 +820,12 @@ const tests = {
     const saved = () => JSON.parse(fs.readFileSync(path.join(home, 'settings.json')));
     const popup = await browser.page(`chrome-extension://${id}/popup.html`); await until('the switches to be ready', () => popup.evaluate(`document.getElementById('status').textContent !== 'Connecting'`));
     await popup.evaluate(`document.getElementById('capture').click()`); await until('the app to know', () => saved().captureOn === false);
+    // Now that nothing is taken over, another extension gets the names and folders that it wants.
+    const other = path.join(dir, 'clipper'); fs.mkdirSync(other); fs.writeFileSync(path.join(other, 'worker.js'), ''); fs.writeFileSync(path.join(other, 'manifest.json'), JSON.stringify({ manifest_version: 3, name: 'Clipper', version: '1', permissions: ['downloads'], background: { service_worker: 'worker.js' } }));
+    const clipper = await browser.worker((await browser.call('Extensions.loadUnpacked', { path: other })).id); await clipper.evaluate(`chrome.downloads.download({ url: 'data:text/html,It%20rained', filename: 'Pages/A saved page.html' })`); await landed(theirs, 'Pages/A saved page.html');
+    const p = await browser.page(base + '/two?switched'), go = n => p.evaluate(`void (mine.onclick = () => { location.href = '/say?${n}'; })`).then(() => p.click('#mine')); await go('off.bin'); await staysInBrowser('off.bin', file('off.bin', 1 * MB));
     await popup.evaluate(`document.getElementById('capture').click()`); await until('the app to know', () => saved().captureOn === true);
-    await popup.close();
+    await go('on.bin'); await goesToDownpour('on.bin', file('on.bin', 1 * MB)); await p.close(); await popup.close();
   },
   async 'with the question switched on, it asks first'() {
     await tellApp({ type: 'settings' });
