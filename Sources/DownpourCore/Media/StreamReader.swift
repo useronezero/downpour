@@ -224,8 +224,10 @@ final class StreamReader {
         } else if let now {
             time = near(now, decoded)
             l.bias = 0
+            // After a silent advert, the sound of the film can come before its picture.
+            if isMarked, abs(time - now) > 45_000 { (part, time, isMarked) = (part + 1, decoded, false) }
             // Nobody sends picture and sound so far apart. Their clocks have nothing to do with each other.
-            if abs(time - now) > 20 * 90_000 { (l.bias, time) = (now - decoded, now) }
+            else if abs(time - now) > 20 * 90_000 { (l.bias, time) = (now - decoded, now) }
         }
         (l.part, l.last, l.hasClock, now) = (part, time, true, time)
         let shift = near(0, shown - decoded)

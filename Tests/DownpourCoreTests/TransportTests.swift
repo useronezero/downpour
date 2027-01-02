@@ -23,12 +23,12 @@ final class TransportTests: XCTestCase {
     private let silence = MP4Joiner.silence(for: 2)!
 
     /// Everything has to come out unchanged, and picture and sound have to stay as far apart as they were.
-    private func check(_ film: MP4Film, _ clips: [Clip], _ name: String = "", within: Double = 0.0001, line: UInt = #line) throws {
+    private func check(_ film: MP4Film, _ clips: [Clip], _ name: String = "", within: Double = 0.0001, edits: [Int] = [1, 1], line: UInt = #line) throws {
         let (picture, sound) = (film.tracks[0], film.tracks[1]), pictures = clips.flatMap(\.pictures), moments = clips.flatMap(\.sounds), heard = sound.data.indices.filter { sound.data[$0] != silence }
         XCTAssertEqual(picture.data, pictures.map(\.inMP4), name, line: line)
         XCTAssertEqual(picture.isKey, pictures.map(\.isKey), name, line: line)
         XCTAssertEqual(heard.map { sound.data[$0] }, moments.map(\.data), name, line: line)
-        XCTAssertEqual(film.tracks.map(\.edits.count), [1, 1], "\(name): players don’t agree on what several stretches mean", line: line)
+        XCTAssertEqual(film.tracks.map(\.edits.count), edits, "\(name): players don’t agree on what several stretches mean", line: line)
         XCTAssertEqual(picture.shown.min()!, 0, accuracy: 0.0001, name, line: line)
         var p = 0, s = 0, end = 0.0
         for clip in clips {
@@ -186,7 +186,9 @@ final class TransportTests: XCTestCase {
         var all = Data(), turns: [Int] = []
         for (clip, clock) in zip(clips, clocks) {
             if !all.isEmpty { turns.append(all.count) }
-            all += clip.cut(0..<1).loose(Int64(clock * 90_000)) + clip.cut(1..<10).loose(nil)
+            all += clip.cut(0..<1).loose(Int64(clock * 90_000))
+            let rest = clip.cut(1..<10)
+            if !rest.sounds.isEmpty { all += rest.loose(nil) }
         }
         return (all, turns)
     }
@@ -202,6 +204,40 @@ final class TransportTests: XCTestCase {
             // If only one of them knows, both go by their clocks, as if nobody had said anything. They have to stay together.
             let one = try joined(eye.data, ear.data, turns: [eye.turns]), none = try joined(eye.data, ear.data)
             XCTAssertEqual(one.tracks.map(\.shown), none.tracks.map(\.shown), "\(jump) s")
+        }
+    }
+
+    /// The same with an advert that has no sound. The film's sound can come first after it, and isn't part of the advert.
+    func testASilentAdvertAtATurn() throws {
+        let film = Clip(seconds: 6, seed: 6)
+        var quiet = Clip(seconds: 3, seed: 5)
+        quiet.sounds = []
+        for lead in [0, 90_000] as [Int64] {
+            for jump in [-0.8, 2, 11, 600] {
+                let parts = [film.cut(0..<3), quiet, film.cut(3..<6)], both = stitched(parts, [10, 2, 5 + jump]) { $0.lead = lead }
+                try check(joined(both.data, turns: [both.turns]), parts, "\(jump) s, \(lead)")
+            }
+            let front = stitched([quiet, film], [1, 1]) { $0.lead = lead }
+            try check(joined(front.data, turns: [front.turns]), [quiet, film], "in front, \(lead)", edits: [1, 2]) // nothing at all until it begins
+        }
+    }
+
+    /// Any clips one after the other, each with a clock of its own. Whoever watches it must not notice where one ends.
+    func testAnyClipsInAnyOrder() throws {
+        var g = Generator(seed: 23)
+        for round in 0..<30 {
+            var clips: [Clip] = [], clocks: [Double] = [], clock = 20.0
+            for n in 0..<Int.random(in: 2...5, using: &g) {
+                let seconds = Int.random(in: 1...3, using: &g)
+                clips.append(Clip(seconds: seconds, seed: UInt64(round * 10 + n), settings: Bool.random(using: &g) ? Clip.usual : Clip.large))
+                clocks.append(clock)
+                clock = max(1, clock + Double(seconds) + [-0.9, -0.6, 0.6, 3, 12, 19, 25, 4000, -8, -90].randomElement(using: &g)!)
+            }
+            let eye = stitched(clips, clocks, hasSound: false), ear = stitched(clips, clocks, hasPicture: false), tagged = loose(clips, clocks), what = "\(clips.map { $0.pictures.count / 30 }) at \(clocks)"
+            for sound in [ear, tagged] { try check(joined(eye.data, sound.data, turns: [eye.turns, sound.turns]), clips, what) }
+            for n in clips.indices.dropFirst() where Bool.random(using: &g) { clips[n].sounds = [] }
+            let both = stitched(clips, clocks) { $0.lead = Int64(round % 2) * 90_000 }
+            try check(joined(both.data, turns: [both.turns]), clips, what)
         }
     }
 
