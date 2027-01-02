@@ -53,13 +53,15 @@ final class Goodbye {
     }
 
     private func countDown(to action: WhenDone) {
-        windows.countDown(to: action) { [unowned self] go in
+        // If macOS had to ask for its permission now, it would wait until somebody comes back, with the Mac on all night. Going to sleep is always allowed.
+        let end = action == .shutDown && !Power.mayShutDown() ? .sleep : action
+        windows.countDown(to: end) { [unowned self] go in
             // Something new may have begun within the last second.
             let wasAskedFor = state == .soon(action), isBusy = center.isBusy
-            if go, !isBusy, action == .shutDown { return shutDown() }
+            if go, !isBusy, end == .shutDown { return shutDown() }
             state = .nothing
             guard go else { return }
-            if isBusy { center.postpone(wasAskedFor ? action : nil) } else if action == .sleep { Power.sleep() } else { Power.quit() }
+            if isBusy { center.postpone(wasAskedFor ? action : nil) } else if end == .sleep { Power.sleep() } else { Power.quit() }
         }
     }
 
