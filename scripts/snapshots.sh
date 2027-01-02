@@ -13,6 +13,11 @@ take() { # light or dark, and a port of its own
   node scripts/demo-server.mjs "$PORT" & local SERVER=$!; sleep 0.4
   # Without an engine of its own, the app would fetch one from GitHub, which are 50 MB each time.
   mkdir -p "$T/$A"; echo "{\"folder\":\"$T/$A/Downloads\",\"showMenuBarIcon\":false,\"updatesEngine\":false}" > "$T/$A/settings.json"
+  # Half of the data limit has been used up, a moment ago. The date counts from 2001.
+  if [ "$PART" = fields ]; then
+    echo "{\"folder\":\"$T/$A/Downloads\",\"showMenuBarIcon\":false,\"updatesEngine\":false,\"limitOn\":true,\"quota\":{\"isOn\":true,\"bytes\":10000000000,\"hours\":24}}" > "$T/$A/settings.json"
+    echo "{\"began\":$(($(date +%s) - 978307200)),\"used\":5000000000}" > "$T/$A/data-use.json"
+  fi
   DOWNPOUR_APPEARANCE=$A DOWNPOUR_ONLY="$PART" DOWNPOUR_PASTEBOARD="downpour-pictures-$$-$A" DOWNPOUR_HOME="$T/$A" DOWNPOUR_SNAPSHOTS="$OUT" DOWNPOUR_DEMO=http://127.0.0.1:$PORT "$T/Downpour.app/Contents/MacOS/Downpour" 2>/dev/null
   kill $SERVER; wait $SERVER 2>/dev/null || true; rm -rf "${T:?}/$A"
 }
