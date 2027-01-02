@@ -812,11 +812,29 @@ final class ParsingTests: XCTestCase {
         for (kind, sum) in sums {
             let real = try await kind.compute(file)
             XCTAssertEqual(real, sum)
-            let found = Checksum.find(in: "SHA256 (thing.iso) = \(sum.uppercased())  thing.iso")
-            XCTAssertEqual(found?.kind, kind)
-            XCTAssertEqual(found?.value, sum)
+            for text in ["SHA256 (thing.iso) = \(sum.uppercased())  thing.iso", sum, " \(sum).\n", "sha256:\(sum)", "\\\(sum) *thing.iso", "校验码：\(sum)，", "https://example.com/thing.iso?sum=\(sum)"] {
+                let found = Checksum.find(in: text, for: "thing.iso")
+                XCTAssertEqual(found?.kind, kind, text)
+                XCTAssertEqual(found?.values, [sum], text)
+            }
         }
-        XCTAssertNil(Checksum.find(in: "no sums here, deadbeef"))
+        XCTAssertNil(Checksum.find(in: "no sums here, deadbeef", for: "thing.iso"))
+    }
+
+    /// Websites have one list for all their files, and people copy the whole of it.
+    func testChecksumsOfSeveralFiles() {
+        let own = String(repeating: "ba7816bf", count: 8), fog = String(repeating: "a1b2c3d4", count: 8), hail = String(repeating: "0f1e2d3c", count: 8), md5 = "900150983cd24fb0d6963f7d28e17f72"
+        for text in ["\(fog)  fog.iso\n\(own)  rain.iso\n\(hail)  rain.iso.zsync\n", "\(fog) *big-rain.iso\n\(own) *./RAIN.iso\n", "SHA256 (fog.iso) = \(fog)\nSHA256 (rain.iso) = \(own)\n", "rain.iso: \(own)\r\nfog.iso: \(fog)",
+                     // What belongs to an address or to a name is none.
+                     "https://example.com/d41d8cd98f00b204e9800998ecf8427e/rain.iso sha256 \(own)", "rain-\(hail).iso \(own)", "\(hail).iso\n\(own)",
+                     // Of several for one file, the one that says most.
+                     "MD5: \(md5)\nSHA-256: \(own)", "\(md5)  fog.iso\n\(md5)  rain.iso\n\(fog)  fog.iso\n\(own)  rain.iso"] {
+            let found = Checksum.find(in: text, for: "rain.iso")
+            XCTAssertEqual(found?.kind, .sha256, text); XCTAssertEqual(found?.values, [own], text)
+        }
+        // Nobody can say which one is meant.
+        for text in ["\(fog)  fog.iso\n\(own)  drizzle.iso", "fog.iso\n\(fog)\nrain.iso\n\(own)", "\(own)  rain.iso\n\(fog)  rain.iso"] { XCTAssertEqual(Checksum.find(in: text, for: "rain.iso")?.values, [own, fog], text) }
+        XCTAssertNil(Checksum.find(in: "https://example.com/d41d8cd98f00b204e9800998ecf8427e/rain.iso", for: "rain.iso"))
     }
 
     func testHostilePlaylists() async {
