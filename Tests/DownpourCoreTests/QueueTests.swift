@@ -118,6 +118,19 @@ final class QueueTests: XCTestCase {
         XCTAssertTrue(d.record.error?.message.contains("larger than your data limit") == true, "\(String(describing: d.record.error))")
     }
 
+    /// What has been started by hand goes on after the limit, although it is from a queue that isn't at work.
+    func testTheEndOfTheDataLimit() async throws {
+        let server = try serving(3_000_000, speed: 200_000), c = center { $0.quota.isOn = true; $0.quota.bytes = 50_000 }
+        let list = add(c, server, 2)
+        c.enqueue(list)
+        c.begin(list[0]) // “Try again”
+        try await wait("the limit") { c.dataLimitUntil != nil && c.active.isEmpty }
+        XCTAssertTrue(list[0].record.waitsForData && !list[1].record.waitsForData)
+        c.liftDataLimit()
+        XCTAssertEqual(list.map(\.status), [.running, .queued])
+        XCTAssertFalse(c.isRunning(queue: Queue.main))
+    }
+
     // MARK: Whoever stops something hasn't waited for the end
 
     func testNothingFollowsFromWhatSomebodyStops() async throws {

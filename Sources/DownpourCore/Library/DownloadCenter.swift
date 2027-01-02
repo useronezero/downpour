@@ -149,10 +149,13 @@ public final class DownloadCenter {
         // Older versions haven't noted down which queues were at work.
         let atWork = notes?.running ?? Set(list.filter(\.record.inQueue).map(\.record.queue)), goOn = atWork.subtracting(over)
         guard settings.resumeAtLaunch else { return pausedQueues.formUnion(goOn.subtracting(runningQueues)) }
-        // Somebody can have started one by hand whose queue wasn't at work. But what has to begin again does that with its queue.
-        list.filter { !$0.record.inQueue || !atWork.union(over).contains($0.record.queue) && $0.resumable != false }.forEach(begin)
+        list.filter { isOnItsOwn($0, atWork.union(over)) }.forEach(begin)
         goOn.forEach(run)
     }
+
+    /// Whether it goes on by itself, and not when its queue does. Somebody can have started one by hand while its queue wasn't at work. But what would
+    /// have to begin again does that with its queue.
+    private func isOnItsOwn(_ d: Download, _ atWork: Set<String>) -> Bool { !d.record.inQueue || !atWork.contains(d.record.queue) && d.resumable != false }
 
     /// What the queues were doing when the list was last saved.
     private struct QueueNotes: Codable {
@@ -1296,7 +1299,7 @@ public final class DownloadCenter {
         dataLimitUntil = nil
         for d in downloads where d.record.waitsForData {
             d.record.waitsForData = false
-            if !d.record.inQueue { begin(d) }
+            if isOnItsOwn(d, runningQueues) { begin(d) }
         }
         runningQueues.forEach(advance)
         dirty = true
