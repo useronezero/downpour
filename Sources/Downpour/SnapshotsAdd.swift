@@ -207,8 +207,60 @@ extension Snapshots {
         w.showSettings(.links); await wait()
         for _ in 0..<20 where w.open["settings"]?.attachedSheet == nil { _ = await voices(in: w.open["settings"]?.contentView, pressing: "Set up Real-Debrid") }
         await quits("and while it waits for the key of a link service", w.open["settings"])
-        // Now it does, with that still open.
+
+        // Downpour itself says that a file couldn't be moved, and nobody is there. Only what opens by way of the run loop leaves the rest of the app alone.
+        func alert() async -> NSWindow? {
+            RunLoop.main.perform { MainActor.assumeIsolated { _ = w.asks("“rain.zip” is still in Downloads.", "The other disk is full.", yes: "Show in Finder", no: "OK") } }
+            for _ in 0..<50 where NSApp.modalWindow == nil { await wait(0.1) }
+            return NSApp.modalWindow
+        }
+        var alone = await alert(), before = asked
+        // Before a Mac shuts down, every app gets this. Here it never leaves this one.
+        let event = NSAppleEventDescriptor(eventClass: AEEventClass(kCoreEventClass), eventID: AEEventID(kAEQuitApplication), targetDescriptor: .currentProcess(), returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID))
+        var reply = AppleEvent()
+        if let event = event.aeDesc { NSAppleEventManager.shared().dispatchRawAppleEvent(event, withRawReply: &reply, handlerRefCon: UnsafeMutableRawPointer(bitPattern: 1)!) }
+        for _ in 0..<50 where asked == before { await wait(0.1) }
+        await check("macOS can also end it behind an alert, such as before the Mac shuts down", alone != nil && NSApp.modalWindow === alone && asked == before + 1, (alone as Any, asked - before))
+
+        // Whoever is there after all can still say no, with a click or with Escape. The alert is gone as soon as quitting has been refused, so there has to be another one.
+        await wait(0.5); if NSApp.modalWindow == nil { alone = await alert() }
+        var answer: Bool?
+        func place(of button: String, in window: NSWindow) async -> NSPoint? {
+            _ = await voices(in: window.contentView); var found: NSRect?
+            func look(at thing: Any, _ depth: Int) {
+                guard depth < 20, let thing = thing as? NSObject else { return }
+                func ask(_ what: String) -> Any? { let s = NSSelectorFromString("accessibility" + what); return thing.responds(to: s) ? thing.perform(s)?.takeUnretainedValue() : nil }
+                if ask("Role") as? String == "AXButton", [ask("Label"), ask("Title")].contains(where: { $0 as? String == button }) { found = (thing as? NSAccessibilityElementProtocol)?.accessibilityFrame() }
+                (ask("Children") as? [Any] ?? []).forEach { look(at: $0, depth + 1) }
+            }
+            if let view = window.contentView { look(at: view, 0) }
+            return found.map { window.convertPoint(fromScreen: NSPoint(x: $0.midX, y: $0.midY)) }
+        }
+        w.countDown(to: .quit) { answer = $0 }; await wait(0.4)
+        if let panel = w.open["power"], let button = await place(of: "Stay open", in: panel) { await Hands(panel).click(button); for _ in 0..<30 where answer == nil { await wait(0.1) } } else { print("FAIL no button") }
+        await check("somebody who is there can still say no, whatever else is open", answer == false && w.countdown == nil && alone != nil && NSApp.modalWindow === alone, (answer as Any, NSApp.modalWindow as Any)); w.stopCountdown()
+        before = asked; Power.quit()
+        for _ in 0..<50 where asked == before { await wait(0.1) }
+        await check("and if nobody does, Downpour can end itself", alone != nil && asked == before + 1, asked - before)
+
+        // What can't go on later is still asked about.
+        func escape() { NSApp.modalWindow.map { NSApp.postEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: $0.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)!, atStart: false) } }
         method_setImplementation(m, real)
+        let whole = c.add(offer("/whole?size=90000000&pace=0.1", "source.zip")); c.begin(whole)
+        for _ in 0..<100 where w.atStake.isEmpty { await wait(0.1) }
+        if NSApp.modalWindow == nil { alone = await alert() }
+        Power.quit(); for _ in 0..<50 where NSApp.modalWindow == nil || NSApp.modalWindow === alone { await wait(0.1) }
+        await check("with something to lose, it still asks", !w.atStake.isEmpty && alone != nil && NSApp.modalWindow != nil && NSApp.modalWindow !== alone, (w.atStake.count, NSApp.modalWindow as Any))
+        for _ in 0..<5 where NSApp.modalWindow != nil { escape(); await wait(0.5) }
+        await check("and goes on if that is the answer", NSApp.modalWindow == nil && whole.isRunning, (NSApp.modalWindow as Any, whole.status)); c.remove([whole], deleteFiles: true); await wait(0.5)
+
+        answer = nil
+        w.countDown(to: .quit) { answer = $0 }; await wait(0.4)
+        if let panel = w.open["power"] { await Hands(panel).press("\u{1b}", 53) }
+        await check("Escape also means no, once that window has been clicked", answer == false && w.countdown == nil, answer as Any); w.stopCountdown()
+
+        // Now it does, with an alert and the sheet still open.
+        _ = await alert()
         Power.quit()
         for _ in 0..<300 { await wait(0.1) }
         print("FAIL it is still here")

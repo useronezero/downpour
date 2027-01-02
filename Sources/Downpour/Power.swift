@@ -4,8 +4,8 @@ import IOKit.pwr_mgt
 
 enum Power {
     /// Quitting waits for downloads to be put away, which can't happen while a task on the main queue is what
-    /// asked for it. Going through the run loop gets out of the way first.
-    @MainActor static func quit() { NSApp.perform(#selector(NSApplication.terminate(_:)), with: nil, afterDelay: 0) }
+    /// asked for it. Going through the run loop gets out of the way first. An alert that nobody answers is no reason to wait.
+    @MainActor static func quit() { NSApp.perform(#selector(NSApplication.terminate(_:)), with: nil, afterDelay: 0, inModes: [.default, .modalPanel]) }
 
     static func sleep() {
         if Trace.isOn { return Trace.note("sleep") }
@@ -32,13 +32,13 @@ enum Power {
         }
     }
 
-    // MARK: Is anybody there?
     /// - Parameter asking: whether macOS may ask somebody if it doesn't know. That can take as long as they like.
     static func mayShutDown(asking: Bool = false) -> Bool {
         if UserDefaults.isTest { return ProcessInfo.processInfo.environment["DOWNPOUR_MAY_SHUT_DOWN"] != "no" }
         return AEDeterminePermissionToAutomateTarget(loginWindow.aeDesc, AEEventClass(kCoreEventClass), AEEventID(kAEShutDown), asking) == noErr
     }
 
+    // MARK: Is anybody there?
 
     /// Whether nobody has touched this Mac for five minutes, and no other app wants it to stay awake.
     static var isUnused: Bool {

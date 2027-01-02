@@ -38,7 +38,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         center.desk.onChange = { [weak browser] in DispatchQueue.main.async { MainActor.assumeIsolated { browser?.sendSettings() } } }
         center.onReady = { [unowned self] d, info in browser.ready(d, info) }
         center.onAdded = { Clipboard.took($0) }
-        center.onFailed = { [unowned self] d, _ in if !browser.failed(d), !center.isInBatch(d) { windows.failed(d); regret(d) } }
+        center.onFailed = { [unowned self] d, _ in if !browser.failed(d), !center.isInBatch(d), !windows.failed(d) { regret(d) } }
         center.onFinished = { [unowned self] d in
             if !center.isInBatch(d) { return celebrate(d) }
             // Whoever has opened the window of one of them sees it there.
@@ -114,7 +114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Without a window that says it, nobody would know.
     private func regret(_ d: Download) {
-        guard !d.isProvisional, !windows.isInFinder(d), windows.open["card-\(d.id)"] == nil else { return }
+        guard !d.isProvisional, !windows.isInFinder(d), !windows.isInView(d) else { return }
         say("\(d.record.name) \(d.progress.flatMap { $0 >= 0.01 ? Words.percent($0) : nil }.map { "stopped at \($0)" } ?? "couldn’t be downloaded")", Words.problem(d) ?? "", about: d)
     }
 
