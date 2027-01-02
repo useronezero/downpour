@@ -62,6 +62,12 @@ final class SegmentMapTests: XCTestCase {
                     let before = map.received
                     map.reopen(a..<b, last: count)
                     XCTAssertEqual(before - map.received, min(count, b - a)); XCTAssertFalse(map.holds(b - 1..<b)); assertSound(map)
+                } else if Int.random(in: 0..<400, using: &random) == 0 {
+                    // Nobody knows whether it is still the same file, so the last bytes of what is complete come again.
+                    let before = map
+                    map.doubtAll(last: Int64.random(in: 1...9000, using: &random))
+                    XCTAssertLessThanOrEqual(map.received, before.received); assertSound(map); XCTAssertFalse(map.segments.contains { $0.isDone && $0.owner == nil })
+                    for s in map.segments where s.owner == nil && s.written > s.start { XCTAssertTrue(before.holds(s.start..<s.written)) }
                 } else if Int.random(in: 0..<80, using: &random) == 0 {
                     let before = map.received
                     map.divide(into: Int.random(in: 1...12, using: &random), minSplit: 4096)

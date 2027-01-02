@@ -89,6 +89,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     private var quickAnswerTimes: [Double] = []
     /// Since when only web pages have come in place of the file.
     private var politeSince: Double?
+    /// Another version of the file than ours, if that is all that there has been lately: how often in a row, and since when.
+    private var otherVersion: (said: ResourceInfo, times: Int, since: Double)?
     private var everAnswered = false
     /// Whether the name that asks first has got the file before, and whether that one has only been hung up on this time.
     private var isNameGood = false, wasHungUpOn = false
@@ -737,15 +739,27 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         if validated {
             // Mirrors behind one name often disagree about ETags for identical files, so an ETag
             // alone doesn't disqualify a connection. A different date as well does.
-            if let info, info.differs(from: candidate, lenient: true) { c.failure = .network("A mirror has a different version of the file."); return false }
+            if let info, isOther(candidate, than: info, lenient: true) { c.failure = refused(candidate); return false }
         } else {
-            if let saved, ResourceInfo(saved).differs(from: candidate, lenient: options.ignoresDates) { c.failure = .fileChanged; return false }
+            if let saved, isOther(candidate, than: ResourceInfo(saved)) { c.failure = .fileChanged; return false }
             c.failure = reopen(candidate, size: expected)
             guard c.failure == nil else { return false }
         }
         ranges = .yes
         succeeded(c)
         return true
+    }
+
+    /// Whether the server says that this is another version of the file. Many make up an ETag out of the date and the size, so both are new when somebody has
+    /// only put the same file there again. The user can say so, and then only the size counts, and what is compared where the parts meet.
+    private func isOther(_ now: ResourceInfo, than known: ResourceInfo, lenient: Bool = false) -> Bool { !options.ignoresDates && known.differs(from: now, lenient: lenient) }
+
+    /// Somebody has got another version than the others. Where several servers share a name, the right one has its turn again before long. But if nobody gets
+    /// anything else any more, the file has been replaced, and it is for the user to say whether it goes on.
+    private func refused(_ other: ResourceInfo) -> DownloadError {
+        let now = monotonicNow(), before = otherVersion.flatMap { $0.said.etag == other.etag && $0.said.lastModified == other.lastModified ? $0 : nil }
+        otherVersion = (other, (before?.times ?? 0) + 1, before?.since ?? now)
+        return receiving == 0 && otherVersion!.times > 8 && now - otherVersion!.since > options.stallTimeout / 2 ? .fileChanged : .network("A mirror has a different version of the file.")
     }
 
     /// Whether this can't be the file of which an earlier try has brought a part.
@@ -771,7 +785,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         let isPage = Self.isPage(candidate.mime) && !Self.isPage(info?.mime) && !spec.url.isPageItself
 
         // It was never more than a hope that this could go on, or hardly anything is lost. So it begins again, and this is already the beginning.
-        if !validated, let old = saved, old.isProven.map({ !$0 }) ?? (old.map.received < 4 << 20), !isPage, candidate.total == old.map.total, !ResourceInfo(old).differs(from: candidate, lenient: options.ignoresDates) {
+        if !validated, let old = saved, old.isProven.map({ !$0 }) ?? (old.map.received < 4 << 20), !isPage, candidate.total == old.map.total, !isOther(candidate, than: ResourceInfo(old)) {
             removeSavedState()
             saved = nil
             lock.withLock { map = nil }
@@ -821,7 +835,13 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     private func reopen(_ candidate: ResourceInfo, size: Int64) -> DownloadError? {
         do {
             let opened = try PartFile(url: partURL, size: size, startOver: false)
-            lock.withLock { file = opened; if map != nil { Self.keepTogether(&map!, in: opened, options) } }
+            // What was complete before the pause has no neighbours to compare it with any more. So unless the server says that this is still the same file, somebody has to look.
+            let isSame = saved.map { $0.etag != nil && $0.etag == candidate.etag || $0.lastModified != nil && $0.lastModified == candidate.lastModified } ?? false
+            lock.withLock {
+                file = opened
+                if !isSame { map?.doubtAll(last: Self.overlap) }
+                if map != nil { Self.keepTogether(&map!, in: opened, options) }
+            }
         } catch { return DownloadError(error) }
         let candidate = signed(candidate)
         info = candidate
@@ -860,6 +880,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         // Whoever has dialled ahead was only a part of the way there. It takes others at least as long, and probably longer.
         if c.wasOpen { quickAnswerTimes = quickAnswerTimes.suffix(19) + [took] } else if !c.cameAhead || took > Self.usual(answerTimes) { answerTimes = answerTimes.suffix(19) + [took] }
         politeSince = nil
+        otherVersion = nil
         phase = .downloading
         if receiving + 1 > proven {
             proven = receiving + 1
