@@ -186,6 +186,41 @@ final class StreamTests: XCTestCase {
         XCTAssertEqual(looks, 3)
     }
 
+    private func manifest(_ seconds: String, _ inside: String = "duration='4'/>") -> PageServer.Reply {
+        .init(type: "application/dash+xml", body: Data("<MPD mediaPresentationDuration='PT\(seconds)S'><Period><AdaptationSet mimeType='video/mp4'><SegmentTemplate timescale='30' startNumber='0' initialization='head.mp4' media='$Number$.m4s' \(inside)<Representation id='v' bandwidth='9'/></AdaptationSet></Period></MPD>".utf8))
+    }
+
+    /// Some manifests only say how long a piece is. Picture and sound hardly ever end at the very same moment, so one of them can have a piece less than it seems.
+    func testAPieceThatWasNeverThere() async throws {
+        let film = Clip(seed: 7), whole = try joined(film), folder = home!
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for status in [404, 403, 410] {
+                let server = try PageServer(film.replies(at: "film").merging(["/film/m.mpd": manifest("1.65"), "/film/12.m4s": .init(body: Data("no".utf8), status: status)]) { $1 }), url = server.base.appendingPathComponent("film/m.mpd")
+                group.addTask {
+                    let job = StreamDownload(spec: RequestSpec(url: url), source: .dash(manifest: url, video: "v", audio: nil), work: folder.appendingPathComponent("\(status)")), file = try await job.run()
+                    XCTAssertEqual(try Data(contentsOf: file), whole, "\(status)")
+                    XCTAssertNil(job.snapshot().note, "\(status): nothing is missing")
+                    XCTAssertTrue(server.requests.contains("/film/12.m4s"), "it could have been there")
+                }
+            }
+            try await group.waitForAll()
+        }
+    }
+
+    /// Earlier versions sometimes counted one piece more. What they have begun goes on all the same.
+    func testGoingOnWithOnePieceLess() async throws {
+        let film = Clip(seed: 10), work = home.appendingPathComponent("work"), server = try PageServer(film.replies(at: "film").merging(film.replies(at: "old", until: 8)) { a, _ in a }.merging(["/old/m.mpd": manifest("1.6", "><SegmentTimeline><S t='0' d='4' r='12'/></SegmentTimeline></SegmentTemplate>"), "/film/m.mpd": manifest("1.6")]) { $1 })
+        func job(_ folder: String) -> StreamDownload { let url = server.base.appendingPathComponent(folder + "/m.mpd"); return StreamDownload(spec: RequestSpec(url: url), source: .dash(manifest: url, video: "v", audio: nil), work: work) }
+        let first = job("old")
+        first.start()
+        let there = Int64((0..<8).reduce(film.files["head.mp4"]!.count) { $0 + film.files["\($1).m4s"]!.count })
+        try await see("what there is") { first.snapshot().received >= there }
+        await withCheckedContinuation { c in first.stop { c.resume() } }
+        let file = try await job("film").run()
+        XCTAssertEqual(try Data(contentsOf: file), try joined(film))
+        XCTAssertEqual(server.requests.count { $0.hasPrefix("/film/") && $0.hasSuffix(".m4s") }, 5, "four that were missing, and one to compare")
+    }
+
     /// The opening of a video says how the rest is packed. With that of another quality, the whole film would be rubbish.
     func testAnotherQualityAfterABadStart() async throws {
         let large = Clip(seed: 4), small = Clip(seed: 5, width: 640), server = try PageServer(large.replies(at: "large", until: 0).merging(small.replies(at: "small")) { a, _ in a })

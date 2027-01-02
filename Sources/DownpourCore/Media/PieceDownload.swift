@@ -66,8 +66,8 @@ final class PieceDownload: PartJob, @unchecked Sendable {
 
     /// How many pieces the server didn't have, and of how many.
     var lost: (Int, of: Int) { lock.withLock { (pieces.indices.reduce(0) { $0 + lost(in: $1) }, pieces.joined().count) } }
-    /// With the lock.
-    private func lost(in t: Int) -> Int { pieces[t].count { $0 == .missing } }
+    /// Without a guess that was wrong. With the lock.
+    private func lost(in t: Int) -> Int { zip(pieces[t], parts[t]).count { $0 == .missing && !$1.isGuess } }
     private func mostLost(in t: Int) -> Int { max(1, parts[t].count / 100) }
 
     func setConnections(_ count: Int) { lock.withLock { connections = count } }
@@ -127,10 +127,12 @@ final class PieceDownload: PartJob, @unchecked Sendable {
 
     /// What has to be the same for the pieces of an earlier run to be of any use. Their addresses are no help: many sites give
     /// out new ones every time.
-    private func layout(_ t: Int) -> String {
+    /// - Parameter isOld: as earlier versions wrote it when they had counted one piece too many.
+    private func layout(_ t: Int, isOld: Bool = false) -> String {
+        let parts = parts[t] + (isOld ? parts[t].suffix(1) : [])
         var hash = SHA256()
-        for p in parts[t] { hash.update(data: Data("\(p.duration) \(p.range?.lowerBound ?? 0) \(p.range?.upperBound ?? 0) \(p.isHead)\n".utf8)) }
-        return "\(tracks[t].container) \(parts[t].count) " + hash.finalize().prefix(8).map { String(format: "%02x", $0) }.joined()
+        for p in parts { hash.update(data: Data("\(p.duration) \(p.range?.lowerBound ?? 0) \(p.range?.upperBound ?? 0) \(p.isHead)\n".utf8)) }
+        return "\(tracks[t].container) \(parts.count) " + hash.finalize().prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
     /// Finds out what an earlier run has left behind.
@@ -140,7 +142,7 @@ final class PieceDownload: PartJob, @unchecked Sendable {
             let layout = layout(t), noted = (try? String(contentsOf: ledger(t), encoding: .utf8)) ?? ""
             // Without its end, a line may be cut off.
             var lines = noted.split(separator: "\n", omittingEmptySubsequences: false).dropLast().map(String.init)
-            if lines.first != layout {
+            if lines.first != layout, parts[t].last?.isGuess != true || lines.first != self.layout(t, isOld: true) {
                 if !noted.isEmpty || Self.size(file(t)) != nil { try clear(t) }
                 lines = []
             }
@@ -368,14 +370,14 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     }
 
     /// Whether only so few fail again and again that one could do without them. With the lock.
-    private func areFew(in t: Int) -> Bool { lost(in: t) + trouble.count { $0.key.track == t && $0.value.tries > 3 } <= mostLost(in: t) }
+    private func areFew(in t: Int) -> Bool { lost(in: t) + trouble.count { $0.key.track == t && $0.value.tries > 3 && !parts[t][$0.key.index].isGuess } <= mostLost(in: t) }
     /// Whether no more is missing than that, in any of the tracks. With the lock.
-    private var isNearlyDone: Bool { pieces.indices.allSatisfy { t in pieces[t].count { Self.sum([$0]) == 0 } <= mostLost(in: t) } }
+    private var isNearlyDone: Bool { pieces.indices.allSatisfy { t in zip(pieces[t], parts[t]).count { Self.sum([$0]) == 0 && !$1.isGuess } <= mostLost(in: t) } }
 
     /// One lost piece is a small jump in the picture. Many means something is wrong. With the lock.
     private func goWithout(_ place: Place, or error: Error) throws {
         guard pieces[place.track][place.index] == .waiting else { return } // somebody else has it by now
-        guard lost(in: place.track) < mostLost(in: place.track) else { throw error }
+        guard parts[place.track][place.index].isGuess || lost(in: place.track) < mostLost(in: place.track) else { throw error }
         pieces[place.track][place.index] = .missing
         trouble[place] = nil
         left -= 1

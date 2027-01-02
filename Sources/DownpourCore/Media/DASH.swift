@@ -77,8 +77,12 @@ public struct DASHManifest {
         }
         for (n, i) in clear.enumerated() where line.count > 1 {
             var parts = Array(feature[n].parts.prefix(1))
-            // A piece at the border can be in both.
-            for period in line { let last = parts.last; parts += period[n].parts.dropFirst().drop { $0 == last } }
+            // A piece at the border can be in both. What one of them only guesses, the next one knows.
+            for period in line {
+                let next = period[n].parts.dropFirst()
+                if let a = parts.last, let b = next.first, (a.url, a.isHead) == (b.url, b.isHead), a.range == b.range { parts.removeLast() }
+                parts += next
+            }
             representations[i].parts = parts
         }
         isPartial = lengths.reduce(0, +) * 0.9 > duration
@@ -211,29 +215,31 @@ public struct DASHManifest {
 
         var parts: [StreamPlan.Part] = []
         if let start = attribute("initialization"), let url = expand(start, number: 0, time: 0) { parts.append(.init(url: url, isHead: true)) }
+        // For a computer, 18.018 / 2.002 is a little more than 9. But no piece lasts only a few milliseconds.
+        let seconds = duration - 0.005
 
         if let timeline = templates.reversed().compactMap({ $0.all("SegmentTimeline").first }).first {
             var now: Int64 = 0, number = first
             let entries = timeline.all("S")
-            let end = (Int64(checked: (duration * timescale).rounded(.up)) ?? 0).plus(time(attribute("presentationTimeOffset")) ?? 0)
+            let end = (Int64(checked: (seconds * timescale).rounded(.up)) ?? 0).plus(time(attribute("presentationTimeOffset")) ?? 0)
             for (i, s) in entries.enumerated() {
                 if let t = time(s.value("t")) { now = t }
                 guard let d = time(s.value("d")), d > 0 else { continue }
                 var repeats = Int(s.value("r") ?? "") ?? 0
+                let isOpen = repeats < 0 && i + 1 == entries.count
                 if repeats < 0 { // "until the next entry"
                     let until = i + 1 < entries.count ? time(entries[i + 1].value("t")) ?? end : end
                     repeats = max(0, Int(until.plus(-now) / d + (until.plus(-now) % d > 0 ? 1 : 0)) - 1)
                 }
-                for _ in 0...min(repeats, most) where parts.count < most {
-                    if let url = expand(media, number: number, time: now) { parts.append(.init(url: url, duration: Double(d) / timescale)) }
+                for n in 0...min(repeats, most) where parts.count < most {
+                    if let url = expand(media, number: number, time: now) { parts.append(.init(url: url, duration: Double(d) / timescale, isGuess: isOpen && n == repeats)) }
                     now = now.plus(d); number += 1
                 }
             }
         } else if let d = attribute("duration").flatMap(Double.init)?.within(0...1e12), d > 0 {
-            let length = d / timescale
-            let count = Int((duration / length).rounded(.up).within(0...Double(most)))
+            let length = d / timescale, count = duration > 0 ? Int((seconds / length).rounded(.up).within(1...Double(most))) : 0
             for i in 0..<count {
-                if let url = expand(media, number: first + i, time: Int64(Double(i) * d)) { parts.append(.init(url: url, duration: length)) }
+                if let url = expand(media, number: first + i, time: Int64(Double(i) * d)) { parts.append(.init(url: url, duration: length, isGuess: i == count - 1)) }
             }
         }
         return parts

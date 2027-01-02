@@ -31,6 +31,8 @@ struct StreamPlan: Equatable {
         var duration: Double = 0
         /// The playlist had it in it, so there is nothing to fetch.
         var bytes: Data?
+        /// Nobody has said how many pieces there are. Going by how long it all lasts there should be this one, but it may not exist.
+        var isGuess = false
         /// Says how to read what follows, which is worth nothing without it.
         var isHead = false
     }

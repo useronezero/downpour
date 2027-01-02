@@ -191,6 +191,24 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(MediaInspector.label(height: 2160, width: 3840, fps: nil), "4K")
     }
 
+    /// A manifest can say how long the film is, and how long a piece, but not how many there are. For a computer, 18.018 / 2.002 is a little more than 9.
+    func testHowManyPiecesThereAre() throws {
+        func read(_ periods: [(seconds: String, template: String, timeline: String)]) throws -> [StreamPlan.Part] {
+            let list = periods.map { "<Period duration='PT\($0.seconds)S'><AdaptationSet mimeType='video/mp4'><SegmentTemplate initialization='i' media='$Number$' \($0.template)>\($0.timeline)</SegmentTemplate><Representation id='v' bandwidth='9'/></AdaptationSet></Period>" }
+            return try DASHManifest(Data("<MPD>\(list.joined())</MPD>".utf8), base: URL(string: "https://x.com/a.mpd")!).video[0].parts
+        }
+        func count(_ seconds: String, _ template: String, _ timeline: String = "") throws -> Int { try read([(seconds, template, timeline)]).count - 1 }
+        for (seconds, length, expected) in [("6.006", 2002, 3), ("18.018", 2002, 9), ("600.6", 2002, 300), ("10", 2000, 5), ("10.5", 2000, 6), ("10.021", 2000, 6), ("0.5", 2000, 1), ("0.001", 2000, 1), ("0", 2000, 0)] {
+            XCTAssertEqual(try count(seconds, "timescale='1000' duration='\(length)'"), expected, seconds)
+            XCTAssertEqual(try count(seconds, "timescale='90000'", "<SegmentTimeline><S t='0' d='\(length * 90)' r='-1'/></SegmentTimeline>"), max(1, expected), "\(seconds), up to the end")
+        }
+        for n in 1...300 { XCTAssertEqual(try count(String(format: "%.3f", Double(n) * 2.002), "timescale='1000' duration='2002'"), n); XCTAssertEqual(try count(String(format: "%.3f", Double(n) * 2.002), "timescale='90000'", "<SegmentTimeline><S t='0' d='180180' r='-1'/></SegmentTimeline>"), n, "\(n), up to the end") }
+        // The last one may not exist, unless somebody says so: a complete timeline, or the next period, which begins with it.
+        func guesses(_ periods: (String, String, String)...) throws -> [String] { try read(periods.map { ($0.0, $0.1, $0.2) }).filter(\.isGuess).map(\.url.lastPathComponent) }
+        XCTAssertEqual(try guesses(("10.5", "duration='2'", "")), ["6"]); XCTAssertEqual(try guesses(("10.5", "", "<SegmentTimeline><S t='0' d='2' r='-1'/></SegmentTimeline>")), ["6"]); XCTAssertEqual(try guesses(("10.5", "", "<SegmentTimeline><S t='0' d='2' r='5'/></SegmentTimeline>")), [])
+        XCTAssertEqual(try guesses(("7", "duration='2'", ""), ("6", "duration='2' startNumber='4' presentationTimeOffset='7'", "")), ["6"])
+    }
+
     /// What a DRM system protects is left out, wherever the manifest says so.
     func testProtectedManifests() async throws {
         let base = URL(string: "https://x.com/a.mpd")!, lock = "<ContentProtection schemeIdUri='urn:mpeg:dash:mp4protection:2011' value='cenc'/>", system = "<cp:ContentProtection xmlns:cp='urn:mpeg:dash:schema:mpd:2011' schemeIdUri='urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed'/>"
