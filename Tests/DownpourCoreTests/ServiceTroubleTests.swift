@@ -528,6 +528,30 @@ final class ServiceTroubleTests: XCTestCase {
         XCTAssertTrue(isRefused); XCTAssertFalse(service.calls.contains("add magnet"), "it had that one already")
     }
 
+    /// In a queue, the others don't wait for half an hour until a service can be reached again. It gets another turn later, and then it goes on.
+    func testAQueueDoesNotWaitForAService() async throws {
+        let body = Self.noise(200_000, 1), server = try FlexServer { FlexServer.file(body, $0) }, second = Played(.torBox)
+        (other, tempo) = (second, 0.01)
+        let c = try await center { $0.queues[0].maxActive = 1 }; c.retryDelay = 0.3
+        var isAway = true
+        service.toLink = { _ in if isAway { throw ServiceProblem(.network) }; return .ready(ticket: "", [RemoteFile(id: "1", path: "One.bin", size: 200_000)]) }
+        service.toAddress = { _, _ in DirectAddress(url: server.url()) }
+        let d = c.add(.init(request: RequestSpec(url: link))), then = c.add(.init(request: RequestSpec(url: server.url("/Two.bin"))))
+        c.enqueue([d, then]); c.startQueue()
+        try await until { self.isOver(then) }
+        XCTAssertEqual(then.status, .finished); XCTAssertNotEqual(d.status, .failed, "\(String(describing: d.record.error))")
+        isAway = false
+        try await until { self.isOver(d) }
+        XCTAssertEqual(d.status, .finished, "\(String(describing: d.record.error))")
+        // None of its servers can be reached. Before its turn is over, the next service is asked as well.
+        service.toAddress = { _, _ in DirectAddress(url: URL(string: "http://127.0.0.1:1/f.bin")!) }
+        second.toLink = { _ in .ready(ticket: "", [RemoteFile(id: "1", path: "Three.bin", size: 200_000)]) }
+        second.toAddress = { _, _ in DirectAddress(url: server.url()) }
+        let e = c.add(.init(request: RequestSpec(url: URL(string: "https://www.hoster.test/file/xyz789")!))); c.enqueue([e]); c.startQueue()
+        try await until { self.isOver(e) }
+        XCTAssertEqual(e.status, .finished, "\(String(describing: e.record.error))"); XCTAssertTrue((try? Data(contentsOf: e.record.file)) == body); XCTAssertTrue(second.calls.contains { $0.hasPrefix("address") })
+    }
+
     /// Hours without any network say nothing about a service. When it is back, the first question can still go wrong.
     func testWithoutANetworkNobodyIsToBlame() async throws {
         let body = Self.noise(200_000, 1), server = try FlexServer { FlexServer.file(body, $0) }, second = Played(.torBox)

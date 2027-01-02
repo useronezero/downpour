@@ -36,6 +36,8 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
     private var isWaiting = false, isAsking = false
     /// How often in a row it hasn't worked for a reason that passes by itself, and since when.
     private var setbacks = (count: 0, since: 0.0)
+    /// When something last went on, and how much had arrived by then.
+    private var news = (at: monotonicNow(), received: Int64(0))
     private var contents: [RemoteFile] = [], size: Int64?
     /// What there is to fetch, and which of it is being fetched now.
     private var parts: [JobSnapshot] = [], active: [Int: SegmentedDownload] = [:]
@@ -126,6 +128,16 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
     /// Reasons that pass by themselves. The service still has what it was busy with, so nobody has to begin again.
     private static let passing: Set<ServiceProblem.Kind> = [.network, .later, .tooFast, .tooMany]
     private var noteFile: URL { work.appendingPathComponent("service.json") }
+    /// In a queue, the others have to wait for this one, and it gets another turn anyway. So it has less patience there.
+    private var isQueued: Bool { lock.withLock { options.patience < 600 } }
+    /// How many seconds are left in which something has to go on.
+    private var timeLeft: Double {
+        lock.withLock {
+            let now = parts.indices.reduce(Int64(0)) { $0.plus(active[$1]?.snapshot().received ?? parts[$1].received) }
+            if now - news.received > 1 << 20 { news = (monotonicNow(), now) } else { news.received = min(news.received, now) }
+            return options.patience < 600 ? options.patience - (monotonicNow() - news.at) / desk.tempo : .infinity
+        }
+    }
     /// Where complete files are put together.
     private var folder: URL { work.appendingPathComponent("files", isDirectory: true) }
     static func torrentFile(in work: URL) -> URL { work.appendingPathComponent("source.torrent") }
@@ -175,8 +187,9 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
             let passing = refused.filter { Self.passing.contains($0.value.kind) }
             // Eight rounds take half an hour. What has begun to arrive gets an hour, like any other download.
             let rounds = lock.withLock { setbacks = (setbacks.count + 1, setbacks.count == 0 ? monotonicNow() : setbacks.since); return setbacks.count }
-            guard !passing.isEmpty, rounds <= (arrived > 0 ? 12 : 8) else { return try await fetchOrdinarily(refused) }
-            let pause = max(passing.values.compactMap(\.pause).min() ?? 0, min(600, 8 * pow(2, Double(rounds - 1))))
+            let wish = passing.values.compactMap(\.pause).min() ?? 0, timeLeft = timeLeft
+            guard !passing.isEmpty, rounds <= (arrived > 0 ? 12 : 8), wish < timeLeft else { return try await fetchOrdinarily(refused) }
+            let pause = min(timeLeft, max(wish, min(600, 8 * pow(2, Double(rounds - 1)))))
             lock.withLock { isWaiting = true; share = nil; phase = Reachability.shared.isOnline ? .processing(ServiceRefusal(passing.first!.key, passing.first!.value).message + " Trying again soon.") : .offline }
             try await rest(pause)
             passing.keys.forEach { refused[$0] = nil }
@@ -187,7 +200,7 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
     private func rest(_ seconds: Double) async throws {
         let wasOnline = Reachability.shared.isOnline, end = ContinuousClock.now + .seconds(max(1, seconds) * desk.tempo)
         // Whatever goes wrong without a network, no service is to blame for it.
-        func isBack() { lock.withLock { setbacks.count = 0 } }
+        func isBack() { lock.withLock { setbacks.count = 0; news.at = monotonicNow() } }
         while ContinuousClock.now < end {
             try await Task.sleep(until: min(end, .now + .seconds(1)), clock: .continuous)
             if !wasOnline, Reachability.shared.isOnline { return isBack() }
@@ -204,7 +217,7 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
     /// it is more than that, and the next one is asked as well.
     private func isWorthWaiting(_ why: ServiceProblem) -> Bool {
         let most = 240.0
-        return Self.passing.contains(why.kind) && why.pause ?? 0 < most && lock.withLock { setbacks.count == 0 || monotonicNow() - setbacks.since < most * desk.tempo }
+        return Self.passing.contains(why.kind) && why.pause ?? 0 < min(most, timeLeft) && lock.withLock { setbacks.count == 0 || monotonicNow() - setbacks.since < most * desk.tempo }
     }
 
     /// Has the services try, one after the other. Returns the one that has it, with its files in the note.
@@ -286,7 +299,7 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
                     throw ServiceProblem(.gone)
                 }
                 (ticket, note.ticket, pause) = (t, t, w.pause)
-                lock.withLock { setbacks.count = 0 }
+                lock.withLock { setbacks.count = 0; news.at = monotonicNow() }
                 if let name = w.name, !name.isEmpty { note.name = name }
                 if let size = w.size, size > 0 { note.size = size; lock.withLock { self.size = size } }
                 save(note)
@@ -297,7 +310,7 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
             do {
                 answer = try await link == nil ? client.look(atTorrent: ticket) : client.look(atLink: ticket)
                 misses = 0
-            } catch let p as ServiceProblem where [.network, .later, .tooFast].contains(p.kind) && misses < 20 {
+            } catch let p as ServiceProblem where [.network, .later, .tooFast].contains(p.kind) && misses < 20 && p.pause ?? 0 < timeLeft {
                 // It is still at it, even if it doesn't say so right now.
                 misses += 1
                 try await rest(max(p.pause ?? 0, min(60, 3 * Double(misses))))
@@ -469,7 +482,7 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
         defer { if isFirst { onAddress(nil) } }
         while true {
             let address: DirectAddress
-            do { if let known = early ?? (isFirst ? f.address : nil) { address = known } else { address = try await client.address(of: f); asked = Date() } } catch let p as ServiceProblem where [.network, .later, .tooFast].contains(p.kind) && fruitless < 6 {
+            do { if let known = early ?? (isFirst ? f.address : nil) { address = known } else { address = try await client.address(of: f); asked = Date() } } catch let p as ServiceProblem where [.network, .later, .tooFast].contains(p.kind) && fruitless < 6 && p.pause ?? 0 < timeLeft {
                 fruitless += 1
                 lock.withLock { isInVain = true }
                 try await rest(max(p.pause ?? 0, 5 * Double(fruitless)))
@@ -493,6 +506,8 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
             o.ignoresDates = true
             // The service has other servers. So rather than wait for one for an hour, it is asked for another address.
             o.patience = 180
+            // In a queue, there is only time for a few of them.
+            if isQueued { (o.patience, o.maxAttempts) = (45, 4) }
             let job = SegmentedDownload(spec: request, part: part(target), state: state(target), options: o, limiters: limiters), before = SegmentedDownload.received(state(target))
             lock.withLock { active[n] = job; most[n] = max(1, address.connections ?? .max); isInVain = false }
             defer { lock.withLock { if let s = active.removeValue(forKey: n)?.snapshot() { parts[n].received = s.received } } }
@@ -523,6 +538,8 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
                 // Addresses expire. Asking again gives a new one, and what has arrived is still good.
                 fruitless = got - before > 1 << 20 ? 0 : fruitless + 1
                 guard fruitless < 4 else { throw Self.problem(e) }
+                // Nobody knows where the next address would have led.
+                guard timeLeft > 0 else { throw ServiceProblem(.network) }
                 try await rest(Double(fruitless) * 2)
             }
         }
@@ -538,7 +555,9 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
     private func fetchOrdinarily(_ refused: [ServiceID: ServiceProblem]) async throws -> URL {
         // What the user can do something about comes first.
         let reasons = desk.inUse.compactMap { id in refused[id].map { ServiceRefusal(id, $0) } }, reason = reasons.first(where: \.isAboutAccount) ?? reasons.first
-        let failure = reason.map { DownloadError.service($0.message) } ?? .unsupported("None of your link services can fetch this.")
+        // What passes by itself is worth another turn.
+        let isLater = isQueued && refused.values.contains { Self.passing.contains($0.kind) }
+        let failure = reason.map { isLater ? DownloadError.network($0.message) : .service($0.message) } ?? .unsupported("None of your link services can fetch this.")
         guard let link else { throw failure }
         let f = RemoteFile(id: "", path: FileNaming.name(disposition: nil, url: link, mime: nil), size: nil), target = folder.appendingPathComponent(FileNaming.sanitize(f.path))
         lock.withLock { phase = .connecting; isWaiting = false; parts = [Self.expected(f, nil, received: 0)] }
