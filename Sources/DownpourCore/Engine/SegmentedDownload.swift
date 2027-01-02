@@ -1497,11 +1497,19 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
 
     private var isDiskBusy: Bool { lock.withLock { file }?.isBusy == true }
 
+    /// The server has sent all of it and hasn't said whether it could also begin in the middle, and nobody will know that in a moment. Whoever pauses it has to expect
+    /// that it begins again then.
+    private var isPerhapsAllOrNothing: Bool {
+        guard validated, ranges == .unknown, !promisesRanges else { return false }
+        let now = monotonicNow()
+        return !(tailTries == 1 && connections.contains { $0.isTail && $0.isBusy && now - $0.openedAt < options.stallTimeout / 5 })
+    }
+
     private func publish() {
         var s = JobSnapshot()
         s.phase = phase == .downloading && isDiskBusy ? .processing(lock.withLock { map?.received ?? streamed } == 0 ? "Preparing the file" : "Waiting for the disk") : phase
         s.speed = phase == .downloading ? meter.rate : 0
-        s.resumable = validated || saved != nil ? (ranges == .no ? false : ranges == .yes || saved != nil ? true : nil) : nil
+        s.resumable = validated || saved != nil ? (ranges == .no || isPerhapsAllOrNothing ? false : ranges == .yes || saved != nil ? true : nil) : nil
         s.connections = connections.map { $0.info }
         s.allowed = refusals > 0 && cap < options.connections ? cap : nil
         s.isBusy = isBusy && phase == .retrying

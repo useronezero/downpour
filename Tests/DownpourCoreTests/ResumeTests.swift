@@ -158,6 +158,35 @@ final class ResumeTests: XCTestCase {
         }
     }
 
+    /// The server sends all of it, without a word about whether it could also begin in the middle, and there is no way to find out. Then nobody may be told that it can be paused.
+    @MainActor func testNobodyKnowsWhetherItCouldGoOn() async throws {
+        for (name, says, toOthers, connections, wanted) in [("one at a time", "", "503 Service Unavailable", 4, false), ("only one connection", "", nil, 1, false), ("it promises that", "Accept-Ranges: bytes\r\n", "503 Service Unavailable", 4, nil), ("it can", "", nil, 4, true)] as [(String, String, String?, Int, Bool?)] {
+            let server = try RawServer(size: 3_000_000)
+            server.speed = 1_000_000
+            // It takes a moment to say so, and until then, nobody has to be worried.
+            server.answer = { r in r.number == 1 ? Self.say("200 OK", says, server.body) : toOthers.map { Self.say($0, "") } ?? [.wait(0.6), .say(r.part)] }
+            let run = Run(server.url, part, state) { $0.connections = connections; $0.stallTimeout = 50 }
+            var seen: [Bool?] = [], s = run.job.snapshot()
+            for _ in 0..<4000 where s.received < 1_000_000 || wanted != nil && s.resumable != wanted {
+                try await Task.sleep(for: .milliseconds(5)); s = run.job.snapshot()
+                if s.received > 0, seen.last != s.resumable { seen.append(s.resumable) }
+            }
+            XCTAssertEqual(s.resumable, wanted, "\(name): \(seen)")
+            if wanted != false { XCTAssertFalse(seen.contains(false), "\(name): \(seen)") }
+            await run.stop()
+            try? FileManager.default.removeItem(at: part); try? FileManager.default.removeItem(at: state)
+        }
+        // So whoever pauses everything doesn't lose it, and whoever quits hears about it.
+        let server = try RawServer(size: 3_000_000), c = DownloadCenter(home: folder.appendingPathComponent("support"))
+        (server.speed, server.answer) = (1_000_000, { r in r.number == 1 ? Self.say("200 OK", "", server.body) : Self.say("503 Service Unavailable", "") })
+        c.settings.folder = folder.appendingPathComponent("Downloads").path
+        let d = c.add(.init(request: RequestSpec(url: server.url)))
+        c.begin(d); try await wait { d.received > 1_100_000 }
+        XCTAssertEqual(c.atStake.map(\.id), [d.id]); c.pauseAll(); XCTAssertEqual(d.status, .running)
+        try await wait { d.status == .finished && d.record.ready == nil }
+        XCTAssertTrue(try Data(contentsOf: d.record.file) == server.body)
+    }
+
     /// The Mac has started again, and the router hasn't yet. Whoever has got something from this link before waits for it, even if nothing of that is left. With one that has never
     /// worked, somebody is waiting to hear that.
     @MainActor func testNobodyIsThereYet() async throws {
