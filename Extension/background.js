@@ -266,13 +266,13 @@ const eager = new Set();
 async function catchFirst({ url, name, isQuiet, isFar, isClick, isHosted, isGoing }, tab, sender) {
   if (/^magnet:/i.test(url)) return settings.takesTorrents && deliver({ type: 'magnet', url, page: tab.url, title: tab.title });
   // Where Downpour only asks first because of what happened there before, it may be a page as well.
-  const frame = frameOf(sender), page = pages.get(tab.id), mayBePage = isHosted || globalThis.downpourFiles.isForFirst(url, settings, firsts);
+  const frame = frameOf(sender), who = visitor(tab, frame), page = pages.get(tab.id), mayBePage = isHosted || globalThis.downpourFiles.isForFirst(url, settings, firsts);
   if (isClick) eager.delete(tab.id); else if (eager.has(tab.id)) return false; else eager.add(tab.id);
   if (isDeclined(url)) return false;
   if (!isHosted && !shouldTake({ url, filename: name ?? '' }, { method: 'GET', type: 'main_frame' }, tab.url, settings)) return false;
   const answer = await ask({
-    type: 'download', open: true, isFirst: true, isHosted, url, name: extensionOf(name) ? name : undefined, page: frame ?? tab.url, title: tab.title,
-    ...await asBrowser([url], null, { ...visitor(tab, frame), isLink: isFar || !frame }), ...(isQuiet ? { referrer: '' } : {}),
+    type: 'download', open: true, isFirst: true, isHosted, url, name: extensionOf(name) ? name : undefined, page: who.page, title: tab.title,
+    ...await asBrowser([url], null, { ...who, isLink: isFar || !frame }), ...(isQuiet ? { referrer: '' } : {}),
   }, 18);
   if (answer && !tab.incognito) noteFirst(url, answer.taken === true);
   if (answer?.taken === true) return true;
@@ -627,7 +627,7 @@ async function offers(tab, from, show) {
   // Among other posts, and in a player from another site, the address of the page says little about the video.
   const hasPost = needsTool(from.post) && needsTool(from.frame ?? tab.url);
   const isLoaded = url => url === tab.url ? !pages.get(tab.id)?.isPosted : state.frames.some(([, u]) => u.split('#')[0] === url.split('#')[0]);
-  const places = (hasPost ? [from.post] : needsTool(from.frame) ? [from.frame, tab.url] : [tab.url, from.frame]).filter(u => isWeb(u) && !(isFromStore && storeForbids(u)));
+  const places = (hasPost ? [from.post] : needsTool(from.frame) ? [from.frame, tab.url] : [tab.url, from.frame]).filter(u => isWeb(u) && u !== originOf(u) && !(isFromStore && storeForbids(u))); // a site's front page shows something else
   const read = async () => {
     let last;
     for (const url of places) {
@@ -910,7 +910,8 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
 // Messages come from web pages (through content.js) and from the popup, which may do more.
 const isPopup = sender => !!sender.url?.startsWith(chrome.runtime.getURL(''));
 const tabFor = async (sender, m) => !isPopup(sender) ? sender.tab : m.tabId != null ? chrome.tabs.get(m.tabId) : null;
-const frameOf = sender => sender.frameId ? sender.url : undefined;
+/** The address of the frame that something comes from, or only where that is from: Chrome calls one that a page has written into "about:blank". */
+const frameOf = ({ frameId, url, origin }) => !frameId ? undefined : isWeb(url) || !isWeb(origin) ? url : origin;
 /** What a page says about the player that the button is on. */
 const playerIn = ({ on, source, duration, age, isEmpty, versions, post }, sender) => ({ on, source, duration, age, isEmpty, versions, post, frame: frameOf(sender), frameId: sender.frameId });
 /** The user has touched the page while it was being searched. From here on, it is theirs. */

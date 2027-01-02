@@ -158,6 +158,16 @@ test('a click on a file is asked for as the browser would, and only once', async
   assert.equal(await click({ url: url + '?late' }), false); assert.equal(asked().length, 7, 'waits for a dead server with every click');
 });
 
+test('a frame that a page has written into belongs to the page', async () => {
+  // Chrome calls it about:blank, and only says where it is from.
+  const b = await start({ cookies: [cookie('strict', 'strict')] }), inside = origin => ({ url: 'about:blank', origin, frameId: 7, tab: { id: 1, url: page, title: 'A film', windowId: 1 } });
+  for (const [from, by, sent] of [['https://site.test', page, 'strict'], ['https://player.test', 'https://player.test', ''], ['null', 'about:blank', '']]) {
+    b.told.length = 0; await b.ask({ type: 'catch', url: 'https://site.test/a.zip', isClick: true, isFar: true }, inside(from)); const m = b.told.find(m => m.type === 'download'); assert.deepEqual([m.page, names(m)], [by, sent], from);
+  }
+  // For a video in there, the page is read, but not the front page of the site, which has others.
+  b.told.length = 0; for (const from of ['https://site.test', 'https://player.test']) await b.connect({ isChosen: true, on: 'video' }, inside(from)); assert.deepEqual([...new Set(pages(b).map(m => m.url))], [page]);
+});
+
 test('a page gets one download without a click, until the user does something', async () => {
   const b = await start({ app: m => m.type === 'download' ? { taken: true } : {} }), url = 'https://files.test/a.zip', go = more => b.ask({ type: 'catch', url, ...more }), load = sent => b.load({ url: page + '/2', type: 'main_frame' }, sent);
   assert.deepEqual([await go(), await go()], [true, false]); await load({}); assert.equal(await go(), false, 'the page has gone on by itself');

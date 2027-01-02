@@ -122,9 +122,9 @@ const site = http.createServer(async (req, res) => {
     case '/locked/': case '/locked/plans.zip':
       if (req.headers.authorization !== 'Basic ' + Buffer.from('bob:secret').toString('base64')) { res.writeHead(401, { 'www-authenticate': 'Basic realm="vault"', 'content-type': 'text/html' }); return res.end('no'); }
       return u.pathname === '/locked/' ? html(page('<a id=plans href=plans.zip>plans</a>')) : sendFile(req, res, file('plans.zip', 1 * MB), 'plans.zip');
-    case '/private/report.pkg':
+    case '/private/report.pkg': case '/private/written.pkg':
       if (!cookies.includes('session=s3cret') || !req.headers.referer?.startsWith(`http://127.0.0.1:${port}/`)) { res.writeHead(403, { 'content-type': 'text/html' }); return res.end('<h1>Log in</h1>'); }
-      return sendFile(req, res, file('report.pkg', 4 * MB), 'report.pkg');
+      { const n = path.basename(u.pathname); return sendFile(req, res, file(n, 4 * MB), n); }
     case '/once/ticket.zip':
       if (used.has('ticket')) return html('<h1>This link has already been used</h1>');
       used.add('ticket'); return sendFile(req, res, file('ticket.zip', 2 * MB), 'ticket.zip');
@@ -194,7 +194,7 @@ const site = http.createServer(async (req, res) => {
       '?dialog': page(`<dialog id=d><my-player></my-player></dialog><script>customElements.define('my-player', class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = '${film}'; } }); d.showModal()</script>`),
       '?cover': page(`<div id=box style="position:relative;width:600px;height:340px">${film}<div id=cover style="position:absolute;inset:0"><div style="height:100%;background:#000"></div></div></div>`),
       '?zoom': page(`<style>html{zoom:1.5}</style>${film}`), '?box': page(`<style>#box{position:fixed;inset:0;background:#eee;transition:opacity .3s,visibility .3s}.closed{opacity:0;visibility:hidden}</style>Words<div id=box>${film}</div>`) }[u.search]); }
-    case '/written': return html(page(`<iframe id=f width=640 height=400 frameborder=0></iframe><script>{ const d = f.contentDocument; d.open(); d.write('<body style="margin:0"><video width=600 height=338 autoplay muted controls src="/video/src360.mp4?written"></video>'); d.close(); }</script>`));
+    case '/written': return html(page(`<iframe id=f width=640 height=400 frameborder=0></iframe><script>{ const d = f.contentDocument; d.open(); d.write('<body style="margin:0"><video width=600 height=338 autoplay muted controls src="/video/src360.mp4?written"></video><a href=/private/written.pkg target=_blank style="position:absolute;left:20px;top:360px">the whole film</a>'); d.close(); }</script>`));
     case '/closed': return html(page(`<div id=corner></div><script>corner.attachShadow({ mode: 'closed' }).innerHTML = '<video width=640 height=360 autoplay muted controls src=/video/src720.mp4?closed></video>'</script>`));
     case '/radio': return html(page(`<h2>Radio</h2><script>const a = new Audio('/video/sound.m4a?radio'); a.play()</script>`, 'Radio'));
     case '/podcast': return html(page(`<audio id=a controls src=/video/sound.m4a></audio>`, 'Podcast'));
@@ -564,7 +564,10 @@ const tests = {
     for (const [i, n] of names.entries()) { await p.click('#link' + i); await goesToDownpour(n, file(n, 3 * MB)); check(!byBrowser('/files/' + n), 'the browser was first'); } await p.close();
     // Old embeds are written into a frame that was empty.
     const q = await front(base + '/written'), f = await boxOf(q, 'f'), isThere = (x, y) => q.evaluate(`f.contentDocument.elementFromPoint(${x}, ${y})?.localName === 'downpour-button'`);
-    await until('the button in the frame', () => isThere(572, 28)); await sleep(300); await press(q, f.left + 572, f.top + 28); await until('its menu', () => isThere(450, 100), 4); await q.close();
+    await until('the button in the frame', () => isThere(572, 28)); await sleep(300); await press(q, f.left + 572, f.top + 28); await until('its menu', () => isThere(450, 100), 4); await press(q, f.left + 5, f.top + 390);
+    // That server only gives the file to those who come from the page, and are signed in.
+    await (await browser.page(base + '/')).close(); await press(q, f.left + 40, f.top + 369); await goesToDownpour('written.pkg', file('written.pkg', 4 * MB)); check(!byBrowser('/private/written.pkg'), 'the browser was first');
+    const from = told('download').filter(m => m.url.endsWith('/written.pkg')).map(m => m.page); check(from.join() === base + '/written', 'from ' + from); await q.close();
   },
   async 'a player in a closed corner gets the button too'() {
     const p = await front(base + '/closed'), s = await see(p, 'the button', s => s.kind === 'button'); check(isOn(s.at, await boxOf(p, 'corner')), JSON.stringify(s.at)); await p.close();
