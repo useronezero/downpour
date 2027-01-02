@@ -96,6 +96,17 @@ const tests = {
       check(fs.realpathSync(fs.readFileSync(path.join(home, 'app-path'), 'utf8')) === fs.realpathSync(path.join(goal, 'Downpour.app')), 'the browser would look for it in the old place');
     } finally { try { sh('pkill', '-KILL', '-f', moved); } catch {} p.kill('SIGKILL'); }
   },
+  async 'an old disk image doesn’t take the place of a newer one'() {
+    const d = path.join(dir, 'image'), home = path.join(d, 'home'), goal = path.join(d, 'Applications'), from = path.join(d, 'image/Downpour.app'), app = path.join(goal, 'Downpour.app'), trace = path.join(d, 'trace'), runs = () => { try { return !!sh('pgrep', '-f', path.join(app, 'Contents/MacOS/Downpour')).trim(); } catch { return false; } };
+    fs.mkdirSync(home, { recursive: true }); fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({ folder: d, showMenuBarIcon: false })); fs.cpSync(process.argv[2], from, { recursive: true, verbatimSymlinks: true }); later('newer-there', '99.0.0'); fs.mkdirSync(goal); fs.renameSync(path.join(dir, 'newer-there/Downpour.app'), app);
+    const open = answer => spawn(path.join(from, 'Contents/MacOS/Downpour'), ['--background'], { env: { ...process.env, DOWNPOUR_HOME: home, DOWNPOUR_TRACE: trace, DOWNPOUR_MOVE_TO: goal, DOWNPOUR_ANSWER: answer }, stdio: 'ignore' }), asks = () => (fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8') : '').split('\n').filter(l => l.startsWith('asks'));
+    let p = open('no');
+    try {
+      await until('the newer one to open', () => runs() && p.exitCode !== null, 30); check(versionOf(app) === '99.0.0', 'replaced by ' + versionOf(app)); check(asks().join() === 'asks A newer Downpour is in your Applications folder already', asks().join());
+      // Whoever wants to go back can.
+      sh('pkill', '-KILL', '-f', path.join(app, 'Contents/MacOS/Downpour')); await until('it to end', () => !runs()); fs.rmSync(path.join(home, 'bridge.sock'), { force: true }); p = open('yes'); await until('the older one to run there', () => runs() && p.exitCode !== null, 30); check(versionOf(app) === now && asks().length === 2, versionOf(app));
+    } finally { try { sh('pkill', '-KILL', '-f', path.join(app, 'Contents/MacOS/Downpour')); } catch {} p.kill('SIGKILL'); }
+  },
   async 'gets a newer video engine when there is one'() {
     const tool = v => { const d = path.join(dir, 'tool' + v); fs.mkdirSync(path.join(d, '_internal'), { recursive: true }); fs.writeFileSync(path.join(d, 'yt-dlp_macos'), `#!/bin/sh\necho ${v}\n`, { mode: 0o755 }); const z = path.join(dir, v + '.zip'); execFileSync('zip', ['-q', '-r', z, '.'], { cwd: d }); return fs.readFileSync(z); };
     const offer = v => { releases['yt-dlp/yt-dlp'] = { version: v, files: { 'yt-dlp_macos.zip': tool(v) } }; }; offer('2026.12.12');
@@ -115,6 +126,7 @@ const tests = {
   async 'so does the window of a download'() { await withKeys('cardkeys', process.env.DOWNPOUR_TEST_VOLUME ? 'once they are gone, it is' : 'no small disk'); },
   async 'so do those for links, and the menu bar'() { await withKeys('hands', 'there is a button'); },
   async 'so does the one with what a page has'() { await withKeys('keys', 'closing it lets go of everything'); },
+  async 'a question that is left open doesn’t keep it from quitting'() { await withKeys('leave', 'the key of a link service'); },
   async 'nobody waits for a disk that doesn’t answer'() { await withKeys('away', 'still without waiting for the disk'); },
   async 'what somebody writes in the settings counts once they are done'() {
     const isOn = true, quota = { isOn, bytes: 10e9, hours: 24 }, sinceThen = Date.now() / 1000 - 978307200; // Swift counts from 2001

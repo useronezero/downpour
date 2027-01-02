@@ -67,6 +67,9 @@ final class WindowManager: NSObject, NSWindowDelegate {
         lookAround()
         // The windows themselves would hear of it too late: macOS presses the button that a key belongs to before that.
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in (e.window as? FloatingPanel)?.isTooSoon(e) == true ? nil : e }
+        // While a window asks something, macOS turns down everybody who wants to quit the app, and tells nobody. An update would wait for the answer for ever, and a
+        // Mac that is to be shut down at night would stay on. With such a question, nothing is lost but the question.
+        NotificationCenter.default.addObserver(forName: NSWindow.willBeginSheetNotification, object: nil, queue: nil) { _ in MainActor.assumeIsolated { NSApp.windows.forEach { $0.preventsApplicationTerminationWhenModal = false } } }
     }
 
     // MARK: Full windows
