@@ -462,9 +462,13 @@ final class FinderTests: XCTestCase {
     func testTheEngineOnlySeesHarmlessPages() async throws {
         let inside = "http://localhost:9", moved = PageServer.Reply(body: Data(), headers: ["Location": inside + "/reboot"], status: 302)
         let harmful = ["<video><source src='\(inside)/v' type='application/x-mpegURL'></video>", "<iframe src='\(inside)/page'></iframe>", "<meta property='og:video' content='\(inside)/v'>", "<embed src='\(inside)/v'>", "<meta http-equiv='Refresh' content='0;url=\(inside)/reboot'>",
-                       "<script type='application/ld+json'>[{\"video\":{\"contentUrl\":\"\(inside.replacingOccurrences(of: "/", with: "\\/"))\\/v\"}}]</script>", "<script>play('\(inside)/live.m3u8')</script>", "<video src='http://sneaky.example/v'></video>", (1...60).map { "<video src='http://s\($0).example/v'></video>" }.joined()]
+                       "<script type='application/ld+json'>[{\"video\":{\"contentUrl\":\"\(inside.replacingOccurrences(of: "/", with: "\\/"))\\/v\"}}]</script>", "<script>play('\(inside)/live.m3u8')</script>", "<video src='http://sneaky.example/v'></video>", (1...60).map { "<video src='http://s\($0).example/v'></video>" }.joined(),
+                       // To the engine, a comment or a script is like everything else.
+                       "<!-- <meta http-equiv=\"refresh\" content=\"0; url=\(inside)/reboot\"> -->", "<script>var s = '<meta name=\"twitter:player\" content=\"\(inside)/page\">'</script>", "<p title='<META content=\"0;URL=\(inside)/reboot\" http-equiv=\"refresh\">'>Hello</p>", "<meta id='twitter:player' content='http://sneaky.example/page'>"]
         // A link is no more than that, and neither is what a page says about somebody's own Mac.
-        let harmless = ["<a href='\(inside)/admin'>Your router</a><p>Then open \(inside)/ in your browser.</p><video src=/v.mp4></video>", "<iframe src=/player/bad></iframe><iframe src=/player/moved></iframe><iframe src=/player/good></iframe><iframe src=/player/shy></iframe>"]
+        let harmless = ["<a href='\(inside)/admin'>Your router</a><p>Then open \(inside)/ in your browser.</p><video src=/v.mp4></video>", "<iframe src=/player/bad></iframe><iframe src=/player/moved></iframe><iframe src=/player/good></iframe><iframe src=/player/shy></iframe>",
+                        // Some forget to change these when their site leaves their own Mac.
+                        "<meta property='og:url' content='\(inside)/'><!-- <meta property='og:image' content='\(inside)/video.png'> --><meta name='twitter:player' content='/player/good'>"]
         var replies = ["/moved": moved, "/player/moved": moved, "/player/bad": html(harmful[0]), "/player/good": html("x"), "/player/shy": .init(body: Data(), status: 403), "/shy": .init(body: Data(), status: 403)]
         for (n, body) in harmful.enumerated() { replies["/harmful/\(n)"] = html(body) }
         for (n, body) in harmless.enumerated() { replies["/harmless/\(n)"] = html(body) }
@@ -475,7 +479,7 @@ final class FinderTests: XCTestCase {
             return engine.asked.dropFirst(before).map(\.path).sorted()
         }
         for n in harmful.indices { let list = try await asked("/harmful/\(n)"); XCTAssertEqual(list, [], harmful[n]) }
-        for (path, expected) in [("/moved", []), ("/shy", ["/shy"]), ("/harmless/0", ["/harmless/0"]), ("/harmless/1", ["/harmless/1", "/player/good", "/player/shy"])] { let list = try await asked(path); XCTAssertEqual(list, expected, path) }
+        for (path, expected) in [("/moved", []), ("/shy", ["/shy"]), ("/harmless/0", ["/harmless/0"]), ("/harmless/1", ["/harmless/1", "/player/good", "/player/shy"]), ("/harmless/2", ["/harmless/2", "/player/good"])] { let list = try await asked(path); XCTAssertEqual(list, expected, path) }
         let own = try await asked("/harmful/0", isInside: true)
         XCTAssertEqual(own, ["/harmful/0"], "a page that is in there itself")
 
@@ -491,8 +495,10 @@ final class FinderTests: XCTestCase {
     func testFramesThatABlockerHasTakenOut() async throws {
         func frame(_ address: String) -> PageServer.Reply { html("<title>Blog</title><noscript><iframe src='\(address)'></iframe></noscript>") }
         let site = try PageServer(["/tags": frame("https://www.googletagmanager.com/ns.html?id=GTM-1"), "/banner": frame("https://banner.example/1"), "/router": frame("https://router.example/1"), "/ads": frame("https://ads.router.example/1"), "/number": frame("http://0.0.0.0:8080/1"),
-                                   "/video": html("<iframe src='https://banner.example/1'></iframe><video src='https://banner.example/v'></video>")])
-        for (path, isFine) in [("/tags", true), ("/banner", true), ("/router", false), ("/ads", false), ("/number", false), ("/video", false)] {
+                                   "/video": html("<iframe src='https://banner.example/1'></iframe><video src='https://banner.example/v'></video>"), "/later": html("<title>Blog</title><iframe data-src='https://banner.example/1'></iframe>"),
+                                   // These aren't frames, but where the page itself goes, and its video.
+                                   "/gone": html("<title>Blog</title><meta http-equiv='refresh' content='0; url=https://banner.example/1'>"), "/player": html("<title>Blog</title><meta name='twitter:player' content='https://banner.example/1'>")])
+        for (path, isFine) in [("/tags", true), ("/banner", true), ("/router", false), ("/ads", false), ("/number", false), ("/video", false), ("/later", true), ("/gone", false), ("/player", false)] {
             let page = site.base.appendingPathComponent(path), engine = Engine { _, _ in Self.film("7", "Rain", heights: [720], at: "https://tube.example/7") }
             func border() -> Border { Border(around: page, isLocal: { $0 != "127.0.0.1" && ContentFinder.isLocal($0) }, leadsHome: { !["127.0.0.1", "tube.example", "img.example"].contains($0) }, leadsNowhere: { ["www.googletagmanager.com", "banner.example"].contains($0) }) }
             let isShown = await MediaInspector.isForEngine(page, as: RequestSpec(url: page), proxy: nil, border())
@@ -997,6 +1003,22 @@ final class FinderTests: XCTestCase {
         let isOpen = border.isOpen(URL(string: "https://router.example.net/a.zip")!), mayPass = await border.mayPass(URL(string: "https://router.example.net/a.zip")!), other = await border.mayPass(URL(string: "https://example.net/a.zip")!)
         XCTAssertTrue(isOpen && !mayPass && other)
         XCTAssertFalse(border.isOpen(URL(string: "ftp://example.com/a.zip")!) || border.isOpen(URL(string: "file:///etc/passwd")!) || border.isOpen(URL(string: "http://192.168.1.1/a.zip")!))
+
+        // A page is only there as well if its name leads there and nowhere else.
+        let nas = URL(string: "https://nas.example.org/")!, router = URL(string: "http://192.168.1.1/a.zip")!
+        for isThere in [true, false] {
+            let border = Border(around: nas, leadsHome: { $0 == "nas.example.org" }, livesHome: { _ in isThere })
+            let mayPass = await border.mayPass(router), isOwnFine = await border.mayPass(nas), isHarmless = await border.isHarmless("<video src='\(router)'></video>", at: nas)
+            XCTAssertTrue(mayPass == isThere && isHarmless == isThere && isOwnFine, "\(isThere)")
+        }
+        var places = [("localhost", true), ("192.168.1.1", true), ("8.8.8.8", false), ("2606:4700::1111", false), ("::ffff:8.8.8.8", false), ("::ffff:10.0.0.1", true)]
+        // What is at home can have a number for the whole internet, as this Mac itself often does.
+        for (_, own) in SocketAddress.ofThisMac where own.family == AF_INET6 && own.bytes[8] & 0xE0 == 0x20 {
+            var number = Array(own.bytes[8..<24]), text = [CChar](repeating: 0, count: 64)
+            inet_ntop(AF_INET6, &number, &text, 64)
+            places.append((String(cString: text), true))
+        }
+        for (host, isThere) in places { let answer = await ContentFinder.livesHome(host); XCTAssertEqual(answer, isThere, host) }
     }
 
     func testKnowsVideosByTheirAddress() {

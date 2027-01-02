@@ -322,6 +322,26 @@ enum PageScan {
 
     // MARK: Scripts and data
 
+    /// Where the page goes by itself, and what its player is, according to its "meta" tags. Unlike a browser, the video engine also believes those that are only in a comment,
+    /// in a script or in somebody's words.
+    /// - Returns: nil if there is too much of that to tell.
+    static func metas(in text: String, at address: URL) -> [URL]? {
+        let b = Array(text.utf8)
+        var found: [URL] = [], i = 0, room = b.count + (1 << 20)
+        while let tag = find(b, "<meta", from: i) {
+            i = tag + 5
+            let (all, _, end) = attributes(b, from: i), values = all.values.map { decode(b[$0]) }
+            room -= end - i
+            guard room > 0, !Task.isCancelled else { return nil }
+            guard values.contains(where: { v in !v.contains("//") && ["refresh", "player", "video", "audio", "embedurl", "contenturl"].contains { v.range(of: $0, options: .caseInsensitive) != nil } }) else { continue }
+            for v in values where v.contains("//") {
+                let to = v.range(of: "url=", options: .caseInsensitive).map { String(v[$0.upperBound...]).trimmingCharacters(in: CharacterSet(charactersIn: " '\"")) }
+                found += [to, v].compactMap { $0.flatMap { resolve($0, address) } }
+            }
+        }
+        return found
+    }
+
     struct Mention: Equatable, Sendable {
         var url: URL
         /// As it was written, without the disguise.

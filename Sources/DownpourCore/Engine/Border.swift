@@ -7,7 +7,7 @@ final class Border: @unchecked Sendable {
     /// Google's store doesn't accept extensions that have to do with YouTube. What comes from that one must leave it alone.
     let leavesOutYouTube: Bool
     private let isLocal: @Sendable (String) -> Bool
-    private let leadsHome: @Sendable (String) async -> Bool, leadsNowhere: @Sendable (String) async -> Bool
+    private let leadsHome: @Sendable (String) async -> Bool, livesHome: @Sendable (String) async -> Bool, leadsNowhere: @Sendable (String) async -> Bool
     private let lock = NSLock()
     private var isHomeInside: Bool?
     private var lookups: [String: Task<Bool, Never>] = [:]
@@ -18,10 +18,11 @@ final class Border: @unchecked Sendable {
     ///   - page: nil if nobody knows. Then it could be anywhere.
     ///   - isLocal: whether a name or number belongs to the user's own network. Tests see that differently.
     ///   - leadsHome: the same for what a name stands for.
+    ///   - livesHome: whether it stands for nothing else.
     ///   - leadsNowhere: whether an ad blocker on the user's network has taken a name out.
     init(around page: URL?, leavesOutYouTube: Bool = false, isLocal: @escaping @Sendable (String) -> Bool = { ContentFinder.isLocal($0) }, leadsHome: @escaping @Sendable (String) async -> Bool = { await ContentFinder.leadsHome($0) },
-         leadsNowhere: @escaping @Sendable (String) async -> Bool = { await ContentFinder.leadsNowhere($0) }) {
-        home = page?.host?.lowercased(); self.leavesOutYouTube = leavesOutYouTube; self.isLocal = isLocal; self.leadsHome = leadsHome; self.leadsNowhere = leadsNowhere
+         livesHome: @escaping @Sendable (String) async -> Bool = { await ContentFinder.livesHome($0) }, leadsNowhere: @escaping @Sendable (String) async -> Bool = { await ContentFinder.leadsNowhere($0) }) {
+        home = page?.host?.lowercased(); self.leavesOutYouTube = leavesOutYouTube; self.isLocal = isLocal; self.leadsHome = leadsHome; self.livesHome = livesHome; self.leadsNowhere = leadsNowhere
     }
 
     /// Behind a proxy, names are looked up there, and must not leak out here.
@@ -32,7 +33,8 @@ final class Border: @unchecked Sendable {
     func prepare() async {
         guard lock.withLock({ isHomeInside == nil }) else { return }
         var inside = home.map(isLocal) ?? false
-        if !inside, let home { inside = await lookUp(home) }
+        // Anybody can have a name that leads to their own server, and there as well.
+        if !inside, let home, await lookUp(home) { inside = await livesHome(home) }
         lock.withLock { isHomeInside = inside }
     }
 
@@ -65,9 +67,9 @@ final class Border: @unchecked Sendable {
         if leavesOutYouTube, Self.hasYouTube(text, at: page) { return false }
         let most = 30_000, scan = PageScan.html(text, at: page, most: most), named = PageScan.addresses(in: text, at: page, most: most).map(\.url)
         // With as many as that, there is no telling what else is there.
-        guard !Task.isCancelled, max(scan.references.count, scan.extras.count, named.count) < most else { return false }
+        guard !Task.isCancelled, max(scan.references.count, scan.extras.count, named.count) < most, let metas = PageScan.metas(in: text, at: page) else { return false }
         func servers(_ list: [URL]) -> [String: URL] { Dictionary(list.map { ($0.host?.lowercased() ?? "", $0) }) { first, _ in first }.filter { !ContentFinder.isKnownNoise($0.key) } }
-        let built = scan.references + scan.extras, media = servers(built.filter { $0.kind == .media }.map(\.url) + named.filter { ContentFinder.isPlaylist($0) || [.video, .audio].contains(ContentFinder.kind(of: $0)) })
+        let built = scan.references + scan.extras, media = servers(built.filter { $0.kind == .media }.map(\.url) + metas + named.filter { ContentFinder.isPlaylist($0) || [.video, .audio].contains(ContentFinder.kind(of: $0)) })
         let frames = servers(built.filter { $0.kind == .frame }.map(\.url)).filter { media[$0.key] == nil }
         guard media.count + frames.count <= 50 else { return false }
         return await withTaskGroup(of: Bool.self) { group in

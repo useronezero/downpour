@@ -614,6 +614,12 @@ extension ContentFinder {
         return all.contains { isLocal($0) && !(isMadeUp && $0.count == 16 && $0[0] == 0xFC && $0[1] == 0 && $0[2] < 0x40) }
     }
 
+    /// The same, and nowhere else. What is in there can also have a number that is good for the whole internet, with the same beginning as this Mac's own.
+    static func livesHome(_ host: String) async -> Bool {
+        let all = await addresses(of: host), near = SocketAddress.ofThisMac.filter { $0.address.family == AF_INET6 && $0.address.bytes[8] & 0xE0 == 0x20 }.map { $0.address.bytes[8..<16] }
+        return !all.isEmpty && all.allSatisfy { isLocal($0) || $0.count == 16 && near.contains($0[..<8]) }
+    }
+
     /// Whether a name leads to 0.0.0.0 and nowhere else. That is what ad blockers for a whole network say about the names on their lists.
     static func leadsNowhere(_ host: String) async -> Bool {
         let all = await addresses(of: host)
