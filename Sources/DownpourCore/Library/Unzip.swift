@@ -76,6 +76,21 @@ enum Unzip {
         return !goal.isEmpty && goal.utf8.first != UInt8(ascii: "/") && !goal.utf8.contains(0) && up < link.pathComponents.count - folder.pathComponents.count && !steps.dropFirst(up).contains("..")
     }
 
+    /// What a Mac knows about a file besides its contents can be in a second one next to it, “._name”. This puts it where it belongs, as Finder does. Otherwise
+    /// it would be one file too many in an app, and macOS calls that damaged.
+    static func joinTwins(_ files: [URL]) {
+        for twin in files where twin.lastPathComponent.hasPrefix("._") {
+            let name = String(twin.lastPathComponent.dropFirst(2)), owner = twin.deletingLastPathComponent().appendingPathComponent(name).path
+            var info = stat()
+            // Not for “..”, which would be the folder that it is in.
+            guard name.contains(where: { $0 != "." }), lstat(owner, &info) == 0, (try? Data(contentsOf: twin, options: .mappedIfSafe))?.starts(with: [0, 5, 0x16, 7]) == true else { continue }
+            copyfile(twin.path, owner, nil, copyfile_flags_t(COPYFILE_UNPACK | COPYFILE_NOFOLLOW))
+            // Here as well, who may do what isn't for the archive to decide.
+            if let nobody = acl_init(0) { acl_set_link_np(owner, ACL_TYPE_EXTENDED, nobody); acl_free(UnsafeMutableRawPointer(nobody)) }
+            unlink(twin.path)
+        }
+    }
+
     private static func inflate(_ packed: Data, _ damaged: Damaged, _ write: (Data) throws -> Void) throws {
         if packed.isEmpty { return }
         var left = packed[...], failure: Error?
