@@ -1175,6 +1175,19 @@ final class CenterTests: XCTestCase {
         return apps[Int(getpid())]?.contains { $0[kIOPMAssertionTypeKey] as? String == kIOPMAssertPreventUserIdleSystemSleep && ["Downloading", "Waiting to download"].contains($0[kIOPMAssertionNameKey] as? String) } ?? false
     }
 
+    /// What macOS says about who wants it to stay awake.
+    func testWhoeverIsNotAPersonDoesNotKeepTheMacAwake() {
+        func isWanted(_ process: String, _ name: String, _ type: String = "PreventUserIdleSystemSleep", level: Int = 255, but me: Int = 1) -> Bool { Wakefulness.isWanted(by: [647: [["Process Name": process, "AssertName": name, "AssertType": type, "AssertLevel": level, "AssertPID": 647]]], but: me) }
+        XCTAssertFalse(isWanted("bluetoothd", "com.apple.BTStack"), "it says so for as long as a mouse is connected")
+        XCTAssertFalse(isWanted("powerd", "Powerd - Prevent sleep while display is on"))
+        XCTAssertTrue(isWanted("coreaudiod", "com.apple.audio.BuiltInSpeakerDevice.context.preventuseridlesleep"), "music")
+        XCTAssertTrue(isWanted("zoom.us", "zoom meeting", "NoDisplaySleepAssertion"))
+        XCTAssertTrue(isWanted("caffeinate", "caffeinate command-line tool"))
+        XCTAssertFalse(isWanted("caffeinate", "caffeinate command-line tool", level: 0), "it has let go of it")
+        XCTAssertFalse(isWanted("Downpour", "Downloading", but: 647))
+        XCTAssertTrue(Wakefulness.isWanted(by: [647: [["Process Name": "bluetoothd", "AssertType": "PreventUserIdleSystemSleep"]], 88: [["Process Name": "IINA", "AssertType": "PreventUserIdleDisplaySleep"]]], but: 1), "one of several is enough")
+    }
+
     func testTheMacStaysAwakeUntilEverythingIsDone() async throws {
         let server = try MiniServer(size: 5_000_000)
         server.speed = 20_000

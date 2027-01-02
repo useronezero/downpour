@@ -1,4 +1,5 @@
 import AppKit
+import DownpourCore
 import IOKit.pwr_mgt
 
 enum Power {
@@ -53,13 +54,7 @@ enum Power {
     private static var isNeeded: Bool {
         var list: Unmanaged<CFDictionary>?
         guard IOPMCopyAssertionsByProcess(&list) == kIOReturnSuccess, let apps = list?.takeRetainedValue() as? [Int: [[String: Any]]] else { return false }
-        let kinds: Set = [kIOPMAssertPreventUserIdleSystemSleep, kIOPMAssertPreventUserIdleDisplaySleep, kIOPMAssertNetworkClientActive, kIOPMAssertionTypePreventSystemSleep, kIOPMAssertionTypeNoIdleSleep, kIOPMAssertionTypeNoDisplaySleep]
-        return apps.contains { pid, wishes in
-            pid != ProcessInfo.processInfo.processIdentifier && wishes.contains { wish in
-                // One is always there while the screen is on, and says nothing about anybody using it.
-                kinds.contains(wish[kIOPMAssertionTypeKey] as? String ?? "") && wish[kIOPMAssertionLevelKey] as? Int != kIOPMAssertionLevelOff && (wish[kIOPMAssertionNameKey] as? String)?.contains("while display is on") != true
-            }
-        }
+        return Wakefulness.isWanted(by: apps, but: Int(ProcessInfo.processInfo.processIdentifier))
     }
 
     private static var loginWindow: NSAppleEventDescriptor { NSAppleEventDescriptor(bundleIdentifier: "com.apple.loginwindow") }
