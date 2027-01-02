@@ -16,7 +16,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     public var onEvent: ((JobEvent) -> Void)?
 
     private let spec: RequestSpec
-    private let partURL: URL
+    private var partURL: URL
     private let stateURL: URL
     private var options: EngineOptions
     private let limiters: [RateLimiter]
@@ -193,6 +193,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             // Everything has come, and the server is only being asked whether that was all.
             if running, isMakingSure { finish(Self.unclear) }
             if running {
+                _ = watched.map { follow($0.place(after: partURL)) }
                 shutDown()
                 save(wait: true)
                 phase = .stopped
@@ -296,6 +297,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     private func finish() {
         guard running else { return }
         if lock.withLock({ file })?.barrier() == false { return fatal(.cannotWrite(String(cString: strerror(EIO)))) }
+        if let why = watched.flatMap({ follow($0.place(after: partURL)) }) { return fatal(why) }
         shutDown()
         let size = lock.withLock { () -> Int64 in
             let size = map?.total ?? streamed
@@ -305,10 +307,37 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             return size
         }
         info?.total = size
-        removeSavedState()
+        if options.isListed { saver.sync {} } else { removeSavedState() }
         phase = .finished
         publish()
         onEvent?(.finished(partURL))
+    }
+
+    /// The file, if somebody can have moved it.
+    private var watched: PartFile? { options.isListed ? lock.withLock { file } : nil }
+
+    /// Asks where the file is by now. A slow disk takes a while to answer, and nobody else has to wait for that.
+    private func look() {
+        guard let file = watched else { return }
+        saver.async { [self, partURL] in
+            let place = file.place(after: partURL)
+            queue.async { [self] in
+                // It may have begun again meanwhile, and then the old one has been deleted on purpose.
+                if running, watched === file, let why = follow(place) { fatal(why) }
+            }
+        }
+    }
+
+    /// Goes on with the file where it is now.
+    /// - Returns: what to say if it is gone.
+    private func follow(_ place: PartFile.Place) -> DownloadError? {
+        if case .at(let url) = place { partURL = url; return nil }
+        // Out of the Trash it can be put back, and then it goes on.
+        if place == .inTrash, ranges != .no, lock.withLock({ map != nil }) { return .partGone(partURL) }
+        // Nothing of what was noted down is true any more. If somebody finds a copy of it, that may lack what came last.
+        lock.withLock { kept = nil }
+        startOver()
+        return .partDeleted(file: partURL.lastPathComponent)
     }
 
     private static let unclear = "The server didn’t say how large this file is, so Downpour can’t tell whether it’s complete."
@@ -1453,7 +1482,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         meter.sample(received, at: now)
 
         climb()
-        if now - lastSave > 2 { save(wait: false) }
+        if now - lastSave > 2 { save(wait: false); look() }
         if lock.withLock({ map?.isComplete ?? false }) {
             // Don't let one slow connection hold up the end just for the few bytes used for checking, or one that waits for the speed limit.
             for c in connections where c.isBusy && !c.isTail && (c.isSleeping || now - lock.withLock({ c.lastActivity }) > 1.5) { stop(c, .rangeDone) }
@@ -1475,6 +1504,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         s.allowed = refusals > 0 && cap < options.connections ? cap : nil
         s.isBusy = isBusy && phase == .retrying
         s.note = note
+        if options.isListed { s.part = partURL }
         lock.withLock {
             s.received = map?.received ?? streamed
             s.total = map?.total ?? info?.total

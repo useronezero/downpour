@@ -34,6 +34,36 @@ final class PartFileTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["a"], "nobody sees what is kept")
     }
 
+    /// Somebody can tidy up while it is being written. macOS knows where it is by then.
+    func testItKnowsWhereItIs() throws {
+        let home = try folder(), fm = FileManager.default, films = home.appendingPathComponent("Films"), link = home.appendingPathComponent("Link")
+        func at(_ path: String) -> URL { home.appendingPathComponent(path) }
+        for f in [films, at(".Trash")] { try fm.createDirectory(at: f, withIntermediateDirectories: false) }
+        try fm.createSymbolicLink(at: link, withDestinationURL: films)
+        var url = link.appendingPathComponent("a")
+        let file = try PartFile(url: url, size: nil, startOver: true)
+        XCTAssertEqual(file.place(after: url), .at(url), "nothing has happened, whatever macOS calls that folder")
+
+        /// Goes after it, and says whether that is the right place.
+        func hasGone(to path: String) -> Bool {
+            guard case .at(let now) = file.place(after: url) else { return false }
+            defer { url = now }
+            return now != url && now.resolvingSymlinksInPath() == at(path).resolvingSymlinksInPath()
+        }
+        try fm.moveItem(at: films, to: at("Movies"))
+        XCTAssertTrue(hasGone(to: "Movies/a"), url.path)
+        try fm.moveItem(at: at("Movies/a"), to: at("b")); try Data("another one".utf8).write(to: at("Movies/a"))
+        XCTAssertTrue(hasGone(to: "b"), url.path)
+        try fm.moveItem(at: at("b"), to: at(".Trash/b"))
+        XCTAssertEqual(file.place(after: url), .inTrash)
+        try fm.moveItem(at: at(".Trash/b"), to: at("b"))
+        XCTAssertEqual(file.place(after: url), .at(url))
+
+        // Whoever begins again deletes the old one, and that says nothing about the new one.
+        let new = try PartFile(url: url, size: nil, startOver: true)
+        XCTAssertEqual(file.place(after: url), .deleted); XCTAssertEqual(new.place(after: url), .at(url))
+    }
+
     /// The disks that people plug in. A file gets its length there from what is in it, or macOS would fill all of it first.
     @MainActor func testADiskThatLeavesNoGaps() async throws {
         let disk = try SmallDisk(); defer { disk.giveBack() }

@@ -346,6 +346,19 @@ Object.assign(tests, {
       process.kill(a.pid, 'SIGKILL'); t.end(); await sleep(300); b = await again(a); t = talk(b); const c = await t.card('film.zip'); check(c.status === 'paused' && !c.asks && c.count === 1 && fs.existsSync(part), JSON.stringify(c));
     } finally { t.end(); a.kill(); b?.kill(); s.close(); }
   },
+  async 'what had just finished before a crash isn’t fetched again'() {
+    const s = await site(), names = Array.from({ length: 24 }, (_, i) => `f${i + 10}.zip`); let at, b; const a = await fresh((home, d) => {
+      at = path.join(d, 'Files'); const one = (name, i) => ({ id: crypto.randomUUID().toUpperCase(), status: i ? 'queued' : 'running', inQueue: true, queue: 'main', name, folder: `file://${at}/`, part: `file://${at}/${name}.downpour`, request: { url: s.url(`quick/${name}`) } });
+      fs.writeFileSync(path.join(home, 'downloads.json'), JSON.stringify(names.map(one))); return { ...quietly, updatesEngine: false, limitOn: true, limit: 12_000_000 };
+    });
+    const there = () => fs.existsSync(at) ? fs.readdirSync(at).filter(n => n.endsWith('.zip')).sort() : [], list = () => JSON.parse(fs.readFileSync(path.join(a.home, 'downloads.json')));
+    try {
+      await until('a few of them', () => there().length > 6); process.kill(a.pid, 'SIGKILL'); await sleep(300); const had = there().length; check(had < names.length, 'there was nothing left to do');
+      b = await again(a); await until('the others', () => there().length >= names.length && list().every(d => d.status === 'finished' || d.status === 'failed'), 40);
+      check(there().join() === names.join(), `in the folder: ${there()}`); check(list().every(d => d.status === 'finished'), list().map(d => `${d.name} ${d.status}`).join());
+      check(fs.readdirSync(path.join(a.home, 'State')).length === 0, `still noted down: ${fs.readdirSync(path.join(a.home, 'State'))}`);
+    } finally { a.kill(); b?.kill(); s.close(); }
+  },
   async 'what is clicked on the page goes on with a download whose link is dead'() {
     const s = await site(), a = await fresh(() => ({ ...noSound, askBeforeDownload: false, showCompleteWindow: false })), t = talk(a), page = 'https://video.example/1';
     try {
