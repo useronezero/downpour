@@ -55,6 +55,8 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
     private var speeds = SpeedMeter()
     /// Goes up when there is no point in waiting any longer, because there is another speed limit or another network.
     private var news = 0
+    /// What it turned out to be where the address doesn't say it.
+    private var seen = Lookalikes()
     /// What the website has turned away since it last gave out a page. It may be us that it doesn't want any more, and not these.
     private var refused: [Refusal] = []
     private struct Refusal { var index: Int, at: Double, isFirm: Bool }
@@ -369,10 +371,12 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
                 watch.hear()
                 guard let http = response as? HTTPURLResponse else { throw DownloadError.network("Unexpected answer.") }
                 guard (200..<300).contains(http.statusCode) else { body.task.cancel(); wish = Self.wish(http); throw DownloadError.http(http.statusCode) }
-                // It is a file after all, of a kind that nobody has heard of, or a way to another website. That doesn't belong in a copy, and can be large.
-                if item.kind == .unsure, http.value(forHTTPHeaderField: "Content-Type")?.lowercased().contains("html") != true || lock.withLock({ !plan.mayRead(http.url ?? item.url) }) {
+                // It is a file after all, of a kind that nobody has heard of, or a way to another website. That doesn't belong in a copy, and can be large. Or it is
+                // only a page about the file, and too far away to be read.
+                let isHTML = http.value(forHTTPHeaderField: "Content-Type")?.lowercased().contains("html") == true
+                if item.kind == .unsure && (!isHTML || lock.withLock { !plan.mayRead(http.url ?? item.url) }) || item.kind == .other && isHTML && GrabPlan.guess(item.url) == .about {
                     body.task.cancel()
-                    return lock.withLock { items[index].isDone = true }
+                    return lock.withLock { seen.note(item.url, isPage: isHTML); items[index].isDone = true }
                 }
                 try await take(body, into: file, watch, &count)
                 try keep(file, http, index, asked)
@@ -458,7 +462,7 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
         let item = lock.withLock { items[index] }
         let type = http.value(forHTTPHeaderField: "Content-Type"), address = http.url ?? item.url
         let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int64) ?? 0
-        let isPage = [.page, .unsure].contains(item.kind) && type?.lowercased().contains("html") != false
+        let isPage = [.page, .unsure].contains(item.kind) && type?.lowercased().contains("html") ?? (GrabPlan.guess(item.url) != .about)
         let path = claimPath(address, type: isPage ? "text/html" : type, isStyle: item.kind == .style)
         let isText = isPage || item.kind == .style, target = (isText ? originals : folder).appendingPathComponent(path)
         if index == 0 { lock.withLock { arrive(at: address) } }
@@ -482,6 +486,7 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
             items[index].isDone = true
             // Links are relative to where the server sent us, not to where we asked.
             items[index].from = address
+            if GrabPlan.guess(item.url) == .about { seen.note(item.url, isPage: isPage) }
             // Here is a page that it has given out. So it isn't us.
             if isPage { settle(isClear: false) { $0.at < asked }; (mostRefused, returns) = (Self.few, 0) }
             // Once, it may only have had a bad moment. Whoever says it twice means it.
@@ -503,11 +508,12 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
                 var item = Item(url: r.url, kind: .other, depth: depth, from: page)
                 switch r.kind {
                 case .link, .frame:
-                    let guess = GrabPlan.guess(r.url)
-                    if guess == .file { guard Self.readable.contains(ext), plan.mayRead(r.url) else { continue }; break }
-                    item.kind = guess == .page || GrabPlan.isPage(r.url) ? .page : .unsure
-                    item.depth = depth + (r.kind == .frame ? 0 : 1)
-                    guard item.depth <= plan.depth, plan.mayRead(r.url), item.kind == .page || !SiteGrabber.isRisky(r.url, asPage: true), known[item.kind, default: 0] < plan.mostPages else { continue }
+                    let guess = GrabPlan.guess(r.url), isReadable = Self.readable.contains(ext), level = depth + (r.kind == .frame ? 0 : 1)
+                    // What is too far away to be read as a page about a file can still be the file itself.
+                    if guess == .file || guess == .about && level > plan.depth && !seen.isPage(r.url) { guard isReadable, plan.mayRead(r.url) else { continue }; break }
+                    item.kind = guess == .page || GrabPlan.isPage(r.url) || guess == .about && isReadable ? .page : .unsure
+                    item.depth = level
+                    guard level <= plan.depth, plan.mayRead(r.url), item.kind == .page || !SiteGrabber.isRisky(r.url, asPage: guess == .either), known[item.kind, default: 0] < plan.mostPages else { continue }
                 case .style: item.kind = .style
                 case .picture, .media, .script: break
                 case .other: continue

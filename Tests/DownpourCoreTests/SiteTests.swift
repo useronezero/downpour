@@ -145,9 +145,10 @@ final class SiteTests: XCTestCase {
         XCTAssertTrue(page("24.04/") && page("releases/v1.2.3") && page("a.html") && page("about") && page("x.7z/"))
         XCTAssertFalse(page("a.7z") || page("song.mp3") || page("disk.iso"))
         func guess(_ s: String) -> GrabPlan.Guess { GrabPlan.guess(URL(string: "https://x.com/" + s)!) }
-        for s in ["about", "24.04/", "a.html", "show.php?x=1", "wiki/File:Cat.jpg", "wiki/Datei:Katze.jpg", "a/b/blob/main/film.mp4"] { XCTAssertEqual(guess(s), .page, s) }
+        for s in ["about", "24.04/", "a.html", "show.php?x=1", "a.7z/"] { XCTAssertEqual(guess(s), .page, s) }
+        for s in ["wiki/File:Cat.jpg", "wiki/Datei:Katze.jpg", "a/b/blob/main/film.mp4", "resource/blob/13/report.pdf"] { XCTAssertEqual(guess(s), .about, s) }
         for s in ["wiki/Node.js", "wiki/Mr._Robot", "users/john.smith", "site/example.com", "releases/v1.2.3", "table.sas7bdat"] { XCTAssertEqual(guess(s), .either, s) }
-        for s in ["a.7z", "film.7z.001", "song.mp3", "main.css", "feed.rss", "12:30.jpg"] { XCTAssertEqual(guess(s), .file, s) }
+        for s in ["a.7z", "film.7z.001", "song.mp3", "main.css", "feed.rss", "12:30.jpg", "Haydn:%20The%20Creation.mp3"] { XCTAssertEqual(guess(s), .file, s) }
         plan.reach = .site
         XCTAssertTrue(may("https://example.co.uk/x") && !may("https://files.example.co.uk/x") && !may("https://other.co.uk/"))
         plan.reach = .domain
@@ -556,7 +557,7 @@ final class SiteTests: XCTestCase {
         XCTAssertEqual(found.map(\.url.path).sorted(), ["/images/Cat.jpg", "/thumbs/Cat.jpg"])
         plan.depth = 0
         (_, found) = try await grab(plan)
-        XCTAssertEqual(found.map(\.url.path), ["/thumbs/Cat.jpg"])
+        XCTAssertEqual(found.filter { !$0.isPage }.map(\.url.path), ["/thumbs/Cat.jpg"])
 
         plan.depth = 1
         let (copy, error, job) = await save(plan, in: workFolder())
@@ -569,6 +570,46 @@ final class SiteTests: XCTestCase {
         XCTAssertTrue(try page("index.html").contains("href=\(site.base)/data/table.sas7bdat>"))
         XCTAssertLessThan(job.snapshot().received, 1_000_000, "fetched a large file only to find out that it is one")
         XCTAssertTrue(Set(site.requests).isDisjoint(with: ["/secure/Logout.jspa", "/posts/12.delete"]))
+    }
+
+    /// "/blob/13/report.pdf" is a page about the file at one website, and the file itself at another. The same goes for a name with a colon in it.
+    func testFilesAtAddressesOfPages() async throws {
+        let site = try PageServer([
+            "/": html("<a href=/resource/blob/13/report.pdf>Report</a><a href=/resource/blob/15/members.pdf>Members</a><a href='/music/Haydn:%20The%20Creation.mp3'>Haydn</a><a href=/a>A</a>"),
+            "/a": html("<a href=/resource/blob/14/annual.pdf>Annual</a><a href=/music/Bach:Mass.mp3>Bach</a><a href=/wiki/File:Dog.jpg>Dog</a><a href=/one.zip>One</a>"),
+            "/resource/blob/13/report.pdf": file(900, "application/pdf"), "/resource/blob/14/annual.pdf": file(800, "application/pdf"), "/resource/blob/15/members.pdf": Self.no, "/one.zip": file(700),
+            "/music/Haydn:%20The%20Creation.mp3": file(5000, "audio/mpeg"), "/music/Bach:Mass.mp3": file(6000, "audio/mpeg"), "/wiki/File:Dog.jpg": html("<a href=/images/Dog.jpg>Original file</a>"),
+        ])
+        var plan = GrabPlan(start: site.base.appendingPathComponent("/"))
+        func files() async throws -> [String] { try await grab(plan).1.filter { !$0.isPage }.map(\.url.lastPathComponent).sorted() }
+        let all = try await files()
+        XCTAssertEqual(all, ["Bach:Mass.mp3", "Haydn: The Creation.mp3", "annual.pdf", "members.pdf", "one.zip", "report.pdf"], "some are too far away to be read, and one is refused")
+        plan.mostPages = 1
+        let first = try await files()
+        XCTAssertEqual(first, ["Haydn: The Creation.mp3", "members.pdf", "report.pdf"], "there is no time to ask about them")
+        (plan.mostPages, plan.depth) = (500, 0)
+        let near = try await files()
+        XCTAssertEqual(near, first)
+
+        // A copy has documents and pictures, but neither music nor pages about pictures that are as far away as that.
+        let asked = site.requests.count
+        for (depth, more) in [(0, []), (1, ["a.html", "resource/blob/14/annual.pdf"])] {
+            plan.depth = depth
+            let (copy, error, _) = await save(plan, in: workFolder()), root = try XCTUnwrap(copy).appendingPathComponent("127.0.0.1")
+            XCTAssertNil(error)
+            XCTAssertEqual(try FileManager.default.subpathsOfDirectory(atPath: root.path).filter { $0.contains(".") }.sorted(), (["index.html", "resource/blob/13/report.pdf"] + more).sorted(), "\(depth)")
+            if depth == 1 { XCTAssertTrue(try String(contentsOf: root.appendingPathComponent("a.html"), encoding: .utf8).contains("href=\(site.base)/wiki/File:Dog.jpg>")) }
+        }
+        XCTAssertFalse(site.requests.dropFirst(asked).contains("/music/Haydn:%20The%20Creation.mp3"))
+
+        // At a wiki, there are thousands. After a few of them, nobody has to ask any more.
+        func at(_ path: String) -> URL { URL(string: "https://example.com" + path)! }
+        var seen = Lookalikes()
+        for name in ["Cat", "Dog", "Cow"] { XCTAssertFalse(seen.isPage(at("/wiki/File:Pig.jpg"))); seen.note(at("/wiki/File:\(name).jpg"), isPage: true) }
+        XCTAssertTrue(seen.isPage(at("/wiki/File:Pig.jpg")) && !seen.isFile(at("/wiki/File:Pig.jpg")))
+        for other in ["/wiki/File:Pig.pdf", "/blob/main/pig.jpg", "/wiki/Image:Pig.jpg", "/wiki/File:Pig.jpg?raw=true"] { XCTAssertFalse(seen.isPage(at(other)), other) }
+        seen.note(at("/wiki/File:Pig.jpg"), isPage: false)
+        XCTAssertTrue(seen.isFile(at("/wiki/File:Cat.jpg")) && !seen.isPage(at("/wiki/File:Cat.jpg")), "one of them is a file, so the others may be as well")
     }
 
     func testRelativePaths() {

@@ -76,13 +76,15 @@ public struct GrabPlan: Codable, Equatable, Sendable {
         return url.hasDirectoryPath || pages.contains(ext) || ext.allSatisfy(\.isNumber)
     }
 
-    enum Guess { case page, file, either }
+    enum Guess { case page, file, either, about }
 
     /// What a link leads to. "Node.js", "Mr._Robot" and "john.smith" have no extension, it only looks like one. Then again, there are files of kinds that
-    /// nobody has heard of, so only the server can tell.
+    /// nobody has heard of, so only the server can tell. "/wiki/File:Cat.jpg" and "/blob/main/cat.jpg" are mostly pages about a file, but "/blob/13/report.pdf" can
+    /// just as well be one. "Haydn: The Creation.mp3" certainly is, because no wiki has a space there.
     static func guess(_ url: URL) -> Guess {
         let ext = url.pathExtension.lowercased()
-        if pages.contains(ext) || Links.isAboutFile(url) { return .page }
+        if pages.contains(ext) || url.hasDirectoryPath { return .page }
+        if Links.isAboutFile(url), url.path.contains("/blob/") || url.lastPathComponent.range(of: #":[\s_+]"#, options: .regularExpression) == nil { return .about }
         return ext == "js" || !parts.contains(ext) && ContentFinder.kind(of: url) == nil ? .either : .file
     }
 
@@ -90,6 +92,23 @@ public struct GrabPlan: Codable, Equatable, Sendable {
     static let pages: Set<String> = ["", "html", "htm", "xhtml", "shtml", "php", "php3", "php5", "asp", "aspx", "jsp", "jspx", "cgi", "cfm", "do", "action"]
     /// What pages are made of. Nobody wants these in a list of downloads.
     private static let parts: Set<String> = ["css", "js", "mjs", "json", "map", "woff", "woff2", "ttf", "eot", "rss", "atom"]
+}
+
+/// What addresses like "Node.js", "File:Cat.jpg" and "/blob/13/report.pdf" have turned out to lead to at one website. Others of that kind lead to the same.
+struct Lookalikes {
+    private var pages: [String: Int] = [:]
+
+    /// "js", "File:jpg" or "/blob/pdf".
+    private static func kind(_ url: URL) -> String {
+        let name = url.lastPathComponent, start = url.path.contains("/blob/") ? "/blob/" : name.contains(":") ? String(name.prefix { $0 != ":" }) + ":" : ""
+        return start + url.pathExtension.lowercased() + (url.query == nil ? "" : "?")
+    }
+
+    mutating func note(_ url: URL, isPage: Bool) { pages[Self.kind(url), default: 0] += isPage ? 1 : -1_000_000 }
+    /// One of them was a file.
+    func isFile(_ url: URL) -> Bool { pages[Self.kind(url)] ?? 0 < 0 }
+    /// Several were pages, and none was a file.
+    func isPage(_ url: URL) -> Bool { pages[Self.kind(url)] ?? 0 > 2 }
 }
 
 /// Reads a website page by page and lists the files it links to.
@@ -167,8 +186,8 @@ public final class SiteGrabber: @unchecked Sendable {
         var plan = plan
         var waiting = [Stop(url: plan.start, from: nil, depth: 0, text: nil)], next = 0
         var known: Set<URL> = [plan.start], files = Set<URL>()
-        /// What turned out to be the extension of a file here, although nobody has heard of it.
-        var endings = Set<String>()
+        /// What it turned out to be where the address doesn't say it.
+        var seen = Lookalikes()
         var read = 0, skipped = 0
 
         func list(_ url: URL, on page: URL, text: String?) {
@@ -182,7 +201,7 @@ public final class SiteGrabber: @unchecked Sendable {
                 while active < 6, next < waiting.count, read + active < plan.mostPages {
                     let stop = waiting[next]
                     next += 1
-                    if stop.isUnsure, endings.contains(stop.url.pathExtension.lowercased()) { skipped += 1; list(stop.url, on: stop.from ?? plan.start, text: stop.text); continue }
+                    if stop.isUnsure, seen.isFile(stop.url) { skipped += 1; list(stop.url, on: stop.from ?? plan.start, text: stop.text); continue }
                     active += 1
                     group.addTask { [weak self, plan] in await self?.read(stop, plan) }
                 }
@@ -193,9 +212,9 @@ public final class SiteGrabber: @unchecked Sendable {
                 // Only the first page decides where the website is. A later one can lead anywhere.
                 if r.stop.from == nil { plan.arrival = r.address; known.insert(r.address) }
 
+                // If it didn't look like a file, but that is what came back, nobody has to ask about others of that kind.
+                if r.stop.isUnsure, r.page != nil || r.file != nil { seen.note(r.stop.url, isPage: r.page != nil) }
                 if let file = r.file {
-                    // It didn't look like a file, but that is what came back. Nobody has to ask about others with the same ending.
-                    if r.stop.isUnsure { endings.insert(r.stop.url.pathExtension.lowercased()) }
                     if files.insert(r.stop.url).inserted, plan.wants(file.suggestedName) { add(r.stop.url, on: r.stop.from ?? plan.start, text: r.stop.text, name: file.suggestedName, size: file.total) }
                 } else if r.stop.isUnsure, let problem = r.problem, ![.http(404), .http(410)].contains(problem) { list(r.stop.url, on: r.stop.from ?? plan.start, text: r.stop.text) }
                 for reference in r.page?.references ?? [] {
@@ -203,11 +222,11 @@ public final class SiteGrabber: @unchecked Sendable {
                     let depth = r.stop.depth + (reference.kind == .link ? 1 : 0), mayVisit = depth <= plan.depth && plan.mayRead(url)
                     // "film.7z.001" and "john.smith" can be either. Where there is no going there to find out, they are taken for files.
                     let guess = isLink ? GrabPlan.guess(url) : .file, isPage = guess == .page || isLink && mayVisit && GrabPlan.isPage(url)
-                    let isUnsure = guess == .either && !isPage && mayVisit && !plan.types.contains(ext) && !endings.contains(ext) && !Self.isRisky(url, asPage: true)
+                    let isUnsure = (guess == .about || guess == .either && !plan.types.contains(ext)) && !isPage && mayVisit && !seen.isFile(url) && !Self.isRisky(url, asPage: guess == .either)
                     if isPage || isUnsure {
                         guard mayVisit, !Self.isRisky(url), known.insert(url).inserted else { continue }
                         waiting.append(Stop(url: url, from: r.address, depth: depth, text: reference.text, isUnsure: isUnsure))
-                    } else if !reference.isMinor, reference.instead == nil, ![.style, .script].contains(reference.kind), plan.filesFromElsewhere || plan.mayRead(url) { list(url, on: r.address, text: reference.text) }
+                    } else if !reference.isMinor, reference.instead == nil, ![.style, .script].contains(reference.kind), guess == .file || !seen.isPage(url), plan.filesFromElsewhere || plan.mayRead(url) { list(url, on: r.address, text: reference.text) }
                 }
                 lock.withLock {
                     progress.pagesRead = read
@@ -219,7 +238,7 @@ public final class SiteGrabber: @unchecked Sendable {
             group.cancelAll()
         }
         // There was no time to find out about these.
-        for stop in waiting[next...] where stop.isUnsure { list(stop.url, on: stop.from ?? plan.start, text: stop.text) }
+        for stop in waiting[next...] where stop.isUnsure && !seen.isPage(stop.url) { list(stop.url, on: stop.from ?? plan.start, text: stop.text) }
         if !Task.isCancelled { await measure() }
         lock.withLock { progress.isDone = true }
     }
