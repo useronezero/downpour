@@ -209,7 +209,7 @@ enum PageScan {
                     add("src", .script)
                     if page.references.count < most { page.references += mentions(b, in: i..<stop) }
                     // What the page says about its videos for search engines.
-                    if label("type")?.lowercased().contains("ld+json") == true, let notes = try? JSONSerialization.jsonObject(with: Data(b[i..<stop])) {
+                    if label("type")?.lowercased().contains("ld+json") == true, case let json = Data(b[i..<stop]), json.isShallowJSON, let notes = try? JSONSerialization.jsonObject(with: json) {
                         for (name, kind) in [("contentUrl", Kind.media), ("embedUrl", .frame)] { for address in values(of: name, in: notes) { extra(address, kind) } }
                     }
                 }

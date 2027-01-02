@@ -819,6 +819,31 @@ final class ParsingTests: XCTestCase {
         XCTAssertNil(Checksum.find(in: "no sums here, deadbeef"))
     }
 
+    /// Apple's parsers call themselves for every level. With a few thousand of them, a page could end the whole app, and every download with it.
+    func testWhatIsNestedTooDeeply() async throws {
+        let base = URL(string: "https://x.com/a.mpd")!, inside = "<Period><AdaptationSet mimeType='video/mp4'><Representation id='v' bandwidth='9' height='720'><BaseURL>v.mp4</BaseURL></Representation></AdaptationSet></Period>"
+        func manifest(_ front: String = "", _ more: String = "") -> Data { Data("\(front)<MPD mediaPresentationDuration='PT60S'>\(inside)\(more)</MPD>".utf8) }
+        func nested(_ n: Int) -> String { String(repeating: "<a b='>'>", count: n) + String(repeating: "</a>", count: n) }
+        func list(_ more: String) -> Data { Data(#"{"clip_id":"c","base_url":"../","video":[{"id":"v","base_url":"v/","mime_type":"video/mp4","bitrate":9,"duration":4,"init_segment":"AAAB","segments":[{"start":0,"end":4,"url":"1.m4s"}]}],"x":\#(more)}"#.utf8) }
+        func page(_ notes: String) -> [String] { let it = PageScan.html("<html><script type='application/ld+json'>\(notes)</script><a href='/b.zip'>b</a></html>", at: base); return (it.extras + it.references).map(\.url.lastPathComponent) }
+        // What is allowed: a lot of everything, one after the other, and brackets that don't mean anything.
+        for (front, more) in [("", ""), ("\u{FEFF}<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<!-- <a><a> -->", nested(60)), ("<?xml version='1.0' encoding='us-ascii'?>", String(repeating: "<a/><b c='/'></b>", count: 5000)), ("", "<![CDATA[" + String(repeating: "<a>", count: 5000) + "]]><?x <a> ?><!--" + String(repeating: "<a>", count: 5000) + "-->")] {
+            XCTAssertEqual(try DASHManifest(manifest(front, more), base: base).representations.map(\.id), ["v"], String((front + more).prefix(60)))
+        }
+        for more in ["1", String(repeating: "[", count: 60) + String(repeating: "]", count: 60), "[" + String(repeating: "[{}],", count: 5000) + "1]", "\"" + String(repeating: "[{\\\"", count: 5000) + "\""] { XCTAssertEqual(try DASHManifest(list(more), base: base).representations.map(\.id), ["v"], String(more.prefix(60))) }
+        XCTAssertEqual(page("{\"@graph\":[{\"@type\":\"VideoObject\",\"name\":\"\(String(repeating: "[", count: 5000))\",\"contentUrl\":\"/film.mp4\"}]}"), ["film.mp4", "b.zip"])
+
+        // And what isn't. None of this may even reach the parsers.
+        let deep = 20_000, utf7 = "<?xml version='1.0' encoding='UTF-7'?>"
+        for (front, more) in [("", nested(deep)), ("", nested(200)), (utf7, ""), ("<?xml version='1.0' encoding='utf-8' encoding = \"UTF-16\"?>", ""), ("<!DOCTYPE MPD [<!ENTITY a 'aaaaaaaaaa'><!ENTITY b '&a;&a;&a;&a;&a;'>]>", ""), ("<?xml version='1.0'?><!DOCTYPE MPD>", ""), ("", "<!ENTITY a 'b'>"), ("x", "")] {
+            XCTAssertThrowsError(try DASHManifest(manifest(front, more), base: base), String((front + more).prefix(60)))
+        }
+        XCTAssertThrowsError(try DASHManifest(String(decoding: manifest("", nested(deep)), as: UTF8.self).data(using: .utf16)!, base: base))
+        for more in [String(repeating: "{\"a\":", count: deep) + "1" + String(repeating: "}", count: deep), String(repeating: "[", count: deep), "\"a\\\\\"," + "\"b\":" + String(repeating: "[", count: 200) + String(repeating: "]", count: 200)] { XCTAssertThrowsError(try DASHManifest(list(more), base: base), String(more.prefix(60))) }
+        XCTAssertThrowsError(try DASHManifest(String(decoding: list("[\"\u{225B}\"," + String(repeating: "[", count: deep) + String(repeating: "]", count: deep) + "]"), as: UTF8.self).data(using: .utf16LittleEndian)!, base: base))
+        XCTAssertEqual(page(String(repeating: "{\"a\":", count: deep) + "1" + String(repeating: "}", count: deep)), ["b.zip"], "the rest of the page is read")
+    }
+
     func testHostilePlaylists() async {
         let base = URL(string: "https://example.com/v/list.m3u8")!
         let numbers = ["-1", "0", "1", "1e300", "-1e300", "inf", "nan", "9223372036854775807", "-9223372036854775808", "99999999999999999999", "0x10", ""]
