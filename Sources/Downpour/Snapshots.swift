@@ -262,6 +262,12 @@ enum Snapshots {
         await press("\r", 36, in: form); await wait(0.5)
         await check("with one click", form.status == .finished && form.record.ready == nil && FileManager.default.fileExists(atPath: form.record.file.path) && window(form) == nil, form.status)
 
+        // Whoever has chosen a type has chosen the folder, and can still think of another name.
+        let tax = await ask("/quick?size=182000&n=2", "report.zip")
+        if let types = window(tax)?.contentView.flatMap({ find(NSPopUpButton.self, in: $0) })?.menu { types.performActionForItem(at: types.indexOfItem(withTitle: "Documents")); await wait(0.3) } else { print("FAIL no menu with the types") }
+        await type("Tax 2026", in: tax); await press("\r", 36, in: tax)
+        await check("a folder that was chosen stays when the name changes", tax.record.name == "Tax 2026.zip" && tax.record.folder.lastPathComponent == "Documents", tax.record.file.path)
+
         // Some of the files in a ZIP, by a name of one's own. The server has no time for that at first.
         let photos = await ask("/bundle.zip?busy=3", "Holiday photos.zip")
         for _ in 0..<60 where !titles(photos).contains("Try again") { await wait(0.1) }

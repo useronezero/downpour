@@ -453,7 +453,7 @@ struct DownloadCard: View {
     private var place: some View {
         HStack(spacing: 10) {
             Text("Save to")
-            Picker("Type", selection: Binding { category } set: { category = $0; folderIsMine = false; folder = center.settings.folder(for: center.settings.category(id: $0)) }) {
+            Picker("Type", selection: Binding { category } set: { category = $0; folderIsMine = true; folder = center.settings.folder(for: center.settings.category(id: $0)) }) {
                 ForEach(center.settings.categories) { Label($0.name, systemImage: $0.symbol).tag($0.id) }
             }
             .labelsHidden().fixedSize()
