@@ -34,9 +34,11 @@ final class PartFileTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["a"], "nobody sees what is kept")
     }
 
-    /// Somebody can tidy up while it is being written. macOS knows where it is by then.
+    /// Somebody can tidy up while it is being written. macOS knows where it is by then. Not every disk says so in the same way when it was deleted.
     func testItKnowsWhereItIs() throws {
-        let home = try folder(), fm = FileManager.default, films = home.appendingPathComponent("Films"), link = home.appendingPathComponent("Link")
+        let disk = try? SmallDisk(), fm = FileManager.default, home = try disk?.url.appendingPathComponent("tidy") ?? folder(), films = home.appendingPathComponent("Films"), link = home.appendingPathComponent("Link")
+        if disk != nil { try fm.createDirectory(at: home, withIntermediateDirectories: false) }
+        defer { if let disk { try? fm.removeItem(at: home); disk.giveBack() } }
         func at(_ path: String) -> URL { home.appendingPathComponent(path) }
         for f in [films, at(".Trash")] { try fm.createDirectory(at: f, withIntermediateDirectories: false) }
         try fm.createSymbolicLink(at: link, withDestinationURL: films)
@@ -59,9 +61,11 @@ final class PartFileTests: XCTestCase {
         try fm.moveItem(at: at(".Trash/b"), to: at("b"))
         XCTAssertEqual(file.place(after: url), .at(url))
 
-        // Whoever begins again deletes the old one, and that says nothing about the new one.
+        try fm.removeItem(at: at("b"))
+        XCTAssertEqual(file.place(after: url), .deleted)
+        // Whoever begins again deletes the old one as well, and that says nothing about the new one.
         let new = try PartFile(url: url, size: nil, startOver: true)
-        XCTAssertEqual(file.place(after: url), .deleted); XCTAssertEqual(new.place(after: url), .at(url))
+        XCTAssertEqual(new.place(after: url), .at(url))
     }
 
     /// The disks that people plug in. A file gets its length there from what is in it, or macOS would fill all of it first.
