@@ -33,6 +33,8 @@ public struct Record: Codable, Identifiable, Equatable, Sendable {
     public var inQueue = false
     /// Which queue that is.
     public var queue = Queue.main
+    /// Somebody has paused it there or started it by hand, so it is on its own. Once it has arrived, it belongs to its queue again, which may keep it up to date.
+    public var comesBack = false
     /// How often the queue has given it another chance, and when the next one may start.
     public var tries = 0
     public var notBefore: Date?
@@ -75,7 +77,7 @@ public struct Record: Codable, Identifiable, Equatable, Sendable {
                   name: try c.decode(String.self, forKey: .name), folder: try c.decode(URL.self, forKey: .folder),
                   category: (try? c.decode(String.self, forKey: .category)) ?? Category.other.id, part: try c.decode(URL.self, forKey: .part))
         c.read(.status, &status); c.read(.received, &received); c.read(.added, &added); c.read(.activeSeconds, &activeSeconds)
-        c.read(.limit, &limit); c.read(.inQueue, &inQueue); c.read(.queue, &queue); c.read(.tries, &tries)
+        c.read(.limit, &limit); c.read(.inQueue, &inQueue); c.read(.queue, &queue); c.read(.comesBack, &comesBack); c.read(.tries, &tries)
         c.read(.waitsForData, &waitsForData); c.read(.needsTitle, &needsTitle); c.read(.after, &after); c.read(.ignoresDates, &ignoresDates)
         error = try? c.decodeIfPresent(DownloadError.self, forKey: .error)
         total = try? c.decodeIfPresent(Int64.self, forKey: .total)

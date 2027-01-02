@@ -153,6 +153,8 @@ public final class DownloadCenter {
         }
         // If the settings couldn't be read, their queues are gone. What waits in one that doesn't exist would be shown nowhere.
         for d in downloads where !settings.queues.contains(where: { $0.id == d.record.queue }) { d.record.queue = Queue.main }
+        // Older versions have forgotten that these belong to a queue. In the main one, nobody can tell them from what was never in any.
+        for d in downloads where !d.record.inQueue && !d.record.comesBack && d.record.queue != Queue.main { if d.status == .finished { d.record.inQueue = true } else { d.record.comesBack = true } }
         limiter.limit = settings.limitOn ? settings.limit : 0
         ProxySettings.current = settings.proxy
         if let saved = (try? Data(contentsOf: self.home.appendingPathComponent("data-use.json"))).flatMap({ try? decoder.decode(DataUse.self, from: $0) }) { data = saved }
@@ -274,7 +276,9 @@ public final class DownloadCenter {
         d.record.folder = target.deletingLastPathComponent()
         found.append((target, d.record.request.url, d.record.page ?? d.record.request.referrer.flatMap(URL.init(string:))))
         put(d, target, SavedFile(target))
+        comeBack(d)
     }
+    private func comeBack(_ d: Download) { if d.record.comesBack { (d.record.inQueue, d.record.comesBack) = (true, false) } }
 
     /// Every connection and every unfinished file counts as an open file, and macOS allows an app only 256 of
     /// them unless it asks for more.
@@ -716,7 +720,7 @@ public final class DownloadCenter {
 
     /// Starts one that was waiting in a queue. From now on it is on its own.
     public func startNow(_ d: Download) {
-        d.record.inQueue = false
+        if d.record.inQueue { (d.record.inQueue, d.record.comesBack) = (false, true) }
         leaveBatch([d])
         begin(d)
     }
@@ -938,6 +942,7 @@ public final class DownloadCenter {
                 dirty = true
                 hasEnded = true
                 onFinished?(d)
+                comeBack(d)
                 if let script = settings.script { Tool.handOver(target, to: script) }
                 let next = d.record.after
                 d.record.after = .nothing
@@ -953,7 +958,7 @@ public final class DownloadCenter {
     }
 
     /// Whether its queue looks for newer versions of it, as in `lookForChanges`.
-    private func staysCurrent(_ d: Download) -> Bool { d.record.source == nil && d.record.inQueue && settings.queue(d.record.queue).keepsUpToDate }
+    private func staysCurrent(_ d: Download) -> Bool { d.record.source == nil && (d.record.inQueue || d.record.comesBack) && settings.queue(d.record.queue).keepsUpToDate }
 
     /// Writes into the list that it is there now.
     private func put(_ d: Download, _ target: URL, _ saved: SavedFile?) {
@@ -1209,8 +1214,7 @@ public final class DownloadCenter {
         guard !list.isEmpty else { return }
         leaveBatch(list)
         for d in list {
-            if d.record.inQueue { taken.insert(d.id) }
-            d.record.inQueue = false
+            if d.record.inQueue { taken.insert(d.id); (d.record.inQueue, d.record.comesBack) = (false, true) }
             d.record.waitsForData = false
             if d.status == .queued { turnedAway[d.id] = nil; if runningQueues.contains(d.record.queue) { hasEnded = false }; d.record.status = .paused; dirty = true } else { halt(d) {} }
         }
@@ -1615,7 +1619,7 @@ public final class DownloadCenter {
         parked.subtract(list.map(\.id))
         for d in list where d.status != .running && d.status != .finished {
             d.record.status = .queued
-            d.record.inQueue = true
+            (d.record.inQueue, d.record.comesBack) = (true, false)
             d.record.queue = settings.queue(id).id
             d.record.tries = 0
             d.record.notBefore = nil
