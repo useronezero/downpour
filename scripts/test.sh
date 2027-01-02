@@ -32,7 +32,7 @@ units() {
 }
 export -f units
 together "unit tests" units
-together "full disks of the other kind" 'DOWNPOUR_TEST_VOLUME="$T/apfs" xcrun xctest -XCTest DownpourCoreTests.PartFileTests,DownpourCoreTests.CenterTests/testAnotherDiskAndAFullOne,DownpourCoreTests.StreamTests/testNoRoomForASecondCopy .build/debug/DownpourCoreTests.xctest'
+together "full disks of the other kind" 'DOWNPOUR_TEST_VOLUME="$T/apfs" xcrun xctest -XCTest DownpourCoreTests.PartFileTests,DownpourCoreTests.CenterTests/testAnotherDiskAndAFullOne,DownpourCoreTests.CenterTests/testWhatHasArrivedIsReallyOnTheDisk,DownpourCoreTests.StreamTests/testNoRoomForASecondCopy .build/debug/DownpourCoreTests.xctest'
 together "engine, part 1" 'node Tests/engine/run.mjs 1/2' "engine, part 2" 'node Tests/engine/run.mjs 2/2' "extension rules" 'node --test Tests/extension-*.test.mjs'
 together "engine with URLSession only, part 1" 'OWN=no node Tests/engine/run.mjs 1/2' "engine with URLSession only, part 2" 'OWN=no node Tests/engine/run.mjs 2/2'
 together "connections in a storm" 'Tests/engine/storm.sh'

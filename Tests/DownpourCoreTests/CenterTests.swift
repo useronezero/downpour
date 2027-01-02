@@ -1888,6 +1888,47 @@ final class CenterTests: XCTestCase {
         try FileManager.default.removeItem(at: full)
     }
 
+    /// macOS keeps what is new in memory for a while. If somebody pulls out the disk right after that, it still has to be all there.
+    func testWhatHasArrivedIsReallyOnTheDisk() throws {
+        let disk = try SmallDisk(), fm = FileManager.default, copy = home.appendingPathComponent("copy.dmg"), place = home.appendingPathComponent("copy")
+        defer { disk.giveBack() }
+        @discardableResult func run(_ tool: String, _ arguments: String...) throws -> Data {
+            let p = Process(), out = Pipe()
+            (p.executableURL, p.arguments, p.standardOutput, p.standardError) = (URL(fileURLWithPath: tool), arguments, out, FileHandle.nullDevice)
+            try p.run()
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            return data
+        }
+        // The file that this disk is in has only got what the disk was really given.
+        let images = (try PropertyListSerialization.propertyList(from: run("/usr/bin/hdiutil", "info", "-plist"), format: nil) as? [String: Any])?["images"] as? [[String: Any]] ?? []
+        var image: String?
+        for i in images { for part in i["system-entities"] as? [[String: Any]] ?? [] {
+            if let mounted = part["mount-point"] as? String, URL(fileURLWithPath: mounted).resolvingSymlinksInPath() == disk.url.resolvingSymlinksInPath() { image = i["image-path"] as? String }
+        } }
+        guard let image else { throw XCTSkip("a real disk") }
+
+        let work = home.appendingPathComponent("work"), film = Data((0..<3_000_000).map { UInt8(truncatingIfNeeded: $0 &* 31 >> 3) }), page = Data("<html>".utf8) + film.prefix(4000)
+        try fm.createDirectory(at: work.appendingPathComponent("Site"), withIntermediateDirectories: true)
+        try film.write(to: work.appendingPathComponent("film.mp4")); try film.write(to: disk.url.appendingPathComponent("plain.bin.downpour"))
+        for i in 0..<300 { try page.write(to: work.appendingPathComponent("Site/\(i).html")) }
+        defer { for n in ["Film.mp4", "Site", "plain.bin", "plain.bin.downpour"] { try? fm.removeItem(at: disk.url.appendingPathComponent(n)) } }
+        let start = Date()
+        try DownloadCenter.moveSafely(work.appendingPathComponent("film.mp4"), to: disk.url.appendingPathComponent("Film.mp4"), id: UUID())
+        try DownloadCenter.moveSafely(work.appendingPathComponent("Site"), to: disk.url.appendingPathComponent("Site"), id: UUID())
+        try DownloadCenter.moveSafely(disk.url.appendingPathComponent("plain.bin.downpour"), to: disk.url.appendingPathComponent("plain.bin"), id: UUID())
+        let took = Date().timeIntervalSince(start)
+        try run("/bin/cp", "-c", image, copy.path)
+        print("LOOK moving took \(took) s")
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: work.path), [], "it was here as well for as long as that took, and isn’t now")
+
+        try fm.createDirectory(at: place, withIntermediateDirectories: false)
+        try run("/usr/bin/hdiutil", "attach", "-quiet", copy.path, "-nobrowse", "-shadow", home.appendingPathComponent("shadow").path, "-mountpoint", place.path)
+        defer { _ = try? run("/usr/bin/hdiutil", "detach", "-quiet", "-force", place.path) }
+        XCTAssertEqual(try? Data(contentsOf: place.appendingPathComponent("Film.mp4")), film); XCTAssertEqual(try? Data(contentsOf: place.appendingPathComponent("plain.bin")), film)
+        XCTAssertEqual((0..<300).filter { (try? Data(contentsOf: place.appendingPathComponent("Site/\($0).html"))) == page }.count, 300)
+    }
+
     func testAnotherDiskAndAFullOne() async throws {
         let disk = try SmallDisk()
         defer { disk.giveBack() }

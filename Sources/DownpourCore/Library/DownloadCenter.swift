@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import os
 import UniformTypeIdentifiers
 
 /// Owns every download: starts, stops, queues and remembers them.
@@ -842,26 +843,41 @@ public final class DownloadCenter {
     /// - Parameter id: gives the copy a name of its own while it is under way. Several can be.
     nonisolated static func moveSafely(_ file: URL, to target: URL, id: UUID) throws {
         let fm = FileManager.default
-        if volume(file) == volume(target.deletingLastPathComponent()) { return try fm.moveItem(at: file, to: target) }
+        if volume(file) == volume(target.deletingLastPathComponent()) {
+            try fm.moveItem(at: file, to: target)
+            // Another disk may be pulled out as soon as we say that it is there. Until then, it would still have its old name.
+            if volume(target) != homeDisk { _ = isWrittenOut(target) }
+            return
+        }
         let onTheWay = onTheWay(to: target, id)
         try? fm.removeItem(at: onTheWay)
         do {
             try fm.copyItem(at: file, to: onTheWay)
+            // First what is in it, and then its name. Otherwise, half of it could look like all of it.
             guard isWrittenOut(onTheWay) else { throw CocoaError(.fileWriteUnknown) }
             try fm.moveItem(at: onTheWay, to: target)
         } catch { try? fm.removeItem(at: onTheWay); throw error }
+        guard isWrittenOut(target) else { try? fm.removeItem(at: target); throw CocoaError(.fileWriteUnknown) }
         try? fm.removeItem(at: file)
     }
+    private nonisolated static let homeDisk = volume(URL(fileURLWithPath: NSHomeDirectory()))
     private nonisolated static func onTheWay(to target: URL, _ id: UUID) -> URL { target.deletingLastPathComponent().appendingPathComponent(".\(id.uuidString).moving") }
 
-    /// Whether the disk has it, as far as macOS can say. A copy is done as soon as it is in the memory of this Mac, and if somebody unplugs the disk then,
-    /// there must still be the other one.
+    /// Waits until the disk really has all that it was given, this file or folder among it. macOS keeps what is new in memory for up to half a minute, and
+    /// the disk in one of its own. If somebody pulls it out before that, it is gone. Once is enough for all who are waiting, or thousands of small files
+    /// would take minutes.
+    /// - Returns: false if the disk has gone. Some can't do this, and then there is nothing more to be done.
     private nonisolated static func isWrittenOut(_ file: URL) -> Bool {
-        let fd = open(file.path, O_RDONLY | O_CLOEXEC)
-        guard fd >= 0 else { return true } // if it isn't there, it can't be put in its place either
-        defer { close(fd) }
-        return fsync(fd) == 0 || ![EIO, ENXIO].contains(errno)
+        let since = monotonicNow(), disk = volume(file) ?? 0, turn = turns.withLock { all in all[disk] ?? { all[disk] = $0; return $0 }(Turn()) }
+        turn.lock.lock(); defer { turn.lock.unlock() }
+        if turn.began <= since {
+            turn.began = monotonicNow()
+            turn.isThere = sync_volume_np(file.path, SYNC_VOLUME_FULLSYNC | SYNC_VOLUME_WAIT) == 0 || ![EIO, ENXIO].contains(errno)
+        }
+        return turn.isThere && FileManager.default.fileExists(atPath: file.path)
     }
+    private final class Turn: @unchecked Sendable { let lock = NSLock(); var began = 0.0, isThere = true }
+    private nonisolated static let turns = OSAllocatedUnfairLock(uncheckedState: [dev_t: Turn]())
 
     private nonisolated static func size(ofFolder folder: URL) -> Int64 {
         var total: Int64 = 0
