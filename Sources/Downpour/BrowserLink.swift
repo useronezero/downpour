@@ -145,7 +145,9 @@ enum Browsers {
         try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: helper.path)
     }
 
-    static var bundledVersion: String? { Bundle.main.url(forResource: "Extension", withExtension: nil).flatMap(version) }
+    /// The one that browsers load, which this app has put into their folder. What is inside the app can be a newer one already, if somebody has replaced
+    /// it while it is open. Browsers only get that once it has been opened again.
+    static var bundledVersion: String? { version(of: extensionFolder) ?? Bundle.main.url(forResource: "Extension", withExtension: nil).flatMap(version) }
 
     private static func version(of folder: URL) -> String? { said("version", in: folder) }
     /// What an extension says about itself.
@@ -341,6 +343,11 @@ final class BrowserLink {
             let updater = windows.updater
             updater.check()
             Task { while updater.state == .looking { try? await Task.sleep(for: .milliseconds(50)) }; updater.install(); while case .fetching = updater.state { try? await Task.sleep(for: .milliseconds(50)) }; Trace.note("update \(updater.state)") }
+        case "test-look": windows.updater.check(quietly: true)
+        case "test-show-update": Main.delegate.checkForUpdates()
+        case "test-voices":
+            Task { client.send(["type": "answer", "id": m["id"] ?? NSNull(), "says": await Snapshots.voices(in: windows.open[m["window"] as? String ?? ""]?.contentView, pressing: m["press"] as? String, within: 0.1), "state": "\(windows.updater.state)", "offered": windows.updater.offered ?? NSNull()]) }
+            return
         case "test-quit": Power.quit()
         case "test-card": return client.send(["type": "answer", "id": m["id"] ?? NSNull()].merging(windows.tryCard(m["name"] as? String ?? "", m["do"] as? String, as: m["as"] as? String, in: (m["in"] as? String).map { URL(fileURLWithPath: $0) })) { $1 })
         case "test-finder": return client.send(["type": "answer", "id": m["id"] ?? NSNull()].merging(windows.tryFinder(on: m["page"] as? String, m["do"] as? String)) { $1 })

@@ -521,6 +521,20 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(s.connections(for: nil), 16)
     }
 
+    /// The browser only knows "example.com" and "zip", but people write that in many ways.
+    func testWebsitesAndTypesThatSomebodyHasWritten() throws {
+        for (text, sites) in [("bank.com", ["bank.com"]), ("https://www.Bank.com/login?a=1#b", ["bank.com"]), ("*.bank.com, .shop.example;intranet\nhttp://kim:key@192.168.1.5:8080/", ["bank.com", "shop.example", "intranet", "192.168.1.5"]),
+                              ("müller.de", ["xn--mller-kva.de"]), ("http://[::1]:3000/", ["[::1]"]), ("bank.com. www.bank.com bank.com", ["bank.com"]), ("*bank* * . https://", []), ("", [])] {
+            XCTAssertEqual(Settings.websites(in: text), sites, text)
+        }
+        XCTAssertEqual(Settings.types(in: "zip .RAR *.7z,iso;zip"), ["zip", "rar", "7z", "iso"])
+        // Older versions have kept it the way it was written. A name that has worked until now still means the same.
+        let old = try JSONDecoder().decode(Settings.self, from: Data(#"{"skipHosts":["https://bank.com/","*.shop.example","www.rain.example","*bank*"],"skipExtensions":[".zip","*.iso","rar"],"sites":[{"id":"6B29FC40-CA47-1067-B31D-00DD010662DA","host":"https://Example.com/","connections":2}]}"#.utf8))
+        XCTAssertEqual(old.skipHosts, ["bank.com", "shop.example", "www.rain.example"])
+        XCTAssertEqual(old.skipExtensions, ["zip", "iso", "rar"])
+        XCTAssertEqual(old.connections(for: "dl.example.com"), 2)
+    }
+
     func testImportingAndExportingLists() {
         let ef2 = "<\r\nhttps://example.com/one.zip\r\nreferer: https://example.com/page?a=1\r\nUser-Agent: Old Browser/1.0\r\ncookie: a=1; b=x=y; c=\r\n>\r\n<\r\nhttps://example.com/two.iso\r\n>\r\n"
         for data in [Data(ef2.utf8), ef2.data(using: .utf16)!] {

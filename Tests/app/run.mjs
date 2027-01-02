@@ -21,14 +21,14 @@ function later(name, version, { id, needs, broken, sign = true } = {}) {
   if (sign) sh('codesign', '--force', '--sign', '-', app);
   return pack(app, path.join(dir, name + '.zip'));
 }
-const releases = {}; // "owner/name" → { version, files: { name: bytes }, digests? }
-const github = http.createServer((q, r) => {
-  const m = /^\/repos\/([^/]+\/[^/]+)\/releases\/latest$/.exec(q.url), base = `http://127.0.0.1:${github.address().port}`;
+const releases = {}, requests = []; // "owner/name" → { version, files: { name: bytes }, digests?, until? }, with a promise for files that take a while
+const github = http.createServer(async (q, r) => {
+  requests.push(q.url); const m = /^\/repos\/([^/]+\/[^/]+)\/releases\/latest$/.exec(q.url), base = `http://127.0.0.1:${github.address().port}`;
   if (m) {
     const rel = releases[m[1]]; if (!rel) { r.writeHead(404); return r.end(); }
     return r.end(JSON.stringify({ tag_name: rel.version, body: '## New\n- Faster', html_url: base, assets: Object.entries(rel.files).map(([name, b]) => ({ name, size: b.length, browser_download_url: `${base}/${m[1]}/${name}`, digest: 'sha256:' + crypto.createHash('sha256').update(rel.promised?.[name] ?? b).digest('hex') })) }));
   }
-  const [, owner, repo, name] = q.url.split('?')[0].split('/'), b = releases[`${owner}/${repo}`]?.files[name]; if (!b) { r.writeHead(404); return r.end(); }
+  const [, owner, repo, name] = q.url.split('?')[0].split('/'), release = releases[`${owner}/${repo}`], b = release?.files[name]; if (!b) { r.writeHead(404); return r.end(); } await release.until;
   const g = /bytes=(\d+)-(\d*)/.exec(q.headers.range ?? ''), from = g ? +g[1] : 0, to = g?.[2] ? Math.min(+g[2], b.length - 1) : b.length - 1;
   r.writeHead(g ? 206 : 200, { 'content-length': to - from + 1, 'accept-ranges': 'bytes', ...(g ? { 'content-range': `bytes ${from}-${to}/${b.length}` } : {}) }); r.end(b.subarray(from, to + 1));
 });
@@ -115,6 +115,11 @@ const tests = {
   async 'so does the window of a download'() { await withKeys('cardkeys', process.env.DOWNPOUR_TEST_VOLUME ? 'once they are gone, it is' : 'no small disk'); },
   async 'so do those for links, and the menu bar'() { await withKeys('hands', 'there is a button'); },
   async 'so does the one with what a page has'() { await withKeys('keys', 'closing it lets go of everything'); },
+  async 'nobody waits for a disk that doesn’t answer'() { await withKeys('away', 'still without waiting for the disk'); },
+  async 'what somebody writes in the settings counts once they are done'() {
+    const isOn = true, quota = { isOn, bytes: 10e9, hours: 24 }, sinceThen = Date.now() / 1000 - 978307200; // Swift counts from 2001
+    await withKeys('fields', 'closing the window makes it count', { 'settings.json': { limitOn: isOn, quota }, 'data-use.json': { began: sinceThen - 3600, used: quota.bytes / 2 } });
+  },
   async 'a page can’t bury anybody in questions'() {
     releases['some/page'] = { files: { 'a.zip': Buffer.alloc(300000, 1) } };
     const a = await fresh(), line = net.connect(a.socket), answers = []; let rest = '';
@@ -137,9 +142,9 @@ const tests = {
   },
 };
 /** Has the app press the keys itself, in windows that nobody can see and with a clipboard of its own. It says what came of it. */
-async function withKeys(part, last) {
+async function withKeys(part, last, files = {}) {
   const port = await new Promise(ok => { const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => ok(port)); }); }), d = path.join(dir, part), home = path.join(d, 'home'), disk = process.env.DOWNPOUR_TEST_VOLUME;
-  fs.mkdirSync(home, { recursive: true }); fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({ folder: d, showMenuBarIcon: false, updatesEngine: false }));
+  fs.mkdirSync(home, { recursive: true }); files['settings.json'] = { folder: d, showMenuBarIcon: false, updatesEngine: false, ...files['settings.json'] }; for (const f in files) fs.writeFileSync(path.join(home, f), JSON.stringify(files[f]));
   const server = spawn(process.execPath, [path.join(import.meta.dirname, '../../scripts/demo-server.mjs'), `${port}`], { stdio: 'ignore' }); let p, said = '';
   try {
     await until('the server', () => new Promise(ok => { const s = net.connect(port, '127.0.0.1', () => { s.destroy(); ok(true); }); s.on('error', () => ok(false)); }));
@@ -330,6 +335,43 @@ Object.assign(tests, {
       } finally { v.end(); c.kill(); }
     } finally { t.end(); u.end(); a.kill(); await sleep(300); b.kill(); s.close(); }
   },
+  async 'an update can be called off, and asks about what has begun since'() {
+    const s = await site(), settings = () => ({ ...noSound, askBeforeDownload: false, showCompleteWindow: false }), questions = x => x.lines().filter(l => l.startsWith('asks')), work = x => path.join(x.home, 'Update'), held = [];
+    const hold = () => { releases[mine].until = new Promise(ok => held.push(ok)); }, go = () => held.splice(0).forEach(f => f()); releases[mine] = { version: 'v99.0.0', files: { 'Downpour.zip': later('called-off', '99.0.0') } };
+    const a = await fresh(settings), t = talk(a), b = await fresh(settings, { DOWNPOUR_ANSWER: 'yes' }), u = talk(b), look = (x, press) => x.ask({ type: 'test-voices', window: 'update', press });
+    const begin = async (x, app) => { hold(); await x.ask({ type: 'test-show-update' }); await until('the offer', async () => (await look(x)).state === 'available'); await look(x, 'Install and restart'); await until('it to begin', () => fs.existsSync(work(app))); };
+    try {
+      await t.ask({ type: 'show' });
+      for (const button of ['Later', 'Skip this version']) {
+        await begin(t, a); const { state } = await look(t); check(state.startsWith('fetching'), state); await look(t, button); await until('the window to close', async () => !(await look(t)).says.length);
+        go(); await until('it to be put away', () => !fs.existsSync(work(a))); check(versionOf(a.app) === now && alive(a.pid), `${button}: it was installed all the same`);
+        const { state: then, offered } = await look(t), isOffered = (await t.ask({ type: 'test-voices', window: 'main' })).says.some(l => l.includes('Update to 99.0.0')); check(then === 'available' && !!offered === isOffered && isOffered === (button === 'Later'), `${button}: ${then}, offers ${offered}, ${isOffered}`);
+      }
+      // There was nothing to ask about when it began. Now there is something that would be lost.
+      for (const [x, app] of [[t, a], [u, b]]) { await begin(x, app); x.ask({ type: 'download', url: s.url('whole/source.zip') }); await until('some of it', async () => (await x.card('source.zip')).status === 'running'); } await sleep(1500); check(!questions(a).length, 'asked too early'); go();
+      for (const x of [a, b]) { await until('the question', () => questions(x).length === 1, 20); check(/^asks Quit and lose the 2.1 MB of “source.zip”\?$/.test(questions(x)[0]), questions(x)[0]); }
+      await until('the other one to go on', () => versionOf(b.app) === '99.0.0' && !alive(b.pid), 20); await until('it to be put away', () => !fs.existsSync(work(a)));
+      check(versionOf(a.app) === now && alive(a.pid), 'installed all the same'); check((await look(t)).state === 'available' && (await t.card('source.zip')).status === 'running', 'not what somebody has chosen');
+      let waits = true; try { sh('pgrep', '-f', `kill -0.* ${a.pid} `); } catch { waits = false; } check(!waits, 'the script waits for the end of the app');
+    } finally { t.end(); u.end(); a.kill(); await sleep(300); b.kill(); s.close(); }
+  },
+  async 'says so when it couldn’t look for a new version, and only offers one that is newer'() {
+    delete releases[mine]; const a = await fresh(() => quietly), t = talk(a), look = press => t.ask({ type: 'test-voices', window: 'update', press }), texts = w => w.says.join('\n'), again = async () => { await look('Try again'); };
+    const shows = (what, title, ...rest) => until(what, async () => { const w = await look(), all = texts(w); return all.includes(title) && rest.every(r => r.test(all)) && (w.all = all, w); }), failed = /GitHub answered with an error \(404\)/, install = /AXButton Install and restart/;
+    try {
+      // Nothing is known yet, so there is nothing to install.
+      await t.ask({ type: 'test-show-update' }); let w = await shows('it to say so', 'Couldn’t look for a new version', failed, /AXButton Try again/); check(!install.test(w.all) && !/is available/.test(w.all), w.all);
+      releases[mine] = { version: 'v' + now, files: {} }; await again(); await shows('the newest version', 'You have the newest version');
+      // The one that is known by now is the one that is here.
+      delete releases[mine]; await t.ask({ type: 'test-show-update' }); w = await shows('it to say so again', 'Couldn’t look for a new version', failed); check(!install.test(w.all), w.all);
+      releases[mine] = { version: 'v99.0.0', files: {} }; await again(); await shows('the new one', 'Downpour 99.0.0 is available', install);
+      // It looks by itself once a day. If that is in vain, the new one is still there.
+      delete releases[mine]; const before = requests.length; await t.ask({ type: 'test-look' }); await until('it to ask', () => requests.length > before); await sleep(300); w = await look(); check(w.offered === '99.0.0' && w.state === 'available' && texts(w).includes('Downpour 99.0.0 is available') && install.test(texts(w)), JSON.stringify(w));
+      await t.ask({ type: 'test-show-update' }); w = await shows('it again', 'Downpour 99.0.0 is available', install); check(w.state === 'available' && !failed.test(w.all), w.all);
+      // Whoever skips it hears no more of it.
+      const offers = async () => (await t.ask({ type: 'test-voices', window: 'main' })).says.some(l => l.includes('Update to 99.0.0')); await t.ask({ type: 'show' }); await until('the line in the main window', offers); await look('Skip this version'); await until('it to go', async () => !await offers());
+    } finally { t.end(); a.kill(); }
+  },
   async 'an extension from before an update finishes first what it is doing'() {
     const s = await patient(), a = await fresh(() => quietly, { DOWNPOUR_QUIET: '3' }), line = net.connect(a.socket), heard = [], bundled = JSON.parse(fs.readFileSync(path.join(a.app, 'Contents/Resources/Extension/manifest.json'))).version; let rest = '';
     line.on('data', d => { rest += d; for (let i; (i = rest.indexOf('\n')) >= 0; rest = rest.slice(i + 1)) heard.push(JSON.parse(rest.slice(0, i))); });
@@ -464,6 +506,18 @@ Object.assign(tests, {
       // Older ones don't say where they are. One that is still there after it has heard of the new version has begun anew in vain.
       const old = browser(); old.say({ type: 'hello', browser: 'Brave', version: '1.0.0' }); await sleep(300); check(!(await one.ask()).strays.length, 'too early'); await until('it to be noticed', async () => (await one.ask()).strays.join() === 'Brave', 6);
       lines[1].destroy(); await until('it to be gone', async () => !(await one.ask()).strays.length);
+    } finally { lines.forEach(l => l.destroy()); a.kill(); }
+  },
+  async 'an app that is replaced while it is open goes on with the extension that it has given out'() {
+    let a = await fresh(() => quietly, { DOWNPOUR_QUIET: '1' }); const inside = path.join(a.app, 'Contents/Resources/Extension/manifest.json'), manifest = JSON.parse(fs.readFileSync(inside)), lines = [];
+    const browser = (name, version) => { const heard = [], l = net.connect(a.socket); let rest = ''; lines.push(l); l.on('data', d => { rest += d; for (let i; (i = rest.indexOf('\n')) >= 0; rest = rest.slice(i + 1)) heard.push(JSON.parse(rest.slice(0, i))); });
+      for (const m of [{ type: 'hello', browser: name, version }, { type: 'folder', mark }]) l.write(JSON.stringify(m) + '\n'); return () => heard.filter(m => m.type === 'welcome' && m.extensionVersion).map(m => m.extensionVersion).join(); };
+    const { mark } = await until('the mark in the folder', async () => { const b = await a.ask({ type: 'test-browsers' }); return b.mark && b; });
+    try {
+      // Somebody else who uses this Mac has installed a newer one. The browser can't get that here before this one is opened again.
+      fs.writeFileSync(inside, JSON.stringify({ ...manifest, version: '99.0.0' })); const same = browser('Chrome', manifest.version), other = browser('Brave', '0.9.0');
+      const { strays } = await until('another one to be noticed', async () => { const b = await a.ask({ type: 'test-browsers' }); return b.strays.includes('Brave') && b; }); check(strays.join() === 'Brave' && [same(), other()].every(v => v === manifest.version), `${strays}, told ${same()} and ${other()}`);
+      a.kill(); a = await again(a, { DOWNPOUR_QUIET: '1' }); const then = browser('Chrome', manifest.version); await until('it to hear of the newer one', () => then() === '99.0.0');
     } finally { lines.forEach(l => l.destroy()); a.kill(); }
   },
   async 'only the last one gives the lid back'() {

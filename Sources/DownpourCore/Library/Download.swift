@@ -56,7 +56,8 @@ public struct Record: Codable, Identifiable, Equatable, Sendable {
     /// What the user should know about it, such as that it has another quality than they had chosen.
     public var note: String?
 
-    public var file: URL { folder.appendingPathComponent(name) }
+    /// Said like this even where it is a folder. Otherwise the disk would be asked each time, and one in the network can take minutes to answer.
+    public var file: URL { folder.appendingPathComponent(name, isDirectory: false) }
 
     init(id: UUID = UUID(), request: RequestSpec, source: MediaSource? = nil, page: URL? = nil, name: String, folder: URL, category: String, part: URL) {
         self.id = id; self.request = request; self.source = source; self.page = page
