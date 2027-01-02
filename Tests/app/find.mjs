@@ -78,6 +78,11 @@ const tests = {
     check(mine.every(r => r.cookie === 'session=s3cret' && r.key === 'k' && r.referrer === page('b') && r.agent === 'Test browser'), JSON.stringify(mine[0]));
     check(song.length && song.every(r => r.host === 'localhost' && !r.cookie && !r.key && r.referrer === `${base}/`), 'told another server too much: ' + JSON.stringify(song[0]));
   },
+  async 'two clicks on an arrow are one download'() {
+    await find('w1', 'w', [link('first.zip'), link('twice.zip')]); await shows('w', 2); await press('w', 'click the last arrow twice');
+    const s = await press('w'); same([s.ticked, s.taken], [0, 1], 'afterwards'); await press('w', 'tick last'); same((await press('w')).ticked, 1, 'once more, on purpose');
+    await until('the file', () => fs.existsSync(path.join(ours, 'Compressed/twice.zip')), 20);
+  },
   async 'what is ticked stays ticked, and so does what is on its way'() {
     if (process.env.FINDER !== 'real') return; // only the real search finds out that two are the same
     // The second address turns out to lead to the first one's file. By then the user has ticked it.

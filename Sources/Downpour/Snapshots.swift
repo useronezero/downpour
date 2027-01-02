@@ -502,6 +502,7 @@ enum Snapshots {
     /// The same page once more, with something new at the top of it. The window stays as it is, and so do most of its lines.
     private static func again(_ app: AppDelegate, _ base: String) async {
         let page = URL(string: "https://fieldguide.example/marsh")!, all = finds(base, on: page)
+        app.center.remove(app.center.visible, deleteFiles: true) // what is there already has no arrow
         var looks = [[0, 2, 62], [62, 0, 2]].map { order in Pretender(order.enumerated().map { n, i in var f = all[i]; f.id = n; return f }) }
         FinderModel.pretender = { _, _, _ in looks.removeFirst() }
         let model = app.windows.showFinder(on: page, title: "The marsh at dawn")
@@ -523,6 +524,17 @@ enum Snapshots {
         model.lookAgain()
         await check("after another look, something else is first", model.shown.first.flatMap { model.list[$0] }?.url == all[62].url, model.shown.count)
         await check("and every file still has its own picture", pictures() == before, pictures().filter { before[$0.key] != $0.value }.map(\.key.absoluteString))
+
+        // Many people click twice on everything. By the second time, the arrow is gone.
+        let line = table.convert(table.rect(ofRow: model.lines.firstIndex { $0.holds(1) }!), to: nil), arrow = NSPoint(x: line.maxX - 24, y: line.midY)
+        for n in 1...2 {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] { NSApp.postEvent(NSEvent.mouseEvent(with: type, location: arrow, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: n, pressure: 1)!, atStart: false) }
+            await wait(0.15)
+        }
+        await check("the second click on an arrow shows how far it is", app.windows.open.keys.contains { $0.hasPrefix("card-") }, Array(app.windows.open.keys))
+        await check("together they are one download, and nothing is ticked for another", model.downloads.count == 1 && model.list.taken == [1] && model.list.ticked.isEmpty, (model.downloads.count, model.list.ticked))
+        app.center.remove(Array(model.downloads.values), deleteFiles: true)
+        app.windows.open.filter { $0.key.hasPrefix("card-") }.values.forEach { $0.close() }
         window.close()
     }
 

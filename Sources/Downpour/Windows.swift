@@ -508,6 +508,8 @@ final class WindowManager: NSObject, NSWindowDelegate {
         case "stop": model.stop()
         case "look again": model.lookAgain()
         case "tick last": if let id = model.shown.last { model.setTicked(id, true) }
+        // By the second click, there is a line in the place of its arrow.
+        case "click the last arrow twice": if let id = model.shown.last { model.download([id], .atOnce); model.click(id, count: 2, shift: false) }
         case "close": close(key)
         default: break
         }
