@@ -375,8 +375,11 @@ final class WindowManager: NSObject, NSWindowDelegate {
             return nil
         }
         defer { escape.map(NSEvent.removeMonitor) }
-        NSApp.activate()
-        return Self.alert(title, text, yes: yes, no: no, isLoss: isLoss).runModal() == .alertSecondButtonReturn
+        let alert = Self.alert(title, text, yes: yes, no: no, isLoss: isLoss)
+        // Some open by themselves, when nobody is there. That must not keep the Mac from shutting down.
+        alert.window.preventsApplicationTerminationWhenModal = false
+        if Snapshots.isRunning { Snapshots.hide(alert.window) } else { NSApp.activate() }
+        return alert.runModal() == .alertSecondButtonReturn
     }
 
     static func alert(_ title: String, _ text: String, yes: String, no: String, isLoss: Bool) -> NSAlert {
@@ -432,6 +435,9 @@ final class WindowManager: NSObject, NSWindowDelegate {
         countdown = new
         // Somebody may be typing in another app. With VoiceOver, they would not hear of it otherwise.
         panel("power", title: "Downloads finished", takesKeyboard: NSWorkspace.shared.isVoiceOverEnabled) { CountdownView(action: action, countdown: new) }
+        // An alert doesn't stop this, so it must not be in the way of saying no.
+        (open["power"] as? NSPanel)?.worksWhenModal = true
+        open["power"]?.level = .modalPanel
         // Closing the window means no.
         onClose["power"] = { new.answer(false) }
     }

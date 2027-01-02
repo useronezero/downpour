@@ -4,8 +4,8 @@ import IOKit.pwr_mgt
 
 enum Power {
     /// Quitting waits for downloads to be put away, which can't happen while a task on the main queue is what
-    /// asked for it. Going through the run loop gets out of the way first.
-    @MainActor static func quit() { NSApp.perform(#selector(NSApplication.terminate(_:)), with: nil, afterDelay: 0) }
+    /// asked for it. Going through the run loop gets out of the way first. An alert that nobody answers is no reason to wait.
+    @MainActor static func quit() { NSApp.perform(#selector(NSApplication.terminate(_:)), with: nil, afterDelay: 0, inModes: [.default, .modalPanel]) }
 
     static func sleep() {
         if Trace.isOn { return Trace.note("sleep") }
