@@ -134,12 +134,10 @@ final class CopiedLinksTests: XCTestCase {
         for (text, address) in [("https://e.com/雨.zip，谢谢", "https://e.com/雨.zip"), ("https://e.com/资料（完整版）.rar", "https://e.com/资料（完整版）.rar"), ("https://e.com/report（1）.pdf", "https://e.com/report（1）.pdf"), ("https://e.com/s/1a2b（12MB）", "https://e.com/s/1a2b"), ("https://e.com/你好，世界.zip。", "https://e.com/你好，世界.zip"), ("https://e.com/Rain雨.zip", "https://e.com/Rain雨.zip"), ("https://e.com/Straße", "https://e.com/Straße"), ("https://youtu.be/aqz-KE-bpKQを見て。", "https://youtu.be/aqz-KE-bpKQ"), ("https://ja.wikipedia.org/wiki/T細胞", "https://ja.wikipedia.org/wiki/T細胞"), ("https://e.com/s/1a2b提取码：x1y2复制", "https://e.com/s/1a2b"), ("https://e.com/rain.svg(1).png", "https://e.com/rain.svg(1).png")] { XCTAssertEqual(found(text), [Links.url(address)!.absoluteString], text) }
         XCTAssertEqual(found("https://e.com/rain.z[01-03]").count, 3)
         XCTAssertEqual(found("<a href='https://e.com/get?a=1&amp;b=2'>"), ["https://e.com/get?a=1&b=2"])
-        // If there is nothing else, spaces can be a part of one.
-        XCTAssertEqual(found(" https://e.com/docs/My File (1).zip\n"), ["https://e.com/docs/My%20File%20(1).zip"]); XCTAssertEqual(copied("https://e.com/docs/My File (1).zip"), ["https://e.com/docs/My%20File%20(1).zip"])
-        for s in ["https://e.com/rain.zip or fog.zip", "https://e.com/news, and rain.zip", "https://e.com/ has rain.zip"] { XCTAssertEqual(found(s).count, 1); XCTAssertFalse(found(s)[0].contains("%20"), s) }
-        XCTAssertEqual(Links.entered("https://e.com/a b.zip https://e.com/c.zip").count, 2)
-        // A list says what each of them is called.
-        XCTAssertEqual(Links.entered("https://e.com/get/1 rain.zip\nhttps://e.com/get/2 fog.zip").map(\.absoluteString), ["https://e.com/get/1", "https://e.com/get/2"])
+        // Behind a link there is often what it is called.
+        for (link, name) in [("https://drive.google.com/file/d/1AbC/view?usp=sharing", "Lecture.pdf"), ("https://mega.nz/file/x1#key", "Rain.mkv"), ("https://we.tl/t-AbC", "Photos.zip"), ("https://e.com/get/1", "My songs (2).zip"), (rain, "or fog.zip")] {
+            for text in ["\(link) \(name)", "\(name) \(link)", "\(link) \(name)\n\(link) \(name)"] { XCTAssertEqual(found(text), [link], text); XCTAssertEqual(Links.entered(text).map(\.absoluteString), [link], text) }
+        }
         // What makes a torrent known can come after its name.
         for s in ["magnet:?dn=Film.mkv[eztv]&xt=urn:btih:0123456789abcdef0123456789abcdef01234567", "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Rain&tr=http://t.test/a&tr=https://u.test/b"] { XCTAssertEqual(found("[x](\(s))"), [Links.url(s)!.absoluteString]); XCTAssertEqual(found("下载：\(s)").count, 1) }
     }

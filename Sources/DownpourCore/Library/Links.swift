@@ -47,7 +47,6 @@ public enum Links {
     /// sentence that it is in, and elsewhere there can be a label in front of it. So where one begins, there begins another word.
     private static func words(of text: String) -> [String] {
         var text = FileNaming.visible(text)
-        if let address = spaced(text) { return [address] }
         // In programs and in the source of a page, some signs are written in another way.
         if text.rangeOfCharacter(from: CharacterSet(charactersIn: "\\&")) != nil { for (sign, plain) in [("\\/", "/"), ("&amp;", "&"), ("&quot;", "\""), ("&#39;", "'"), ("&lt;", "<"), ("&gt;", ">")] { text = text.replacingOccurrences(of: sign, with: plain) } }
         // What comes out of that, and from the clipboard, can be kept in a way that takes long to read.
@@ -69,14 +68,6 @@ public enum Links {
             }
             return words.filter { !$0.isEmpty }.map(String.init)
         }
-    }
-    /// "https://example.com/My File.zip", if there is nothing else. Browsers take that for an address as well when it is pasted where theirs goes.
-    private static func spaced(_ text: String) -> String? {
-        guard text.utf8.count < 1000, text.contains("://") else { return nil }
-        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard text.range(of: #"(?i)^(?:https?|ftps?)://[^/\s]+/\S*[^/\s] (?!.*://)[^\n\r\t]+$"#, options: .regularExpression) != nil, isFile(text[...]) else { return nil }
-        // An address that is complete without the rest of it needs no more, and neither does one with a sentence behind it.
-        return text.split(separator: " ").dropLast().contains { isFile($0) || ends.contains($0.last ?? ".") } ? nil : text
     }
 
     /// Not in "sftp://", nor in "blob:https://…" and "git+https://…", which are something else.
