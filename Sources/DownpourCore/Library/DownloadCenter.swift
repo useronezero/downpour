@@ -1370,6 +1370,7 @@ public final class DownloadCenter {
                 d.record.received = 0
                 d.record.total = now.total
                 d.record.activeSeconds = 0
+                d.record.note = nil
                 d.record.status = .queued
                 dirty = true
             }
