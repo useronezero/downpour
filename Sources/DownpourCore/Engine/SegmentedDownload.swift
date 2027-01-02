@@ -30,6 +30,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     private var map: SegmentMap?
     private var file: PartFile?
     private var streamed: Int64 = 0
+    /// Who brings all of it, as long as nobody knows how much that is. Nobody else may add anything to it.
+    private var streamer: Int?
     private var seams: [Seam] = []
     private var tail: Data?
     private var repairCount = 0
@@ -280,7 +282,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     private func startOver(keepingTail: Bool = false) {
         replaceConnections()
         lock.withLock {
-            map = nil; file = nil; streamed = 0; seams = []
+            map = nil; file = nil; streamed = 0; streamer = nil; seams = []
             if !keepingTail { tail = nil }
         }
         askedForTail = keepingTail
@@ -636,7 +638,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         case 416:
             if lock.withLock({ map == nil }) {
                 if ContentRange(http.value(forHTTPHeaderField: "Content-Range"))?.total == 0 {
-                    c.failure = establish(ResourceInfo(http), size: 0)
+                    c.failure = establish(ResourceInfo(http), size: 0, on: c)
                 } else if sendRangeHeader {
                     sendRangeHeader = false // some servers cannot handle the header at all
                     c.reason = .reconfigured
@@ -673,7 +675,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
                 c.reason = .reconfigured
                 return false
             }
-            c.failure = establish(candidate, size: r.total)
+            c.failure = establish(candidate, size: r.total, on: c)
             guard c.failure == nil else { return false }
             ranges = r.total == nil ? .no : .yes
             begin(on: c)
@@ -702,7 +704,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         candidate.total = compressed ? nil : http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init)
 
         if lock.withLock({ map == nil }) {
-            c.failure = establish(candidate, size: candidate.total)
+            c.failure = establish(candidate, size: candidate.total, on: c)
             guard c.failure == nil else { return false }
             let says = http.value(forHTTPHeaderField: "Accept-Ranges")?.lowercased()
             promisesRanges = says == "bytes"
@@ -728,10 +730,10 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     }
 
     /// First contact: the file's size and name are now known.
-    private func establish(_ candidate: ResourceInfo, size: Int64?) -> DownloadError? {
+    private func establish(_ candidate: ResourceInfo, size: Int64?, on c: Connection) -> DownloadError? {
         do {
             let opened = try PartFile(url: partURL, size: size, startOver: true)
-            lock.withLock { file = opened; streamed = 0 }
+            lock.withLock { file = opened; streamed = 0; streamer = size == nil ? c.index : nil }
         } catch { return DownloadError(error) }
         let candidate = signed(candidate)
         info = candidate
@@ -805,10 +807,16 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         c.lastActivity = monotonicNow()
 
         guard map != nil else { // nothing to divide: write it down as it comes
+            guard c.index == streamer else { lock.unlock(); c.cancel(.superseded); return }
             let offset = streamed
             lock.unlock()
             guard write(data, skip: 0, count: data.count, at: offset, to: file) else { return }
-            lock.withLock { streamed += Int64(data.count); c.bytes += Int64(data.count) }
+            // A disk can take its time. If everything has begun again meanwhile, these bytes are in the old file and don't count for the new one.
+            lock.lock()
+            guard c.index == streamer else { lock.unlock(); c.cancel(.superseded); return }
+            streamed += Int64(data.count)
+            c.bytes += Int64(data.count)
+            lock.unlock()
             return hold(c, for: data.count)
         }
         guard let mine = map!.segment(ownedBy: c.index) else { lock.unlock(); c.cancel(.rangeDone); return }
@@ -1007,9 +1015,9 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
 
         if isStream, reason == nil, failure == nil, error == nil { return finish() }
 
-        // Stopped on purpose, or reached the end of what it was asked to fetch.
+        // Stopped on purpose, or reached the end of what it was asked to fetch. What nobody knows the size of has no such end.
         let gotSomething = c.bytes > c.bytesAtOpen
-        if failure == nil, reason != nil && reason != .stalled || error == nil && (gotSomething || mine == nil || mine!.isDone) {
+        if failure == nil, !isStream, reason != nil && reason != .stalled || error == nil && (gotSomething || mine == nil || mine!.isDone) {
             if gotSomething { attempts = 0; inVainSince = nil }
             c.failures = 0
             return next(c)
