@@ -395,8 +395,9 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         return c
     }
 
-    /// Whether it is possible to ask for the end of the file, and worth it.
-    private var canCheckEnd: Bool { ranges != .no && options.connections > 1 && lock.withLock { map?.total ?? 0 } >= 64 << 10 }
+    /// Whether it is possible to ask for the end of the file, and worth it. Where there is only one connection, its turn comes when it has nothing else to do, and only if the
+    /// server can do that.
+    private var canCheckEnd: Bool { ranges != .no && (options.connections > 1 || completeSince != nil && canGoOn) && lock.withLock { map?.total ?? 0 } >= 64 << 10 }
 
     /// Fetches the end of the file. Besides checking the last range, the answer shows whether a server
     /// that sent the whole file when asked for "everything from 0" can do ranges after all.
