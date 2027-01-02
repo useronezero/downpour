@@ -366,7 +366,7 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
             var count: Int64 = 0, wish = 0.0
             do {
                 let (body, response) = try await session.bytes(for: request(item.url, from: item.from), delegate: watch)
-                watch.forgive(0) // it has said something
+                watch.hear()
                 guard let http = response as? HTTPURLResponse else { throw DownloadError.network("Unexpected answer.") }
                 guard (200..<300).contains(http.statusCode) else { body.task.cancel(); wish = Self.wish(http); throw DownloadError.http(http.statusCode) }
                 // It is a file after all, of a kind that nobody has heard of, or a way to another website. That doesn't belong in a copy, and can be large.
@@ -402,24 +402,29 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
             while piece.count < 32 << 10 { if let byte = try await bytes.next() { piece.append(byte) } else { isLast = true; break } }
             try handle.write(contentsOf: piece)
             count += Int64(piece.count)
-            lock.withLock { received += Int64(piece.count) }
+            let before = lock.withLock { received += Int64(piece.count); return news }
+            watch.hear()
             let pause = limiters.map { $0.charge(piece.count) }.max() ?? 0
-            if pause > 0 { watch.forgive(pause); try await rest(pause) }
+            if pause > 0 { watch.hold(true); try await rest(pause, since: before); watch.hold(false) }
             piece.removeAll(keepingCapacity: true)
         }
     }
 
-    private func rest(_ seconds: Double) async throws {
-        let before = lock.withLock { news }, end = monotonicNow() + seconds
+    /// - Parameter since: when the time was worked out. The speed limit can change right after that.
+    private func rest(_ seconds: Double, since: Int? = nil) async throws {
+        let before = since ?? lock.withLock { news }, end = monotonicNow() + seconds
         while monotonicNow() < end, lock.withLock({ news }) == before { try await Task.sleep(for: .seconds(min(0.2, max(0, end - monotonicNow())))) }
     }
 
     /// Ends requests that would never end by themselves, and those from which nothing comes any more. URLSession could do that as well, but it would also take it
-    /// for silence when the speed limit holds one back.
+    /// for silence when the speed limit holds one back. Here, only time counts in which something could have come.
     private final class Watch: SessionGuard, @unchecked Sendable {
         private let lock = NSLock(), silence: Double
-        private var task: URLSessionTask?
-        private var began = monotonicNow(), heard = monotonicNow(), count: Int64 = 0
+        private var task: URLSessionTask?, isHeld = false
+        /// When it last looked, and how much had come by then.
+        private var last = monotonicNow(), count: Int64 = 0
+        /// For how long it has been going on, and for how long nothing has come.
+        private var age = 0.0, quiet = 0.0
         private var reason: DownloadError?
         /// Why it was ended.
         var problem: DownloadError? { lock.withLock { reason } }
@@ -427,16 +432,21 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
         init(_ spec: RequestSpec, _ silence: Double) { self.silence = silence; super.init(spec) }
 
         func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) { lock.withLock { self.task = task } }
-        /// For so long, it is only held back.
-        func forgive(_ seconds: Double) { lock.withLock { began += seconds; heard = monotonicNow() + seconds } }
+        func hear() { lock.withLock { quiet = 0 } }
+        func hold(_ on: Bool) { lock.withLock { isHeld = on } }
 
+        /// To be called once a second. If it has been a lot longer than that, the Mac itself has stood still, and couldn't have heard anybody.
         func look(most: Int64) {
             let end: URLSessionTask? = lock.withLock {
+                let now = monotonicNow(), passed = isHeld ? 0 : min(2, now - last)
+                last = now
                 guard let task, reason == nil else { return nil }
-                let now = monotonicNow(), expected = task.countOfBytesExpectedToReceive
-                if task.countOfBytesReceived != count { (count, heard) = (task.countOfBytesReceived, max(heard, now)) }
-                if count > most || expected > most || expected < 0 && now - began > 90 { reason = SiteCopy.tooLarge }
-                else if now - heard > silence { reason = .network("The connection was lost.") }
+                let expected = task.countOfBytesExpectedToReceive
+                age += passed
+                quiet = task.countOfBytesReceived == count ? quiet + passed : 0
+                count = task.countOfBytesReceived
+                if count > most || expected > most || expected < 0 && age > 90 { reason = SiteCopy.tooLarge }
+                else if quiet > silence { reason = .network("The connection was lost.") }
                 return reason == nil ? nil : task
             }
             end?.cancel()
