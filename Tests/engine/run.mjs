@@ -136,6 +136,15 @@ const tests = {
     }));
     return all.join(', ');
   },
+  async 'what has just arrived stays, also if the link expires at that moment'() {
+    // Three places of 8 KB are missing, and a link is good for three answers. One of those is the end of the file once more, which shows whether the rest belongs to it.
+    const size = 12 * MB, K = 8192, whole = new Content(size).slice(0, size), part = Buffer.from(whole), segments = [], out = path.join(dir, 'holes'), o = { size, once: 403, times: 3 }, s = await serve(o); let at = 0;
+    for (const h of [3 * MB, 7 * MB, size - K]) { part.fill(0, h, h + K); segments.push([at, h, h], [h, h + K, h]); at = h + K; }
+    fs.writeFileSync(out + '.part', part); fs.writeFileSync(out + '.state', JSON.stringify({ map: { total: size, segments }, etag: '"v1"', lastModified: 'Mon, 01 Jan 2024 00:00:00 GMT', finalURL: s.url + '/f.bin', isProven: true }));
+    const left = []; let r;
+    for (let n = 1; n < 5; n++) { r = await run('holes', [s.url + '/f.bin', '-n', '2']); if (r.result === 'finished') break; left.push(JSON.parse(fs.readFileSync(out + '.state')).map.segments.reduce((n, [, b, w]) => n + b - w, 0)); o.times += 3; }
+    check(r.result === 'finished', `${r.result}, with ${left} bytes left`); same(r, s.sha()); return `with ${left} bytes left in between`;
+  },
   async 'a link that only works once, and breaks off'() {
     const s = await serve({ size: 20 * MB, once: 'page', perConn: 10 * MB, cutAt: 5 * MB }), r = await run('oncecut', [s.url + '/f.bin']);
     check(/linkExpired/.test(r.result) && r.received > 4 * MB, `${r.result}, ${r.received}`);

@@ -275,7 +275,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         lock.withLock {
             for c in old {
                 // Done, but its connection had no time to say so.
-                if let mine = map?.segment(ownedBy: c.index), mine.isDone { map?.reopen(mine.start..<mine.end, last: Self.overlap) }
+                noteSeam(of: c)
                 map?.release(c.index)
             }
         }
@@ -1048,19 +1048,36 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     // MARK: - Checking joins
 
     /// Notes what the finished range should line up with. The other side may not have arrived yet.
-    private func noteSeams(of c: Connection) {
-        lock.withLock {
-            defer { c.seam = Data() }
-            guard let mine = map?.segment(ownedBy: c.index), mine.isDone else { return }
-            // If it broke off right at the end of its range, there is nothing to compare. Then its last bytes are fetched once more, and
-            // whoever does that compares what comes before them. Not without end, though: a server may always break off there.
-            if mine.end < map!.total, c.seam.count < min(64, Int(map!.total - mine.end)), reopened < 50 {
-                reopened += 1
-                map!.reopen(mine.start..<mine.end, last: Self.overlap)
-                return
-            }
-            if !c.seam.isEmpty { seams.append(Seam(at: mine.end, bytes: c.seam, suspect: mine.start..<mine.end)) }
-            if mine.end == map!.total { seams.append(Seam(at: map!.total - Self.overlap, bytes: Data(), suspect: mine.start..<mine.end)) }
+    private func noteSeams(of c: Connection) { lock.withLock { noteSeam(of: c) } }
+
+    /// The same, for those who have the lock already.
+    private func noteSeam(of c: Connection) {
+        defer { c.seam = Data() }
+        guard let mine = map?.segment(ownedBy: c.index), mine.isDone else { return }
+        // If it broke off right at the end of its range, there is nothing to compare. Then its last bytes are fetched once more, and
+        // whoever does that compares what comes before them. Not without end, though: a server may always break off there.
+        if mine.end < map!.total, c.seam.count < min(64, Int(map!.total - mine.end)), reopened < 50 {
+            reopened += 1
+            map!.reopen(mine.start..<mine.end, last: Self.overlap)
+            return
+        }
+        if !c.seam.isEmpty { seams.append(Seam(at: mine.end, bytes: c.seam, suspect: mine.start..<mine.end)) }
+        if mine.end == map!.total { seams.append(Seam(at: map!.total - Self.overlap, bytes: Data(), suspect: mine.start..<mine.end)) }
+    }
+
+    /// Before everything stops, compares what can be compared by now. Otherwise it would all come again, only because nobody had the time for that. If something
+    /// doesn't fit, or can't be read, nothing changes: it is noted down as not quite finished, and whoever goes on there finds out.
+    private func settleSeams() {
+        let (open, target, end) = lock.withLock { () -> ([Int], PartFile?, Data?) in
+            guard let map else { return ([], nil, nil) }
+            return (seams.indices.filter { i in
+                let count = Int64(seams[i].bytes.isEmpty ? tail?.count ?? 0 : seams[i].bytes.count)
+                return !seams[i].isChecked && count > 0 && map.holds(seams[i].at..<seams[i].at + count)
+            }, file, tail)
+        }
+        for i in open {
+            let s = seams[i]
+            if let bytes = s.bytes.isEmpty ? end : s.bytes, target?.matches(bytes, at: s.at) == true { lock.withLock { seams[i].isChecked = true } }
         }
     }
 
@@ -1611,6 +1628,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
 
     private func save(wait: Bool) {
         lastSave = monotonicNow()
+        if wait { settleSeams() }
         let (current, target) = lock.withLock { () -> (SegmentMap?, PartFile?) in
             // Joins that nobody has compared yet would be forgotten. So those ranges are noted down as not quite finished.
             var current = map
