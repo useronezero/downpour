@@ -147,6 +147,8 @@ public final class Download: Identifiable {
     public internal(set) var mime: String?
     /// A web page is coming where a file should be, and nobody has said that they want it. If it is none after all, everything is fine.
     @ObservationIgnored var isPageInstead = false
+    /// It is being copied to another disk, where its folder is.
+    public internal(set) var isMoving = false
     /// Started in the background while the user is still being asked about it.
     public internal(set) var isProvisional = false
     @ObservationIgnored var job: (any DownloadJob)?

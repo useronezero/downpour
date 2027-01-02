@@ -44,6 +44,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if !center.settings.showCompleteWindow { windows.closeCard(d) }
         }
         center.onBatchDone = { [unowned self] arrived, failed, queue in sumUp(arrived, failed, queue) }
+        // Downloads go on behind an alert, but only if it opens by way of the run loop.
+        center.onUnmoved = { [unowned self] list in RunLoop.main.perform { MainActor.assumeIsolated { self.regret(list) } } }
         // Before the app is up: a click on a message can be what has opened it.
         if speaks { UNUserNotificationCenter.current().delegate = self }
         goodbye = Goodbye(center: center, windows: windows)
@@ -112,6 +114,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func regret(_ d: Download) {
         guard !d.isProvisional, !windows.isInFinder(d), windows.open["card-\(d.id)"] == nil else { return }
         say("\(d.record.name) \(d.progress.flatMap { $0 >= 0.01 ? Words.percent($0) : nil }.map { "stopped at \($0)" } ?? "couldn’t be downloaded")", Words.problem(d) ?? "", about: d)
+    }
+
+    /// Files that the user wanted in another folder are still where they were, or haven't been there for a while.
+    private func regret(_ unmoved: [(download: Download, why: String?)]) {
+        let stuck = unmoved.filter { $0.why != nil }, list = (stuck.isEmpty ? unmoved : stuck).map(\.download), isOne = list.count == 1
+        if let why = stuck.first?.why { if windows.asks(Words.stillThere(list), why, yes: "Show in Finder", no: "OK") { windows.showInFinder(list) } }
+        else if windows.asks(isOne ? "“\(list[0].record.name)” isn’t in \(Words.folder(list[0].record.folder)) any more." : "\(list.count) files aren’t where they were saved.", isOne ? "It was moved or deleted." : "They were moved or deleted.",
+                             yes: "Download again", no: "OK") { list.forEach(center.startOver) }
     }
 
     /// What was started together ends with one sound and one message.

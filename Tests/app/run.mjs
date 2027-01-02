@@ -280,6 +280,20 @@ Object.assign(tests, {
     const s = await site(), a = await fresh(() => ({ ...noSound, askBeforeDownload: false }), { DOWNPOUR_ANSWER: 'yes' }), t = talk(a), file = path.join(a.app, '../Compressed/a.zip');
     try { t.ask({ type: 'download', url: s.url('quick/a.zip') }); await until('the file', () => fs.existsSync(file)); await sleep(300); fs.rmSync(file); await t.card('a.zip', 'open'); await until('it to be back', () => fs.existsSync(file)); check(!a.lines().some(l => l.startsWith('open')), a.lines().join()); } finally { t.end(); a.kill(); s.close(); }
   },
+  async 'what is removed takes its window along, and what stays all the same is said'() {
+    const s = await site(), a = await fresh(() => ({ ...noSound, askBeforeDownload: false })), t = talk(a), folder = path.join(a.app, '../Compressed'), locked = path.join(a.app, '../Locked'); fs.mkdirSync(locked, { mode: 0o555 });
+    const list = (what, name, to) => t.ask({ type: 'test-list', do: what, names: [name], in: to }), saved = () => JSON.parse(fs.readFileSync(path.join(a.home, 'downloads.json'))), is = async (name, status) => (await t.card(name)).status === status;
+    try {
+      t.ask({ type: 'download', url: s.url('slow/film.zip') }); const film = await until('the film to be in the list', () => saved().find(d => d.name === 'film.zip')), window = () => a.ask({ type: 'test-window', window: 'card-' + film.id });
+      check((await window()).isOpen, 'no window'); await list('remove', 'film.zip'); check(await is('film.zip', 'none') && !(await window()).isOpen, 'its window is still there');
+      for (const n of ['a.zip', 'b.zip']) { t.ask({ type: 'download', url: s.url('quick/' + n) }); await until(n, () => is(n, 'finished')); } await until('both to be in place', () => ['a.zip', 'b.zip'].every(n => fs.existsSync(path.join(folder, n))));
+      // Somebody has gone on working with this one. None of these may end up in the Trash of whoever runs the tests.
+      fs.appendFileSync(path.join(folder, 'a.zip'), 'mine'); await list('throw away', 'a.zip'); await a.said('asks “a.zip” wasn’t moved to the Trash.'); check(await is('a.zip', 'none') && fs.existsSync(path.join(folder, 'a.zip')), 'gone');
+      fs.chmodSync(folder, 0o555); await list('throw away', 'b.zip'); await a.said('asks “b.zip” is still in '); check(await is('b.zip', 'finished') && fs.existsSync(path.join(folder, 'b.zip')), 'nothing leads to it any more'); fs.chmodSync(folder, 0o755);
+      await list('move', 'b.zip', locked); await until('a word about it', () => a.lines().filter(l => l.startsWith('asks “b.zip” is still in ')).length === 2); check(await is('b.zip', 'finished') && fs.existsSync(path.join(folder, 'b.zip')), 'lost on the way');
+      fs.rmSync(path.join(folder, 'b.zip')); await list('move', 'b.zip', path.dirname(folder)); check(/^asks “b.zip” isn’t in .+ any more\.$/.test(await until('the last word', () => a.lines().filter(l => l.startsWith('asks')).at(3))), a.lines().join());
+    } finally { t.end(); a.kill(); s.close(); for (const d of [folder, locked]) if (fs.existsSync(d)) fs.chmodSync(d, 0o755); }
+  },
   async 'the keyboard goes from one question to the next, and a failure leaves it alone'() {
     const s = await site(), a = await fresh(() => noSound), t = talk(a), holder = async () => (await t.card('a.zip')).keyboard;
     try {

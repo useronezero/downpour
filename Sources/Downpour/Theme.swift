@@ -87,7 +87,7 @@ enum Words {
 
     @MainActor static func status(_ d: Download) -> String {
         switch d.status {
-        case .finished: return d.record.ready == nil ? "Finished" : "Moving it to its folder"
+        case .finished: return d.record.ready == nil && !d.isMoving ? "Finished" : "Moving it to its folder"
         case .queued:
             if let next = d.record.notBefore, d.record.tries > 0 { return "Didn’t work. Trying again in \(time(next.timeIntervalSinceNow) ?? "a moment")" }
             return d.record.waitsForData ? "Held back by your data limit" : "In queue"
@@ -133,6 +133,8 @@ enum Words {
 
     /// Asked about a removal, in the list as well as in the window of a single download.
     @MainActor static func removal(of list: [Download]) -> String { list.count == 1 ? "Remove “\(list[0].record.name)”?" : "Remove \(list.count) downloads?" }
+    /// Although they should have gone to the Trash, or to another folder.
+    @MainActor static func stillThere(_ list: [Download]) -> String { list.count == 1 ? "“\(list[0].record.name)” is still in \(folder(list[0].record.folder))." : "\(list.count) files are still where they were." }
     static let removalCosts = "What has been downloaded of unfinished files will be deleted."
     static let startingOver = "Start over from the beginning?"
     static func startingOverCosts(_ bytes: Int64) -> String { "The \(size(bytes)) you have will be deleted." }

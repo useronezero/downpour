@@ -1159,6 +1159,162 @@ final class CenterTests: XCTestCase {
         try await wait { FileManager.default.fileExists(atPath: elsewhere.appendingPathComponent("file.zip").path) && second.record.folder == elsewhere }
     }
 
+    /// Names are used again, and then the older of two downloads leads to the file of the newer one.
+    func testOnlyTheirOwnFilesGoToTheTrash() async throws {
+        let server = try MiniServer(size: 50_000), other = try MiniServer(size: 70_000), c = center(), fm = FileManager.default, elsewhere = home.appendingPathComponent("Elsewhere")
+        try fm.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        func get(_ s: MiniServer, replacing old: Download? = nil) async throws -> Download {
+            let d = c.add(.init(request: RequestSpec(url: s.url)), provisional: true)
+            c.setReplaces(old?.record.file, for: d)
+            c.confirm(d, name: "file.zip", folder: d.record.folder, later: false)
+            try await wait { d.status == .finished && d.record.ready == nil }
+            XCTAssertEqual(d.record.name, "file.zip")
+            return d
+        }
+        func isThere(_ d: Download) -> Bool { fm.fileExists(atPath: d.record.file.path) }
+        // The first one was put elsewhere by hand. The second is of the same size.
+        let first = try await get(server)
+        try fm.moveItem(at: first.record.file, to: elsewhere.appendingPathComponent("first.zip"))
+        let second = try await get(server), left = throwAway([first], c)
+        XCTAssertTrue(isThere(second)); XCTAssertEqual(c.downloads.map(\.id), [second.id])
+        XCTAssertTrue(left.map(\.download.id) == [first.id] && left[0].why == nil, "\(left)")
+        // The next one takes its place. Somebody has gone on working with that.
+        let third = try await get(other, replacing: second)
+        XCTAssertEqual(thrownAway, ["file.zip"])
+        try Data("mine".utf8).write(to: third.record.file)
+        c.remove([second], deleteFiles: true)
+        XCTAssertTrue(isThere(third))
+        XCTAssertEqual(throwAway([third], c).map(\.download.id), [third.id], "nobody has said that there is more in it now")
+        XCTAssertEqual(try String(contentsOf: third.record.file, encoding: .utf8), "mine"); XCTAssertTrue(c.downloads.isEmpty)
+        try fm.removeItem(at: third.record.file)
+        XCTAssertEqual(thrownAway, ["file.zip"])
+
+        // Both at once: then there is nothing to keep it for.
+        let fourth = try await get(server), fifth = try await get(other, replacing: fourth)
+        XCTAssertTrue(throwAway([fourth, fifth], c).isEmpty); XCTAssertTrue(!isThere(fifth) && c.downloads.isEmpty)
+        XCTAssertEqual(thrownAway.count, 3)
+        // One that is being brought up to date still has its old version there.
+        let sixth = try await get(server)
+        try fm.removeItem(at: sixth.record.file)
+        let seventh = try await get(other)
+        (seventh.record.replaces, seventh.record.status) = (seventh.record.file, .queued)
+        c.remove([sixth], deleteFiles: true)
+        XCTAssertTrue(isThere(seventh))
+        seventh.record.status = .finished
+        // “Move to…” goes by the same rule, and then it is where it has been put.
+        c.move(seventh, to: elsewhere)
+        try await wait { seventh.record.folder == elsewhere && self.isSettled(c) }
+        XCTAssertTrue(throwAway([seventh], c).isEmpty); XCTAssertFalse(isThere(seventh))
+        // Nobody has noted down what it was like: version 1.0 didn't, and the date of a folder says nothing.
+        for savesNothing in [true, false] {
+            let d = try await get(server)
+            if savesNothing { d.record.savedAs = nil } else {
+                try fm.removeItem(at: d.record.file)
+                try fm.createDirectory(at: d.record.file, withIntermediateDirectories: true)
+            }
+            XCTAssertTrue(throwAway([d], c).isEmpty); XCTAssertFalse(isThere(d))
+        }
+    }
+    private func isSettled(_ c: DownloadCenter) -> Bool { !c.isBusy }
+    /// Removes them with their files, and says which files are still there.
+    private func throwAway(_ list: [Download], _ c: DownloadCenter) -> [(download: Download, why: String?)] { var still: [(download: Download, why: String?)] = []; c.remove(list, deleteFiles: true) { still = $0 }; return still }
+
+    /// Network drives have no Trash, and some folders are locked.
+    func testWhatCannotBeThrownAwayStaysInTheList() async throws {
+        let server = try MiniServer(size: 50_000), c = center(), fm = FileManager.default
+        let list = ["a.zip", "b.zip", "gone.zip", "far.zip"].map { c.add(.init(request: RequestSpec(url: server.url), name: $0)) }, unfinished = c.add(.init(request: RequestSpec(url: server.url)))
+        c.download(list)
+        try await wait { list.allSatisfy { $0.status == .finished && $0.record.ready == nil } }
+        c.trash = { throw CocoaError(.featureUnsupported, userInfo: [NSLocalizedDescriptionKey: "“\($0.lastPathComponent)” can’t be moved."]) }
+        try fm.removeItem(at: list[2].record.file)
+        try fm.removeItem(at: list[3].record.file)
+        list[3].record.folder = URL(fileURLWithPath: "/Volumes/\(UUID().uuidString)/Films") // on a disk that isn't connected
+        let left = throwAway(list + [unfinished], c)
+        XCTAssertEqual(left.map(\.download.record.name), ["a.zip", "b.zip", "far.zip"]); XCTAssertEqual(left.prefix(2).map(\.why), ["“a.zip” can’t be moved.", "“b.zip” can’t be moved."]); XCTAssertNotNil(left.last?.why)
+        XCTAssertEqual(c.downloads.map(\.record.name), ["a.zip", "b.zip", "far.zip"]); XCTAssertTrue(list.prefix(2).allSatisfy { fm.fileExists(atPath: $0.record.file.path) })
+        c.remove(c.downloads, deleteFiles: false); XCTAssertTrue(c.downloads.isEmpty)
+    }
+
+    /// Nobody would notice that a file isn't on the stick that they are about to unplug.
+    func testWhatCannotBeMovedIsTold() async throws {
+        let server = try MiniServer(size: 50_000), c = center(), fm = FileManager.default, locked = home.appendingPathComponent("Locked"), elsewhere = home.appendingPathComponent("Elsewhere")
+        try fm.createDirectory(at: locked, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o555]); try fm.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        let list = ["a.zip", "b.zip", "c.zip"].map { c.add(.init(request: RequestSpec(url: server.url), name: $0)) }, folder = list[0].record.folder
+        c.download(list)
+        try await wait { list.allSatisfy { $0.status == .finished && $0.record.ready == nil } }
+        var told: [[String]] = [], failures = 0
+        c.onUnmoved = { told.append($0.map(\.download.record.name)); XCTAssertEqual($0.contains { $0.why == nil }, told.count == 2) }
+        c.onFailed = { _, _ in failures += 1 }
+        list.forEach { c.move($0, to: locked) }
+        try await wait(10) { !told.isEmpty }
+        XCTAssertEqual(told.map(Set.init), [["a.zip", "b.zip", "c.zip"]], "one message for all of them")
+        XCTAssertTrue(list.allSatisfy { $0.status == .finished && $0.record.error == nil && $0.record.folder == folder && fm.fileExists(atPath: $0.record.file.path) } && failures == 0)
+        // Another download has the place of this one.
+        try fm.removeItem(at: list[0].record.file)
+        let newer = c.add(.init(request: RequestSpec(url: server.url), name: "a.zip"))
+        c.begin(newer)
+        try await wait { newer.status == .finished && newer.record.ready == nil }
+        for d in list { c.move(d, to: elsewhere) }
+        try await wait(10) { told.count == 2 && !c.isBusy }
+        XCTAssertEqual(told.last, ["a.zip"]); XCTAssertTrue(fm.fileExists(atPath: newer.record.file.path)); XCTAssertEqual(list[0].record.folder, folder)
+        XCTAssertEqual(try Set(fm.contentsOfDirectory(atPath: elsewhere.path)), ["b.zip", "c.zip"])
+        // On a disk that isn't connected, it is still there, as far as anybody knows.
+        newer.record.folder = URL(fileURLWithPath: "/Volumes/\(UUID().uuidString)/Films")
+        c.move(newer, to: elsewhere)
+        try await wait(10) { told.count == 3 }
+    }
+
+    /// Taking something to another disk can take minutes, and until then there is only one of it.
+    func testRemovedOnTheWayToItsFolder() async throws {
+        let c = center(), fm = FileManager.default, gate = DispatchSemaphore(value: 0), bin = bin, streams = home.appendingPathComponent("support/Streams"), folder = home.appendingPathComponent("Downloads")
+        var told = 0
+        c.onFinished = { _ in told += 1 }
+        // What is in its place goes to the Trash first, and that takes as long as this test wants.
+        c.trash = { file in gate.wait(); try FileManager.default.moveItem(at: file, to: bin.appendingPathComponent(UUID().uuidString + "-" + file.lastPathComponent)) }
+        func send() throws -> Download {
+            let d = c.add(.init(request: RequestSpec(url: URL(string: "https://site.example/")!), name: "Site", source: .zip(entries: []))), all = d.record.part.appendingPathComponent("Site")
+            try fm.createDirectory(at: all, withIntermediateDirectories: true); try fm.createDirectory(at: d.record.file, withIntermediateDirectories: true)
+            for n in 1...3 { try Data(count: n).write(to: all.appendingPathComponent("\(n).html")) }
+            (d.record.ready, d.record.replaces, d.record.status) = (all, d.record.file, .failed)
+            c.begin(d)
+            XCTAssertTrue(d.status == .finished && c.isBusy)
+            return d
+        }
+        func inside(_ folder: URL) -> Set<String> { Set((try? fm.contentsOfDirectory(atPath: folder.path)) ?? []) }
+        func arrives(_ signals: Int = 1) async throws { for _ in 0..<signals { gate.signal() }; try await wait(15) { !c.isBusy } }
+        let files: Set = ["1.html", "2.html", "3.html"]
+        // It clears up when it begins to work, and that is once this test lets it.
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+
+        c.remove([try send()], deleteFiles: false)
+        try await arrives()
+        XCTAssertEqual(inside(folder.appendingPathComponent("Site")), files); XCTAssertTrue(c.downloads.isEmpty && inside(streams).isEmpty); XCTAssertEqual(told, 0)
+        // With its files. They can be fetched back.
+        XCTAssertTrue(throwAway([try send()], c).isEmpty)
+        try await arrives(2)
+        XCTAssertEqual(inside(folder), []); XCTAssertTrue(c.downloads.isEmpty && inside(streams).isEmpty)
+        XCTAssertTrue(try fm.contentsOfDirectory(at: bin, includingPropertiesForKeys: nil).contains { inside($0) == files })
+
+        // It can't be put there after all, and is in no other place.
+        let d = try send()
+        c.remove([d], deleteFiles: false)
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        try await arrives()
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+        XCTAssertTrue(c.downloads.map(\.id) == [d.id] && d.status == .failed, "\(c.downloads.map(\.status))")
+        c.begin(d)
+        try await arrives()
+        XCTAssertEqual(inside(folder.appendingPathComponent("Site")), files); XCTAssertEqual(told, 1)
+        c.remove([d], deleteFiles: false)
+        // Nobody wants this one.
+        let before = thrownAway.count
+        c.remove([try send()], deleteFiles: true)
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        try await arrives(2)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+        XCTAssertTrue(c.downloads.isEmpty && inside(streams).isEmpty); XCTAssertEqual(thrownAway.count, before + 1)
+    }
+
     func testReplacingOnlyWhatWasAgreed() async throws {
         // The address suggests "get", but the server has another name in mind, which the user has a file with.
         let site = try PageServer(["/get": .init(type: "application/pdf", body: Data(repeating: 1, count: 9000), headers: ["Content-Disposition": "attachment; filename=\"taxes.pdf\""])])

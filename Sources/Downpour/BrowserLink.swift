@@ -351,6 +351,7 @@ final class BrowserLink {
             center.settings.watchClipboard = m["watches"] as? Bool ?? false
             return client.send(["type": "answer", "id": m["id"] ?? NSNull(), "address": Clipboard.address(center) ?? NSNull()])
         case "test-add": return client.send(["type": "answer", "id": m["id"] ?? NSNull()].merging(windows.tryAdd(m["do"] as? String, m["text"] as? String)) { $1 })
+        case "test-list": windows.main.test(m["do"] as? String, m["names"] as? [String] ?? [], in: (m["in"] as? String).map { URL(fileURLWithPath: $0) })
         case "test-message": Main.delegate.answer(center.visible.first { $0.record.name == m["name"] as? String }?.id)
         case "test-await": center.downloads.filter { $0.record.error?.needsFreshLink == true }.forEach(center.awaitLink)
         case "test-engine":
