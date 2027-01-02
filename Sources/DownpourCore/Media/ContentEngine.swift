@@ -41,7 +41,8 @@ extension ContentSearch {
         guard await border.mayPass(q.address), !Task.isCancelled else { return giveBack() }
         // The endless list that YouTube makes up around a video isn't on the page.
         let isMix = q.address.query?.contains("list=RD") == true
-        let options = ["--flat-playlist", "--playlist-end", "\(Most.videos)"] + (q.isOnlyVideo || isMix ? ["--no-playlist"] : []) + border.options(isRead: q.isRead)
+        // One more than is shown, to know whether a list goes on.
+        let options = ["--flat-playlist", "--playlist-end", "\(Most.videos + 1)"] + (q.isOnlyVideo || isMix ? ["--no-playlist"] : []) + border.options(isRead: q.isRead)
         for attempt in 0..<2 {
             do {
                 let reply = try await within(q.isMain ? 120 : 60) { [reader, who = visitor(isForeign: q.isForeign)] in Reply(info: try await reader(q.address, who.aimed(at: q.address), options)) }
@@ -87,6 +88,7 @@ extension ContentSearch {
         q.isForeign = q.isForeign || !isInside(q.address)
         var entries = Self.entries(info)
         let isList = info["entries"] != nil, watched = ContentFinder.video(at: q.address)
+        if q.find == nil, Self.goesOn(info) { lock.withLock { sayThereIsMore() } }
         if let watched, isList, let i = entries.firstIndex(where: { $0.id == watched }) {
             entries.insert(entries.remove(at: i), at: 0)
             // Its exact qualities are worth a second question.
@@ -160,6 +162,12 @@ extension ContentSearch {
         return depth > 3 ? [] : entries.compactMap { $0 as? [String: Any] }.flatMap { Self.entries($0, depth + 1) }
     }
 
+    /// Whether one of its lists is longer than what is shown. Videos that are no longer there count, as they have taken the place of others.
+    private static func goesOn(_ info: [String: Any], _ depth: Int = 0) -> Bool {
+        guard depth <= 3, let entries = info["entries"] as? [Any] else { return false }
+        return entries.count > Most.videos || entries.contains { ($0 as? [String: Any]).map { goesOn($0, depth + 1) } ?? false }
+    }
+
     /// Without what yt-dlp has attached to it for itself.
     private static func plain(_ address: URL) -> URL { address.absoluteString.range(of: "#__youtubedl_smuggle").flatMap { URL(string: String(address.absoluteString[..<$0.lowerBound])) } ?? address }
 
@@ -177,7 +185,9 @@ extension ContentSearch {
             // If there is an answer about this very player, it says more.
             let key = ContentFinder.key(own), asked = ContentFinder.key(q.address)
             if key != asked, players[key] != nil { players[key] = { [self] in list(e, choices, address, q, isOnly: isOnly, named: named) }; return nil }
-            guard !videos.contains(key), isNews(e, q), spend("videos", Most.videos), let id = finds.add(find, note) else { return nil }
+            guard !videos.contains(key), isNews(e, q) else { return nil }
+            guard !finds.isFull, spend("videos", Most.videos) else { sayThereIsMore(); return nil }
+            guard let id = finds.add(find, note) else { return nil }
             if let video = e.id { finds.alias(video, of: id) }
             if !q.isMain { finds.alias(asked, of: id) }
             return id
