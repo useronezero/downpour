@@ -710,13 +710,24 @@ public final class DownloadCenter {
     nonisolated static func moveSafely(_ file: URL, to target: URL, id: UUID) throws {
         let fm = FileManager.default
         if volume(file) == volume(target.deletingLastPathComponent()) { return try fm.moveItem(at: file, to: target) }
-        let onTheWay = target.deletingLastPathComponent().appendingPathComponent(".\(id.uuidString).moving")
+        let onTheWay = onTheWay(to: target, id)
         try? fm.removeItem(at: onTheWay)
         do {
             try fm.copyItem(at: file, to: onTheWay)
+            guard isWrittenOut(onTheWay) else { throw CocoaError(.fileWriteUnknown) }
             try fm.moveItem(at: onTheWay, to: target)
         } catch { try? fm.removeItem(at: onTheWay); throw error }
         try? fm.removeItem(at: file)
+    }
+    private nonisolated static func onTheWay(to target: URL, _ id: UUID) -> URL { target.deletingLastPathComponent().appendingPathComponent(".\(id.uuidString).moving") }
+
+    /// Whether the disk has it, as far as macOS can say. A copy is done as soon as it is in the memory of this Mac, and if somebody unplugs the disk then,
+    /// there must still be the other one.
+    private nonisolated static func isWrittenOut(_ file: URL) -> Bool {
+        let fd = open(file.path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { return true } // if it isn't there, it can't be put in its place either
+        defer { close(fd) }
+        return fsync(fd) == 0 || ![EIO, ENXIO].contains(errno)
     }
 
     private nonisolated static func size(ofFolder folder: URL) -> Int64 {
@@ -1480,7 +1491,10 @@ public final class DownloadCenter {
             // Files that are being copied to another disk get a while to arrive. The next launch would do it
             // again, from the beginning.
             self.whenMoved(by: Date().addingTimeInterval(30)) {
-                // Still marked as running, so the next launch picks them up again.
+                // Still marked as running, so the next launch picks them up again. What is still on its way begins again then, also if it was removed from
+                // the list.
+                self.downloads += self.removed.values.filter { !$0.isUnwanted && $0.download.record.ready != nil }.map(\.download)
+                for (id, target) in self.destinations { try? FileManager.default.removeItem(at: Self.onTheWay(to: target, id)) } // half a copy, which nobody sees
                 self.save()
                 done()
             }
