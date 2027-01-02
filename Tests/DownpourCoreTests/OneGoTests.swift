@@ -37,6 +37,31 @@ final class OneGoTests: XCTestCase {
 
     // MARK: - Waking up
 
+    /// The lid was closed for a few seconds. The connection still stands, and all it takes is to wait for what comes next.
+    func testWhatStillComesAfterWakingUp() async throws {
+        for hasSize in [true, false] {
+            let server = try RawServer(size: 3_000_000), body = server.body
+            server.speed = 3_000_000
+            server.answer = { r in r.head.hasPrefix("HEAD") ? [Self.nothing] : [.say(Self.head(hasSize ? body.count : nil) + (hasSize ? body : Self.chunk(body) + Data("0\r\n\r\n".utf8)))] }
+            let run = Run(server.url, part, state) { $0.connections = 1 }
+            for n in 1...3 { try await run.reach(Int64(n) * 600_000); run.job.reconnect() }
+            let end = try await run.end
+            XCTAssertEqual(end, "finished"); XCTAssertTrue(got == body); XCTAssertEqual(files(server).count, 1, "it has begun again")
+        }
+    }
+
+    /// It was closed for the whole night, and nobody is there any more. That shows sooner than it otherwise would.
+    func testWhatNoLongerComesAfterWakingUp() async throws {
+        let server = try RawServer(size: 1_000_000), body = server.body, begun = Date()
+        server.answer = { r in [.say(Self.head(body.count, "Accept-Ranges: none\r\n") + (r.number == 1 ? body.prefix(500_000) : body))] }
+        let run = Run(server.url, part, state) { $0.connections = 1; $0.stallTimeout = 0.5; $0.longestPause = 600 }
+        try await run.reach(500_000)
+        run.job.reconnect()
+        let end = try await run.end
+        XCTAssertEqual(end, "finished"); XCTAssertTrue(got == body); XCTAssertEqual(server.requests.count, 2)
+        XCTAssertGreaterThan(Date().timeIntervalSince(begun), 1.4, "it had a moment to go on")
+    }
+
     /// A disk that is full for a moment holds up a write, and meanwhile the Mac wakes up. The bytes of that write belong to what came before.
     func testAWriteThatTakesItsTime() async throws {
         let disk = try SmallDisk(), ask = PartFile.mostRoom; defer { PartFile.mostRoom = ask; disk.giveBack() }

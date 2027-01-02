@@ -108,6 +108,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     private var meter = SpeedMeter()
     /// What was there a moment ago, and when that was new.
     private var receivedBefore: Int64 = 0, lastNews = monotonicNow()
+    /// When the Mac has last woken up in the middle of something that can't be taken up again.
+    private var wokeAt = 0.0
     private var timer: DispatchSourceTimer?
     private var watcher: UUID?
     private var lastSave = 0.0
@@ -202,11 +204,16 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     public func reconnect() {
         queue.async { [self] in
             guard running else { return }
-            attempts = 0
+            (attempts, startOvers) = (0, 0)
             inVainSince = nil
             nextTry = nil
             wires = (false, false, 0, 0)
             counted = nil
+            // To hang up would cost everything that has come so far, and after a short sleep it often just goes on. If it doesn't, `tick` notices.
+            if !canGoOn, let c = connections.first(where: { $0.answered && $0.isBusy && !$0.isTail }) {
+                wokeAt = monotonicNow()
+                return lock.withLock { c.lastActivity = max(c.lastActivity, wokeAt) }
+            }
             replaceConnections()
             if lock.withLock({ tail == nil }) { askedForTail = false; tailTries = 0 }
             if ranges == .no { startOver() }
@@ -1243,12 +1250,13 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         let anyReceiving = receiving > 0, isSecond = lock.withLock { name.changes == 1 }
 
         for c in connections where c.isBusy {
-            let (bytes, quiet) = lock.withLock { (c.bytes, now - c.lastActivity) }
+            let (bytes, quiet, isAlive) = lock.withLock { (c.bytes, now - c.lastActivity, c.lastActivity > wokeAt) }
             if c.answered { c.meter.sample(bytes, at: now) }
             guard !c.isSleeping else { continue }
             let patience: Double
-            // Whoever hangs up on a server that can't go on in the middle loses everything. To sit out a pause costs nothing.
-            if c.answered { patience = !canGoOn ? options.longestPause : anyReceiving ? options.stallTimeout : options.stallTimeout * 2 }
+            // Whoever hangs up on a server that can't go on in the middle loses everything. To sit out a pause costs nothing. Only after the Mac has
+            // slept, there is often nobody left. Then again, the server may have been trying less and less often to get through meanwhile.
+            if c.answered { patience = !canGoOn ? min(options.longestPause, isAlive ? .infinity : options.stallTimeout * 3) : anyReceiving ? options.stallTimeout : options.stallTimeout * 2 }
             else { patience = !validated ? min(options.firstAnswerTimeout, isSecond ? 15 : .infinity) : anyReceiving ? options.stallTimeout : options.stallTimeout * 1.5 }
             if quiet > patience { c.cancel(.stalled) }
         }
