@@ -33,6 +33,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = MainMenu.make(target: self)
         NSApp.servicesProvider = self
         center.credentials = Logins.find
+        Logins.learn()
         center.serviceKey = { try ServiceKeys.find($0) }
         center.desk.onChange = { [weak browser] in DispatchQueue.main.async { MainActor.assumeIsolated { browser?.sendSettings() } } }
         center.onReady = { [unowned self] d, info in browser.ready(d, info) }

@@ -301,8 +301,20 @@ enum Logins {
         return [kSecClass: kSecClassInternetPassword, kSecAttrLabel: label, kSecAttrServer: site.host, kSecAttrPort: site.port, kSecAttrProtocol: kinds[site.scheme] ?? kSecAttrProtocolHTTPS]
     }
 
+    /// The servers that there is one for. Hardly any download is from one of those, but everything waits while the keychain is asked, and when the Mac is busy, that
+    /// can take so long that the browser gives up. Nil as long as the keychain hasn't said. Those that were saved since then are in the second one.
+    private nonisolated(unsafe) static var known: Set<Site>?, saved = Set<Site>()
+    private static let lock = NSLock()
+    static func learn() {
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let list = list() else { return }
+            lock.withLock { known = Set(list.map(\.site)) }
+        }
+    }
+
     static func save(_ site: Site, user: String, password: String) {
         remove(site)
+        lock.withLock { _ = saved.insert(site) }
         var q = query(site)
         q[kSecAttrAccount] = user
         q[kSecValueData] = Data(password.utf8)
@@ -310,6 +322,7 @@ enum Logins {
     }
 
     static func find(_ site: Site) -> (user: String, password: String)? {
+        guard lock.withLock({ known?.union(saved).contains(site) ?? true }) else { return nil }
         var q = query(site)
         q[kSecReturnAttributes] = true
         q[kSecReturnData] = true
@@ -319,10 +332,13 @@ enum Logins {
         return (user, String(decoding: data, as: UTF8.self))
     }
 
-    static func all() -> [(site: Site, user: String)] {
+    static func all() -> [(site: Site, user: String)] { list() ?? [] }
+    /// Nil if the keychain can't be asked at the moment.
+    private static func list() -> [(site: Site, user: String)]? {
         let q: [CFString: Any] = [kSecClass: kSecClassInternetPassword, kSecAttrLabel: label, kSecReturnAttributes: true, kSecMatchLimit: kSecMatchLimitAll]
         var result: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess, let list = result as? [[CFString: Any]] else { return [] }
+        let status = SecItemCopyMatching(q as CFDictionary, &result)
+        guard status == errSecSuccess, let list = result as? [[CFString: Any]] else { return status == errSecItemNotFound ? [] : nil }
         let kinds = [kSecAttrProtocolHTTPS as String: "https", kSecAttrProtocolHTTP as String: "http", kSecAttrProtocolFTP as String: "ftp", kSecAttrProtocolFTPS as String: "ftps"]
         return list.compactMap { r in
             guard let host = r[kSecAttrServer] as? String, let kind = (r[kSecAttrProtocol] as? String).flatMap({ kinds[$0] }) else { return nil }
