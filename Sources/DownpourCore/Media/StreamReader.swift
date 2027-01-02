@@ -9,7 +9,12 @@ import Foundation
 /// have the same number, and tables in between tell what the numbers stand for. After an advert the numbers can be others,
 /// and so can the clock and the way everything is encoded.
 final class StreamReader {
-    enum Format { case h264, hevc, aac, mpeg, ac3; var isPicture: Bool { self == .h264 || self == .hevc } }
+    enum Format {
+        case h264, hevc, aac, mpeg, ac3
+        var isPicture: Bool { self == .h264 || self == .hevc }
+        /// What a decoder has to know before the first picture, by the numbers of the units that say it.
+        var settings: Set<UInt8> { self == .hevc ? [32, 33, 34] : self == .h264 ? [7, 8] : [] }
+    }
 
     /// A picture, or a moment of sound.
     struct Moment {
@@ -412,7 +417,7 @@ final class StreamReader {
             if !new.contains(where: { s in type(s) == main || known.contains { name($0) == name(s) } }) { l.kinds[current].sets += new; l.sets = []; return }
             sets += known.filter { k in !sets.contains { name($0) == name(k) } && type(k) != main }
         }
-        guard Set(sets.map(type)).isSuperset(of: format == .hevc ? [32, 33, 34] : [7, 8]) || l.sets.count > 500 else { return } // the rest is still to come
+        guard Set(sets.map(type)).isSuperset(of: format.settings) || l.sets.count > 500 else { return } // the rest is still to come
         guard isKey, l.kinds.count < 200, l.sets.count < 500 else { throw DownloadError.unsupported("The pictures of this video change in a way that can’t be joined.") }
         l.kind = l.kinds.firstIndex { k in k.format == format && l.sets.allSatisfy(k.sets.contains) } ?? l.kinds.count
         if l.kind == l.kinds.count {
@@ -704,6 +709,11 @@ final class StreamTrack: MP4Joiner.Track {
 }
 
 private extension StreamReader.Lane { var lastPart: Int { max(place.part, anchor.part) } }
+
+extension StreamReader {
+    /// How an MP4 describes pictures with these settings. Nil if they aren't complete.
+    static func entry(_ format: Format, _ sets: [[UInt8]]) -> Data? { Kind(format: format, sets: sets).pictureEntry?.0 }
+}
 
 private extension StreamReader.Kind {
     /// How the pictures are encoded, the way an MP4 has it, and how large they are. macOS knows how to write that.
