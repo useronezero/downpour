@@ -1843,6 +1843,32 @@ final class CenterTests: XCTestCase {
         XCTAssertEqual(c.downloads.count, 4000)
     }
 
+    /// A gallery can have thousands of pictures that are all called the same.
+    func testAddingTheSameNameManyTimes() async throws {
+        // What this thread has worked, and not how long it took: others use the Mac too.
+        func work(_ address: (Int) -> String) -> (time: UInt64, parts: Set<String>) {
+            let c = center(), offers = (0..<1000).map { DownloadCenter.Offer(request: RequestSpec(url: URL(string: address($0))!)) }
+            let began = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID), list = c.add(offers)
+            return (clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - began, Set(list.map { $0.record.part.path.lowercased() }))
+        }
+        let different = work { "https://example.com/\($0).jpg" }, same = work { "https://example.com/\($0)/original.jpg" }
+        XCTAssertLessThan(same.time, 10 * different.time)
+        XCTAssertEqual(different.parts.count, 1000); XCTAssertEqual(same.parts.count, 1000)
+    }
+
+    func testManyAtOnceGetTheSamePlacesAsOneByOne() async throws {
+        let c = center(), names = ["a.jpg", "a.jpg (2)", "A.JPG", "a.jpg", "b.tar.gz", "a.jpg", "a.jpg (2)", "b.tar.gz", "A.JPG"]
+        for atOnce in [false, true] {
+            let folder = home.appendingPathComponent(atOnce ? "At once" : "One by one")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data().write(to: folder.appendingPathComponent("a.jpg (3).downpour"))
+            let offers = names.enumerated().map { DownloadCenter.Offer(request: RequestSpec(url: URL(string: "https://example.com/\($0.offset)")!), name: $0.element, folder: folder) }
+            let list = atOnce ? c.add(offers) : offers.map { c.add($0) }
+            XCTAssertEqual(list.map(\.record.part.lastPathComponent), ["a.jpg", "a.jpg (2)", "A.JPG (1)", "a.jpg (4)", "b.tar.gz", "a.jpg (5)", "a.jpg (2) (1)", "b.tar.gz (1)", "A.JPG (6)"].map { $0 + ".downpour" })
+            XCTAssertEqual(Set(list.map { $0.record.part.deletingLastPathComponent().path }), [folder.path])
+        }
+    }
+
     func testASecondCopyKeepsItsHandsOff() async throws {
         let server = try MiniServer(size: 3_000_000)
         server.speed = 60_000

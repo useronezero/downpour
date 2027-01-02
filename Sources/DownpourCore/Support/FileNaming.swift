@@ -259,18 +259,25 @@ public enum FileNaming {
     /// "movie.mp4" → "movie (1).mp4" if the first is taken. `isTaken` lets callers count unfinished downloads too.
     /// - Parameter isFolder: "example.com" is then a name without an extension.
     public static func unique(_ name: String, in directory: URL, isFolder: Bool = false, isTaken: (URL) -> Bool = { _ in false }) -> URL {
+        var number = 0
+        return unique(name, in: directory, isFolder: isFolder, from: &number, isTaken: isTaken)
+    }
+
+    /// - Parameter number: The first one to try, where 0 is the name as it is, and afterwards the one to go on with. Looking for thousands of places
+    ///   for the same name would take minutes if each began at 0.
+    static func unique(_ name: String, in directory: URL, isFolder: Bool = false, from number: inout Int, isTaken: (URL) -> Bool) -> URL {
         func free(_ url: URL) -> Bool { !FileManager.default.fileExists(atPath: url.path) && !isTaken(url) }
         let first = directory.appendingPathComponent(name)
-        if free(first) { return first }
+        if number == 0 { number = 1; if free(first) { return first } }
         var stem = isFolder ? name : (name as NSString).deletingPathExtension
         var ext = isFolder ? "" : (name as NSString).pathExtension
         let inner = (stem as NSString).pathExtension
         // Two that belong together: "photos.tar.gz", "film.7z.001".
         if !isFolder, inner.lowercased() == "tar" || !inner.isEmpty && ext.allSatisfy(\.isNumber) && fileType(of: name) == inner.lowercased() { ext = inner + "." + ext; stem = (stem as NSString).deletingPathExtension }
-        for n in 1... {
-            let candidate = directory.appendingPathComponent(ext.isEmpty ? "\(stem) (\(n))" : "\(stem) (\(n)).\(ext)")
+        while true {
+            let candidate = directory.appendingPathComponent(ext.isEmpty ? "\(stem) (\(number))" : "\(stem) (\(number)).\(ext)")
+            number += 1
             if free(candidate) { return candidate }
         }
-        return first
     }
 }

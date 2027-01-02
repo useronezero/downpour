@@ -324,8 +324,8 @@ public final class DownloadCenter {
     /// - Parameter provisional: start fetching, but keep it out of the list until `confirm`.
     @discardableResult
     public func add(_ offer: Offer, provisional: Bool = false) -> Download {
-        var taken = parts
-        let d = make(offer, &taken)
+        var taken = parts, numbers: [String: Int] = [:]
+        let d = make(offer, &taken, &numbers)
         d.isProvisional = provisional
         // Whoever is being asked about a torrent can also say which of its files they want.
         if provisional, case .service(var order) = d.record.source, order.isTorrent { order.asksForFiles = true; d.record.source = .service(order: order) }
@@ -337,15 +337,16 @@ public final class DownloadCenter {
 
     /// Many at once, which is a lot quicker than one by one.
     public func add(_ offers: [Offer]) -> [Download] {
-        var taken = parts
-        let list = offers.map { make($0, &taken) }
+        var taken = parts, numbers: [String: Int] = [:]
+        let list = offers.map { make($0, &taken, &numbers) }
         downloads += list
         dirty = true
         onAdded?(list)
         return list
     }
 
-    private func make(_ offer: Offer, _ taken: inout Set<String>) -> Download {
+    /// - Parameter numbers: How far the numbers behind each name have got, in each folder.
+    private func make(_ offer: Offer, _ taken: inout Set<String>, _ numbers: inout [String: Int]) -> Download {
         let name = (offer.name ?? offer.request.url.magnetName).map(FileNaming.sanitize) ?? (offer.request.url.isMagnet ? "Torrent" : FileNaming.name(disposition: nil, url: offer.request.url, mime: nil))
         let category = settings.category(for: name)
         let folder = offer.folder ?? settings.folder(for: category)
@@ -361,7 +362,7 @@ public final class DownloadCenter {
         }
         if case .site(var plan) = source { plan.start = plan.start.separated.url; source = .site(plan: plan) }
         var record = Record(id: id, request: request, source: source, page: offer.page?.separated.url, name: name, folder: folder, category: category.id, part: folder)
-        record.part = source.map { work(id, for: $0, in: folder) } ?? freePart(name, in: folder, taken)
+        record.part = source.map { work(id, for: $0, in: folder) } ?? freePart(name, in: folder, taken, from: &numbers[folder.path + "/" + name, default: 0])
         taken.insert(record.part.path.lowercased())
         if let torrent = offer.torrent { keep(torrent, in: record.part) }
         record.total = offer.size
@@ -385,9 +386,13 @@ public final class DownloadCenter {
     private var parts: Set<String> { Set(downloads.map { $0.record.part.path.lowercased() }) }
 
     /// Where an unfinished file can live without getting in the way of another one, finished or not.
-    private func freePart(_ name: String, in folder: URL, _ taken: Set<String>? = nil) -> URL {
-        let taken = taken ?? parts
-        return FileNaming.unique(name + ".downpour", in: folder) { taken.contains($0.path.lowercased()) }
+    private func freePart(_ name: String, in folder: URL) -> URL {
+        var number = 0
+        return freePart(name, in: folder, parts, from: &number)
+    }
+
+    private func freePart(_ name: String, in folder: URL, _ taken: Set<String>, from number: inout Int) -> URL {
+        FileNaming.unique(name + ".downpour", in: folder, from: &number) { taken.contains($0.path.lowercased()) }
     }
 
     /// Something already in the list that came from the same address.
