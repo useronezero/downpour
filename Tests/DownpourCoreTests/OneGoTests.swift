@@ -195,4 +195,24 @@ final class OneGoTests: XCTestCase {
             XCTAssertGreaterThan(whole, 1)
         }
     }
+
+    // MARK: - Who is asking
+
+    /// Windows servers offer Kerberos first, which takes more than a name and a password. That mustn't keep anybody from what comes after it.
+    func testALoginWhereWindowsAsks() async throws {
+        let login = "Basic " + Data("bob:secret".utf8).base64EncodedString()
+        for offers in [["Negotiate", "Basic realm=\"files\""], ["Basic realm=\"files\"", "Negotiate"], ["Negotiate, Basic realm=\"files\""], ["Basic realm=\"files\""]] {
+            let server = try RawServer(size: 400_000), name = offers.joined(separator: " + ")
+            server.answer = { r in r.head.contains("Authorization: " + login) ? [.say(r.part)] : [.say(Data("HTTP/1.1 401 Unauthorized\r\n\(offers.map { "WWW-Authenticate: \($0)\r\n" }.joined())Content-Length: 0\r\n\r\n".utf8))] }
+            for (password, wanted) in [("secret", "finished"), ("wrong", "authRequired"), (nil, "authRequired")] as [(String?, String)] {
+                let before = server.requests.count
+                let job = SegmentedDownload(spec: RequestSpec(url: server.url, username: password == nil ? nil : "bob", password: password), part: part, state: state)
+                do { _ = try await job.run(); XCTAssertEqual(wanted, "finished", "\(name), \(password ?? "nobody")"); XCTAssertTrue(got == server.body) } catch { XCTAssertTrue("\(error)".hasPrefix(wanted), "\(name), \(password ?? "nobody"): \(error)") }
+                XCTAssertLessThan(server.requests.count - before, 24, "\(name), \(password ?? "nobody")")
+            }
+            // The same goes for what looks at a page, or into a video.
+            let session = URLSession(configuration: .ephemeral, delegate: SessionGuard(RequestSpec(url: server.url, username: "bob", password: "secret")), delegateQueue: nil); defer { session.invalidateAndCancel() }
+            let (data, _) = try await session.data(from: server.url); XCTAssertTrue(data == server.body, name)
+        }
+    }
 }

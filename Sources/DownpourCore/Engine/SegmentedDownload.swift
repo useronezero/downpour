@@ -1777,7 +1777,8 @@ private final class Connection: NSObject, URLSessionDataDelegate, WireUser, @unc
         if let trust = challenge.protectionSpace.serverTrust, challenge.protectionSpace.host == "localhost",
            ProcessInfo.processInfo.environment["DOWNPOUR_TRUST_LOCALHOST"] != nil { return completionHandler(.useCredential, URLCredential(trust: trust)) }
         #endif
-        if let answer = job?.visitor.answer(to: challenge) { completionHandler(.useCredential, answer) } else { completionHandler(.performDefaultHandling, nil) }
+        let (what, login) = job?.visitor.reply(to: challenge) ?? (.performDefaultHandling, nil)
+        completionHandler(what, login)
     }
 }
 

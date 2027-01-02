@@ -74,6 +74,7 @@ class SessionGuard: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-        if let answer = spec.answer(to: challenge) { completionHandler(.useCredential, answer) } else { completionHandler(.performDefaultHandling, nil) }
+        let (what, login) = spec.reply(to: challenge)
+        completionHandler(what, login)
     }
 }
