@@ -223,6 +223,33 @@ final class StreamTests: XCTestCase {
         XCTAssertEqual(asked, 1)
     }
 
+    /// Without a network, it waits for as long as that takes. If there is one, and the site can't be reached, only for a while.
+    func testYtDlpWaitsForTheNetwork() async throws {
+        defer { Reachability.shared.become(true) }
+        func fetch(_ name: String) -> Task<Void, Error> {
+            let track = StreamPlan.Track(isVideo: true, request: RequestSpec(url: page), parts: [], container: "mp4", id: "v")
+            let job = ToolDownload(page: page, as: RequestSpec(url: page), [track], to: [home.appendingPathComponent(name)], work: home.appendingPathComponent(name + "-work"), connections: 4, proxy: nil, limiters: [], patience: 0.5)
+            return Task { try await job.run() }
+        }
+        let refusal = "printf 'ERROR: \\r[download] Got error: [Errno 61] Connection refused. Giving up after 10 retries\\nERROR: fragment 1 not found, unable to continue\\n' >&2; exit 1"
+        try pretend("while [ $# -gt 0 ]; do if [ \"$1\" = -o ]; then to=\"${2%%%*}v.mp4\"; fi; shift; done\nif [ $n -lt 3 ]; then \(refusal); fi\necho film > \"$to\"; echo \"FILE|v|$to\"")
+        // macOS says what there is as soon as anybody wants to know, and would get in the way later.
+        _ = Reachability.shared.isOnline
+        try await Task.sleep(for: .milliseconds(300))
+        Reachability.shared.become(false)
+        let patient = fetch("patient.mp4")
+        try await see("the first try") { Reachability.shared.become(false); return asked == 1 }
+        for _ in 0..<10 { Reachability.shared.become(false); try await Task.sleep(for: .milliseconds(100)) }
+        XCTAssertEqual(asked, 1)
+        Reachability.shared.become(true)
+        try await see("the second try") { asked == 2 }
+        // This one counts, and there is nobody who would wait any longer. Or the third one brings it.
+        _ = try? await patient.value
+        try pretend(refusal)
+        do { try await fetch("never.mp4").value; XCTFail("there is nothing") } catch { XCTAssertEqual(error as? DownloadError, .network("The site can’t be reached at the moment.")) }
+        XCTAssertLessThan(asked, 4)
+    }
+
     /// For a video that was found on a page, "1080p" is what the user would like. What it has is only known now.
     func testLessThanChosen() async throws {
         let film = Reel.both(Reel.picture(count: 60), Reel.sound(count: 90)), server = try PageServer(["/360.mp4": .init(type: "video/mp4", body: film), "/1080.mp4": .init(type: "video/mp4", body: film)]), c = center()

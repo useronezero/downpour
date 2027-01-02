@@ -13,7 +13,7 @@ const dir = fs.mkdtempSync(path.join(process.env.TEST_TMP ?? os.tmpdir(), 'page-
 const G = ['-hide_banner', '-loglevel', 'error', '-nostdin', '-y'];
 execFileSync('ffmpeg', [...G, '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=30:duration=24', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=24:sample_rate=48000', '-map', '0:v', '-c:v', 'libvpx-vp9', '-deadline', 'realtime', '-cpu-used', '8', '-b:v', '1M', '-g', '60', path.join(dir, 'picture.webm'), '-map', '1:a', '-c:a', 'libopus', path.join(dir, 'sound.webm')]);
 
-/** Serves the files and plays yt-dlp. `answer(call)` gets { args, jar, n } and returns { info }, { error } or { files }. */
+/** Serves the files and plays yt-dlp. `answer(call)` gets { args, jar, n } and returns { info }, { error }, { files } or { film }. */
 async function world(name, answer, o = {}) {
   const calls = [], asked = [], home = path.join(dir, name + '-home'); let active = 0, peak = 0;
   const server = http.createServer(async (q, r) => {
@@ -45,10 +45,36 @@ const engine = url => `#!${fs.realpathSync(process.execPath)}
 const fs = require('fs'), page = process.argv.includes('--batch-file') ? fs.readFileSync(0, 'utf8').trim() : null, args = process.argv.slice(2), after = n => args[args.indexOf(n) + 1], jar = args.includes('--cookies') ? after('--cookies') : null;
 if (args[0] === '--version') { console.log('1'); process.exit(); }
 fetch('${url}/engine', { method: 'POST', body: JSON.stringify({ args, page, jar: jar && { file: jar, mode: (fs.statSync(jar).mode & 0o777).toString(8), text: fs.readFileSync(jar, 'utf8') } }) }).then(r => r.json()).then(a => {
-  if (a.error) { console.error('ERROR: ' + a.error); process.exit(1); }
+  if (a.film) film(a.film);
   for (const [id, ext, from] of a.files ?? []) { const to = after('-o').replace('%(format_id)s', id).replace('%(ext)s', ext); fs.copyFileSync(from, to); console.log('DP|finished|100|100|NA|50'); console.log(['FILE', id, to].join('|')); }
   if (a.info) console.log(JSON.stringify(a.info));
+  if (a.error) { console.error('ERROR: ' + a.error); process.exitCode = 1; }
 });
+// A film in pieces, as the real one puts it together. With several connections, it notes down pieces that aren't in the film yet, and can have another one in the place of one that it couldn't get.
+// breaks: after so many pieces, nobody can be reached. cuts: the next one is cut off then, and never goes on. hangs: after so many, nothing happens any more. refuses: the answer to the request for a piece.
+function film({ pieces, breaks = 1e9, cuts, hangs = 1e9, refuses = {} }) {
+  const file = after('-o').replace('%(format_id)s', 'hls').replace('%(ext)s', 'mp4'), part = file + '.part', notes = file + '.ytdl', many = +after('-N'), keeps = args.includes('--keep-fragments'), from = fs.existsSync(notes) ? +fs.readFileSync(notes, 'utf8') : 0;
+  const end = () => { const size = fs.statSync(file).size; say(['DP', 'finished', size, size, 'NA', 50].join('|')); say('FILE|hls|', file); };
+  let size = 0; const say = (...words) => console.log(words.join('')), fail = (...lines) => { lines.forEach(l => console.error('ERROR: ' + l)); process.exit(1); };
+  if (fs.existsSync(file)) return end();
+  for (let n = from + 1; n <= pieces.length; n++) {
+    const piece = part + '-Frag' + n, isThere = fs.existsSync(piece);
+    if (!isThere && n > hangs) return setInterval(() => {}, 1000);
+    if (!isThere && fs.existsSync(piece + '.part')) fail('Did not get any data blocks', 'fragment ' + n + ' not found, unable to continue');
+    if (!isThere && n > breaks && cuts) fs.writeFileSync(piece + '.part', 'x');
+    if (!isThere && n > breaks) fail("\\r[download] Got error: HTTPConnection(host='x', port=80): Failed to establish a new connection: [Errno 61] Connection refused. Giving up after 10 retries", "Unable to download video: [Errno 2] No such file or directory: '" + part + "-Frag1'");
+    if (!isThere && refuses[n]) {
+      const why = '[download] Got error: HTTP Error ' + refuses[n] + ': No. '; say(why, 'Retrying fragment ', n, ' (1/1)...');
+      if (args.includes('--abort-on-unavailable-fragments')) fail('\\r' + why + 'Giving up after 1 retries', 'fragment ' + n + ' not found, unable to continue');
+      if (many > 1 && keeps) fs.appendFileSync(part, fs.readFileSync(part + '-Frag1')); else say('[download] fragment not found; Skipping fragment ', n, ' ...');
+      continue;
+    }
+    if (!isThere) { fs.copyFileSync(pieces[n - 1], piece + '.part'); fs.renameSync(piece + '.part', piece); size += fs.statSync(piece).size; }
+    fs.appendFileSync(part, fs.readFileSync(piece)); if (!keeps) fs.rmSync(piece);
+    fs.writeFileSync(notes, String(Math.min(n + many - 1, pieces.length))); say(['DP', 'downloading', size, 'NA', size, 50, n, pieces.length, file].join('|'));
+  }
+  fs.renameSync(part, file); fs.rmSync(notes, { force: true }); end();
+}
 `;
 const headers = { 'User-Agent': 'Engine/1', Referer: page, 'Accept-Language': 'en-us' };
 const picture = (url, more = {}) => ({ format_id: '137', ext: 'mp4', vcodec: 'avc1.64', acodec: 'none', height: 720, filesize: 9e6, protocol: 'https', url: url + '/picture.mp4', http_headers: headers, ...more });
@@ -56,13 +82,16 @@ const sound = (url, more = {}) => ({ format_id: '140', ext: 'm4a', vcodec: 'none
 const info = (...formats) => ({ info: { title: 'Rain', duration: 24, formats } });
 const out = n => path.join(dir, n), original = (f, n) => check(fs.readFileSync(out(f)).equals(fs.readFileSync(path.join(root, n))), 'not the original'), one = (url, more) => info(picture(url, { format_id: '22', acodec: 'mp4a', url: url + '/src720.mp4', ...more }));
 const both = w => info(sound(w.url), picture(w.url)), brought = { files: [['137', 'mp4', path.join(root, 'picture.mp4')], ['140', 'm4a', path.join(root, 'sound.m4a')]] }, asks = w => w.calls.map(c => c.args.includes('-J') ? 'ask' : 'fetch').join();
+const pieces = fs.readdirSync(path.join(root, 'ts')).filter(f => /^720-\d+\.ts$/.test(f)).sort().map(f => path.join(root, 'ts', f)), inPieces = w => info(picture(w.url, { format_id: 'hls', protocol: 'm3u8_native', acodec: 'mp4a', url: w.url + '/shy.m3u8' })), option = (call, name) => call.args[call.args.indexOf(name) + 1];
+/** A video in twelve pieces that the site only gives to yt-dlp. `film(n)` says what happens the nth time. */
+async function shyFilm(name, film, o) { let w, n = 0; w = await world(name, c => c.args.includes('-J') ? inPieces(w) : { film: { pieces, ...film(++n) } }, { refuse: () => 403, ...o }); return w; }
 const done = r => check(r.includes('"finished"'), r), gaveUp = (r, why) => check(r.includes('"failed') && r.includes(why), r), kept = n => fs.existsSync(out(n) + '.work') ? fs.readdirSync(out(n) + '.work').filter(f => /\.(part|state|mp4|m4a)$/.test(f)).sort().join() : '';
 
-async function good(file, { height = 720, video = true, audio = true, codec = 'h264' } = {}) {
+async function good(file, { height = 720, video = true, audio = true, codec = 'h264', frames = 720 } = {}) {
   const j = JSON.parse((await sh('ffprobe', ['-v', 'error', '-count_packets', '-show_entries', 'stream=codec_type,codec_name,height,nb_read_packets:format=duration,format_name', '-of', 'json', file])).stdout), of = t => j.streams.find(s => s.codec_type === t);
   const damage = (await sh('ffmpeg', ['-v', 'warning', '-i', file, '-f', 'null', '-'])).stderr.trim();
   check(!damage, 'damaged: ' + damage.slice(0, 200)); check(Math.abs(+j.format.duration - 24) < 0.5, `lasts ${j.format.duration}s`); check(!!of('audio') === audio && !!of('video') === video, 'tracks: ' + JSON.stringify(j.streams));
-  if (video) check(of('video').height === height && +of('video').nb_read_packets === 720 && of('video').codec_name === codec, JSON.stringify(of('video')));
+  if (video) check(of('video').height === height && +of('video').nb_read_packets === frames && of('video').codec_name === codec, JSON.stringify(of('video')));
   return j.format.format_name.split(',').includes('mp4') ? 'mp4' : j.format.format_name;
 }
 
@@ -87,6 +116,39 @@ const tests = {
   async 'a server that only talks to yt-dlp'() {
     let w; w = await world('shy', c => c.args.includes('-J') ? both(w) : brought, { refuse: () => 403 });
     done(await w.run(['--pick', '720p', '-o', out('shy.mp4')])); check(asks(w) === 'ask,ask,ask,fetch', asks(w)); w.close(); return good(out('shy.mp4'));
+  },
+  async 'a film in pieces while the network is away'() {
+    const w = await shyFilm('away', n => ({ breaks: [5, 0, 99][n - 1] })), r = await w.run(['--pick', '720p', '-n', '4', '-o', out('away.mp4')]); done(r); check(asks(w) === 'ask,ask,fetch,fetch,fetch' && r.includes('"note":""'), asks(w) + r); w.close(); return good(out('away.mp4'));
+  },
+  async 'a film in pieces that is stopped in the middle'() {
+    const w = await shyFilm('halt', n => ({ hangs: n === 1 ? 5 : 99 })), a = ['--pick', '720p', '-n', '4', '-o', out('halt.mp4')], r = await w.run([...a, '--stop-after', '5000000']); check(r.includes('stopped'), r);
+    // The film that it had begun is of no use, and only takes room.
+    const left = fs.readdirSync(out('halt.mp4.work/engine')).sort().join(); check(left === 'counts,' + [1, 2, 3, 4, 5].map(n => 'video.hls.mp4.part-Frag' + n).join(), left);
+    done(await w.run(a)); w.close(); return good(out('halt.mp4'));
+  },
+  async 'a piece that was cut off and doesn’t go on'() {
+    const w = await shyFilm('stuck', n => n === 1 ? { breaks: 5, cuts: true } : {}), r = await w.run(['--pick', '720p', '-o', out('stuck.mp4')]); done(r); check(asks(w) === 'ask,ask,fetch,fetch,fetch', asks(w)); w.close(); return good(out('stuck.mp4'));
+  },
+  async 'half a film that an earlier version has left behind'() {
+    // It has the name of one that is finished.
+    const w = await shyFilm('half', () => ({})), folder = out('half.mp4.work/engine'); fs.mkdirSync(folder, { recursive: true }); fs.writeFileSync(path.join(folder, 'video.hls.mp4'), Buffer.concat(pieces.slice(0, 6).map(f => fs.readFileSync(f))));
+    done(await w.run(['--pick', '720p', '-o', out('half.mp4')])); w.close(); return good(out('half.mp4'));
+  },
+  async 'another film in place of one in pieces'() {
+    const w = await shyFilm('other', n => n === 1 ? { breaks: 5 } : { pieces: pieces.slice(1) }), r = await w.run(['--pick', '720p', '-o', out('other.mp4')]); w.close(); gaveUp(r, 'fileChanged');
+  },
+  async 'two files, and no network in between'() {
+    let w, n = 0; w = await world('between', c => c.args.includes('-J') ? both(w) : ++n === 1 ? { files: [brought.files[0]], error: 'unable to download video data: [Errno 61] Connection refused' } : { files: [brought.files[1]] }, { refuse: () => 403 });
+    done(await w.run(['--pick', '720p', '-o', out('between.mp4')])); const f = w.calls.filter(c => c.args.includes('-f')).map(c => option(c, '-f')).join(' '); check(f === '137,140 140', f); w.close(); return good(out('between.mp4'));
+  },
+  async 'a film in pieces whose addresses expire'() {
+    const w = await shyFilm('stale', n => ({ refuses: n === 1 ? { 6: 403, 7: 403 } : {} })), r = await w.run(['--pick', '720p', '-o', out('stale.mp4')]); done(r); check(asks(w) === 'ask,ask,fetch,fetch' && r.includes('"note":""'), asks(w) + r); w.close(); return good(out('stale.mp4'));
+  },
+  async 'a film with a piece that is gone'() {
+    const w = await shyFilm('lost', () => ({ refuses: { 7: 404 } })), r = await w.run(['--pick', '720p', '-n', '4', '-o', out('lost.mp4')]); done(r); check(r.includes('"note":"One of 12 pieces isn’t on the server any more, so there is a short gap."'), r); w.close(); return good(out('lost.mp4'), { frames: 660 });
+  },
+  async 'a film of which too much is gone'() {
+    const w = await shyFilm('ruin', () => ({ refuses: { 7: 404, 8: 404, 9: 404 } })), r = await w.run(['--pick', '720p', '-n', '4', '-o', out('ruin.mp4')]); w.close(); gaveUp(r, 'http(404)');
   },
   async 'one stray 404, and one 503 at the start'() {
     let w, n = 0, stray = false; w = await world('stray', () => one(w.url), { speed: 1 << 14, refuse: (u, q) => { if (++n === 1) return 503; if (!stray && !/=0-/.test(q.headers.range)) { stray = true; return 404; } } }); done(await w.run(['--pick', '720p', '-o', out('stray.mp4')])); check(stray && asks(w) === 'ask', `${n} ${asks(w)}`); w.close(); original('stray.mp4', 'src720.mp4');

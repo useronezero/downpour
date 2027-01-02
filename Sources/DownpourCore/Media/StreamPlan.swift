@@ -38,7 +38,7 @@ struct StreamPlan: Equatable {
         var isVideo: Bool
         /// How to ask for it, with cookies and headers of its own. If it is an ordinary file, this is where it is.
         var request: RequestSpec
-        /// What it is made of. Nil for an ordinary file.
+        /// What it is made of. Nil for an ordinary file. Empty if only yt-dlp knows.
         var parts: [Part]?
         /// Container of the whole: ts, mp4, webm or aac.
         var container: String
