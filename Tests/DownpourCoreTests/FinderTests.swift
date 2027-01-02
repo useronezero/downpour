@@ -874,6 +874,11 @@ final class FinderTests: XCTestCase {
             XCTAssertEqual(ContentFinder.file(behind: URL(string: s)!)?.absoluteString, file)
         }
         XCTAssertNil(ContentFinder.file(behind: URL(string: "https://github.com/a/b/tree/main")!))
+        // With several accounts, the number of one is in the address. And some files only open with a key that is in the link.
+        for (s, more) in [("open?id=1AbC", ""), ("uc?export=download&id=1AbC", ""), ("file/u/1/d/1AbC/view", ""), ("u/0/uc?id=1AbC&export=download", ""), ("file/d/1AbC/view?usp=sharing&resourcekey=0-a_B-9", "&resourcekey=0-a_B-9"), ("file/u/2/d/1AbC/edit?resourcekey=0-a_B-9#x", "&resourcekey=0-a_B-9"), ("open?resourcekey=0-a_B-9&id=1AbC", "&resourcekey=0-a_B-9"), ("file/d/1AbC/view?resourcekey=", "")] {
+            XCTAssertEqual(ContentFinder.file(behind: URL(string: "https://drive.google.com/" + s)!)?.absoluteString, "https://drive.usercontent.google.com/download?id=1AbC&export=download&confirm=t" + more, s)
+        }
+        for s in ["", "file", "file/d", "file/d/", "file/u/1", "file/u/1/d", "open", "open?id=", "drive/u/1/folders/1AbC", "drive/folders/1AbC?resourcekey=0-a", "u/1"] { XCTAssertNil(ContentFinder.file(behind: URL(string: "https://drive.google.com/" + s)!), s) }
     }
 
     // MARK: Reading
