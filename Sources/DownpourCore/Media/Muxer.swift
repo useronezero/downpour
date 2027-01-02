@@ -3,7 +3,8 @@ import Foundation
 
 /// Turns joined stream parts into one ordinary video file. Never re-encodes.
 enum Muxer {
-    struct Input { var url: URL; var container: String; var isVideo: Bool }
+    /// `turns` are the places in the file where something else begins, if the playlist says so.
+    struct Input { var url: URL; var container: String; var isVideo: Bool; var turns: [Int] = [] }
 
     /// Returns the finished file, whose extension says what it turned out to be.
     /// - Parameters:
@@ -12,7 +13,8 @@ enum Muxer {
     static func mux(_ given: [Input], in work: URL, soundOnly: Bool = false, say: (String) -> Void = { _ in }) async throws -> URL {
         // Sites aren't always right about what they send.
         let inputs = given.map { Input(url: $0.url, container: container(of: $0.url) ?? $0.container, isVideo: $0.isVideo) }, files = inputs.map(\.url), kinds = Set(inputs.map(\.container))
-        if soundOnly { return try MP4Joiner.join(files, in: work, soundOnly: true, say: say) }
+        let turns = given.filter { !$0.turns.isEmpty }.reduce(into: [URL: [Int]]()) { $0[$1.url] = $1.turns }
+        if soundOnly { return try MP4Joiner.join(files, in: work, soundOnly: true, turns: turns, say: say) }
         // A file that is complete can have more in it than a picture and a sound, such as other languages. And an MP3 is one.
         if inputs.count == 1, isComplete(inputs[0]) { return try keep(inputs[0], in: work) }
         // Everything else makes a second copy.
@@ -21,7 +23,7 @@ enum Muxer {
         var problem: DownloadError?
         do {
             if kinds == ["webm"] { return try WebMJoiner.join(files, in: work, say: say) }
-            if !kinds.contains("webm") { return try MP4Joiner.join(files, in: work, say: say) }
+            if !kinds.contains("webm") { return try MP4Joiner.join(files, in: work, turns: turns, say: say) }
         } catch let e as DownloadError {
             // Others may still make something of it. When there is no room, or it is protected, they can't do better.
             switch e { case .damaged, .unsupported: problem = e; default: throw e }
@@ -144,7 +146,7 @@ enum Muxer {
             let types: [AVMediaType] = inputs.count == 1 ? [.video, .audio] : [input.isVideo ? .video : .audio]
             for type in types {
                 guard let track = try? await asset.loadTracks(withMediaType: type).first,
-                      let range = try? await track.load(.timeRange),
+                      let range = try? await track.load(.timeRange), range.duration > .zero,
                       let target = composition.addMutableTrack(withMediaType: type, preferredTrackID: kCMPersistentTrackID_Invalid) else { continue }
                 try target.insertTimeRange(range, of: track, at: .zero)
             }

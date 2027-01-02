@@ -85,15 +85,21 @@ final class StreamReader {
     /// What can be left out, and whether nobody knows what it is.
     private var others: [Int: Bool] = [:]
     private var map: Int?, tables: [Int: [UInt8]] = [:], known: [UInt8] = []
-    /// The part that is being read, the last time in it, and whether something says that another one begins.
-    private var part = 0, now: Int64?, isTurn = false
+    /// The part that is being read, the last time in it, and whether something in the stream says that another one begins, or the playlist does.
+    private var part = 0, now: Int64?, isTurn = false, isMarked = false
+    /// Where the playlist says so, and how many of these places are behind.
+    private let turns: [Int]
+    private var passed = 0
     private var ready: [Moment] = [], next = 0
 
-    /// - Parameter isPicture: leaves out the sound, or the picture.
-    init(_ url: URL, only isPicture: Bool? = nil) throws {
+    /// - Parameters:
+    ///   - isPicture: leaves out the sound, or the picture.
+    ///   - turns: where the playlist says that something else begins.
+    init(_ url: URL, only isPicture: Bool? = nil, turns: [Int] = []) throws {
         file = try JoinInput(url)
         size = file.count
         only = isPicture
+        self.turns = turns
         // Sound of its own begins right away, or with a tag that tells when it plays.
         let start = try file.view(0, min(size, 16))
         isBare = start.starts(with: Data("ID3".utf8)) || Self.format(of: start, 0) != nil
@@ -127,6 +133,7 @@ final class StreamReader {
     private func readPacket() throws {
         let p = try file.view(at, 188)
         guard isInStep, p[0] == 0x47 else { return try findStep() }
+        pass(at)
         at += 188
         let number = Int(p[1] & 0x1F) << 8 | Int(p[2]), begins = p[1] & 0x40 != 0, counter = p[3] & 15
         // Damaged on the way, or nothing but a clock. Some servers count that as well.
@@ -194,6 +201,14 @@ final class StreamReader {
         Int64(b[i] >> 1 & 7) << 30 | Int64(b[i + 1]) << 22 | Int64(b[i + 2] >> 1) << 15 | Int64(b[i + 3]) << 7 | Int64(b[i + 4] >> 1)
     }
 
+    private func pass(_ place: Int) { while passed < turns.count, turns[passed] <= place { (passed, isMarked) = (passed + 1, true) } }
+
+    /// When something should come next. What came with the last time can be a whole piece.
+    private func due(_ l: Lane) -> Int64 {
+        if l.index == 0 { return l.place.part == part ? max(l.last, l.place.time + l.step) : l.last }
+        return l.anchor.part == part ? max(l.last, MP4Joiner.convert(l.anchor.time + count(l), from: l.scale, to: 90_000)) : l.last
+    }
+
     /// Puts a time on a clock that doesn't jump. The one in the stream has 33 bits, which last for 26 hours, and after an
     /// advert it can begin anywhere. A few seconds are just a missing piece, unless something else has changed as well.
     private func stamp(_ decoded: Int64, _ shown: Int64, for l: Lane) -> Stamp {
@@ -202,14 +217,17 @@ final class StreamReader {
         var time = decoded
         if l.part == part {
             time = near(l.last, decoded + l.bias)
-            // Picture and sound from two files have to agree on this, and only one of them has the table that changed.
-            if time < l.last - 90_000 || time > l.last + (isTurn && only == nil ? 45_000 : 20 * 90_000) { (part, l.bias, time) = (part + 1, 0, decoded) }
-            isTurn = false
+            // Picture and sound from two files have to agree on this. Only one of them has the table that changed, but a playlist says it for both.
+            let due = due(l), most: Int64 = isMarked || isTurn && only == nil ? 45_000 : 20 * 90_000
+            if time < due - min(most, 90_000) || time > due + most { (part, l.bias, time) = (part + 1, 0, decoded) }
+            (isTurn, isMarked) = (false, false)
         } else if let now {
             time = near(now, decoded)
             l.bias = 0
+            // After a silent advert, the sound of the film can come before its picture.
+            if isMarked, abs(time - now) > 45_000 { (part, time, isMarked) = (part + 1, decoded, false) }
             // Nobody sends picture and sound so far apart. Their clocks have nothing to do with each other.
-            if abs(time - now) > 20 * 90_000 { (l.bias, time) = (now - decoded, now) }
+            else if abs(time - now) > 20 * 90_000 { (l.bias, time) = (now - decoded, now) }
         }
         (l.part, l.last, l.hasClock, now) = (part, time, true, time)
         let shift = near(0, shown - decoded)
@@ -511,7 +529,7 @@ final class StreamReader {
                 if isBare, b[i] == 0x49, b[i + 1] == 0x44, b[i + 2] == 0x33 {
                     let size = 10 + (Int(b[i + 6] & 127) << 21 | Int(b[i + 7] & 127) << 14 | Int(b[i + 8] & 127) << 7 | Int(b[i + 9] & 127))
                     guard i + size <= b.count else { break }
-                    if let time = Self.time(inTag: Data(b[i..<i + size])) { s.stamp = stamp(time, time, for: l); s.old = i }
+                    if let time = Self.time(inTag: Data(b[i..<i + size])) { pass(at - b.count + i); s.stamp = stamp(time, time, for: l); s.old = i }
                     i += size
                     continue
                 }
@@ -615,10 +633,10 @@ final class StreamReader {
 /// only taken when the new file is written, by reading it once more. So nothing large stays in memory, nor on the disk.
 final class StreamTrack: MP4Joiner.Track {
     private final class Source {
-        let url: URL, only: Bool?
+        let url: URL, only: Bool?, turns: [Int]
         var hasSeveral = false
-        lazy var reader = Result { try StreamReader(url, only: only) }
-        init(_ url: URL, _ only: Bool?) { self.url = url; self.only = only }
+        lazy var reader = Result { try StreamReader(url, only: only, turns: turns) }
+        init(_ url: URL, _ only: Bool?, _ turns: [Int]) { self.url = url; self.only = only; self.turns = turns }
     }
     private let source: Source, lane: Int
 
@@ -629,10 +647,12 @@ final class StreamTrack: MP4Joiner.Track {
         isInPieces = true
     }
 
-    /// - Parameter isPicture: leaves out the sound, or the picture.
+    /// - Parameters:
+    ///   - isPicture: leaves out the sound, or the picture.
+    ///   - turns: where the playlist says that something else begins.
     /// - Returns: the picture if there is one, and then the sounds.
-    static func open(_ url: URL, only isPicture: Bool? = nil) throws -> [MP4Joiner.Track] {
-        let source = Source(url, isPicture), reader = try StreamReader(url, only: isPicture)
+    static func open(_ url: URL, only isPicture: Bool? = nil, turns: [Int] = []) throws -> [MP4Joiner.Track] {
+        let source = Source(url, isPicture, turns), reader = try StreamReader(url, only: isPicture, turns: turns)
         var all: [StreamTrack] = [], n = 0
         while let m = try reader.read() {
             try Task.checkCancellation()

@@ -99,6 +99,30 @@ final class WebMTests: XCTestCase {
         XCTAssertThrowsError(try joined(harmed([3, 6, 9, 12, 15], noise), Maker.sound().file)) { XCTAssertEqual($0 as? DownloadError, .damaged) }
     }
 
+    /// The damage can also be inside of a block or a group. Files with transparency have every picture in a group.
+    func testDamageInsideOfGroups() throws {
+        let sound = Maker.sound(count: 1000).file, harms: [(String, (Data, Int) -> Data)] = [("cut short", { $0.prefix($1) }), ("the beginning twice", { $0.prefix($1) + $0 }), ("a hole", { $0.prefix($1) + $0.dropFirst($1 + 90) })]
+        var g = Generator(seed: 8)
+        for (isGrouped, isOpen) in [(true, true), (true, false), (false, true), (false, false)] {
+            var picture = Maker.picture(count: 200)
+            picture.isOpen = isOpen; picture.isGrouped = isGrouped; picture.seconds = nil
+            // Every cluster has ten pictures, and begins with its time.
+            let whole = picture.file, starts = whole.ranges(of: Data([0x1F, 0x43, 0xB6, 0x75])).map(\.lowerBound).filter { whole[$0 + (isOpen ? 12 : 6)] == 0xE7 }
+            XCTAssertEqual(starts.count, 20)
+            for (name, harm) in harms {
+                for _ in 0..<12 {
+                    let n = Int.random(in: 1..<18, using: &g), piece = Data(whole[starts[n]..<starts[n + 1]]), at = Int.random(in: 30..<piece.count - 100, using: &g), what = "\(name) at \(at) in \(n), \(isGrouped), \(isOpen)"
+                    let film = try joined(Data(whole[..<starts[n]]) + harm(piece, at) + Data(whole[starts[n + 1]...]), sound).film, got = film.moments.filter { $0.track == 1 }
+                    let before = picture.moments.prefix(10 * n), after = picture.moments.dropFirst(10 * (n + 1))
+                    XCTAssertEqual(got.prefix(before.count).map(\.data), before.map(\.data), what)
+                    XCTAssertEqual(got.suffix(after.count).map(\.data), after.map(\.data), what)
+                    XCTAssertEqual(got.suffix(after.count).map(\.time), after.map(\.time), what)
+                    XCTAssertEqual(film.moments.count { $0.track == 2 }, 1000, what)
+                }
+            }
+        }
+    }
+
     func testDescriptionsStayAsTheyAre() throws {
         // Colours for bright screens, how much silence to skip at the start, and something from the future.
         let colours = el(0xE0, el(0xB0, uint(3840)) + el(0xBA, uint(2160)) + el(0x55B0, el(0x55B1, uint(9)) + el(0x55BA, uint(16)) + el(0x55D0, el(0x55D9, Data([0x44, 0x7A, 0, 0])))))

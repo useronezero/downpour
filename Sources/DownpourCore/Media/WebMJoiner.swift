@@ -13,7 +13,7 @@ enum WebMJoiner {
         static let tracks: UInt32 = 0x1654AE6B, track: UInt32 = 0xAE, number: UInt32 = 0xD7, uid: UInt32 = 0x73C5, kind: UInt32 = 0x83, codec: UInt32 = 0x86, pace: UInt32 = 0x23E383
         static let encodings: UInt32 = 0x6D80, encoding: UInt32 = 0x6240, encryption: UInt32 = 0x5035
         static let cluster: UInt32 = 0x1F43B675, time: UInt32 = 0xE7, simpleBlock: UInt32 = 0xA3, group: UInt32 = 0xA0, block: UInt32 = 0xA1, length: UInt32 = 0x9B, reference: UInt32 = 0xFB
-        static let cues: UInt32 = 0x1C53BB6B, cue: UInt32 = 0xBB, cueTime: UInt32 = 0xB3, cuePlace: UInt32 = 0xB7, cueTrack: UInt32 = 0xF7, cueCluster: UInt32 = 0xF1
+        static let tags: UInt32 = 0x1254C367, cues: UInt32 = 0x1C53BB6B, cue: UInt32 = 0xBB, cueTime: UInt32 = 0xB3, cuePlace: UInt32 = 0xB7, cueTrack: UInt32 = 0xF7, cueCluster: UInt32 = 0xF1
     }
 
     /// - Parameters:
@@ -125,7 +125,7 @@ enum WebMJoiner {
         private var number: UInt64 = 0, pace: Int64 = 0, stated = 0.0
         private var place = 0, segment = 0, cluster: Int?, clusterTime: Int64 = 0
         private var last: Int64?, counted: Int64 = 0, isCut = false
-        /// Where the last block begins, how many clusters there are, how many of them are damaged, and what is there twice because of that.
+        /// Where the last cluster begins, how many there are, how many of them are damaged, and what is there twice because of that.
         private var good = 0, clusters = 0, lost = 0, seen: Int64?, isFirst = false
         private(set) var damaged = 0
         /// Some codecs decode their pictures in another order than they show them.
@@ -182,41 +182,49 @@ enum WebMJoiner {
         func next() throws -> Block? {
             for _ in 0..<1_000_000 {
                 if let cluster, place >= cluster { self.cluster = nil }
-                var found: Box?, isDamaged = false
-                do { found = try file.box(place, cluster ?? file.count) } catch DownloadError.damaged { isDamaged = true }
-                guard let b = found, !isDamaged else {
-                    // What follows a complete video can't do any harm, and the last piece can be cut short. Otherwise it goes on with the next one.
-                    let isOver = place >= segment
-                    guard !isOver, clusters > 0, let next = try file.find([0x1F, 0x43, 0xB6, 0x75], from: good + 1, { try file.isCluster($0) }) else {
-                        if clusters == 0 || !isOver && file.count - max(good, place) > file.count / 8 || damaged > max(1, clusters / 10) { throw DownloadError.damaged }
-                        isCut = isCut || !isOver && place < file.count
-                        return nil
-                    }
-                    (damaged, lost, good, place, cluster, seen) = (damaged + 1, lost + max(0, next - place), next, next, nil, nil)
-                    guard lost <= file.count / 8 else { throw DownloadError.damaged }
-                    continue
+                let start = place
+                var isDamaged = false
+                do {
+                    if let b = try file.box(place, cluster ?? file.count) { if let block = try open(b) { return block }; continue }
+                } catch DownloadError.damaged { (place, isDamaged) = (start, true) }
+                // What follows a complete video can't do any harm, and the last piece can be cut short. Otherwise it goes on with the next one.
+                // That can be behind us by now, because a box that was cut short goes on into it.
+                let isOver = place >= segment
+                guard !isOver, clusters > 0, let next = try file.find([0x1F, 0x43, 0xB6, 0x75], from: good + 1, { try file.isCluster($0) }) else {
+                    if clusters == 0 || !isOver && file.count - max(good, place) > file.count / 8 || damaged > max(1, clusters / 10) { throw DownloadError.damaged }
+                    isCut = isCut || !isOver && place < file.count
+                    if isDamaged, !isOver { damaged += 1 }
+                    return nil
                 }
-                // A cluster of unknown length goes on until something begins that can't be in one.
-                if cluster != nil, b.id > 0xFF_FFFF { cluster = nil; continue }
-                place = b.contents.upperBound
-                switch b.id {
-                case ID.segment: (place, segment, isCut) = (b.contents.lowerBound, b.contents.upperBound, b.isCut)
-                case ID.cluster: (place, cluster, clusterTime, clusters, good) = (b.contents.lowerBound, b.contents.upperBound, 0, clusters + 1, b.start)
-                    isFirst = true
-                case ID.time where cluster != nil:
-                    let (time, isTooLong) = Int64(clamping: try file.value(b.contents)).multipliedReportingOverflow(by: tick)
-                    guard !isTooLong, time < 1 << 61 else { throw DownloadError.damaged }
-                    clusterTime = time
-                case ID.simpleBlock where cluster != nil:
-                    good = b.start
-                    if let block = try block(b.contents, with: nil) { return block }
-                case ID.group where cluster != nil:
-                    let parts = try file.boxes(b.contents)
-                    if let body = parts.first(where: { $0.id == ID.block }), let block = try block(body.contents, with: parts.filter { ![ID.block, ID.void, ID.checksum].contains($0.id) }) { return block }
-                default: break
-                }
+                (damaged, lost, good, place, cluster, seen) = (damaged + 1, lost + max(0, next - place), next, next, nil, nil)
+                guard lost <= file.count / 8 else { throw DownloadError.damaged }
             }
             throw DownloadError.damaged // a million boxes without a picture or sound in them
+        }
+
+        /// Gives the picture or the moment of sound in it. Others say something about those that follow.
+        private func open(_ b: Box) throws -> Block? {
+            // A cluster of unknown length goes on until something begins that can't be in one.
+            if cluster != nil, b.id > 0xFF_FFFF { cluster = nil; return nil }
+            place = b.contents.upperBound
+            switch b.id {
+            case ID.segment: (place, segment, isCut) = (b.contents.lowerBound, b.contents.upperBound, b.isCut)
+            case ID.cluster: (place, cluster, clusterTime, clusters, good) = (b.contents.lowerBound, b.contents.upperBound, 0, clusters + 1, b.start)
+                isFirst = true
+            case ID.time where cluster != nil:
+                let (time, isTooLong) = Int64(clamping: try file.value(b.contents)).multipliedReportingOverflow(by: tick)
+                // It is only there once, in front of everything else.
+                guard !isTooLong, time < 1 << 61, isFirst else { throw DownloadError.damaged }
+                clusterTime = time
+            case ID.simpleBlock where cluster != nil: return try block(b.contents, with: nil)
+            case ID.group where cluster != nil:
+                let parts = try file.boxes(b.contents)
+                if let body = parts.first(where: { $0.id == ID.block }) { return try block(body.contents, with: parts.filter { ![ID.block, ID.void, ID.checksum].contains($0.id) }) }
+            // None of these is ever outside of a cluster. So a damaged one has led us astray, and its successor has gone by.
+            case ID.time, ID.simpleBlock, ID.group: if clusters > 0 { throw DownloadError.damaged }
+            default: break
+            }
+            return nil
         }
 
         /// Nil if it belongs to another track.
@@ -225,6 +233,8 @@ enum WebMJoiner {
             guard let owner = try file.length(&at, r.upperBound), r.upperBound - at >= 3 else { throw DownloadError.damaged }
             guard owner == number else { return nil }
             let time = clusterTime + Int64(Int16(bitPattern: UInt16(try file.number(at, 2)))) * tick, flags = try file.byte(at + 2)
+            // What is left of a damaged one can look like this, too, but with any time. Then there is hardly anything behind it that makes sense.
+            if extras == nil, let last, time - last > 1_000_000_000, try !isFollowed(r.upperBound) { throw DownloadError.damaged }
             // What jumps back a few seconds has been there before.
             if isFirst || !isShuffled, let last, time < last, last - time < 30_000_000_000 { seen = last }
             isFirst = false
@@ -235,6 +245,12 @@ enum WebMJoiner {
             let length = told.map { Int64(clamping: $0).clamped(to: 0...60_000_000_000 / tick) * tick } ?? (pace > 0 ? pace * shared : (time - (last ?? time)).clamped(to: 0...60_000_000_000))
             (last, counted) = (time, max(counted, time + length))
             return Block(time: time, isKey: extras.map { !$0.contains { $0.id == ID.reference } } ?? (flags & 0x80 != 0), rest: (at + 2)..<r.upperBound, extras: extras)
+        }
+
+        /// Whether another block begins there, or something else that can come after one. The file can also end.
+        private func isFollowed(_ at: Int) throws -> Bool {
+            if at == cluster { return true }
+            do { return try file.box(at, cluster ?? file.count).map { [ID.simpleBlock, ID.group, ID.void, ID.cluster, ID.cues, ID.tags].contains($0.id) } ?? true } catch DownloadError.damaged { return false }
         }
 
         /// Lengths and references are counted in ticks too. Nil if this can stay as it is.

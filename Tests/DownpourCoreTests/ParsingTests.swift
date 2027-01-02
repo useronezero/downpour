@@ -238,6 +238,28 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(p.segments.map { $0.map?.key?.method }, [nil, nil, nil, .aes256, .aes256])
     }
 
+    func testWhereSomethingElseBegins() throws {
+        let p = try HLSPlaylist("""
+        #EXTM3U
+        #EXT-X-DISCONTINUITY-SEQUENCE:4
+        #EXT-X-MAP:URI="film.mp4"
+        #EXTINF:1,
+        1.mp4
+        #EXT-X-DISCONTINUITY
+        #EXT-X-MAP:URI="advert.mp4"
+        #EXTINF:1,
+        2.mp4
+        #EXTINF:1,
+        3.mp4
+        #EXT-X-DISCONTINUITY
+        #EXT-X-DISCONTINUITY
+        #EXTINF:1,
+        4.mp4
+        #EXT-X-ENDLIST
+        """, base: URL(string: "https://x.com/v/i.m3u8")!)
+        XCTAssertEqual(p.segments.map(\.isTurn), [false, true, false, true])
+    }
+
     func testManifestTemplates() throws {
         let xml = """
         <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT1M0.5S"><BaseURL>media/</BaseURL><Period>

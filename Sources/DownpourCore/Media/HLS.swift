@@ -47,6 +47,8 @@ public struct HLSPlaylist {
         public var key: Key?
         public var map: Map?
         public var sequence: Int
+        /// Something else begins here: an advert, or the film after it. Its clock can be another one.
+        public var isTurn = false
 
         public static func == (a: Segment, b: Segment) -> Bool { a.url == b.url && a.range == b.range && a.sequence == b.sequence }
     }
@@ -77,6 +79,7 @@ public struct HLSPlaylist {
         // the place of those before. `session` has the same for lines that only announce keys.
         var key: Key?, isLocked = false, isNew = true, session = Set<Bool>()
         var map: Map?
+        var isTurn = false
         var ended = false
         var isVOD = false
 
@@ -100,8 +103,9 @@ public struct HLSPlaylist {
                 // Two seconds each would be more than four days.
                 guard segments.count < 200_000 else { throw DownloadError.unsupported("This playlist is too long.") }
                 settle()
-                segments.append(Segment(url: url, duration: duration, range: range, key: key, map: map, sequence: sequence))
+                segments.append(Segment(url: url, duration: duration, range: range, key: key, map: map, sequence: sequence, isTurn: isTurn))
                 sequence += 1
+                isTurn = false
                 duration = 0
                 pendingRange = nil
                 continue
@@ -140,6 +144,8 @@ public struct HLSPlaylist {
                 guard let url = a["URI"].flatMap(resolve) else { break }
                 let r = a["BYTERANGE"].flatMap(Self.byteRange)
                 map = Map(url: url, range: r.flatMap { DownpourCore.byteRange($0.offset ?? 0, $0.length) }, key: key.flatMap { $0.method.isInside ? nil : $0 })
+            case "#EXT-X-DISCONTINUITY":
+                isTurn = true
             case "#EXT-X-PLAYLIST-TYPE":
                 isVOD = value == "VOD"
             case "#EXT-X-ENDLIST":
