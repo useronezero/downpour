@@ -208,7 +208,7 @@ actor EngineRoom {
             recent = recent.filter { Date().timeIntervalSince($0.value.time) < 900 }
             recent[key] = (Date(), data)
         }
-        guard let info = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { recent[key] = nil; throw Problem(text: "This page couldn’t be read.") }
+        guard let info = Loose.read(data) as? [String: Any] else { recent[key] = nil; throw Problem(text: "This page couldn’t be read.") }
         // A broadcast ends, and a page without a video can get one.
         if info["is_live"] as? Bool == true || (info["formats"] as? [Any])?.isEmpty != false && (info["entries"] as? [Any])?.isEmpty != false && info["url"] == nil { recent[key] = nil }
         return info
@@ -234,7 +234,7 @@ actor EngineRoom {
     /// Whether it has found something out. A photo among the videos of a post counts as a failure, but the videos are there all the same.
     private static func isAnswer(_ result: Tool.Result) -> Bool {
         if result.status == 0 { return true }
-        guard result.output.first == UInt8(ascii: "{"), let info = (try? JSONSerialization.jsonObject(with: result.output)) as? [String: Any] else { return false }
+        guard result.output.first == UInt8(ascii: "{"), let info = Loose.read(result.output) as? [String: Any] else { return false }
         return [info["formats"], info["entries"]].contains { ($0 as? [Any])?.contains { ($0 as? [String: Any])?.isEmpty == false } == true }
     }
 

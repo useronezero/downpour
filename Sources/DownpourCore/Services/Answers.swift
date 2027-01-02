@@ -8,11 +8,12 @@ struct Loose: @unchecked Sendable {
 
     init(_ it: Any?) { self.it = it is NSNull ? nil : it }
     /// Nothing at all if it isn't JSON.
-    init(json: Data) {
+    init(json: Data) { self.init(Self.read(json)) }
+    static func read(_ json: Data) -> Any? {
         func read(_ data: Data) -> Any? { try? JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed) }
         // Whoever cuts a long name can leave half a letter, or half an emoji. A single one of those makes all the rest unreadable.
         let half = #"\\u[dD][89abAB][0-9a-fA-F]{2}(?!\\u[dD][c-fC-F])|(?<!\\u[dD][89abAB][0-9a-fA-F]{2})\\u[dD][c-fC-F][0-9a-fA-F]{2}"#
-        self.init(read(json) ?? read(Data(String(decoding: json, as: UTF8.self).replacingOccurrences(of: half, with: "?", options: .regularExpression).utf8)))
+        return read(json) ?? read(Data(String(decoding: json, as: UTF8.self).replacingOccurrences(of: half, with: "?", options: .regularExpression).utf8))
     }
 
     var isThere: Bool { it != nil }
