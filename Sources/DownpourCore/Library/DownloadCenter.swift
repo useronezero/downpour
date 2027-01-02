@@ -112,6 +112,7 @@ public final class DownloadCenter {
         if let data = try? Data(contentsOf: self.home.appendingPathComponent("downloads.json")) {
             if let records = try? decoder.decode([Record].self, from: data) {
                 downloads = records.map(Download.init)
+                catchUp()
             } else {
                 // Never lose the list to a damaged file: set it aside.
                 try? data.write(to: self.home.appendingPathComponent("downloads-unreadable.json"))
@@ -174,11 +175,57 @@ public final class DownloadCenter {
     /// Videos arrive in folders that nobody gets to see, and what has arrived of each file is noted down, with its address. Some of
     /// that can belong to nothing in the list, such as a video that the user was still being asked about when the app crashed.
     private func clearStreams() {
+        let leftovers = leftovers
+        DispatchQueue.global(qos: .utility).async { leftovers.halves.forEach { try? FileManager.default.removeItem(at: $0) }; leftovers.works.forEach(Self.clear) }
+        if !noted.isEmpty { dirty = true }
         let known = Set(downloads.flatMap { [$0.record.part.lastPathComponent, state($0).lastPathComponent] })
         // What was in a list that couldn't be read may still be wanted.
         guard !FileManager.default.fileExists(atPath: home.appendingPathComponent("downloads-unreadable.json").path) else { return }
         let lost = ["Streams", "State"].map(home.appendingPathComponent).flatMap { folder in ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { !known.contains($0) }.map(folder.appendingPathComponent) }
         DispatchQueue.global(qos: .utility).async { lost.forEach { try? FileManager.default.removeItem(at: $0) } }
+    }
+
+    /// Where something that is complete is going. That is noted down first, because the list is only saved every now and then. If the app ended without a
+    /// word, everything that had just arrived would be fetched again. It takes the place of the note on what has come so far, which nobody needs any more.
+    private struct Way: Codable {
+        var from: URL, to: URL
+        func note(at place: URL) { try? JSONEncoder().encode(self).write(to: place, options: .atomic) }
+    }
+    /// Those with such a note that the list knows more about. Once that is saved, they can go.
+    @ObservationIgnored private var noted = Set<UUID>()
+    /// What a crash has left behind: half copies on other disks, and the folders of what has arrived.
+    @ObservationIgnored private var leftovers: (halves: [URL], works: [URL]) = ([], [])
+
+    /// Finds out what had become of them when the app ended without a word. Nothing is changed on the disk here, because another copy of the app may be
+    /// running.
+    private func catchUp() {
+        let notes = Set((try? FileManager.default.contentsOfDirectory(atPath: home.appendingPathComponent("State").path)) ?? [])
+        for d in downloads where notes.contains(state(d).lastPathComponent) {
+            guard let way = (try? Data(contentsOf: state(d))).flatMap({ try? JSONDecoder().decode(Way.self, from: $0) }) else { continue }
+            noted.insert(d.id)
+            if !FileManager.default.fileExists(atPath: way.from.path), Self.isDiskThere(way.from) {
+                hasArrived(d, at: way.to)
+                if d.record.source != nil { leftovers.works.append(d.record.part) }
+            } else if d.status != .finished || d.record.ready != nil {
+                // It has still to go there, and that begins again.
+                (d.record.status, d.record.ready, d.record.error) = (.finished, way.from, nil)
+            } else {
+                // Somebody wanted to have it somewhere else. It just stays where it is.
+                leftovers.halves.append(Self.onTheWay(to: way.to, d.id))
+            }
+        }
+    }
+
+    /// It is in its place, although nobody has noted that down.
+    private func hasArrived(_ d: Download, at target: URL) {
+        let size = isFolder(target) ? Self.size(ofFolder: target) : SavedFile(target)?.size
+        if let size { d.record.total = size; d.record.received = size }
+        d.record.status = .finished
+        d.record.finished = d.record.finished ?? Date()
+        d.record.error = nil
+        d.record.after = .nothing
+        d.record.folder = target.deletingLastPathComponent()
+        put(d, target, SavedFile(target))
     }
 
     /// Every connection and every unfinished file counts as an open file, and macOS allows an app only 256 of
@@ -449,6 +496,9 @@ public final class DownloadCenter {
         guard d.job == nil, d.status != .finished, downloads.contains(where: { $0 === d }) else { return }
         // Everything is there. Only moving it to its folder went wrong. Unless the disk has gone at that moment, and lost what came last.
         if let file = d.record.ready, FileManager.default.fileExists(atPath: file.path), d.record.source != nil || PartFile.gaps(in: file).isEmpty { d.record.status = .finished; d.record.error = nil; return settle(d) }
+        // Or it hadn't, and only the list didn't hear of it.
+        if let file = d.record.ready, !FileManager.default.fileExists(atPath: file.path), let there = SavedFile(d.record.file), there.size == d.record.total, !isTaken(d) { dirty = true; return hasArrived(d, at: d.record.file) }
+        if noted.remove(d.id) != nil { try? FileManager.default.removeItem(at: state(d)) }
         if dataLimitUntil != nil, !d.isProvisional {
             d.record.waitsForData = true
             d.record.status = d.record.inQueue ? .queued : .paused
@@ -621,7 +671,7 @@ public final class DownloadCenter {
 
     /// Everything that it takes to try again stays, and so does the version that was to be replaced.
     private func turnDown(_ d: Download, _ file: URL) {
-        try? FileManager.default.removeItem(at: file)
+        for u in [file, state(d)] { try? FileManager.default.removeItem(at: u) }
         d.job = nil
         d.record.received = 0
         d.record.total = nil
@@ -710,14 +760,14 @@ public final class DownloadCenter {
     private func settle(_ d: Download) {
         guard let file = d.record.ready, destinations[d.id] == nil else { return }
         let wanted = d.record.file, folder = d.record.folder, isFolder = isFolder(file)
-        let replaces = d.record.replaces?.path.lowercased() == wanted.path.lowercased(), staysCurrent = d.record.source == nil && d.record.inQueue && settings.queue(d.record.queue).keepsUpToDate // as in `lookForChanges`
+        let replaces = d.record.replaces?.path.lowercased() == wanted.path.lowercased(), staysCurrent = staysCurrent(d)
         let taken = Set(destinations.values.map { $0.path.lowercased() })
         // Ignoring case, as Mac disks do.
         let free = FileNaming.unique(d.record.name, in: folder, isFolder: isFolder) { taken.contains($0.path.lowercased()) }
         destinations[d.id] = replaces ? wanted : free
         d.isMoving = Self.volume(file) != Self.volume(folder)
         let source = d.record.request.url, page = d.record.page ?? d.record.request.referrer.flatMap(URL.init(string:)), old = d.record.savedAs, trash = trash
-        let work = d.record.source == nil ? nil : d.record.part, id = d.id
+        let work = d.record.source == nil ? nil : d.record.part, id = d.id, note = state(d)
         // Between two disks this is a copy, which can take a while.
         DispatchQueue.global(qos: .userInitiated).async {
             var target = replaces ? wanted : free, problem: String?
@@ -730,18 +780,16 @@ public final class DownloadCenter {
                     if staysCurrent, let old, SavedFile(target) == old, let new = SavedFile(file), new.size > old.size / 2 { try FileManager.default.removeItem(at: target) }
                     else { do { try trash(target) } catch { target = free } }
                 }
+                Way(from: file, to: target).note(at: note)
                 try Self.moveSafely(file, to: target, id: id)
                 Provenance.mark(target, source: source, page: page)
-                if let work {
-                    // Without the .torrent file, nobody could download it again.
-                    let torrent = ServiceDownload.torrentFile(in: work), hasOne = FileManager.default.fileExists(atPath: torrent.path)
-                    for u in hasOne ? (try? FileManager.default.contentsOfDirectory(at: work, includingPropertiesForKeys: nil)) ?? [] : [work] where u.lastPathComponent != torrent.lastPathComponent { try? FileManager.default.removeItem(at: u) }
-                }
+                if let work { Self.clear(work) }
             } catch { problem = error.localizedDescription }
             let saved = problem == nil ? SavedFile(target) : nil, size = problem == nil && isFolder ? Self.size(ofFolder: target) : nil
             DispatchQueue.main.async { [self] in MainActor.assumeIsolated {
                 destinations[d.id] = nil
                 d.isMoving = false
+                noted.insert(d.id)
                 if let isUnwanted = removed.removeValue(forKey: d.id)?.isUnwanted {
                     // If they want its files to go as well, they are thrown away from wherever they are by now.
                     if isUnwanted ? (try? trash(problem == nil ? target : file)) != nil : problem == nil {
@@ -753,19 +801,8 @@ public final class DownloadCenter {
                     downloads.append(d)
                 }
                 if let problem { return failed(d, .cannotWrite(problem)) }
-                d.record.name = target.lastPathComponent
-                d.record.ready = nil
-                d.record.replaces = nil
-                d.record.savedAs = saved
+                put(d, target, saved)
                 if let size { d.record.total = size; d.record.received = size }
-                if !staysCurrent {
-                    // Nothing more to fetch, so don't keep the keys to the user's accounts around.
-                    d.record.request.cookies = []
-                    d.record.request.headers = [:]
-                    d.record.request.others = []
-                    d.record.request.logins = []
-                    if case .service(var order) = d.record.source { order.password = nil; d.record.source = .service(order: order) }
-                }
                 dirty = true
                 hasEnded = true
                 onFinished?(d)
@@ -775,6 +812,30 @@ public final class DownloadCenter {
                 carryOn(with: next, open: target)
             } }
         }
+    }
+
+    /// Without the .torrent file, nobody could download it again.
+    private nonisolated static func clear(_ work: URL) {
+        let torrent = ServiceDownload.torrentFile(in: work), hasOne = FileManager.default.fileExists(atPath: torrent.path)
+        for u in hasOne ? (try? FileManager.default.contentsOfDirectory(at: work, includingPropertiesForKeys: nil)) ?? [] : [work] where u.lastPathComponent != torrent.lastPathComponent { try? FileManager.default.removeItem(at: u) }
+    }
+
+    /// Whether its queue looks for newer versions of it, as in `lookForChanges`.
+    private func staysCurrent(_ d: Download) -> Bool { d.record.source == nil && d.record.inQueue && settings.queue(d.record.queue).keepsUpToDate }
+
+    /// Writes into the list that it is there now.
+    private func put(_ d: Download, _ target: URL, _ saved: SavedFile?) {
+        d.record.name = target.lastPathComponent
+        d.record.ready = nil
+        d.record.replaces = nil
+        d.record.savedAs = saved
+        if staysCurrent(d) { return }
+        // Nothing more to fetch, so don't keep the keys to the user's accounts around.
+        d.record.request.cookies = []
+        d.record.request.headers = [:]
+        d.record.request.others = []
+        d.record.request.logins = []
+        if case .service(var order) = d.record.source { order.password = nil; d.record.source = .service(order: order) }
     }
 
     /// A move to another disk is a copy. If that is cut short, there must be no half file that looks whole.
@@ -1126,15 +1187,16 @@ public final class DownloadCenter {
         destinations[d.id] = target
         d.isMoving = Self.volume(file) != Self.volume(folder)
         moves += 1
-        let id = d.id, isThere = !isTaken(d) && FileManager.default.fileExists(atPath: file.path)
+        let id = d.id, isThere = !isTaken(d) && FileManager.default.fileExists(atPath: file.path), note = state(d)
         DispatchQueue.global(qos: .userInitiated).async {
             var problem: String?
-            if isThere { do { try Self.moveSafely(file, to: target, id: id) } catch { problem = error.localizedDescription } } else if !Self.isDiskThere(file) { problem = "The disk isn’t connected." }
+            if isThere { do { Way(from: file, to: target).note(at: note); try Self.moveSafely(file, to: target, id: id) } catch { problem = error.localizedDescription } } else if !Self.isDiskThere(file) { problem = "The disk isn’t connected." }
             let why = problem, hasMoved = isThere && why == nil, saved = SavedFile(target)
             DispatchQueue.main.async { [self] in MainActor.assumeIsolated {
                 destinations[d.id] = nil
                 d.isMoving = false
                 moves -= 1
+                if isThere { noted.insert(d.id); dirty = true }
                 if hasMoved {
                     d.record.name = target.lastPathComponent
                     d.record.folder = folder
@@ -1620,7 +1682,10 @@ public final class DownloadCenter {
         isMoving = false
         downloads.forEach { $0.isUnsaved = false }
         lastSave = Date()
-        write(written, to: "downloads.json")
+        if write(written, to: "downloads.json") {
+            for id in noted { try? FileManager.default.removeItem(at: home.appendingPathComponent("State/\(id.uuidString).json")) }
+            noted = []
+        }
         write(QueueNotes(checked: lastScheduleCheck, running: runningQueues, paused: pausedQueues, parked: parked), to: "queues.json")
         if settings.quota.isOn { write(data, to: "data-use.json") }
     }
@@ -1641,12 +1706,12 @@ public final class DownloadCenter {
         return d.status == .finished || d.received > 0 || d.job != nil && !isTorrent
     }
 
-    private func write(_ value: some Encodable, to name: String) {
+    @discardableResult private func write(_ value: some Encodable, to name: String) -> Bool {
         let url = home.appendingPathComponent(name)
-        guard let data = try? JSONEncoder().encode(value) else { return }
-        try? data.write(to: url, options: .atomic)
+        guard let data = try? JSONEncoder().encode(value), (try? data.write(to: url, options: .atomic)) != nil else { return false }
         // The list can contain cookies for unfinished downloads.
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        return true
     }
 
     private func settingsChanged(from old: Settings) {

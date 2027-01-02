@@ -188,7 +188,7 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
             defer { stopping = [] }
             return stopping
         }
-        if last == .finished { try? FileManager.default.removeItem(at: state) }
+        if last == .finished, !options.isListed { try? FileManager.default.removeItem(at: state) }
         waiting.forEach { $0() }
         if case .failed(let error) = last { onEvent?(.failed(error)) }
         if last == .finished { onEvent?(.finished(part)) }

@@ -12,8 +12,8 @@ final class MiniServer: @unchecked Sendable {
     var silentFrom = Int.max
     /// What has to be in the address, and how many have asked without it.
     var needs = "", strangers = 0
-    /// How many it turns down before it knows what they want, and how many have asked for all of it.
-    var early = 0, greedy = 0
+    /// How many it turns down before it knows what they want, how many have asked for all of it, and how many at all.
+    var early = 0, greedy = 0, asked = 0
     /// It only sends the file from the beginning. And what it calls it.
     var sendsAll = false, fileName: String?
     private let listener: NWListener
@@ -46,6 +46,7 @@ final class MiniServer: @unchecked Sendable {
                 let p = head[r].dropFirst(6).split(separator: "-", omittingEmptySubsequences: false)
                 a = Int(p[0])!; b = min(b, Int(p[1]) ?? b)
             }
+            self.asked += 1
             let isStranger = !self.needs.isEmpty && !head.contains(self.needs)
             if isStranger { self.strangers += 1 }
             if !head.contains("bytes=") { self.greedy += 1 }
@@ -453,6 +454,73 @@ final class CenterTests: XCTestCase {
         let quit = expectation(description: "quit")
         c.shutDown(isAlone: isAlone) { quit.fulfill() }
         await fulfillment(of: [quit], timeout: 30)
+    }
+
+    /// The list is only saved every now and then. What has finished since then is there all the same when the app starts again after a crash.
+    func testWhatHadJustFinishedBeforeACrash() async throws {
+        let server = try MiniServer(size: 3_000_000), fm = FileManager.default, support = home.appendingPathComponent("support"), crashed = home.appendingPathComponent("crashed"), films = home.appendingPathComponent("Films")
+        server.speed = 500_000
+        let c = center()
+        func list(_ change: (inout Record) -> Void) throws {
+            let file = crashed.appendingPathComponent("downloads.json")
+            var all = try JSONDecoder().decode([Record].self, from: Data(contentsOf: file))
+            for i in all.indices { change(&all[i]) }
+            try JSONEncoder().encode(all).write(to: file)
+        }
+        func isIn(_ folder: URL) -> Set<String> { Set((try? fm.contentsOfDirectory(atPath: folder.path)) ?? []) }
+        /// What the app finds when it starts again.
+        func start() async throws -> Download {
+            let again = DownloadCenter(home: crashed), d = again.downloads[0]
+            try await wait(20, "the end") { d.status == .failed || d.status == .finished && d.record.ready == nil && !again.isBusy }
+            try await Task.sleep(for: .milliseconds(200))
+            await quit(again)
+            return d
+        }
+
+        // The app ends right after the file has been put in its place, and the list is from before that.
+        let d = c.add(.init(request: RequestSpec(url: server.url), folder: films))
+        c.begin(d)
+        try await wait { d.received > 1_000_000 }
+        c.save()
+        c.onFinished = { _ in try? fm.copyItem(at: support, to: crashed) }
+        server.speed = 0
+        try await wait { fm.fileExists(atPath: crashed.path) }
+        let asked = server.asked
+        try list { $0.status = .running; $0.ready = nil }
+        let first = try await start()
+        XCTAssertEqual(first.status, .finished); XCTAssertEqual(first.record.file, d.record.file); XCTAssertEqual(first.received, 3_000_000); XCTAssertEqual(first.record.savedAs, d.record.savedAs)
+        XCTAssertEqual(isIn(films), ["file.zip"]); XCTAssertEqual(server.asked, asked, "it was fetched again")
+        XCTAssertEqual(isIn(crashed.appendingPathComponent("State")), [], "that is in the list now")
+
+        // Or the list says that it is complete, and not where it is.
+        try fm.removeItem(at: crashed); try fm.copyItem(at: support, to: crashed)
+        try list { $0.status = .finished; $0.ready = d.record.part; $0.savedAs = nil }
+        try Data("{\"from\": \"\(d.record.part.absoluteString)\", \"to\": \"\(d.record.file.absoluteString)\"}".utf8).write(to: crashed.appendingPathComponent("State/" + note(d)))
+        let second = try await start()
+        XCTAssertEqual(second.status, .finished, second.record.error?.message ?? ""); XCTAssertEqual(second.record.file, d.record.file); XCTAssertEqual(isIn(films), ["file.zip"])
+        // An older version has taken that for a failure.
+        try list { $0.status = .failed; $0.ready = d.record.part; $0.error = .cannotWrite("it isn’t there") }
+        let healed = DownloadCenter(home: crashed)
+        healed.begin(healed.downloads[0])
+        try await wait(20, "the end") { healed.downloads[0].status == .failed || healed.downloads[0].status == .finished && healed.downloads[0].record.ready == nil }
+        XCTAssertEqual(healed.downloads[0].status, .finished, healed.downloads[0].record.error?.message ?? ""); XCTAssertEqual(isIn(films), ["file.zip"])
+        await quit(healed)
+
+        // It is complete, and was still to be put in its place.
+        try fm.moveItem(at: d.record.file, to: d.record.part)
+        try list { $0.status = .running; $0.ready = nil; $0.error = nil; $0.received = 1_000_000 }
+        try Data("{\"from\": \"\(d.record.part.absoluteString)\", \"to\": \"\(d.record.file.absoluteString)\"}".utf8).write(to: crashed.appendingPathComponent("State/" + note(d)))
+        let third = try await start()
+        XCTAssertEqual(third.status, .finished, third.record.error?.message ?? ""); XCTAssertEqual(isIn(films), ["file.zip"]); XCTAssertEqual(server.asked, asked, "it was fetched again")
+
+        // Somebody wanted it on another disk, and half of it is there already. It can't be told from the outside what that is.
+        let there = home.appendingPathComponent("Disk"), half = there.appendingPathComponent(".\(d.id.uuidString).moving"), foreign = there.appendingPathComponent(".\(UUID().uuidString).moving")
+        try fm.createDirectory(at: there, withIntermediateDirectories: false)
+        for f in [half, foreign] { try Data(count: 1000).write(to: f) }
+        try Data("{\"from\": \"\(d.record.file.absoluteString)\", \"to\": \"\(there.appendingPathComponent("file.zip").absoluteString)\"}".utf8).write(to: crashed.appendingPathComponent("State/" + note(d)))
+        let fourth = try await start()
+        XCTAssertEqual(fourth.record.file, d.record.file, "it has never left"); XCTAssertEqual(isIn(films), ["file.zip"])
+        XCTAssertEqual(isIn(there), [foreign.lastPathComponent], "nobody knows whose that is")
     }
 
     /// Without an answer, it is a no. Then nothing of it stays behind, and after a crash it is at least in the list.

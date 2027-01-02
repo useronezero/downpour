@@ -307,7 +307,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             return size
         }
         info?.total = size
-        removeSavedState()
+        if options.isListed { saver.sync {} } else { removeSavedState() }
         phase = .finished
         publish()
         onEvent?(.finished(partURL))
