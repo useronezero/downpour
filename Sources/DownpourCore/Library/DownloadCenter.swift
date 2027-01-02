@@ -91,6 +91,8 @@ public final class DownloadCenter {
         var isAsked = false
     }
     @ObservationIgnored private var crowds: [Site: Crowd] = [:]
+    /// Servers that have turned away some of the connections that one of ours wanted. So these count them.
+    @ObservationIgnored private var counting = Set<Site>()
     /// Who was last let in by each server, and when.
     @ObservationIgnored private var entries: [Site: (id: UUID, at: Double)] = [:]
     /// Those that were turned away, perhaps only because of others, and what the server said. They have no job until they ask again.
@@ -1150,8 +1152,12 @@ public final class DownloadCenter {
         let now = monotonicNow(), today = Date(), grace = retryDelay / 3, list = Dictionary(grouping: downloads.filter { $0.job != nil || turnedAway[$0.id] != nil }) { site(of: $0) }
         for site in Set(list.keys.compactMap { $0 }).union(crowds.keys) {
             let all = list[site] ?? [], inside = all.filter(isInside), isAsked = all.contains { isThere($0) && !isInside($0) }
-            // If ours have more than a few connections there, and it has never said no to any of them, it has places enough.
-            let isRoomy = inside.allSatisfy { $0.live.allowed == nil } && inside.reduce(0) { $0 + $1.live.connections.count { $0.status == .receiving } } > 4
+            // One of ours alone has many connections there, and none has ever been turned away. So there are places enough. Unless somebody has chosen just that many,
+            // who may know how many there are.
+            let isRoomy = !counting.contains(site) && inside.contains { d in
+                let n = d.live.connections.count { $0.status == .receiving }, most = d.record.connections ?? settings.connections(for: d.record.request.url.host)
+                return n > 4 && (n < most || most >= 16) && now - d.begun > 3
+            }
             for d in all where d.isRunning && turnedAway[d.id] != nil && d.record.notBefore == nil {
                 let error = turnedAway[d.id]!, isMeant = error.isPermanent && isRoomy
                 var c = crowds[site] ?? Crowd(count: inside.count)
@@ -1943,6 +1949,7 @@ public final class DownloadCenter {
             let s = job.snapshot()
             if shows || s.phase != d.phase, s != d.live, s.phase != .idle { count(s, for: d); show(s, of: d) }
             if ticks % 4 == 0, d.live.speed > 0 { d.notePace() }
+            if d.live.allowed != nil, let site = site(of: d) { counting.insert(site) }
             if s.phase == .downloading { d.recent.seconds += 0.25 }
             if !d.isProvisional { sum += s.speed }
             isMoving = true
