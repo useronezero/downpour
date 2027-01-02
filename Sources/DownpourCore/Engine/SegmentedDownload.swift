@@ -97,8 +97,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     /// Whether the name that asks first has got the file before, and whether that one has only been hung up on this time.
     private var isNameGood = false, wasHungUpOn = false
     private var nextTry: Double?
-    /// The file seems to have changed, and somebody has looked what there is now.
-    private var hasLooked = false
+    /// How often the file has seemed to be another one, and somebody has looked what there is now.
+    private var looks = 0
     /// The last bytes of the file are fetched separately, to check the range that has no neighbour.
     private var askedForTail = false
     private var tailTries = 0
@@ -1377,7 +1377,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             if case .http(let code) = error, [401, 403, 404, 410].contains(code), lock.withLock({ (map?.received ?? 0) > 0 }) {
                 return fatal(.linkExpired(code))
             }
-            if error == .fileChanged, !hasLooked { return look() }
+            if error == .fileChanged { return look() }
             return fatal(error)
         }
 
@@ -1397,13 +1397,13 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     /// A link that has expired often leads to a page where people can log in. Where that is a file as well, asking for what comes after its end gets the same answer
     /// as if ours had become shorter. But with a new link, ours goes on, and nothing of it is lost.
     private func look() {
-        hasLooked = true
+        looks += 1
         nextTry = .infinity
-        Task { [weak self, visitor, proxy = options.proxy] in
+        Task { [weak self, visitor, proxy = options.proxy, looks] in
             var mime: String?, code = 0
             do { mime = try await Probe.look(visitor, proxy: proxy, timeout: 10).mime } catch DownloadError.http(let status) { code = status } catch {}
             self?.queue.async { [weak self, mime, code] in
-                guard let self, running, nextTry == .infinity else { return }
+                guard let self, running, looks == self.looks, nextTry == .infinity else { return } // or something has come up meanwhile
                 fatal(isPageInstead(mime) ? .linkExpired(403) : [401, 403, 404, 410].contains(code) ? .linkExpired(code) : .fileChanged)
             }
         }
