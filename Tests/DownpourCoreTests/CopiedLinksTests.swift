@@ -157,7 +157,20 @@ final class CopiedLinksTests: XCTestCase {
         let text = String(repeating: "Some words and example.org, a.b/c, and photo[1-9000]. ", count: 18_000), start = Date() // about 1 MB
         XCTAssertEqual(copied(text), []); XCTAssertEqual(copied(text, isAsked: true), []); XCTAssertLessThan(Date().timeIntervalSince(start), 15)
         let list = (0..<3000).map { "https://example.org/\($0).zip" }.joined(separator: "\n"), again = Date()
-        XCTAssertEqual(copied(list, isAsked: true).count, 2000, "at most"); XCTAssertEqual(Links.entered(list).count, 3000); XCTAssertLessThan(Date().timeIntervalSince(again), 15)
+        XCTAssertEqual(copied(list, isAsked: true).count, 3000); XCTAssertEqual(copied(list).count, 2000, "at most"); XCTAssertEqual(Links.entered(list).count, 3000); XCTAssertLessThan(Date().timeIntervalSince(again), 15)
+    }
+
+    /// The README shows "downpour://add?url=https://example.com/file.zip", and that is how people write it in their scripts.
+    func testLinksFromScripts() {
+        let signed = "https://example.com/get?file=7&name=a%26b.zip&token=x%2Fy%3D"
+        for s in ["https://example.com/file.zip", signed, "https://example.com/a%2Fb.zip", "https://example.com/get?name=a%26b.zip", "https://mega.nz/file/x1#key", "http://example.com/a?b=1&url=https://example.com/c?d=2&e=3", "ftp://example.com/My%20File.zip"] {
+            var parts = URLComponents(string: "downpour://add")!; parts.queryItems = [URLQueryItem(name: "url", value: s)]
+            let whole = s.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!, slashes = s.addingPercentEncoding(withAllowedCharacters: .alphanumerics.union(CharacterSet(charactersIn: "/")))!
+            for link in ["downpour://add?url=" + s, "downpour://add?url=" + whole, "downpour://add?url=" + slashes, "downpour://add?from=script&url=" + whole, parts.string!] { XCTAssertEqual(URL(string: link).flatMap(Links.handedOver)?.absoluteString, s, link) }
+        }
+        // JavaScript has one that leaves "&" alone.
+        XCTAssertEqual(Links.handedOver(URL(string: "downpour://add?url=https://example.com/get?name=My%2520File.zip")!)?.absoluteString, "https://example.com/get?name=My%20File.zip")
+        for s in ["downpour://add", "downpour://add?url=", "downpour://add?uri=https://example.com/a.zip"] { XCTAssertNil(Links.handedOver(URL(string: s)!)?.host, s) }
     }
 
     /// Downpour looks at whatever is copied, and people copy data, programs and logs all day long. Those are full of colons.

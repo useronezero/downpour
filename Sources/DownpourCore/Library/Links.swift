@@ -164,6 +164,15 @@ public enum Links {
         return read(text, isTyped: true).flatMap { $0.urls }.filter { seen.insert($0).inserted }
     }
 
+    /// The address in "downpour://add?url=…", which is how scripts hand one over. Many write it there as it is, and then all that follows is a part of it.
+    public static func handedOver(_ link: URL) -> URL? {
+        let text = link.absoluteString
+        guard let start = text.range(of: #"[?&]url=(?=[A-Za-z][A-Za-z\d+.-]*://)"#, options: .regularExpression)?.upperBound else { return URLComponents(url: link, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "url" }?.value.flatMap { url($0) } }
+        // Some encode nothing but the signs that would be misread, and leave "://" alone. Then none of those is left, or every "%" was one before.
+        let address = String(text[start...]), isEncoded = address.range(of: "%(?!25)", options: .regularExpression) == nil || !address.contains { "=&#".contains($0) } && address.range(of: "%(?:25|26|3D|23)", options: [.regularExpression, .caseInsensitive]) != nil
+        return url(isEncoded ? address.removingPercentEncoding ?? address : address)
+    }
+
     /// "example.com/rain.zip". In a text, it takes more than a dot in a word.
     private static func isBare(_ word: String, isAlone: Bool) -> Bool {
         guard let host = word.range(of: #"^(?:[\p{L}\d](?:[\p{L}\d-]*[\p{L}\d])?\.)+\p{L}{2,}(?=[:/?#]|$)|^localhost(?=[:/])|^\d{1,3}(?:\.\d{1,3}){3}(?=[:/])"#, options: .regularExpression) else { return false }
@@ -219,7 +228,7 @@ public enum Links {
                 let file = ContentFinder.file(behind: url)
                 return .init(request: RequestSpec(url: file ?? url), page: file == nil ? nil : url)
             }
-            return .init(request: RequestSpec(url: url), name: (text.flatMap { $0.count > 2 ? $0.replacingOccurrences(of: "/", with: "-") : nil } ?? "Video") + ".mp4", source: .tool(page: url, format: "", quality: "best", ext: "mp4"), page: url, needsTitle: true)
+            return .init(request: RequestSpec(url: url), name: (text.flatMap { $0.count > 2 ? FileNaming.flat($0) : nil } ?? "Video") + ".mp4", source: .tool(page: url, format: "", quality: "best", ext: "mp4"), page: url, needsTitle: true)
         }
         /// What to call it before anybody has asked for it.
         public var name: String {
@@ -252,7 +261,8 @@ public enum Links {
             return files.contains(ending) && (isLoose || !shown.contains(ending)) && !isAboutFile(u)
         }
         var seen = Set<URL>(), found: [Copied] = [], prose = 0
-        func add(_ u: URL, _ text: String?, isLoose: Bool) { if found.count < 2000, isWorthIt(u, isLoose: isLoose), seen.insert(u).inserted { found.append(Copied(url: u, text: text)) } }
+        // A card for more than that helps nobody. But whoever has opened a window for them wants them all.
+        func add(_ u: URL, _ text: String?, isLoose: Bool) { if isAsked || found.count < 2000, isWorthIt(u, isLoose: isLoose), seen.insert(u).inserted { found.append(Copied(url: u, text: text)) } }
         if let text {
             let words = read(text), plain = words.flatMap { $0.urls }
             prose = words.reduce(0) { $1.urls.isEmpty ? $0 + $1.word.utf16.count + 1 : $0 }

@@ -9,8 +9,8 @@ struct CheckFileView: View {
     @State private var result: (kind: Checksum, value: String)?
     @State private var progress = 0.0
     @State private var problem: String?
+    @State private var expected: (kind: Checksum, values: Set<String>)?
 
-    private var expected: (kind: Checksum, value: String)? { Checksum.find(in: text) }
     private var kind: Checksum { expected?.kind ?? .sha256 }
 
     var body: some View {
@@ -24,8 +24,9 @@ struct CheckFileView: View {
                 if let problem { Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Palette.clay) }
                 else if let result, result.kind == kind {
                     if let expected {
-                        if expected.value == result.value { Label("It matches. This is the original file.", systemImage: "checkmark.seal.fill").foregroundStyle(Palette.waterText).fontWeight(.medium) }
-                        else { Label("It doesn’t match. The file is damaged, or not the one the website means.", systemImage: "xmark.seal.fill").foregroundStyle(Palette.clay).fontWeight(.medium) }
+                        if expected.values.contains(result.value) { Label("It matches. This is the original file.", systemImage: "checkmark.seal.fill").foregroundStyle(Palette.waterText).fontWeight(.medium) }
+                        else if expected.values.count == 1 { Label("It doesn’t match. The file is damaged, or not the one the website means.", systemImage: "xmark.seal.fill").foregroundStyle(Palette.clay).fontWeight(.medium) }
+                        else { Label("None of these matches. To be sure, paste only the checksum of this file.", systemImage: "questionmark.circle.fill").foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
                     } else {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("Its \(result.kind.rawValue) checksum is").foregroundStyle(.secondary)
@@ -39,6 +40,8 @@ struct CheckFileView: View {
         .padding(20)
         .frame(width: 440)
         .tint(Palette.water)
+        // Some lists are long, and this is drawn again with every bit of progress.
+        .onChange(of: text) { expected = Checksum.find(in: text, for: name) }
         .task(id: kind) {
             progress = 0
             do {

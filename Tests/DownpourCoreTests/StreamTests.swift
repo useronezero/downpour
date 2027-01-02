@@ -443,6 +443,23 @@ final class StreamTests: XCTestCase {
         XCTAssertEqual(EngineRoom.oneVideo(on: URL(string: "https://www.instagram.com/reel/C1/")!).last, "1")
     }
 
+    /// Sites that cut a long title can leave half an emoji in it, and the engine passes that on.
+    func testHalfAnEmojiInATitle() async throws {
+        func read(_ path: String) async throws -> [String: Any] { try await EngineRoom.shared.read(page.appendingPathComponent(path), as: nil, []) }
+        let answer = #"{"title":"Rain \ud83c","description":"\ud83c\udf27 all day \udf27","formats":[{"url":"https://cdn.example/a.mp4"}]}"#
+        // The second one is an answer although there was a photo as well.
+        for (path, end) in [("cut", ""), ("cut-among-photos", "\necho 'ERROR: No video formats found!' >&2; exit 1")] {
+            try pretend("printf '%s' '\(answer)'\(end)")
+            let info = try await read(path)
+            XCTAssertEqual(info["title"] as? String, "Rain ?"); XCTAssertEqual(info["description"] as? String, "🌧 all day ?"); XCTAssertEqual((info["formats"] as? [Any])?.count, 1)
+        }
+        // What nobody can read isn't worth remembering.
+        try pretend("if [ $n = 1 ]; then echo '{\"title\":'; else printf '%s' '\(answer)'; fi")
+        do { _ = try await read("broken"); XCTFail("there is nothing to read") } catch {}
+        let info = try await read("broken")
+        XCTAssertEqual(info["title"] as? String, "Rain ?")
+    }
+
     /// For a video that was found on a page, "1080p" is what the user would like. What it has is only known now.
     func testLessThanChosen() async throws {
         let film = Reel.both(Reel.picture(count: 60), Reel.sound(count: 90)), server = try PageServer(["/360.mp4": .init(type: "video/mp4", body: film), "/1080.mp4": .init(type: "video/mp4", body: film)]), c = center()

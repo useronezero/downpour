@@ -86,8 +86,8 @@ extension ContentFinder {
     }
 
     /// A title as the name of a file. Slashes in it are punctuation, not folders, and the full stop at its end isn't wanted twice.
-    static func file(_ title: String, _ ext: String) -> String {
-        var name = FileNaming.visible(title).replacingOccurrences(of: "/", with: "-")
+    public static func file(_ title: String, _ ext: String) -> String {
+        var name = FileNaming.flat(FileNaming.visible(title))
         while let last = name.last, last == "." || last.isWhitespace { name.removeLast() }
         return FileNaming.sanitize((name.isEmpty ? "download" : name) + (ext.isEmpty ? "" : "." + ext))
     }

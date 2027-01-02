@@ -7,12 +7,23 @@ public enum Checksum: String, CaseIterable, Sendable {
 
     var length: Int { switch self { case .md5: 32; case .sha1: 40; case .sha256: 64; case .sha512: 128 } }
 
-    /// Finds a fingerprint in whatever the user pasted, such as a line from a "SHA256SUMS" file.
-    public static func find(in text: String) -> (kind: Checksum, value: String)? {
-        for word in text.lowercased().split(whereSeparator: { !$0.isHexDigit }) {
-            if let kind = allCases.first(where: { $0.length == word.count }) { return (kind, String(word)) }
+    /// What a file should have, going by whatever the user pasted: a fingerprint, a line from a "SHA256SUMS" file, or all of that file.
+    /// - Returns: several values if nothing says which of them is meant.
+    public static func find(in text: String, for name: String) -> (kind: Checksum, values: Set<String>)? {
+        // A part of an address or of a name is none, however long it is.
+        func all(in text: Substring) -> [(kind: Checksum, value: String)] {
+            text.lowercased().split { !$0.isASCII || !$0.isLetter && !$0.isNumber && !"-_/.%+~@".contains($0) }.compactMap { part in
+                let word = part.hasSuffix(".") ? part.dropLast() : part
+                return word.allSatisfy(\.isHexDigit) ? allCases.first { $0.length == word.count }.map { ($0, String(word)) } : nil
+            }
         }
-        return nil
+        // "./rain.iso" and "(rain.iso)", but neither "big-rain.iso" nor "rain.iso.zsync".
+        let own = try? NSRegularExpression(pattern: #"(?<![\w.+~-])"# + NSRegularExpression.escapedPattern(for: name) + #"(?![\w+~-]|\.\w)"#, options: .caseInsensitive)
+        let lines = text.split(whereSeparator: \.isNewline).map { (found: all(in: $0), line: String($0)) }.filter { !$0.found.isEmpty }
+        let about = lines.filter { own?.firstMatch(in: $0.line, range: NSRange($0.line.startIndex..., in: $0.line)) != nil }, found = (about.isEmpty ? lines : about).flatMap(\.found)
+        // Of several kinds, the one that proves the most.
+        guard let kind = allCases.last(where: { kind in found.contains { $0.kind == kind } }) else { return nil }
+        return (kind, Set(found.filter { $0.kind == kind }.map(\.value)))
     }
 
     /// - Parameter progress: called now and then with the share that has been read.

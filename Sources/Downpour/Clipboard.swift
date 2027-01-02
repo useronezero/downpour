@@ -84,12 +84,13 @@ final class Clipboard {
     private static var isSecret: Bool { !Set((board.types ?? []).map(\.rawValue)).isDisjoint(with: secret) }
 
     /// All that is ever read of it. Somebody has to have asked whether that is all right.
-    private static func read() -> (text: String?, html: Data?) {
+    /// - Parameter most: how long a text may be. Downpour mustn't be busy for long with one that nobody has asked it to read.
+    private static func read(most: Int = 1 << 20) -> (text: String?, html: Data?) {
         #if DEBUG
         looks += 1
         #endif
         let text = board.string(forType: .string) ?? board.string(forType: .URL)
-        return (text.flatMap { $0.utf8.count < 1 << 20 ? $0 : nil }, board.data(forType: .html).flatMap { $0.count < 4 << 20 ? $0 : nil })
+        return (text.flatMap { $0.utf8.count < most ? $0 : nil }, board.data(forType: .html).flatMap { $0.count < 4 << 20 ? $0 : nil })
     }
 
     /// The address on it, if there is one and nothing else. For those who want Downpour to look at what they copy.
@@ -103,7 +104,7 @@ final class Clipboard {
     /// - Parameter isAsked: the user has opened a window for links. The card comes by itself, so it only does if there is no doubt.
     static func links(_ center: DownloadCenter, isAsked: Bool = false) -> [Links.Copied] {
         guard isOpen, count != own, !isSecret, board.types?.contains(.fileURL) != true else { return [] }
-        let (text, html) = read(), links = Links.copied(text: text, html: html, settings: center.settings, desk: center.desk, isAsked: isAsked)
+        let (text, html) = read(most: isAsked ? 1 << 22 : 1 << 20), links = Links.copied(text: text, html: html, settings: center.settings, desk: center.desk, isAsked: isAsked)
         guard !links.isEmpty else { return [] }
         // The card leaves out whatever is in the list. In the window, only what has come there since it was copied isn't news.
         let known = Set((isAsked ? taken(center) : center.visible).flatMap { [$0.record.request.url, $0.record.page] })
@@ -118,7 +119,7 @@ final class Clipboard {
     }
 
     /// For somebody who is pasting right now, which macOS never asks about.
-    static func paste() -> (text: String?, html: Data?) { read() }
+    static func paste() -> (text: String?, html: Data?) { read(most: .max) }
 
     /// The first look is what makes macOS ask, and only then does Downpour have a place in the list of apps that may.
     static func askForPermission() {

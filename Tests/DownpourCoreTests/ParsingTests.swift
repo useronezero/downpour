@@ -115,9 +115,15 @@ final class ParsingTests: XCTestCase {
         for (typed, expected) in [("Lisbon with Eva", "Lisbon with Eva.zip"), ("Dr. Smith", "Dr. Smith.zip"), ("Tax form 12.2025", "Tax form 12.2025.zip"), ("Trip v2.final", "Trip v2.final.zip"), ("Trip 12/2025", "Trip 12-2025.zip"),
                                   ("Trip.", "Trip.zip"), ("Trip.ZIP", "Trip.ZIP"), ("Trip.zip", "Trip.zip"), (" Trip ", "Trip.zip"),
                                   // Another type is what somebody wants, whether macOS knows it or only the lists of types.
-                                  ("notes.txt", "notes.txt"), ("Trip.vsix", "Trip.vsix"),
+                                  ("notes.txt", "notes.txt"), ("Trip.vsix", "Trip.vsix"), ("Trip.cbz", "Trip.cbz"),
+                                  // Words can end like one by chance.
+                                  ("Intro to Node.js", "Intro to Node.js.zip"), ("Our trip to the U.S", "Our trip to the U.S.zip"),
+                                  // Here, slashes are no folders.
+                                  ("Trip\\Rome", "Trip-Rome.zip"), ("AC/DC 12/2026", "AC-DC 12-2026.zip"),
                                   // Only the ending is left, or not even that.
                                   ("", "export_2025-11(3).zip"), (".zip", "export_2025-11(3).zip"), (" . ", "export_2025-11(3).zip")] { XCTAssertEqual(name(typed), expected, typed) }
+        for (old, typed, expected) in [("trip.mp4", "Intro to Node.js", "Intro to Node.js.mp4"), ("trip.mp4", "Our trip to the U.S", "Our trip to the U.S.mp4"), ("song.mp3", "R.E.M", "R.E.M.mp3"), ("trip.mp4", "The master.key", "The master.key.mp4"), ("talk.pdf", "Washington D.C", "Washington D.C.pdf"), ("photo.jpg", "Call at 9 a.m", "Call at 9 a.m.jpg"),
+                                       ("trip.mp4", "trip.m4v", "trip.m4v"), ("trip.mp4", "trip.mp3", "trip.mp3"), ("photo.heic", "photo.jpg", "photo.jpg"), ("old.txt", "old.md", "old.md"), ("old.txt", "old.json", "old.json"), ("old.txt", "old.py", "old.py"), ("old.bin", "old.iso", "old.iso"), ("old.json", "old.txt", "old.txt"), ("old.html", "old.js", "old.js"), ("rain.c", "rain.h", "rain.h")] { XCTAssertEqual(name(typed, for: old), expected) }
         XCTAssertEqual(name("Trip", for: "photos.tar.gz"), "Trip.tar.gz")
         XCTAssertEqual(name("Trip.tar.gz", for: "photos.tar.gz"), "Trip.tar.gz")
         XCTAssertEqual(name("Trip", for: "photos.7z.001"), "Trip.7z.001")
@@ -128,6 +134,19 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(name("", for: "README"), "README")
 
         for (name, stem) in [("One window.dmg", "One window"), ("photos.tar.gz", "photos"), ("a.7z.001", "a"), ("report 12.2025", "report 12.2025"), ("README", "README"), (".zip", ".zip")] { XCTAssertEqual(FileNaming.stem(of: name), stem) }
+    }
+
+    func testNamesFromTitles() {
+        for (title, expected) in [("How to use \\n in Python", "How to use -n in Python.mp4"), ("AC/DC Live 12/2026", "AC-DC Live 12-2026.mp4"), ("...", "download.mp4"), ("Rain.", "Rain.mp4")] { XCTAssertEqual(ContentFinder.file(title, "mp4"), expected) }
+        XCTAssertEqual(Links.Copied(url: URL(string: "https://www.youtube.com/watch?v=aqz-KE-bpKQ")!, text: "Use \\n/\\t").offer.name, "Use -n--t.mp4")
+        // What a server sends is another matter.
+        XCTAssertEqual(FileNaming.sanitize("C:\\Users\\me\\rain.zip"), "rain.zip")
+    }
+
+    /// macOS takes a folder called “docs.example.app” for an app, and says that it is damaged.
+    func testFoldersForWebsites() {
+        for (host, folder) in [("docs.example.app", "docs.example.app website"), ("example.com", "example.com"), ("docs.example.dev", "docs.example.dev"), ("example.zip", "example.zip"), ("localhost", "localhost")] { XCTAssertEqual(FileNaming.folder(for: host), folder) }
+        XCTAssertEqual(FileNaming.folder(for: nil), "Website")
     }
 
     func testUniqueNames() throws {
@@ -812,11 +831,29 @@ final class ParsingTests: XCTestCase {
         for (kind, sum) in sums {
             let real = try await kind.compute(file)
             XCTAssertEqual(real, sum)
-            let found = Checksum.find(in: "SHA256 (thing.iso) = \(sum.uppercased())  thing.iso")
-            XCTAssertEqual(found?.kind, kind)
-            XCTAssertEqual(found?.value, sum)
+            for text in ["SHA256 (thing.iso) = \(sum.uppercased())  thing.iso", sum, " \(sum).\n", "sha256:\(sum)", "\\\(sum) *thing.iso", "校验码：\(sum)，", "https://example.com/thing.iso?sum=\(sum)"] {
+                let found = Checksum.find(in: text, for: "thing.iso")
+                XCTAssertEqual(found?.kind, kind, text)
+                XCTAssertEqual(found?.values, [sum], text)
+            }
         }
-        XCTAssertNil(Checksum.find(in: "no sums here, deadbeef"))
+        XCTAssertNil(Checksum.find(in: "no sums here, deadbeef", for: "thing.iso"))
+    }
+
+    /// Websites have one list for all their files, and people copy the whole of it.
+    func testChecksumsOfSeveralFiles() {
+        let own = String(repeating: "ba7816bf", count: 8), fog = String(repeating: "a1b2c3d4", count: 8), hail = String(repeating: "0f1e2d3c", count: 8), md5 = "900150983cd24fb0d6963f7d28e17f72"
+        for text in ["\(fog)  fog.iso\n\(own)  rain.iso\n\(hail)  rain.iso.zsync\n", "\(fog) *big-rain.iso\n\(own) *./RAIN.iso\n", "SHA256 (fog.iso) = \(fog)\nSHA256 (rain.iso) = \(own)\n", "rain.iso: \(own)\r\nfog.iso: \(fog)",
+                     // What belongs to an address or to a name is none.
+                     "https://example.com/d41d8cd98f00b204e9800998ecf8427e/rain.iso sha256 \(own)", "rain-\(hail).iso \(own)", "\(hail).iso\n\(own)",
+                     // Of several for one file, the one that says most.
+                     "MD5: \(md5)\nSHA-256: \(own)", "\(md5)  fog.iso\n\(md5)  rain.iso\n\(fog)  fog.iso\n\(own)  rain.iso"] {
+            let found = Checksum.find(in: text, for: "rain.iso")
+            XCTAssertEqual(found?.kind, .sha256, text); XCTAssertEqual(found?.values, [own], text)
+        }
+        // Nobody can say which one is meant.
+        for text in ["\(fog)  fog.iso\n\(own)  drizzle.iso", "fog.iso\n\(fog)\nrain.iso\n\(own)", "\(own)  rain.iso\n\(fog)  rain.iso"] { XCTAssertEqual(Checksum.find(in: text, for: "rain.iso")?.values, [own, fog], text) }
+        XCTAssertNil(Checksum.find(in: "https://example.com/d41d8cd98f00b204e9800998ecf8427e/rain.iso", for: "rain.iso"))
     }
 
     func testHostilePlaylists() async {
