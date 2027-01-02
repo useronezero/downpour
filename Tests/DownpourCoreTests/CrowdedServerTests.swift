@@ -141,6 +141,7 @@ final class CrowdedServerTests: XCTestCase {
         c.begin(asking)
         try await wait("the answer", 10) { isRefused(asking) && bad.phase == .retrying }
         XCTAssertTrue(bad.isRunning && slow.isRunning && !problems.isEmpty)
+        XCTAssertTrue(bad.live.isRefused && !bad.live.isBusy, "its window says so")
         try await wait("the free place") { isDone(slow) }
         try await wait("the last answer", 10) { isRefused(bad) }
         XCTAssertEqual(problems.count, 6)

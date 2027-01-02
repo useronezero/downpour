@@ -1048,7 +1048,7 @@ public final class DownloadCenter {
             turnedAway[d.id] = error
             d.record.error = nil
             var live = d.live
-            (live.phase, live.isBusy, live.speed, live.received) = (.retrying, true, 0, d.record.received)
+            (live.phase, live.isBusy, live.isRefused, live.speed, live.received) = (.retrying, !error.isPermanent, error.isPermanent, 0, d.record.received)
             d.live = live
         } else if !isUrgent, isPerhapsAway(d, error) {
             unsaved[d.id] = (error, monotonicNow())

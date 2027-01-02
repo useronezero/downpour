@@ -48,6 +48,8 @@ public struct JobSnapshot: Equatable, Sendable {
     public var allowed: Int?
     /// The server turns everybody away for now. It is asked again after longer and longer pauses.
     public var isBusy = false
+    /// The server has said no, but that may only be because others of ours are there. It is asked again when they are done.
+    public var isRefused = false
     /// What the user should know about the result, in a sentence.
     public var note: String?
     /// Where the unfinished file is by now, if people can move it.
