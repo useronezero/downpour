@@ -8,11 +8,12 @@ export function serveFTP(o) {
   const server = net.createServer(control => {
     if (o.isAway) return control.destroy();
     let data, offset = 0, user = '', isIn = false, isServed = false, buffer = '';
-    const say = s => control.write(s + '\r\n');
+    // Far away, every answer takes a while.
+    const later = f => o.trip ? setTimeout(f, o.trip) : f(), say = s => later(() => control.write(s + '\r\n'));
     // Some go on counting those who have left for a while.
     sockets.add(control); control.on('error', () => {}); control.on('close', () => { sockets.delete(control); if (isIn) { if (o.linger) setTimeout(() => stats.active--, o.linger); else stats.active--; } data?.close(); });
     const isLetIn = () => {
-      if (o.maxConn && stats.active >= o.maxConn) { stats.refused++; say(o.full ?? '421 too many'); control.end(); return false; }
+      if (o.maxConn && stats.active >= o.maxConn) { stats.refused++; say(o.full ?? '421 too many'); later(() => control.end()); return false; }
       isIn = true; stats.active++; stats.peak = Math.max(stats.peak, stats.active); return true;
     };
     // Some look at the door who is coming, and others only when they know the name.
@@ -60,7 +61,7 @@ export function serveFTP(o) {
           };
           return data.socket.then(send);
         }
-        case 'QUIT': say('221 bye'); return control.end();
+        case 'QUIT': say('221 bye'); return later(() => control.end());
         default: return say('502 unknown');
       }
     };

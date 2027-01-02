@@ -259,7 +259,8 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
             let next: Job = lock.withLock {
                 guard isRunning, !w.isCancelled, workers.count <= max(1, wanted) else { return .nothing }
                 guard map != nil, canResume else {
-                    if map?.isComplete == true { return .nothing }
+                    // Only one can do that. If others are still on their way, they leave as soon as they hear that they can't have what they have asked for.
+                    if map?.isComplete == true || workers.count > 1 { return .nothing }
                     // In one go, and from the beginning every time: what an earlier try has left can't be added to.
                     starts += 1
                     streamed = 0
@@ -302,7 +303,7 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
                 map?.takeBack { id in workers.first { $0.id == id }?.end ?? 0 }
                 if result.has_changed { isOutdated = true }
                 // If nothing has ever come from the middle, the server can't do that, and all of it has to come in one go. Whoever has begun at the front goes on just like that.
-                if result.code == FTP_NO_RESUME, canResume, workers.isEmpty || !hasSkipped && result.reply >= 500 { canResume = false; return }
+                if result.code == FTP_NO_RESUME, !canResume || workers.isEmpty || !hasSkipped && result.reply >= 500 { canResume = false; return }
                 // As long as others are getting through, this only means one connection too many. Or there is a new version of the file, and they still get the old one.
                 if !workers.isEmpty { wanted = min(wanted, workers.count); growAt = monotonicNow() + 10; return }
                 // Nobody is, so it wasn't that.
