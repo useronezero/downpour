@@ -224,6 +224,27 @@ final class ResumeTests: XCTestCase {
         c.pause(d); try await wait { d.status == .paused }
     }
 
+    /// In a hotel, somebody else answers in place of every server until one has signed in there, and nobody trusts their certificate. A queue that gives up everything at once because of
+    /// that would be through in a second. But it still has to come to an end if nobody ever gets through.
+    @MainActor func testAQueueWhereSomebodyElseAnswers() async throws {
+        let key = folder.appendingPathComponent("key.pem").path, cert = folder.appendingPathComponent("cert.pem").path, port = Int.random(in: 20_000..<40_000)
+        func openssl(_ what: String...) throws -> Process {
+            let p = Process()
+            (p.executableURL, p.arguments, p.standardInput, p.standardOutput, p.standardError) = (URL(fileURLWithPath: "/usr/bin/openssl"), what, Pipe(), FileHandle.nullDevice, FileHandle.nullDevice)
+            try p.run()
+            return p
+        }
+        try openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", cert, "-subj", "/CN=login.hotel.example", "-days", "2").waitUntilExit()
+        let hotel = try openssl("s_server", "-accept", "\(port)", "-key", key, "-cert", cert, "-quiet"); defer { hotel.terminate() }
+        let c = DownloadCenter(home: folder.appendingPathComponent("support"))
+        c.settings.folder = folder.appendingPathComponent("Downloads").path
+        (c.settings.queues[0].retries, c.retryDelay, c.longestCut) = (2, 0.2, 1)
+        let list = (1...3).map { c.add(.init(request: RequestSpec(url: URL(string: "https://localhost:\(port)/\($0).zip")!))) }
+        c.enqueue(list); c.startQueue()
+        try await wait { list.allSatisfy { $0.status == .failed } }
+        for d in list { if case .insecure? = d.record.error {} else { XCTFail("\(d.record.error as Any)") }; XCTAssertGreaterThanOrEqual(d.record.tries, 2, "it has given up at once") }
+    }
+
     /// That happens in the middle of a download. Nobody gets the old one any more, so somebody has to ask the user, and not the server for an hour.
     func testAnotherDateHalfWay() async throws {
         let server = try RawServer(size: 6_000_000)

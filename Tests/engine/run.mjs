@@ -3,6 +3,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -570,6 +571,19 @@ const tests = {
       same(r, s.sha()); check(own && isOurs ? r.wires > 5 : r.wires === 0, `${name}: ${r.wires} answers over our own`); check(r.seconds < 6 * slack, `${name}: ${r.seconds} s`); out.push(`${name}: ${r.wires}`);
     }
     return out.join(', ');
+  },
+  async 'somebody else answers in place of the server'() {
+    // In a hotel, until one has signed in there. Nobody trusts their certificate, and nobody says a word to them, but that is no reason to give up.
+    const o = { size: 20 * MB, tls: true, perConn: 1 * MB }, ours = await serve(o), hotel = await serve({ size: 20 * MB, tls: true }), nap = ms => new Promise(r => setTimeout(r, ms)); let isIn = true;
+    const door = http.createServer((_, res) => { res.writeHead(302, { location: isIn ? `${ours.url}/f.bin` : `https://127.0.0.1:${hotel.port}/f.bin` }); res.end(); });
+    await new Promise(r => door.listen(0, '127.0.0.1', r));
+    const going = run('hotel', [`http://127.0.0.1:${door.address().port}/f.bin`]);
+    for (let i = 0; i < 600 && ours.stats.sent < 4 * MB; i++) await nap(50);
+    isIn = false; ours.close();
+    for (let i = 0; i < 600 && !hotel.stats.sockets; i++) await nap(50);
+    await nap(1500); const again = await serve({ ...o, port: ours.port }); isIn = true;
+    const r = await going; door.close(); again.close();
+    same(r, ours.sha()); check(hotel.stats.sockets > 0, 'nobody has been there'); check(hotel.stats.requests === 0, 'somebody has talked to a stranger'); return `${r.seconds.toFixed(1)}s, ${hotel.stats.sockets} times at the wrong door`;
   },
   async 'a certificate that nobody trusts'() {
     // URLSession is told to trust it, our own connections aren't. Not a word must go over those.
