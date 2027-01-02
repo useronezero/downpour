@@ -154,6 +154,12 @@ extension Snapshots {
         // After that, the app doesn't wait for anything any more.
         await write("300", in: limit); NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: NSApp); let then = c.settings.quota.bytes
         await check("so does quitting", then == 300_000_000_000, then)
+        // A switch leaves the keyboard where it is.
+        func middle(_ v: NSView) -> NSPoint { let r = v.convert(v.bounds, to: nil); return NSPoint(x: r.midX, y: r.midY) }
+        if let other = window.contentView.flatMap({ find(NSSwitch.self, in: $0) }) {
+            await write("350", in: limit); await hands.click(middle(other))
+            await check("a click on a switch makes it count too", !c.settings.limitOn && c.settings.quota.bytes == 350_000_000_000, (c.settings.limitOn, c.settings.quota.bytes))
+        } else { print("FAIL no switch") }
         await write("400", in: limit); w.showSettings(.browser); await wait(0.6)
         await check("so does another page of the settings", c.settings.quota.bytes == 400_000_000_000, c.settings.quota.bytes)
 
