@@ -146,6 +146,8 @@ public final class Download: Identifiable {
     /// Brought up to date once a second. Nobody can read numbers that change faster than that.
     private var pace: (speed: Double, eta: TimeInterval?) = (0, nil)
     func notePace() { pace = (live.speed, live.eta) }
+    /// The name of the disk that it waits for, because nobody has connected it.
+    public internal(set) var missingDisk: String?
     /// What the server says it is.
     public internal(set) var mime: String?
     /// A web page is coming where a file should be, and nobody has said that they want it. If it is none after all, everything is fine.
@@ -168,6 +170,10 @@ public final class Download: Identifiable {
     @ObservationIgnored var news: (received: Int64, share: Double?, at: Double) = (0, nil, 0)
     /// When its job was started, by the same clock.
     @ObservationIgnored var begun = 0.0
+    /// Whether its server has let it in since then.
+    @ObservationIgnored var isLetIn = false
+    /// Whether no other one has been there in the meantime.
+    @ObservationIgnored var isAlone = true
     /// Nothing has happened to it for hours, although it is running: nobody has the torrent any more, or there is no network.
     @ObservationIgnored var isStuck = false
     /// The record as it would be if the job ended now.
@@ -196,7 +202,7 @@ public final class Download: Identifiable {
     public var eta: TimeInterval? { isRunning ? pace.eta : nil }
     public var resumable: Bool? { record.resumable }
     /// The server only sends it from the beginning. So whatever stops it now, all that has arrived is lost.
-    public var isAllOrNothing: Bool { isRunning && record.resumable == false }
+    public var isAllOrNothing: Bool { isRunning && job != nil && record.resumable == false }
     /// How much room it still needs, if that was more than there is. Zero if nobody knows.
     public var lacksRoom: Int64? {
         guard status == .failed, case .diskFull(let needed)? = record.error else { return nil }

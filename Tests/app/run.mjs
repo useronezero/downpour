@@ -719,6 +719,17 @@ Object.assign(tests, {
       const windows = () => a.lines().filter(l => l === 'window Downpour').length; fs.rmSync(path.join(a.app, '../Compressed/rain.zip')); await click('rain.zip'); await until('the main window', () => windows() === 1); await click('nobody.zip'); await until('it again', () => windows() === 2);
     } finally { a.kill(); s.close(); }
   },
+  async 'a program that gets the finished files goes on without Downpour'() {
+    const s = await files(), names = ['a', 'b', 'c', 'd', 'e'].map(n => n + '.zip'), log = path.join(dir, 'scanned.txt'), script = path.join(dir, 'scan me.sh'), scanned = () => fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n') : [];
+    // Like most of them, it also tells whoever has started it what it does.
+    fs.writeFileSync(script, `#!/bin/sh\nfor i in 1 2 3; do echo "at it, $i"; sleep 0.4; done\necho "$1" >> "${log}"\n`, { mode: 0o755 });
+    const a = await fresh(() => ({ ...quietly, script })), there = names.map(n => path.join(fs.realpathSync(path.dirname(a.app)), 'Compressed', n));
+    try {
+      for (const n of names) await a.tell({ type: 'download', id: n, url: s.url(n) });
+      await until('the files', () => there.every(f => fs.existsSync(f)), 20); await a.tell({ type: 'test-quit' }); await until('it to quit', () => !alive(a.pid), 20);
+      check(scanned().length < 5, 'too quick for this test'); await until('the program to have them all', () => scanned().length === 5, 30); check(scanned().map(f => path.basename(f)).sort().join() === names.join(), scanned().join());
+    } finally { a.kill(); s.close(); }
+  },
   async 'shuts the Mac down with its lid closed'() { await shutDown('closed'); },
   async 'shuts the Mac down with its lid open'() { await shutDown('open'); },
 });

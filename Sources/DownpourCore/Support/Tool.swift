@@ -18,11 +18,75 @@ public enum Tool {
     struct Result { var status: Int32; var output: Data; var errors: String }
 
     /// Gives a finished file to the program the user chose for that, such as a virus scanner.
-    static func handOver(_ file: URL, to program: String) async {
-        let program = URL(fileURLWithPath: program)
-        if program.pathExtension == "app" {
-            _ = try? await run(URL(fileURLWithPath: "/usr/bin/open"), ["-g", "-a", program.path, file.path])
-        } else { _ = try? await run(program, [file.path]) }
+    static func handOver(_ file: URL, to program: String) {
+        own.add((program as NSString).pathExtension == "app" ? ["/usr/bin/open", "-g", "-a", program, file.path] : [program, file.path])
+    }
+    /// Whether that program still has something to do.
+    static var isHandingOver: Bool { own.isBusy }
+    private static let own = OwnProgram()
+
+    /// The user's own program doesn't end with Downpour, and nobody here reads what it says. It gets two files at a time: as many copies of a virus scanner
+    /// as there are small files would be too much for any Mac.
+    final class OwnProgram: @unchecked Sendable {
+        private let lock = NSLock()
+        /// The program, and what it is given. The file is last.
+        private var waiting: [[String]] = []
+        private var atWork = Set<Process>()
+        /// When there was last something new: a file, or one that is done.
+        private var news = 0.0
+        /// For how long everybody waits for one that doesn't end.
+        var patience = 600.0
+
+        var isBusy: Bool { lock.withLock { !(waiting.isEmpty && atWork.isEmpty) && monotonicNow() - news < patience } }
+
+        func add(_ command: [String]) {
+            lock.withLock { waiting.append(command); news = monotonicNow() }
+            goOn()
+        }
+
+        private func goOn() {
+            DispatchQueue.global().async { [self] in
+                let process = Process()
+                let next: [String]? = lock.withLock {
+                    guard atWork.count < 2, !waiting.isEmpty else { return nil }
+                    atWork.insert(process)
+                    return waiting.removeFirst()
+                }
+                guard let next else { return }
+                process.terminationHandler = { self.done($0) }
+                do { try start(process, next, for: next[0]) } catch { return done(process) }
+                // It goes on, but now it is the next one's turn.
+                DispatchQueue.global().asyncAfter(deadline: .now() + patience) { [weak process] in if let process { self.leave(process) } }
+            }
+        }
+        private func done(_ process: Process) {
+            lock.withLock { news = monotonicNow() }
+            leave(process)
+        }
+        private func leave(_ process: Process) { if lock.withLock({ atWork.remove(process) }) != nil { goOn() } }
+
+        /// For when the app quits. Whatever is at work goes on. What is still waiting is left to a program that comes with macOS, and that goes through it one by one.
+        func handOn() {
+            let rest = lock.withLock { defer { waiting = [] }; return waiting }
+            for (program, commands) in Dictionary(grouping: rest, by: { Array($0.dropLast()) }) {
+                // There can be too many for a command line, so it reads them from a file, which nobody needs any more once it is open.
+                let list = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                defer { try? FileManager.default.removeItem(at: list) }
+                guard (try? Data(commands.map { $0.last! }.joined(separator: "\0").utf8).write(to: list)) != nil, let files = try? FileHandle(forReadingFrom: list) else { continue }
+                // Whatever the user's program says about one file, the others get their turn as well.
+                try? start(Process(), ["/usr/bin/xargs", "-0", "-n", "1", "/bin/sh", "-c", "\"$@\"; exit 0", "sh"] + program, for: program[0], reading: files)
+            }
+        }
+
+        private func start(_ process: Process, _ command: [String], for program: String, reading input: FileHandle = .nullDevice) throws {
+            process.executableURL = URL(fileURLWithPath: command[0])
+            process.arguments = Array(command.dropFirst())
+            process.environment = Tool.environment(for: URL(fileURLWithPath: program))
+            process.standardInput = input
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+        }
     }
 
     /// Everything that has been started here and hasn't ended yet.
@@ -36,8 +100,19 @@ public enum Tool {
         func close() -> Set<Process> { lock.withLock { isClosed = true; return list } }
     }
 
-    /// For when the app quits: nothing goes on without it.
-    static func stopAll() { running.close().forEach { if $0.isRunning { kill($0.processIdentifier, SIGKILL) } } }
+    /// For when the app quits: nothing goes on without it, except for the user's own program.
+    static func stopAll() {
+        running.close().forEach { if $0.isRunning { kill($0.processIdentifier, SIGKILL) } }
+        own.handOn()
+    }
+
+    private static func environment(for tool: URL) -> [String: String] {
+        var environment = ProcessInfo.processInfo.environment
+        environment["PATH"] = tool.deletingLastPathComponent().path + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        environment["PYTHONUNBUFFERED"] = "1"
+        environment["PYTHONIOENCODING"] = "utf-8"
+        return environment
+    }
 
     /// Cancelling the surrounding task interrupts the process and waits for it to exit.
     /// - Parameters:
@@ -52,11 +127,7 @@ public enum Tool {
         process.currentDirectoryURL = directory
         let reading = input.map { _ in Pipe() }
         process.standardInput = reading ?? FileHandle.nullDevice
-        var environment = ProcessInfo.processInfo.environment
-        environment["PATH"] = tool.deletingLastPathComponent().path + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
-        environment["PYTHONUNBUFFERED"] = "1"
-        environment["PYTHONIOENCODING"] = "utf-8"
-        process.environment = environment.merging(extra) { $1 }
+        process.environment = environment(for: tool).merging(extra) { $1 }
         let out = Pipe(), err = Pipe()
         process.standardOutput = out
         process.standardError = err

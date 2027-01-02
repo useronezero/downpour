@@ -259,7 +259,10 @@ final class CenterTests: XCTestCase {
         XCTAssertTrue(old.isRunning)
         c.pause(old)
         // With a disk that isn't connected, something else is wrong.
-        let far = try begun("ftp://127.0.0.1:9/far.zip", in: URL(fileURLWithPath: "/Volumes/\(UUID().uuidString)/Films"))
+        c.diskPatience = 1
+        let disk = UUID().uuidString, far = try begun("ftp://127.0.0.1:9/far.zip", in: URL(fileURLWithPath: "/Volumes/\(disk)/Films"))
+        try await wait(15, "the disk") { far.status == .failed }
+        XCTAssertEqual(far.missingDisk, disk)
         guard case .cannotWrite = far.record.error else { return XCTFail("\(String(describing: far.record.error))") }
     }
 
