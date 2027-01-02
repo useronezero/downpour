@@ -168,7 +168,8 @@ extension StreamPlan {
                 let (data, http) = try await fetcher.get(manifest), mpd = try DASHManifest(data, base: http.url ?? manifest)
                 if mpd.isLive { throw DownloadError.unsupported("This is a live stream. Only finished videos can be downloaded.") }
                 let tracks = try [(video, true), (audio, false)].compactMap { id, isVideo -> Track? in
-                    guard let id, let r = mpd.representations.first(where: { $0.id == id && ($0.kind == .video) == isVideo }) else { return nil }
+                    guard let id else { return nil }
+                    guard let r = mpd.representations.first(where: { $0.id == id && ($0.kind == .video) == isVideo }) else { throw gone }
                     if r.isProtected { throw DownloadError.protected }
                     return Track(isVideo: isVideo, request: r.singleFile.map(visitor.fetching) ?? visitor, parts: r.singleFile == nil ? r.parts : nil, container: r.mime.contains("webm") ? "webm" : "mp4", id: id,
                                  size: Int64(checked: Double(r.bandwidth) / 8 * mpd.duration).flatMap { $0 > 0 ? $0 : nil })

@@ -207,6 +207,15 @@ final class StreamTests: XCTestCase {
         }
     }
 
+    /// A site can pack a video anew, with other names for everything. A film without its sound is worth less than a word about that.
+    func testAManifestWithOtherNames() async throws {
+        let server = try PageServer(Clip(seed: 12).replies(at: "film").merging(["/film/m.mpd": manifest("1.6")]) { $1 }), url = server.base.appendingPathComponent("film/m.mpd")
+        for (video, audio) in [("v", "a"), ("w", nil), (nil, "a")] as [(String?, String?)] {
+            do { let file = try await StreamDownload(spec: RequestSpec(url: url), source: .dash(manifest: url, video: video, audio: audio), work: home.appendingPathComponent("work")).run(); XCTFail("made \(file.lastPathComponent)") } catch { XCTAssertEqual(error as? DownloadError, StreamPlan.gone) }
+        }
+        XCTAssertFalse(server.requests.contains { $0.hasSuffix(".m4s") })
+    }
+
     /// Earlier versions sometimes counted one piece more. What they have begun goes on all the same.
     func testGoingOnWithOnePieceLess() async throws {
         let film = Clip(seed: 10), work = home.appendingPathComponent("work"), server = try PageServer(film.replies(at: "film").merging(film.replies(at: "old", until: 8)) { a, _ in a }.merging(["/old/m.mpd": manifest("1.6", "><SegmentTimeline><S t='0' d='4' r='12'/></SegmentTimeline></SegmentTemplate>"), "/film/m.mpd": manifest("1.6")]) { $1 })
