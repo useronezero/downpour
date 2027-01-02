@@ -131,7 +131,7 @@ final class CrowdedServerTests: XCTestCase {
         for n in [1, 3] {
             let list = begin((1...n).map { "bad\($0)" }), had = crowded.server.log.count
             try await wait("the answer", 10) { list.allSatisfy(isRefused) }
-            XCTAssertLessThanOrEqual(crowded.server.log.count - had, n * 3, "each only asks in its three ways: as a browser, for all of it, and by its own name")
+            XCTAssertLessThanOrEqual(crowded.server.log.count - had, n == 1 ? 3 : n * 6, "each asks in three ways, and several that were there at the same time once more alone")
         }
         let slow = begin(["slow"])[0]
         try await wait("the place") { slow.received > 0 }

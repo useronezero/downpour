@@ -172,6 +172,8 @@ public final class Download: Identifiable {
     @ObservationIgnored var begun = 0.0
     /// Whether its server has let it in since then.
     @ObservationIgnored var isLetIn = false
+    /// Whether no other one has been there in the meantime.
+    @ObservationIgnored var isAlone = true
     /// Nothing has happened to it for hours, although it is running: nobody has the torrent any more, or there is no network.
     @ObservationIgnored var isStuck = false
     /// The record as it would be if the job ended now.

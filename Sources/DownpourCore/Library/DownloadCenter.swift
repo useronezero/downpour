@@ -87,6 +87,8 @@ public final class DownloadCenter {
         var count = 0, seen = 0.0
         /// When the next one may ask, and how long the others wait if there is no place for that one either.
         var next = 0.0, pause = 0.0
+        /// While nobody is in there, they ask one by one. Otherwise it could be the others again.
+        var isAsked = false
     }
     @ObservationIgnored private var crowds: [Site: Crowd] = [:]
     /// Who was last let in by each server, and when.
@@ -614,6 +616,10 @@ public final class DownloadCenter {
         d.news = (0, nil, monotonicNow())
         d.begun = monotonicNow()
         d.isLetIn = false
+        let others = downloads.filter { $0 !== d && isThere($0) && site(of: $0) == site(of: d) }
+        d.isAlone = others.isEmpty
+        others.forEach { $0.isAlone = false }
+        if let site = site(of: d), crowds[site]?.count == 0 { crowds[site]?.isAsked = true }
         d.isStuck = false
         d.record.status = .running
         d.record.error = nil
@@ -1070,49 +1076,57 @@ public final class DownloadCenter {
         guard let site = site(of: d), !d.isLetIn || d.record.received > had else { return false }
         // Where a connection breaks off, some servers go on counting it for a while.
         if d.isLetIn, d.live.allowed != nil, crowds[site] == nil { crowds[site] = Crowd(seen: monotonicNow()) }
-        return crowds[site] != nil || wereLetIn(site, since: d) || downloads.contains { $0 !== d && $0.job != nil && self.site(of: $0) == site }
+        return crowds[site] != nil || !d.isAlone
     }
-    private func wereLetIn(_ site: Site, since d: Download) -> Bool { entries[site].map { $0.id != d.id && $0.at > d.begun } ?? false }
+    /// Whether nobody else should ask there for the moment.
+    private func isFull(_ d: Download) -> Bool {
+        guard !crowds.isEmpty, let site = site(of: d), let c = crowds[site] else { return false }
+        return c.isAsked || c.next > monotonicNow()
+    }
+    private func isInside(_ d: Download) -> Bool { if case .processing = d.phase { false } else { d.job != nil && (d.isLetIn || d.phase == .downloading) } }
+    /// In there, or waiting for the first answer.
+    private func isThere(_ d: Download) -> Bool { d.job != nil && d.phase == .connecting || isInside(d) }
 
-    /// Those that were turned away ask again when one of the others is done, and now and then before that. What the server says is only meant for them once none
-    /// of ours has been there for a while.
+    /// Those that were turned away ask again when one of the others is done, and now and then before that. What the server says is only meant for them if none
+    /// of ours has been there for a while, and they have asked alone.
     private func lookAtCrowds() {
         guard !turnedAway.isEmpty || !crowds.isEmpty else { return }
-        let now = monotonicNow(), today = Date()
-        let list = Dictionary(grouping: downloads.filter { $0.job != nil || turnedAway[$0.id] != nil || $0.status == .queued && $0.record.notBefore != nil }) { site(of: $0) }
+        let now = monotonicNow(), today = Date(), grace = retryDelay / 3, list = Dictionary(grouping: downloads.filter { $0.job != nil || turnedAway[$0.id] != nil }) { site(of: $0) }
         for site in Set(list.keys.compactMap { $0 }).union(crowds.keys) {
-            let all = list[site] ?? [], there = all.filter { if case .processing = $0.phase { false } else { $0.job != nil } }, inside = there.filter { $0.isLetIn || $0.phase == .downloading }
+            let all = list[site] ?? [], inside = all.filter(isInside), isAsked = all.contains { isThere($0) && !isInside($0) }
             // If ours have more than a few connections there, and it has never said no to any of them, it has places enough.
             let isRoomy = inside.allSatisfy { $0.live.allowed == nil } && inside.reduce(0) { $0 + $1.live.connections.count { $0.status == .receiving } } > 4
-            for d in all where turnedAway[d.id] != nil && d.record.notBefore == nil {
+            for d in all where d.isRunning && turnedAway[d.id] != nil && d.record.notBefore == nil {
                 let error = turnedAway[d.id]!, isMeant = error.isPermanent && isRoomy
-                if isMeant || inside.isEmpty && crowds[site] == nil && !wereLetIn(site, since: d) {
-                    // Some of the others may still be waiting for their first answer.
-                    if !isMeant, there.contains(where: { $0.phase == .connecting }) { continue }
+                var c = crowds[site] ?? Crowd(count: inside.count)
+                // Small files are soon gone again.
+                if !inside.isEmpty || entries[site].map({ $0.id != d.id && $0.at > d.begun }) == true { c.seen = now }
+                // Somebody else may still get in.
+                else if isAsked, crowds[site] == nil { continue }
+                let isCrowd = now - c.seen < grace
+                if isMeant || !isCrowd && (d.isAlone || !error.isPermanent) {
                     turnedAway[d.id] = nil
                     d.record.error = error
                     giveUp(d, error)
                     continue
                 }
-                var c = crowds[site] ?? Crowd(count: inside.count, seen: now)
                 // Whoever asks again and again only makes it worse.
-                (c.next, c.pause) = (now + c.pause, min(retryDelay, max(1, c.pause * 2)))
+                if isCrowd { (c.next, c.pause) = (now + c.pause, min(retryDelay, max(1, c.pause * 2))) }
                 crowds[site] = c
                 d.record.notBefore = today.addingTimeInterval(inside.isEmpty ? 0 : retryDelay)
-                if d.record.inQueue, runningQueues.contains(d.record.queue) { turnedAway[d.id] = nil; d.record.status = .queued; advanceSoon(d.record.queue) }
+                if d.record.inQueue, runningQueues.contains(d.record.queue) { d.record.status = .queued; advanceSoon(d.record.queue) }
             }
             guard var c = crowds[site] else { continue }
-            let waiting = all.filter { $0.job == nil && $0.record.notBefore != nil }, hasLeft = c.count - inside.count
+            let waiting = all.filter { turnedAway[$0.id] != nil && $0.record.notBefore != nil }, hasLeft = c.count - inside.count
             if hasLeft > 0 {
                 (c.next, c.pause) = (now, 0)
                 waiting.prefix(inside.isEmpty ? .max : hasLeft).forEach { $0.record.notBefore = today }
             }
-            c.count = inside.count
+            (c.count, c.isAsked) = (inside.count, inside.isEmpty && isAsked)
             if !inside.isEmpty { c.seen = now }
-            let isOver = now - c.seen > retryDelay / 3
-            if isOver { waiting.forEach { $0.record.notBefore = today } }
-            crowds[site] = isOver ? nil : c
-            if isOver || c.next <= now { for d in waiting where turnedAway[d.id] != nil && d.record.notBefore ?? .distantFuture <= today { begin(d) } }
+            if now - c.seen > grace { c.next = 0; waiting.forEach { $0.record.notBefore = today } }
+            crowds[site] = now - c.seen > grace && waiting.isEmpty && !isAsked ? nil : c
+            for d in waiting where d.isRunning && c.next <= now && d.record.notBefore ?? .distantFuture <= today && crowds[site]?.isAsked != true { begin(d) }
         }
     }
 
@@ -1156,7 +1170,7 @@ public final class DownloadCenter {
             if d.record.inQueue { taken.insert(d.id) }
             d.record.inQueue = false
             d.record.waitsForData = false
-            if d.status == .queued { if runningQueues.contains(d.record.queue) { hasEnded = false }; d.record.status = .paused; dirty = true } else { halt(d) {} }
+            if d.status == .queued { turnedAway[d.id] = nil; if runningQueues.contains(d.record.queue) { hasEnded = false }; d.record.status = .paused; dirty = true } else { halt(d) {} }
         }
         callOff(list)
         Set(list.map(\.record.queue)).forEach(advance)
@@ -1563,6 +1577,7 @@ public final class DownloadCenter {
             d.record.tries = 0
             d.record.notBefore = nil
             d.record.error = nil
+            turnedAway[d.id] = nil
         }
         dirty = true
         advance(id)
@@ -1609,7 +1624,7 @@ public final class DownloadCenter {
 
     /// The next time that it is at work, a queue begins to count anew. Until then, nothing is tried again, and nobody should say so.
     private func forgetTries(in id: String) {
-        for d in waiting(in: id) where d.record.tries > 0 || d.record.notBefore != nil { (d.record.tries, d.record.notBefore) = (0, nil) }
+        for d in waiting(in: id) where d.record.tries > 0 || d.record.notBefore != nil { (d.record.tries, d.record.notBefore) = (0, nil); turnedAway[d.id] = nil }
     }
 
     public func stopQueue(_ id: String = Queue.main) { stop(id); callOff(waiting(in: id)) }
@@ -1636,7 +1651,7 @@ public final class DownloadCenter {
         var isWaiting = checking[id, default: 0] > 0, isStranded = false
         lazy var disks = Self.connected()
         for d in turns(in: id) where d.job == nil && d.status == .queued {
-            if isHeldBack(d) || d.record.notBefore ?? .distantPast > now || !crowds.isEmpty && site(of: d).flatMap { crowds[$0] }?.next ?? 0 > monotonicNow() { isWaiting = true; continue }
+            if isHeldBack(d) || d.record.notBefore ?? .distantPast > now || isFull(d) { isWaiting = true; continue }
             guard running < queue.maxActive else { return }
             let place = place(of: d), missing = Self.disk(of: place) == nil ? nil : Self.missingDisk(of: place, among: disks)
             if missing != d.missingDisk { d.missingDisk = missing }
@@ -1881,7 +1896,7 @@ public final class DownloadCenter {
     /// Whether something is downloading, will try again in a moment, or is on its way to its folder. Nobody has to stay awake for hours because of a disk.
     public var isBusy: Bool { dataLimitUntil == nil && runningQueues.contains { stranded[$0].map { monotonicNow() - $0 < longestCut } ?? true } || !destinations.isEmpty || downloads.contains(where: isUnderWay) }
     /// Not while the user is being asked which files of a torrent they want. If nobody is there to say so, that never ends.
-    private func isUnderWay(_ d: Download) -> Bool { (d.job != nil || turnedAway[d.id] != nil || unsaved[d.id] != nil) && !d.isStuck && !(d.isProvisional && d.live.isAsking) }
+    private func isUnderWay(_ d: Download) -> Bool { (d.job != nil || d.isRunning && turnedAway[d.id] != nil || unsaved[d.id] != nil) && !d.isStuck && !(d.isProvisional && d.live.isAsking) }
 
     /// Whether downloads are waiting for a queue that starts by itself in the next hours. A Mac that is asleep by then would miss it.
     public var isExpecting: Bool {
