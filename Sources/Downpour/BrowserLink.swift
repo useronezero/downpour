@@ -484,7 +484,7 @@ final class BrowserLink {
             return true
         }
         let isRefused = if case .http(let code)? = d.record.error { (400..<500).contains(code) } else { d.record.error?.needsFreshLink == true }
-        decline(d, d.record.error?.message ?? "", isRefused ? .refused : .other, isStranger: d.record.error == .differentFile)
+        decline(d, d.record.error?.message ?? "", d.record.error == .sentPage ? .page : isRefused ? .refused : .other, isStranger: d.record.error == .differentFile)
         return !q.isFreshLink
     }
 
