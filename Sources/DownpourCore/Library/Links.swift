@@ -180,7 +180,7 @@ public enum Links {
     }
 
     /// "/wiki/File:Rain.ogg" and "/blob/main/rain.zip" are pages about a file, and "/rain.zip/" is a folder. The extension has the same rule, see files.js.
-    private static func isAboutFile(_ url: URL) -> Bool { url.hasDirectoryPath || url.path.range(of: #"/[^/\d:.]{2,30}:[^/]+$|/blob/"#, options: .regularExpression) != nil }
+    static func isAboutFile(_ url: URL) -> Bool { url.hasDirectoryPath || url.path.range(of: #"/[^/\d:.]{2,30}:[^/]+$|/blob/"#, options: .regularExpression) != nil }
 
     /// A single post on a site where those often have a video in them. The address doesn't say whether this one has.
     private static func isPost(_ url: URL) -> Bool { MediaInspector.isVideoPage(url) && ((url.host ?? "") + url.path).range(of: posts, options: .regularExpression) != nil }

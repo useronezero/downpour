@@ -144,12 +144,18 @@ final class SiteTests: XCTestCase {
         func page(_ s: String) -> Bool { GrabPlan.isPage(URL(string: "https://x.com/" + s)!) }
         XCTAssertTrue(page("24.04/") && page("releases/v1.2.3") && page("a.html") && page("about") && page("x.7z/"))
         XCTAssertFalse(page("a.7z") || page("song.mp3") || page("disk.iso"))
+        func guess(_ s: String) -> GrabPlan.Guess { GrabPlan.guess(URL(string: "https://x.com/" + s)!) }
+        for s in ["about", "24.04/", "a.html", "show.php?x=1", "wiki/File:Cat.jpg", "wiki/Datei:Katze.jpg", "a/b/blob/main/film.mp4"] { XCTAssertEqual(guess(s), .page, s) }
+        for s in ["wiki/Node.js", "wiki/Mr._Robot", "users/john.smith", "site/example.com", "releases/v1.2.3", "table.sas7bdat"] { XCTAssertEqual(guess(s), .either, s) }
+        for s in ["a.7z", "film.7z.001", "song.mp3", "main.css", "feed.rss", "12:30.jpg"] { XCTAssertEqual(guess(s), .file, s) }
         plan.reach = .site
         XCTAssertTrue(may("https://example.co.uk/x") && !may("https://files.example.co.uk/x") && !may("https://other.co.uk/"))
         plan.reach = .domain
         XCTAssertTrue(may("https://files.example.co.uk/x") && !may("https://other.co.uk/") && !may("https://notexample.co.uk/"))
         for s in ["/logout", "/users/sign_out", "/post?action=delete&id=3", "/cart/checkout", "/item/3/remove"] { XCTAssertTrue(SiteGrabber.isRisky(URL(string: "https://x.com" + s)!), s) }
         for s in ["/downloads/undeleted-scenes", "/blog/signs-of-life", "/removed-items-faq", "/blocks/lego"] { XCTAssertFalse(SiteGrabber.isRisky(URL(string: "https://x.com" + s)!), s) }
+        for s in ["/secure/Logout.jspa", "/posts/12.delete", "/DeleteIssue!default.jspa"] { XCTAssertTrue(SiteGrabber.isRisky(URL(string: "https://x.com" + s)!, asPage: true), s) }
+        for s in ["/wiki/Node.js", "/users/mark.smith", "/wiki/How_to_delete_old_photos_in_Node.js"] { XCTAssertFalse(SiteGrabber.isRisky(URL(string: "https://x.com" + s)!, asPage: true), s) }
     }
 
     private func grab(_ plan: GrabPlan) async throws -> (SiteGrabber.Progress, [SiteGrabber.Found]) {
@@ -415,6 +421,39 @@ final class SiteTests: XCTestCase {
         XCTAssertEqual(parts.map(\.name), ["film.7z.001"])
         XCTAssertFalse(site.requests.contains("/delete/photo.jpg"))
         XCTAssertEqual(site.referrers["/photo.jpg"], site.base.absoluteString + "/")
+    }
+
+    /// Where articles and people have pages, names with a dot in them are no files. And "/wiki/File:Cat.jpg" is a page about a picture.
+    func testPagesWithADotInTheirNames() async throws {
+        let links = ["/wiki/Node.js", "/wiki/Mr._Robot", "/users/john.smith", "/wiki/File:Cat.jpg", "/data/table.sas7bdat", "/data/more.sas7bdat", "/app.js", "/secure/Logout.jspa", "/posts/12.delete", "/files/slides.pdf"]
+        let site = try PageServer([
+            "/": html(links.map { "<a href=\($0)>x</a>" }.joined() + "<img src=/thumbs/Cat.jpg>"), "/wiki/Node.js": html("<a href=/node.zip>Zip</a><a href=/>Home</a>"), "/wiki/Mr._Robot": html("<a href=/users/jane.doe>Jane</a>"),
+            "/users/john.smith": html("John"), "/users/jane.doe": html("Jane"), "/wiki/File:Cat.jpg": html("<a href=/images/Cat.jpg>Original file</a>"), "/files/slides.pdf": html("Please sign in"), "/secure/Logout.jspa": html("Bye"), "/posts/12.delete": html("Gone"),
+            "/data/table.sas7bdat": file(5_000_000), "/data/more.sas7bdat": file(70), "/app.js": .init(type: "text/javascript", body: Data("1".utf8)), "/node.zip": file(900), "/images/Cat.jpg": file(800, "image/jpeg"), "/thumbs/Cat.jpg": file(80, "image/jpeg"),
+        ])
+        var plan = GrabPlan(start: site.base.appendingPathComponent("/"))
+        var (_, found) = try await grab(plan)
+        XCTAssertEqual(found.filter { !$0.isPage }.map(\.url.path).sorted(), ["/data/more.sas7bdat", "/data/table.sas7bdat", "/images/Cat.jpg", "/node.zip", "/posts/12.delete", "/secure/Logout.jspa", "/thumbs/Cat.jpg"])
+        XCTAssertEqual(Set(found.filter(\.isPage).map(\.url.path)), ["/users/jane.doe", "/files/slides.pdf"], "too far away to be read, and not what it is called")
+        XCTAssertEqual(found.first { $0.name == "table.sas7bdat" }?.size, 5_000_000)
+        plan.types = ["jpg"]
+        (_, found) = try await grab(plan)
+        XCTAssertEqual(found.map(\.url.path).sorted(), ["/images/Cat.jpg", "/thumbs/Cat.jpg"])
+        plan.depth = 0
+        (_, found) = try await grab(plan)
+        XCTAssertEqual(found.map(\.url.path), ["/thumbs/Cat.jpg"])
+
+        plan.depth = 1
+        let (copy, error, job) = await save(plan, in: workFolder())
+        XCTAssertNil(error)
+        let root = try XCTUnwrap(copy).appendingPathComponent("127.0.0.1")
+        func page(_ path: String) throws -> String { try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8) }
+        XCTAssertEqual(try deadEnds(in: XCTUnwrap(copy)), [])
+        for path in ["wiki/Node.js.html", "wiki/Mr._Robot.html", "users/john.smith.html"] { XCTAssertTrue(try page("index.html").contains("href=\(path)>"), path) }
+        XCTAssertTrue(try page("wiki/File_Cat.jpg.html").contains("href=../images/Cat.jpg>"))
+        XCTAssertTrue(try page("index.html").contains("href=\(site.base)/data/table.sas7bdat>"))
+        XCTAssertLessThan(job.snapshot().received, 1_000_000, "fetched a large file only to find out that it is one")
+        XCTAssertTrue(Set(site.requests).isDisjoint(with: ["/secure/Logout.jspa", "/posts/12.delete"]))
     }
 
     func testRelativePaths() {

@@ -73,6 +73,16 @@ public struct GrabPlan: Codable, Equatable, Sendable {
         return url.hasDirectoryPath || pages.contains(ext) || ext.allSatisfy(\.isNumber)
     }
 
+    enum Guess { case page, file, either }
+
+    /// What a link leads to. "Node.js", "Mr._Robot" and "john.smith" have no extension, it only looks like one. Then again, there are files of kinds that
+    /// nobody has heard of, so only the server can tell.
+    static func guess(_ url: URL) -> Guess {
+        let ext = url.pathExtension.lowercased()
+        if pages.contains(ext) || Links.isAboutFile(url) { return .page }
+        return ext == "js" || !parts.contains(ext) && ContentFinder.kind(of: url) == nil ? .either : .file
+    }
+
     /// Extensions that lead to another page rather than to a file.
     static let pages: Set<String> = ["", "html", "htm", "xhtml", "shtml", "php", "php3", "php5", "asp", "aspx", "jsp", "jspx", "cgi", "cfm", "do", "action"]
     /// What pages are made of. Nobody wants these in a list of downloads.
@@ -89,6 +99,8 @@ public final class SiteGrabber: @unchecked Sendable {
         public var name: String
         /// Unknown until the server has been asked.
         public var size: Int64?
+        /// There is only a web page at this address, whatever the name promises. Take it off the list, unless a link service can get the file behind it.
+        public var isPage = false
     }
 
     public struct Progress: Equatable, Sendable {
@@ -145,14 +157,21 @@ public final class SiteGrabber: @unchecked Sendable {
 
     // MARK: - Reading
 
-    private struct Stop: Sendable { var url: URL; var from: URL?; var depth: Int; var text: String? }
+    private struct Stop: Sendable { var url: URL; var from: URL?; var depth: Int; var text: String?; var isUnsure = false }
     private struct Read: Sendable { var stop: Stop; var page: PageScan.Page?; var address: URL; var file: ResourceInfo?; var problem: DownloadError? }
 
     private func run() async {
         var plan = plan
         var waiting = [Stop(url: plan.start, from: nil, depth: 0, text: nil)], next = 0
         var known: Set<URL> = [plan.start], files = Set<URL>()
-        var read = 0
+        /// What turned out to be the extension of a file here, although nobody has heard of it.
+        var endings = Set<String>()
+        var read = 0, skipped = 0
+
+        func list(_ url: URL, on page: URL, text: String?) {
+            let name = FileNaming.name(disposition: nil, url: url, mime: nil)
+            if files.insert(url).inserted, plan.wants(name) { add(url, on: page, text: text, name: name, size: nil) }
+        }
 
         await withTaskGroup(of: Read?.self) { group in
             var active = 0
@@ -160,6 +179,7 @@ public final class SiteGrabber: @unchecked Sendable {
                 while active < 6, next < waiting.count, read + active < plan.mostPages {
                     let stop = waiting[next]
                     next += 1
+                    if stop.isUnsure, endings.contains(stop.url.pathExtension.lowercased()) { skipped += 1; list(stop.url, on: stop.from ?? plan.start, text: stop.text); continue }
                     active += 1
                     group.addTask { [weak self, plan] in await self?.read(stop, plan) }
                 }
@@ -170,31 +190,33 @@ public final class SiteGrabber: @unchecked Sendable {
                 // Only the first page decides where the website is. A later one can lead anywhere.
                 if r.stop.from == nil { plan.arrival = r.address; known.insert(r.address) }
 
-                if let file = r.file, files.insert(r.stop.url).inserted, plan.wants(file.suggestedName) {
-                    // It didn't look like a file, but that is what came back.
-                    add(r.stop.url, on: r.stop.from ?? plan.start, text: r.stop.text, name: file.suggestedName, size: file.total)
-                }
+                if let file = r.file {
+                    // It didn't look like a file, but that is what came back. Nobody has to ask about others with the same ending.
+                    if r.stop.isUnsure { endings.insert(r.stop.url.pathExtension.lowercased()) }
+                    if files.insert(r.stop.url).inserted, plan.wants(file.suggestedName) { add(r.stop.url, on: r.stop.from ?? plan.start, text: r.stop.text, name: file.suggestedName, size: file.total) }
+                } else if r.stop.isUnsure, let problem = r.problem, ![.http(404), .http(410)].contains(problem) { list(r.stop.url, on: r.stop.from ?? plan.start, text: r.stop.text) }
                 for reference in r.page?.references ?? [] {
-                    let url = reference.url, isLink = [.link, .frame].contains(reference.kind)
+                    let url = reference.url, isLink = [.link, .frame].contains(reference.kind), ext = url.pathExtension.lowercased()
                     let depth = r.stop.depth + (reference.kind == .link ? 1 : 0), mayVisit = depth <= plan.depth && plan.mayRead(url)
-                    // "film.7z.001" can be either. Where there is no going there to find out, it is taken for a file.
-                    if isLink, GrabPlan.isPage(url), mayVisit || url.hasDirectoryPath || GrabPlan.pages.contains(url.pathExtension.lowercased()) {
+                    // "film.7z.001" and "john.smith" can be either. Where there is no going there to find out, they are taken for files.
+                    let guess = isLink ? GrabPlan.guess(url) : .file, isPage = guess == .page || isLink && mayVisit && GrabPlan.isPage(url)
+                    let isUnsure = guess == .either && !isPage && mayVisit && !plan.types.contains(ext) && !endings.contains(ext) && !Self.isRisky(url, asPage: true)
+                    if isPage || isUnsure {
                         guard mayVisit, !Self.isRisky(url), known.insert(url).inserted else { continue }
-                        waiting.append(Stop(url: url, from: r.address, depth: depth, text: reference.text))
-                    } else if !reference.isMinor, reference.instead == nil, ![.style, .script].contains(reference.kind), files.insert(url).inserted, plan.filesFromElsewhere || plan.mayRead(url) {
-                        let name = FileNaming.name(disposition: nil, url: url, mime: nil)
-                        if plan.wants(name) { add(url, on: r.address, text: reference.text, name: name, size: nil) }
-                    }
+                        waiting.append(Stop(url: url, from: r.address, depth: depth, text: reference.text, isUnsure: isUnsure))
+                    } else if !reference.isMinor, reference.instead == nil, ![.style, .script].contains(reference.kind), plan.filesFromElsewhere || plan.mayRead(url) { list(url, on: r.address, text: reference.text) }
                 }
                 lock.withLock {
                     progress.pagesRead = read
-                    progress.pagesKnown = min(waiting.count, plan.mostPages)
-                    progress.hitLimit = waiting.count > plan.mostPages
+                    progress.pagesKnown = min(waiting.count - skipped, plan.mostPages)
+                    progress.hitLimit = waiting.count - skipped > plan.mostPages
                     if r.stop.from == nil { progress.title = r.page?.title; progress.problem = r.problem?.message }
                 }
             }
             group.cancelAll()
         }
+        // There was no time to find out about these.
+        for stop in waiting[next...] where stop.isUnsure { list(stop.url, on: stop.from ?? plan.start, text: stop.text) }
         if !Task.isCancelled { await measure() }
         lock.withLock { progress.isDone = true }
     }
@@ -228,7 +250,7 @@ public final class SiteGrabber: @unchecked Sendable {
                 }
                 let type = http.value(forHTTPHeaderField: "Content-Type")
                 let info = ResourceInfo(http)
-                guard info.dispositionName == nil, type == nil || type!.lowercased().contains("html") else {
+                guard info.dispositionName == nil, type?.lowercased().contains("html") ?? !stop.isUnsure else {
                     body.task.cancel()
                     var file = info
                     file.total = http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init)
@@ -249,18 +271,22 @@ public final class SiteGrabber: @unchecked Sendable {
 
     /// With the user's cookies, following a link like these could do something they would regret. Only meant for
     /// links: what a page shows by itself, the browser has fetched already, whatever it is called.
-    /// - Parameter inDoubt: nothing speaks for asking either, so "/files/clear" is enough to leave it. Usually, it could also
-    ///   be a page about that.
-    static func isRisky(_ url: URL, inDoubt: Bool = false) -> Bool {
+    /// - Parameters:
+    ///   - inDoubt: nothing speaks for asking either, so "/files/clear" is enough to leave it. Usually, it could also
+    ///     be a page about that.
+    ///   - asPage: nobody knows what it is, and it is to be read like a page. So "Logout.jspa" and "12.delete" aren't taken for files.
+    static func isRisky(_ url: URL, inDoubt: Bool = false, asPage: Bool = false) -> Bool {
         let steps = url.path.split(separator: "/").map(String.init)
         for (i, step) in steps.enumerated() {
             let ext = (step as NSString).pathExtension.lowercased(), isProgram = !ext.isEmpty && (GrabPlan.pages.contains(ext) || programs.contains(ext)), isLast = i == steps.count - 1
             // "delete.pdf" is a file that is called that.
-            if isLast, !ext.isEmpty, !isProgram, !ext.allSatisfy(\.isNumber) { continue }
+            let isFile = isLast && !ext.isEmpty && !isProgram && !ext.allSatisfy(\.isNumber)
+            if isFile, !asPage { continue }
             let name = isProgram ? (step as NSString).deletingPathExtension : step, words = words(in: name)
             guard let first = words.first else { continue }
             // "how-to-delete-old-photos" is about it, while "delete-photo" does it.
             if isGrave(words.count <= 3 ? words : Array(words.prefix(2))) { return true }
+            if isFile { continue }
             // The milder ones have to be all there is to it: "/video/12/vote", "/like/12", "markAllRead", but not "like-a-stone".
             func hasNumber(_ i: Int) -> Bool { steps.indices.contains(i) && steps[i].contains(where: \.isNumber) }
             guard isLast || i == steps.count - 2 && hasNumber(i + 1), words.count == 1 || !name.contains("-") && !name.contains(" ") else { continue }
@@ -302,7 +328,7 @@ public final class SiteGrabber: @unchecked Sendable {
     /// Asks for the sizes, a few at a time, once all pages have been read.
     private func measure() async {
         // One with "delete" in its address is listed, but not asked about.
-        let list = lock.withLock { found.filter { $0.size == nil && !Self.isRisky($0.url) }.prefix(2000) }
+        let list = lock.withLock { found.filter { $0.size == nil && !Self.isRisky($0.url, asPage: GrabPlan.guess($0.url) == .either) }.prefix(2000) }
         await withTaskGroup(of: Void.self) { group in
             for (n, f) in list.enumerated() {
                 if n >= 8 { await group.next() }
@@ -311,8 +337,14 @@ public final class SiteGrabber: @unchecked Sendable {
                     guard let self else { return }
                     var request = spec.urlRequest(to: f.url, range: "bytes=0-0")
                     request.setValue(RequestSpec.referrer(from: f.page, to: f.url), forHTTPHeaderField: "Referer")
-                    guard let info = try? await Probe.look(request, session, 15), let size = info.total else { return }
-                    lock.withLock { self.found[f.id].size = size; _ = self.changed.insert(f.id) }
+                    guard let info = try? await Probe.look(request, session, 15) else { return }
+                    // Nothing that large is a page. Some servers only don't know what their files are.
+                    let isPage = info.dispositionName == nil && info.mime?.lowercased().contains("html") == true && (info.total ?? 0) < 20 << 20
+                    guard isPage || info.total != nil else { return }
+                    lock.withLock {
+                        if isPage { self.found[f.id].isPage = true } else { self.found[f.id].size = info.total }
+                        _ = self.changed.insert(f.id)
+                    }
                 }
             }
         }

@@ -18,7 +18,11 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
     /// Bytes. Nothing that belongs to a page is larger, but a radio station never ends.
     private static let largest: Int64 = 200 << 20
 
-    enum Kind: String, Codable { case page, style, other }
+    enum Kind: String, Codable {
+        case page, style, other
+        /// Something like "john.smith", which can be a page or a file. That shows when it comes.
+        case unsure
+    }
     struct Item: Codable {
         var url: URL
         var kind: Kind
@@ -230,6 +234,11 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
                 watch.forgive(0) // it has said something
                 guard let http = response as? HTTPURLResponse else { throw DownloadError.network("Unexpected answer.") }
                 guard (200..<300).contains(http.statusCode) else { body.task.cancel(); throw DownloadError.http(http.statusCode) }
+                // It is a file after all, of a kind that nobody has heard of, or a way to another website. That doesn't belong in a copy, and can be large.
+                if item.kind == .unsure, http.value(forHTTPHeaderField: "Content-Type")?.lowercased().contains("html") != true || lock.withLock({ !plan.mayRead(http.url ?? item.url) }) {
+                    body.task.cancel()
+                    return lock.withLock { items[index].isDone = true }
+                }
                 try await take(body, into: file, watch, &count)
                 try keep(file, http, index)
                 return
@@ -307,7 +316,7 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
         let item = lock.withLock { items[index] }
         let type = http.value(forHTTPHeaderField: "Content-Type"), address = http.url ?? item.url
         let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int64) ?? 0
-        let isPage = item.kind == .page && type?.lowercased().contains("html") != false
+        let isPage = [.page, .unsure].contains(item.kind) && type?.lowercased().contains("html") != false
         let path = claimPath(address, type: isPage ? "text/html" : type, isStyle: item.kind == .style)
         let isText = isPage || item.kind == .style, target = (isText ? originals : folder).appendingPathComponent(path)
         if index == 0 { lock.withLock { arrive(at: address) } }
@@ -341,17 +350,18 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
 
     private func discover(_ references: [PageScan.Reference], from page: URL, depth: Int) {
         lock.withLock {
+            var known = Dictionary(items.map { ($0.kind, 1) }, uniquingKeysWith: +)
             for r in references where r.instead == nil && places[r.url] == nil && items.count < Self.mostItems {
                 if [.link, .frame].contains(r.kind), SiteGrabber.isRisky(r.url) { continue }
                 let ext = r.url.pathExtension.lowercased()
                 var item = Item(url: r.url, kind: .other, depth: depth, from: page)
                 switch r.kind {
                 case .link, .frame:
-                    if GrabPlan.isPage(r.url) {
-                        item.kind = .page
-                        item.depth = depth + (r.kind == .frame ? 0 : 1)
-                        guard item.depth <= plan.depth, plan.mayRead(r.url), items.lazy.filter({ $0.kind == .page }).count < plan.mostPages else { continue }
-                    } else { guard Self.readable.contains(ext), plan.mayRead(r.url) else { continue } }
+                    let guess = GrabPlan.guess(r.url)
+                    if guess == .file { guard Self.readable.contains(ext), plan.mayRead(r.url) else { continue }; break }
+                    item.kind = guess == .page || GrabPlan.isPage(r.url) ? .page : .unsure
+                    item.depth = depth + (r.kind == .frame ? 0 : 1)
+                    guard item.depth <= plan.depth, plan.mayRead(r.url), item.kind == .page || !SiteGrabber.isRisky(r.url, asPage: true), known[item.kind, default: 0] < plan.mostPages else { continue }
                 case .style: item.kind = .style
                 case .picture, .media, .script: break
                 case .other: continue
@@ -359,6 +369,7 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
                 places[r.url] = items.count
                 waiting.append(items.count)
                 items.append(item)
+                known[item.kind, default: 0] += 1
             }
         }
     }
