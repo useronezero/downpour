@@ -1,5 +1,5 @@
 import './files.js';
-import { dig, digPlayers, wake } from './dig.js';
+import { dig, digPlayers, stopSounds, wake } from './dig.js';
 import { addressOf, classify, cleanTitle, clock, cookiesToSend, defaults, extensionOf, hostOf, isSamePage, isSound, isWeb, kinOf, leadsFrom, lengthOf, marksIn, marksOf, matchUp, mayBeKey, mayMention, merge, nameOf, nameOfFile, namesSet, needsTool, newestFirst, onHost, playedBy, referrerFor, remember, shouldTake, storeForbids, summary, tally, willBeSaved, withChange } from './rules.js';
 
 // Firefox calls it "browser", and has the same functions there.
@@ -792,6 +792,17 @@ function unhush(tabId) {
 }
 
 /**
+ * Lets a tab be heard again after it has been woken. What plays with sound by then, such as an advert that took its time, nobody has asked for. So it is
+ * stopped, and the tab stays silent a little longer, in case something else comes after that. But not for ever, because not everything can be stopped.
+ * @param {number} tries how often to look for something
+ */
+async function unhushCalmly(tab, tries) {
+  const mine = hushed.get(tab.id), isLoud = tries > 0 && ((await run(tab, { allFrames: true }, stopSounds, 2)).some(f => f.result) || (await chrome.tabs.get(tab.id).catch(() => null))?.audible);
+  if (hushed.get(tab.id) !== mine) return; // the user has done something in the meantime, or it is being woken once more
+  if (isLoud) hushed.set(tab.id, setTimeout(unhushCalmly, 2500, tab, tries - 1)); else unhush(tab.id);
+}
+
+/**
  * Has a page load what it only loads when needed. That starts its players for a moment, which nobody should hear.
  * @param {object} page the one in the tab when the search began. Once there is another, or the user does something, it ends
  */
@@ -799,21 +810,23 @@ async function wakeUp(tab, page) {
   let isOver = () => pages.get(tab.id) !== page || page.isTheirs;
   const over = Promise.race([page.left, new Promise(r => { page.giveBack = r; })]).then(() => { isOver = () => true; });
   if ((await chrome.tabs.get(tab.id)).audible || isOver()) return; // somebody is listening to it
+  let hasBegun = false;
+  const wakeIn = async (target, isNew) => { const [r] = await run(tab, target, wake, 12, 'ISOLATED', [isNew]); if (r?.result !== false) hasBegun = true; };
   try {
     await hush(tab.id);
     watchUser(tab.id);
     // The tab can show the next page already, although the browser hasn't said so yet. Nobody wants that one to scroll by itself.
-    const isAnother = top => !!page.birth && !!top?.birth && top.birth !== page.birth, top = (await framesOf(tab)).get(0);
+    const isAnother = top => !!page.birth && !!top?.birth && top.birth !== page.birth, before = await framesOf(tab), top = before.get(0);
     if (!top || isAnother(top) || isOver()) return;
-    await Promise.race([over, run(tab, top.target, wake, 12)]);
+    await Promise.race([over, wakeIn(top.target, false)]);
     if (isOver()) return;
     // Frames further down only load once the page has been there.
     watchUser(tab.id);
-    const frames = await framesOf(tab);
-    if (!isOver() && !isAnother(frames.get(0))) await Promise.race([over, Promise.all([...frames].filter(([id]) => id).map(([, { target }]) => run(tab, target, wake, 12)))]);
+    const frames = await framesOf(tab), isNew = (id, birth) => !!top.birth && before.get(id)?.birth !== birth;
+    if (!isOver() && !isAnother(frames.get(0))) await Promise.race([over, Promise.all([...frames].filter(([id]) => id).map(([id, { birth, target }]) => wakeIn(target, isNew(id, birth))))]);
   } finally {
     // For another five seconds, players that start late are stopped again.
-    if (isOver()) unhush(tab.id); else if (hushed.has(tab.id)) hushed.set(tab.id, setTimeout(unhush, 5500, tab.id));
+    if (isOver()) unhush(tab.id); else if (hushed.has(tab.id)) hushed.set(tab.id, setTimeout(unhushCalmly, 5500, tab, hasBegun ? 4 : 0));
   }
 }
 

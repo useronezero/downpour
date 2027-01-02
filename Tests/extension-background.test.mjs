@@ -486,6 +486,23 @@ test('the next page doesn’t scroll by itself, even if the browser hasn’t sai
   assert.deepEqual([woken, b.told.filter(m => m.type === 'find').map(m => m.done)], [0, [false, true]]);
 });
 
+test('a tab is heard again after a search, once what that has started is silent', async () => {
+  const real = globalThis.setTimeout, after = async ({ begins = true, plays = 1, sounds = 0, then = () => {} }) => {
+    // Something plays when nobody is looking any more: an advert that can be stopped, and perhaps another one after it, or a sound that can't.
+    const tab = { id: 1, url: page, title: 'A film', windowId: 1 }, did = [], b = await start({ tabs: [tab], runs: async ({ func }) => {
+      if (func.name === 'wake') return [{ frameId: 0, result: begins }];
+      if (func.name === 'stopSounds') { did.push('look'); tab.audible = sounds-- > 0; return [{ frameId: 0, result: false }, { frameId: 7, result: plays-- > 0 }]; }
+      return [{ frameId: 0, documentId: 'a', result: func.name === 'dig' ? { items: [], frames: [] } : func.name === 'digPlayers' ? [] : [page, 5] }];
+    } });
+    globalThis.chrome.tabs.update = async (_, { muted }) => { did.push(muted ? 'mute' : 'unmute'); tab.mutedInfo = { muted, extensionId: 'downpour' }; };
+    globalThis.setTimeout = (f, ms, ...more) => real(f, ms / 20, ...more); // it would take many seconds
+    try { b.fire('menu', { menuItemId: 'find' }, tab); for (let n = 0; n < 50 && !did.length; n++) await sleep(10); await then(b); for (let n = 0; n < 300 && !did.includes('unmute'); n++) await sleep(10); await sleep(200); return did.join(); } finally { globalThis.setTimeout = real; }
+  };
+  assert.equal(await after({ plays: 0 }), 'mute,look,unmute'); assert.equal(await after({}), 'mute,look,look,unmute'); assert.equal(await after({ plays: 2 }), 'mute,look,look,look,unmute');
+  assert.equal(await after({ plays: 0, sounds: 99 }), 'mute,look,look,look,look,unmute', 'not for ever'); assert.equal(await after({ begins: false }), 'mute,unmute', 'what the page does by itself is its own business');
+  assert.equal(await after({ then: async b => { await sleep(100); await b.ask({ type: 'theirs' }); } }), 'mute,unmute', 'what the user does all the more');
+});
+
 test('lets a tab be heard again that an update has left silent', async () => {
   const by = (id, extensionId) => ({ id, url: page, mutedInfo: { muted: true, extensionId } }), b = await start({ tabs: [by(1, 'downpour'), by(2, 'another'), by(3)] }); await sleep(10);
   assert.deepEqual(b.calls, [['update', 1, { muted: false }]]);

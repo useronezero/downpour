@@ -635,8 +635,10 @@ export function digPlayers() {
  * Makes a page show what it only loads when needed: scrolls through it, and starts its players without sound. Takes at
  * most 6 seconds, and leaves everything as it was. Setting `downpourIsTheirs` ends it early, which content.js does as
  * soon as the user touches the page.
+ * @param {boolean} isNew for a frame that has only come because of this, with whatever plays in it already
+ * @returns whether something was started or pressed. What that leads to can take a while, see `stopSounds`
  */
-export async function wake() {
+export async function wake(isNew) {
   const end = performance.now() + 5500, left = () => end - performance.now();
   const rest = ms => new Promise(done => setTimeout(done, Math.max(0, Math.min(ms, left()))));
   /** Also looks inside open shadow roots. */
@@ -651,12 +653,12 @@ export async function wake() {
   const isAd = el => !!el.closest('ins, [id*="google_ads" i], [class*="advert" i], [class*="sponsor" i], [class~="ad" i], [class~="ads" i], [data-ad], [data-ad-slot]');
 
   // As soon as the user does something, the page is theirs again.
-  let isTheirs = false, isPressed = false;
+  let isTheirs = false, isPressed = false, clicks = [];
   const signs = ['wheel', 'touchstart', 'pointerdown', 'keydown'], sign = e => { if (e.isTrusted) { isTheirs = true; if (e.type !== 'wheel') isPressed = true; } };
   for (const name of signs) addEventListener(name, sign, { capture: true, passive: true });
   const isOver = () => isTheirs || globalThis.downpourIsTheirs || left() <= 0;
 
-  const playing = new Set(all('video, audio').filter(p => !p.paused)), before = new Map();
+  const playing = globalThis.downpourPlayed = new WeakSet(isNew ? [] : all('video, audio').filter(p => !p.paused)), before = new Map();
   function adopt(player) { before.set(player, { time: player.currentTime, muted: player.muted, volume: player.volume }); player.muted = true; }
   function start() {
     for (const player of all('video, audio').slice(0, 40)) {
@@ -714,14 +716,17 @@ export async function wake() {
     const moved = mark?.isConnected ? mark.getBoundingClientRect().top - height : 0;
     if (Math.abs(moved) > 1 && !isTheirs && !globalThis.downpourIsTheirs) scrollBy({ top: moved, behavior: 'instant' });
   }
-  /** Players that load for a while can start by themselves later on. */
-  const hush = e => { if (before.has(e.target) && !isPressed) e.target.pause(); };
+  const hasBegun = () => !!isNew || before.size > 0 || clicks.length > 0;
+  /** An advert in front of a film has a player of its own, which can take some seconds to come. It is stopped but not muted, because nobody would undo that. */
+  const quieten = p => { if (hasBegun() && !p.paused && !p.muted && p.volume > 0 && !playing.has(p) && !isTheirs && !globalThis.downpourIsTheirs) p.pause(); };
+  /** Players that load for a while can start by themselves later on. Any other may be the user's doing, by way of another frame, and that is known here a moment later. */
+  const hush = e => { if (!before.has(e.target)) setTimeout(quieten, 250, e.target); else if (!isPressed) e.target.pause(); };
 
   try {
     start();
     for (const { el } of places) for (let y = 0, step = Math.max(el.clientHeight * 0.9, el.scrollHeight / 28); y < el.scrollHeight && !isOver() && left() > 2300; y += step) { el.scrollTo({ top: y, behavior: 'instant' }); await rest(80); }
     if (!isOver()) start();
-    let clicks = isOver() ? [] : buttons();
+    if (!isOver()) clicks = buttons();
     // For some seconds after a click of the user, the page may open windows. It mustn't do that because of this.
     while (clicks.length && navigator.userActivation?.isActive && left() > 1200 && !isOver()) await rest(100);
     if (navigator.userActivation?.isActive || isOver()) clicks = [];
@@ -738,11 +743,27 @@ export async function wake() {
       player.volume = was.volume;
       player.muted = was.muted;
     }
+    all('video, audio').forEach(quieten);
+    document.addEventListener('volumechange', hush, true); // an advert can be made as loud as its film, which has its sound back
     goBack();
     document.addEventListener('load', keepPlace, true); // of a picture further up
-    setTimeout(() => { document.removeEventListener('play', hush, true); document.removeEventListener('load', keepPlace, true); for (const name of signs) removeEventListener(name, sign, { capture: true }); }, 5000);
+    setTimeout(() => { for (const type of ['play', 'volumechange']) document.removeEventListener(type, hush, true); document.removeEventListener('load', keepPlace, true); for (const name of signs) removeEventListener(name, sign, { capture: true }); }, 5000);
   }
   // Once more, in case the page has moved in answer to all this.
   await new Promise(done => setTimeout(done, 150));
   if (!isTheirs && !globalThis.downpourIsTheirs) { goBack(); for (const player of before.keys()) if (!player.paused) player.pause(); }
+  return hasBegun();
+}
+
+/**
+ * Stops what plays with sound in a frame, unless it did so before. That is for what `wake` doesn't hear of, such as a player in a frame that has come after it.
+ * @returns whether there was anything
+ */
+export function stopSounds() {
+  const boxes = [document]; let hasFound = false;
+  for (let i = 0, n = 0; i < boxes.length && !globalThis.downpourIsTheirs; i++) {
+    for (const p of boxes[i].querySelectorAll('video, audio')) if (!p.paused && !p.muted && p.volume > 0 && !globalThis.downpourPlayed?.has(p)) { p.pause(); hasFound = true; }
+    for (const el of boxes[i].querySelectorAll('*')) if (++n < 50000 && el.shadowRoot) boxes.push(el.shadowRoot);
+  }
+  return hasFound;
 }

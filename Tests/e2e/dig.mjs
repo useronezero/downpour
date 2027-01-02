@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { dig, digPlayers, wake } from '../../Extension/dig.js';
+import { dig, digPlayers, stopSounds, wake } from '../../Extension/dig.js';
 import * as chromium from './browser.mjs';
 import * as firefox from './firefox.mjs';
 import { sleep, until } from './browser.mjs';
@@ -299,6 +299,13 @@ const lazyPage = `<!doctype html><title>Lazy</title><style>html { scroll-behavio
   theirs.play();
 </script>`;
 
+/** A film whose adverts have players of their own. One comes at once, and one takes its time, together with something silent that the page wants to show. */
+const advertsPage = `<!doctype html><title>Adverts</title><video id=film width=320 height=180></video>${player('real')}<script>
+  const make = (name, more) => { const v = window[name] = document.createElement('video'); Object.assign(v, { src: '/media/' + name + '.wav', volume: 0.01, loop: true, ...more }); document.body.append(v); v.play(); };
+  film.addEventListener('play', () => setTimeout(make, 200, 'early'), { once: true });
+  document.getElementById('real').onclick = () => setTimeout(() => { make('late'); make('silent', { muted: true }); }, 3000);
+</script>`;
+
 /** An embedded player as some simple ones are: without a doctype, and with nothing that could scroll. */
 const oldPage = `<title>Old</title><style>html, body { height: 100%; margin: 0; overflow: hidden }</style><video id=film width=320 height=180></video><script>film.onplay = () => fetch('/late/old.m3u8')</script>`;
 
@@ -319,6 +326,7 @@ const site = http.createServer((req, res) => {
     case '/frame': return send('text/html', `<!doctype html><base href="/frame-files/sub/"><a href="based.zip">b</a><script>fetch('/frame-files/log.m3u8').then(r => r.text())</script>`);
     case '/lazy': return send('text/html', lazyPage);
     case '/article': return send('text/html', articlePage(u.searchParams.has('menus')));
+    case '/adverts': return send('text/html', advertsPage);
     case '/old': return send('text/html', oldPage);
     case '/body': return send('text/html', bodyPage);
     case '/players': return send('text/html', playersPage);
@@ -358,21 +366,21 @@ async function open(where) {
   const url = `${base}${where}${where.includes('?') ? '&' : '?'}test=${++pages}`;
   const page = await browser.page(url);
   /** Runs one of the functions in every frame, as the extension does. Returns what each of them says. */
-  page.run = async (func, { own = false, frames = true } = {}) => {
+  page.run = async (func, { own = false, frames = true, args = [] } = {}) => {
     if (isFirefox) {
       const contexts = []; const collect = list => { for (const c of list) { contexts.push(c.context); if (frames) collect(c.children ?? []); } };
       collect((await browser.call('browsingContext.getTree', { root: page.context })).contexts);
       return Promise.all(contexts.map(async context => {
         // The page may have broken JSON, so what comes from its own world is taken apart here.
         const plain = v => v.type === 'array' ? v.value.map(plain) : v.type === 'object' ? Object.fromEntries(v.value.map(([k, x]) => [k, plain(x)])) : v.value;
-        const r = await browser.call('script.evaluate', { target: { context, ...(own ? {} : { sandbox: 'downpour' }) }, awaitPromise: true, expression: own ? `(${func})()` : `(async () => JSON.stringify(await (${func})()))()` });
+        const r = await browser.call('script.evaluate', { target: { context, ...(own ? {} : { sandbox: 'downpour' }) }, awaitPromise: true, expression: own ? `(${func})()` : `(async () => JSON.stringify(await (${func})(...${JSON.stringify(args)})))()` });
         if (r.type === 'exception') throw new Error(r.exceptionDetails.text);
         return own ? plain(r.result) : r.result.value === undefined ? undefined : JSON.parse(r.result.value);
       }));
     }
     return worker.evaluate(`(async () => {
       const tab = (await chrome.tabs.query({})).find(t => t.url === ${JSON.stringify(url)});
-      return (await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: ${frames} }, world: '${own ? 'MAIN' : 'ISOLATED'}', func: ${[dig, digPlayers, wake].includes(func) ? func.name : `(${func})`} })).map(r => r.result);
+      return (await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: ${frames} }, world: '${own ? 'MAIN' : 'ISOLATED'}', args: ${JSON.stringify(args)}, func: ${[dig, digPlayers, stopSounds, wake].includes(func) ? func.name : `(${func})`} })).map(r => r.result);
     })()`);
   };
   return page;
@@ -448,6 +456,22 @@ Object.assign(tests, {
     const [{ items }] = await page.run(dig, { frames: false });
     assert.deepEqual(items.filter(i => i.url.includes('/late/')).map(i => i.way), ['file', 'file', 'file']);
     return `${ms} ms`;
+  },
+  async 'what begins because of that is stopped, however late it comes'() {
+    const page = await open('/adverts'), state = name => page.evaluate(`window.${name} && [${name}.paused, ${name}.muted].join()`), stopped = name => until(`“${name}” to be stopped`, async () => await state(name) === 'true,false', 8);
+    await page.evaluate(`window.open('about:blank')?.close()`); await until('the click to be spent', () => page.run(() => !navigator.userActivation?.isActive, { frames: false }).then(r => r[0]));
+    const [hasBegun] = await page.run(wake, { frames: false }); assert.ok(!await state('late'), 'it wasn’t late'); assert.deepEqual([await state('film'), await state('early')], ['true,false', 'true,false']);
+    await stopped('late'); assert.equal(await state('silent'), 'false,true', 'nobody hears that'); assert.equal(hasBegun, true);
+    // What the user starts goes on, also if that was in another frame.
+    await page.run(() => { globalThis.downpourIsTheirs = true; }, { frames: false }); await page.evaluate(`make('theirs')`); await sleep(600); assert.equal(await state('theirs'), 'false,false');
+  },
+  async 'without having started anything, it leaves alone what the page does'() {
+    const page = await open('/article'), isPaused = () => page.evaluate('[one, two].map(p => p.paused).join()'), play = name => page.evaluate(`(async () => { const v = window.${name} = document.createElement('video'); Object.assign(v, { src: '/media/${name}.wav', volume: 0.01, loop: true }); document.body.append(v); await v.play(); })()`);
+    await play('one'); const [hasBegun] = await page.run(wake, { frames: false }); await play('two'); await sleep(600); assert.equal(await isPaused(), 'false,false'); assert.equal(hasBegun, false);
+    // But if the tab is to be heard again and something else was started elsewhere, only what was there before may go on.
+    assert.deepEqual([await page.run(stopSounds, { frames: false }), await isPaused(), await page.run(stopSounds, { frames: false })], [[true], 'false,true', [false]]);
+    // In a frame that has only come because of all this, nothing was there before.
+    await page.run(wake, { frames: false, args: [true] }); assert.equal(await isPaused(), 'true,true');
   },
   async 'pages that scroll in another way, or not at all'() {
     const old = await open('/old'); assert.equal(await old.evaluate('document.scrollingElement'), null); await old.run(wake, { frames: false }); assert.ok(asked.includes('/late/old.m3u8'), 'its player was left asleep');
