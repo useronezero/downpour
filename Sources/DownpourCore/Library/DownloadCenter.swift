@@ -402,7 +402,10 @@ public final class DownloadCenter {
     private func isWellUnderWay(_ d: Download, stops: Bool) -> Bool {
         if case .cannotWrite? = d.record.error { return false }
         if d.lacksRoom != nil { return false }
-        return d.resumable == false ? d.isRunning && !stops : d.received > min(d.record.source == nil ? 500_000_000 : 50_000_000, (d.total ?? .max) / 10)
+        if d.resumable == false { return d.isRunning && !stops }
+        // Otherwise this disk would need room for all of it as well, and whether there is enough on the other one would only show in the end.
+        let tenth = d.total.map { $0 / 10 }
+        return d.received > (d.record.source == nil ? tenth ?? 500_000_000 : min(50_000_000, tenth ?? .max))
     }
 
     /// Finishing on another disk would mean copying the whole file at the end, so it goes there now.

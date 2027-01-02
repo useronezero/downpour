@@ -1619,6 +1619,16 @@ final class CenterTests: XCTestCase {
         try await wait { early.status == .queued && early.live.phase == .stopped }
         XCTAssertEqual(early.record.part.path, "/dev/early.zip.downpour"); XCTAssertEqual(early.received, 0)
 
+        // Nor is it much of a very large one, and there may only be room for that over there.
+        for (received, stays) in [(Int64(600_000_000), false), (7_000_000_000, true)] {
+            let large = c.add(.init(request: RequestSpec(url: server.url)), provisional: true), part = large.record.part
+            (large.record.received, large.record.total) = (received, 60_000_000_000)
+            c.confirm(large, name: "large.zip", folder: other, later: true)
+            try await wait { large.status == .queued }
+            XCTAssertEqual(large.record.part.path, stays ? part.path : "/dev/large.zip.downpour"); XCTAssertEqual(large.received, stays ? received : 0)
+            c.remove([large], deleteFiles: false)
+        }
+
         c.move(late, to: elsewhere)
         server.speed = 0
         c.startNow(late)
