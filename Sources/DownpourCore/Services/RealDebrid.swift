@@ -150,7 +150,7 @@ struct RealDebrid: LinkService {
             (work.stage, work.share) = (.finishing, nil)
             if let later { return .working(ticket: later, work) }
             guard !links.isEmpty else { throw noFiles }
-            return .ready(ticket: ticket, await ready(links, chosen, one?.address, name, ticket))
+            return .ready(ticket: ticket, await ready(links, chosen, one?.address, name, ticket), of: isShort ? chosen : [])
         case "magnet_error", "error", "dead": throw ServiceProblem(.gone)
         case "virus": throw ServiceProblem(.gone, "Real-Debrid has found a virus in this torrent.")
         // Until it has found out more, each of them is called "Magnet".
@@ -168,7 +168,7 @@ struct RealDebrid: LinkService {
     }
 
     /// It packs what nobody can play, sometimes even if that is a single file.
-    private static func isArchive(_ file: RemoteFile, of chosen: [RemoteFile]) -> Bool {
+    static func isArchive(_ file: RemoteFile, of chosen: [RemoteFile]) -> Bool {
         func name(_ f: RemoteFile) -> String { (f.path as NSString).lastPathComponent.lowercased() }
         return ["rar", "zip"].contains((name(file) as NSString).pathExtension) && !chosen.contains { name($0) == name(file) }
     }

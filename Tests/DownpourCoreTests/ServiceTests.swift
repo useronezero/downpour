@@ -127,7 +127,7 @@ final class ServiceTests: XCTestCase {
         do { let got = try await body(); XCTFail("\(name): no problem, but \(got)", line: line) } catch let p as ServiceProblem { return p } catch { XCTFail("\(name): \(error)", line: line) }
         return nil
     }
-    private func files(_ answer: ServiceAnswer, line: UInt = #line) -> [RemoteFile] { if case .ready(_, let files) = answer { return files } else { XCTFail("not ready: \(answer)", line: line); return [] } }
+    private func files(_ answer: ServiceAnswer, line: UInt = #line) -> [RemoteFile] { if case .ready(_, let files, _) = answer { return files } else { XCTFail("not ready: \(answer)", line: line); return [] } }
     private func work(_ answer: ServiceAnswer, line: UInt = #line) -> (ticket: String, ServiceAnswer.Work) { if case .working(let t, let w) = answer { return (t, w) } else { XCTFail("not busy: \(answer)", line: line); return ("", .init(stage: .stalled)) } }
     /// As it comes back from the list of downloads when the app has been started again. Addresses don't last that long.
     private func saved(_ file: RemoteFile) throws -> RemoteFile { var f = try JSONDecoder().decode(RemoteFile.self, from: JSONEncoder().encode(file)); f.address = nil; return f }
@@ -842,7 +842,14 @@ final class ServiceTests: XCTestCase {
         desk.prepare("GET /torrents/info/1", info(#""https://real-debrid.com/d/A","https://real-debrid.com/d/B""#))
         let more = work(try await rd.look(atTorrent: "torrent=1&short=\(now - 200)&had=1")).ticket
         expect(work(try await rd.look(atTorrent: more)).ticket, more)
-        expect(files(try await rd.look(atTorrent: "torrent=1&short=\(now - 61)&had=2")).count, 2)
+        guard case .ready(_, let there, let all) = try await rd.look(atTorrent: "torrent=1&short=\(now - 61)&had=2") else { return XCTFail("still waiting") }
+        XCTAssertEqual([there.count, all.count], [2, 3])
+        // A file that is there without an address is missing. One that nobody wanted isn't.
+        for (share, count) in [(100, 2), (0, 0)] {
+            let (dl, _) = try ask(.debridLink, ["GET /seedbox/list": [.init(stringLiteral: #"{"success":true,"value":[{"id":"1","name":"Rain","status":100,"downloadPercent":100,"files":[{"id":"1-1","name":"a.mkv","size":5,"downloadUrl":"https://x.com/a","downloadPercent":100},{"id":"1-2","name":"b.mkv","size":5,"downloadUrl":"","downloadPercent":\#(share)}]}]}"#)]])
+            guard case .ready(_, let there, let all) = try await dl.look(atTorrent: "torrent=1") else { return XCTFail("still waiting") }
+            XCTAssertEqual([there.count, all.count], [1, count])
+        }
     }
 
     func testTorrentsOfDebridLink() async throws {
@@ -1124,7 +1131,7 @@ final class ServiceTests: XCTestCase {
             // And in the address of a file.
             let bad = "https://x.com/f?token=\(key)"
             for (question, _) in calls { desk.prepare(question, .init(stringLiteral: #"{"status":"success","success":true,"error":null,"download":"\#(bad)","filename":"a","data":{"link":"\#(bad)","filename":"a"},"value":{"id":"1","name":"a","downloadUrl":"\#(bad)"},"content":[{"path":"a","link":"\#(bad)"}]}"#)) }
-            if case .ready(_, let files)? = try? await c.open(link, password: nil) { XCTAssertFalse("\(files)".contains(key), "\(id)") }
+            if case .ready(_, let files, _)? = try? await c.open(link, password: nil) { XCTAssertFalse("\(files)".contains(key), "\(id)") }
             XCTAssertFalse(desk.questions.isEmpty)
             XCTAssertTrue(desk.questions.allSatisfy { q in !q.query.contains(key) && !q.path.contains(key) && !q.body.contains(key) && q.headers.allSatisfy { $0.key == "authorization" || !$0.value.contains(key) } }, "\(id)")
         }
@@ -1269,7 +1276,7 @@ final class ServiceTests: XCTestCase {
                         fine += 1
                         var files: [RemoteFile] = []
                         switch got as? ServiceAnswer {
-                        case .ready(_, let list), .choice(_, let list): files = list
+                        case .ready(_, let list, _), .choice(_, let list): files = list
                         case .working(_, let work):
                             XCTAssertTrue((2...3600).contains(work.pause), reply)
                             XCTAssertTrue(work.share.map { (0...1).contains($0) } ?? true, reply)
@@ -1308,7 +1315,7 @@ final class ServiceTests: XCTestCase {
         var answer = first
         for _ in 0..<40 {
             switch answer {
-            case .ready(_, let files): return files
+            case .ready(_, let files, _): return files
             case .choice(let ticket, let files): try await c.choose(files.filter { wanted?.contains($0.path) ?? true }.map(\.id), of: ticket); answer = try await again(ticket)
             case .working(let ticket, let work): try await Task.sleep(for: .seconds(min(work.pause, 2))); answer = try await again(ticket)
             }

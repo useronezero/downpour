@@ -18,6 +18,8 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
         var name: String?
         var size: Int64?
         var files: [RemoteFile] = []
+        /// What there should be, if the service hasn't got all of it.
+        var all: [RemoteFile]?
         /// The service knows which files the user wants. Whatever it has ready then is what they have asked for, even if it has
         /// packed several into one.
         var isTold: Bool?
@@ -215,9 +217,9 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
             try Task.checkCancellation()
             var ticket = "", pause = 0.0
             switch answer {
-            case .ready(let t, let files):
+            case .ready(let t, let files, let all):
                 guard !files.isEmpty else { throw ServiceProblem(.gone) }
-                note.ticket = t
+                (note.ticket, note.all) = (t, all)
                 learn(files, called: note.name)
                 return files
             case .choice(let t, let files):
@@ -325,6 +327,7 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
         // A service that never asks which files are wanted has all of them.
         if note.files.count > 1 { try await untilDecided() }
         let files = try chosen(from: note.files, isTold: note.isTold == true), top = files.count > 1 ? Self.commonFolder(files.map(\.path)) : nil
+        let all = note.all ?? [], missing = ((try? chosen(from: all, isTold: note.isTold == true).count) ?? 0) - files.count
         var taken = Set<String>()
         var targets = files.map { f -> URL in
             // The path is from outside, so each part of it is made safe.
@@ -365,6 +368,10 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
             guard let own = try? String(contentsOf: name(targets[n]), encoding: .utf8) else { continue }
             let place = FileNaming.unique(own, in: targets[n].deletingLastPathComponent())
             if (try? FileManager.default.moveItem(at: targets[n], to: place)) != nil { targets[n] = place }
+        }
+        // If the service has packed some of it, nobody can tell from the number.
+        if missing > 0, !targets.contains(where: { RealDebrid.isArchive(RemoteFile(id: "", path: $0.lastPathComponent, size: nil), of: all) }) {
+            lock.withLock { remark = (missing == 1 ? "One file is missing. \(client.id.name) didn’t have it." : "\(missing) files are missing. \(client.id.name) didn’t have them.") }
         }
         return files.count == 1 ? targets[0] : folder
     }

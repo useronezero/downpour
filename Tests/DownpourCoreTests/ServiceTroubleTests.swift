@@ -113,7 +113,7 @@ private final class Played: LinkService, @unchecked Sendable {
 final class ServiceTroubleTests: XCTestCase {
     private var home: URL!
     private var service: Played!
-    private let link = URL(string: "https://www.hoster.test/file/abc123")!
+    private let link = URL(string: "https://www.hoster.test/file/abc123")!, magnet = URL(string: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Rain")!
 
     override func setUp() async throws {
         home = FileManager.default.temporaryDirectory.appendingPathComponent("trouble-\(UUID().uuidString)")
@@ -133,6 +133,25 @@ final class ServiceTroubleTests: XCTestCase {
         try await until { !c.desk.services(for: self.link).isEmpty }
         return c
     }
+    /// One of the real ones, at a server that says what a test wants.
+    private func center(_ id: ServiceID, at api: JSONServer) -> DownloadCenter {
+        let c = DownloadCenter(home: support, desk: ServiceDesk(home: support) { _ in api.url })
+        c.settings.folder = home.appendingPathComponent("Downloads").path
+        c.settings.sortByCategory = false
+        c.settings.services = [ServiceChoice(id, isOn: true)]
+        c.serviceKey = { _ in "key" }
+        return c
+    }
+    /// A torrent that a service has been busy with for a while.
+    /// - Parameter files: those that the user wants.
+    private func torrent(_ note: String, files: [String]? = nil, in c: DownloadCenter) throws -> Download {
+        let d = c.add(.init(request: RequestSpec(url: magnet)))
+        if case .service(var order) = d.record.source { order.files = files; d.record.source = .service(order: order) }
+        try FileManager.default.createDirectory(at: d.record.part, withIntermediateDirectories: true)
+        try Data(note.utf8).write(to: d.record.part.appendingPathComponent("service.json"))
+        return d
+    }
+    private func inside(_ d: Download) -> [String] { ((try? FileManager.default.subpathsOfDirectory(atPath: d.record.file.path)) ?? []).filter { ($0 as NSString).pathExtension != "" }.sorted() }
     private func until(_ seconds: Double = 40, _ test: @escaping () -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
         let end = Date().addingTimeInterval(seconds)
         while !test() { if Date() > end { XCTFail("timed out", file: file, line: line); throw CancellationError() }; try await Task.sleep(for: .milliseconds(20)) }
@@ -384,6 +403,52 @@ final class ServiceTroubleTests: XCTestCase {
         try await until { self.isOver(e) }
         XCTAssertEqual(e.status, .finished)
         XCTAssertEqual(service.calls.filter { $0 == "add magnet" }.count, 1, "in the user's list at the service it is there twice now: \(service.calls)")
+    }
+
+    /// The service calls a torrent finished, but has fewer links than files. What there is arrives, and the user hears about the rest.
+    func testFilesThatAServiceDoesNotHave() async throws {
+        let body = Self.noise(50_000, 1), server = try FlexServer { FlexServer.file(body, $0) }, before = Int(Date().timeIntervalSince1970) - 100
+        let all = ["1.mkv", "2.mkv", "Extras/3.mkv", "Extras/4.mkv"]
+        var links: [String] = []
+        let realDebrid = try JSONServer { path, form in
+            switch path {
+            case "/torrents/info/T1": return ["id": "T1", "filename": "Rain", "original_filename": "Rain", "status": "downloaded", "files": all.enumerated().map { ["id": $0 + 1, "path": "/" + $1, "bytes": body.count, "selected": 1] as [String: Any] }, "links": links.map { "https://real-debrid.com/d/" + $0 }] as [String: Any]
+            case "/unrestrict/link": let name = form["link"]!.split(separator: "/").last!; return ["filename": name, "filesize": body.count, "chunks": 4, "download": server.url("/\(name)").absoluteString] as [String: Any]
+            default: return nil
+            }
+        }
+        let c = center(.realDebrid, at: realDebrid)
+        for (there, note) in [(["1.mkv", "3.mkv"], "2 files are missing. Real-Debrid didn’t have them."), (["1.mkv", "2.mkv", "4.mkv"], "One file is missing. Real-Debrid didn’t have it."),
+                              // Here it has packed some of them, so nothing is missing.
+                              (["1.mkv", "Rain.rar"], nil), (["1.mkv", "2.mkv", "3.mkv", "4.mkv"], nil)] as [([String], String?)] {
+            links = there
+            let d = try torrent(#"{"service":"real-debrid","ticket":"torrent=T1&short=\#(before)","files":[]}"#, in: c); c.begin(d)
+            try await until { self.isOver(d) }
+            XCTAssertEqual(d.status, .finished, "\(String(describing: d.record.error))")
+            XCTAssertEqual(inside(d).map { ($0 as NSString).lastPathComponent }.sorted(), there.sorted()); XCTAssertEqual(d.record.note, note)
+        }
+    }
+
+    /// AllDebrid says which ones it doesn't have. Nobody misses one that they didn't want.
+    func testFilesThatAllDebridDoesNotHave() async throws {
+        let body = Self.noise(50_000, 1), server = try FlexServer { FlexServer.file(body, $0) }, before = Int(Date().timeIntervalSince1970) - 100
+        let tree = [["n": "1.mkv", "s": body.count, "l": "https://alldebrid.com/f/1.mkv"], ["n": "2.mkv", "s": body.count, "l": "https://alldebrid.com/f/2.mkv"], ["n": "3.mkv", "s": body.count]] as [[String: Any]]
+        let api = try JSONServer { path, form in
+            switch path {
+            case "/v4.1/magnet/status": return ["status": "success", "data": ["magnets": ["id": 1, "filename": "Rain", "size": 5, "statusCode": 4]]]
+            case "/v4/magnet/files": return ["status": "success", "data": ["magnets": [["id": "1", "files": tree]]]]
+            case "/v4/link/unlock": let name = form["link"]!.split(separator: "/").last!; return ["status": "success", "data": ["link": server.url("/\(name)").absoluteString, "filename": name, "filesize": body.count] as [String: Any]]
+            default: return nil
+            }
+        }
+        let c = center(.allDebrid, at: api)
+        for (wanted, there, note) in [(nil, ["1.mkv", "2.mkv"], "One file is missing. AllDebrid didn’t have it."), (["Rain/2.mkv", "Rain/3.mkv"], [], "One file is missing. AllDebrid didn’t have it."), (["Rain/1.mkv", "Rain/2.mkv"], ["1.mkv", "2.mkv"], nil)] as [([String]?, [String], String?)] {
+            let d = try torrent(#"{"service":"alldebrid","ticket":"torrent=1&short=\#(before)","files":[]}"#, files: wanted, in: c); c.begin(d)
+            try await until { self.isOver(d) }
+            XCTAssertEqual(d.status, .finished, "\(String(describing: d.record.error))")
+            // One that is alone needs no folder.
+            XCTAssertEqual(inside(d), there); XCTAssertEqual(d.record.note, note)
+        }
     }
 
     // MARK: Staying awake

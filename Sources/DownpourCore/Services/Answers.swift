@@ -132,7 +132,7 @@ extension LinkService {
             try await Task.sleep(for: .seconds(work.pause))
             answer = try await again(ticket)
         }
-        guard case .ready(_, let files) = answer else { throw ServiceProblem(.later) }
+        guard case .ready(_, let files, _) = answer else { throw ServiceProblem(.later) }
         return files
     }
 

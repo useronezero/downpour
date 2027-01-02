@@ -121,7 +121,8 @@ struct DebridLink: LinkService {
         if all["wait"].flag == true, !files.isEmpty { return .choice(ticket: t.text, files) }
         if isDone(all) {
             let ready = files.filter { $0.address != nil }
-            if !ready.isEmpty { return .ready(ticket: t.text, ready) }
+            // One that stays at 0 isn't missing.
+            if !ready.isEmpty { return .ready(ticket: t.text, ready, of: ready.count == files.count || shares(all["files"]).contains(0) ? [] : files) }
             guard let later = patience(t.text, has: 0) else { throw noFiles }
             return .working(ticket: later, work(all, t["name"]))
         }

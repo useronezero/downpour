@@ -96,7 +96,8 @@ enum ServiceAnswer: Equatable, Sendable {
     case working(ticket: String, Work)
     /// It wants to know which files to fetch.
     case choice(ticket: String, [RemoteFile])
-    case ready(ticket: String, [RemoteFile])
+    /// - Parameter all: what there should be, if it hasn't got all of that.
+    case ready(ticket: String, [RemoteFile], of: [RemoteFile] = [])
 
     struct Work: Equatable, Sendable {
         enum Stage: Equatable, Sendable { case looking, queued, fetching, stalled, finishing }
