@@ -201,7 +201,8 @@ public struct ProxySettings: Codable, Equatable, Sendable {
     var dictionary: [AnyHashable: Any] {
         switch kind {
         case .http:
-            return ["HTTPEnable": 1, "HTTPProxy": host, "HTTPPort": port, "HTTPSEnable": 1, "HTTPSProxy": host, "HTTPSPort": port]
+            // A proxy on another computer would look for what is on this Mac on itself. For the other kind, macOS knows that by itself.
+            return ["HTTPEnable": 1, "HTTPProxy": host, "HTTPPort": port, "HTTPSEnable": 1, "HTTPSProxy": host, "HTTPSPort": port, "ExceptionsList": ["127.0.0.1", "localhost", "::1"]]
         case .socks:
             return ["SOCKSEnable": 1, "SOCKSProxy": host, "SOCKSPort": port]
         }
