@@ -15,10 +15,10 @@ final class TransportTests: XCTestCase {
         try? FileManager.default.removeItem(at: folder)
     }
 
-    private func joined(_ files: Data...) throws -> MP4Film {
+    private func joined(_ files: Data..., turns: [[Int]] = []) throws -> MP4Film {
         let urls = files.indices.map { folder.appendingPathComponent("input\($0)") }
         for (url, data) in zip(urls, files) { try data.write(to: url) }
-        return try MP4Film(Data(contentsOf: MP4Joiner.join(urls, in: folder)))
+        return try MP4Film(Data(contentsOf: MP4Joiner.join(urls, in: folder, turns: Dictionary(uniqueKeysWithValues: zip(urls, turns)))))
     }
     private let silence = MP4Joiner.silence(for: 2)!
 
@@ -121,6 +121,117 @@ final class TransportTests: XCTestCase {
         quiet.sounds = []
         try check(result, [film.cut(0..<5), quiet, film.cut(5..<10)])
         XCTAssertEqual(result.tracks[1].data.count { $0 == silence }, 152, accuracy: 2) // its last pictures are shown a little later
+    }
+
+    /// A playlist with a piece for every second. Nil is a place where it says that something else begins.
+    private func replies(_ name: String, _ pieces: [Data?], lost: Int? = nil) -> [String: PageServer.Reply] {
+        var all: [String: PageServer.Reply] = [:], list = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n"
+        for (n, piece) in pieces.enumerated() {
+            guard let piece else { list += "#EXT-X-DISCONTINUITY\n"; continue }
+            list += "#EXTINF:1,\n\(n).ts\n"
+            if n != lost { all["/\(name)/\(n).ts"] = .init(type: "video/mp2t", body: piece) }
+        }
+        all["/\(name)/list.m3u8"] = .init(type: "application/vnd.apple.mpegurl", body: Data((list + "#EXT-X-ENDLIST\n").utf8))
+        return all
+    }
+    private func fetch(_ server: PageServer, _ name: String, sound: String? = nil, into work: String? = nil) async throws -> MP4Film {
+        func list(_ name: String) -> URL { server.base.appendingPathComponent(name + "/list.m3u8") }
+        return try await MP4Film(Data(contentsOf: StreamDownload(spec: RequestSpec(url: list(name)), source: .hls(playlist: list(name), audio: sound.map(list)), work: folder.appendingPathComponent(work ?? name)).run()))
+    }
+
+    /// An advert comes early in the film, and after it the film's clock is a few seconds ahead of the advert's. That looks as if a piece were missing. Only the playlist says
+    /// that something else begins there.
+    func testAnEarlyAdvert() async throws {
+        let film = Clip(seconds: 10, seed: 6), advert = Clip(seconds: 3, seed: 5), parts = [film.cut(0..<5), advert, film.cut(5..<10)]
+        /// How each second of it is packed. All of them have the same numbers, and the clock is that of the film or that of the advert.
+        func pieces(_ clip: Clip, _ range: Range<Int>, _ pack: (Clip, Int64) -> Data) -> [Data?] { range.map { pack(clip.cut($0..<$0 + 1), 90_000 * Int64($0 + 1)) } }
+        func stitched(_ pack: (Clip, Int64) -> Data) -> [Data?] { pieces(film, 0..<5, pack) + [nil] + pieces(advert, 0..<3, pack) + [nil] + pieces(film, 5..<10, pack) }
+        func packed(_ clip: Clip, _ clock: Int64, _ hasPicture: Bool, _ hasSound: Bool) -> Data { var shape = Clip.Shape(); shape.clock = clock; return clip.packed(shape, hasPicture: hasPicture, hasSound: hasSound) }
+        let whole = stitched { packed($0, $1, true, true) }, eye = stitched { packed($0, $1, true, false) }, ear = stitched { packed($0, $1, false, true) }, loose = stitched { $0.loose($1) }
+        // Where the clock just goes on, such a place doesn't mean anything.
+        let plain = pieces(film, 0..<10) { packed($0, $1, true, true) }, marked: [Data?] = plain.flatMap { [nil, $0] }
+        var all = replies("both", whole)
+        for (name, list) in [("picture", eye), ("sound", ear), ("loose", loose), ("plain", plain), ("marked", marked)] { all.merge(replies(name, list)) { a, _ in a } }
+        all.merge(replies("lost", whole, lost: 2)) { a, _ in a }
+        let server = try PageServer(all)
+        async let both = fetch(server, "both"), lost = fetch(server, "lost"), apart = fetch(server, "picture", sound: "sound", into: "apart")
+        async let tagged = fetch(server, "picture", sound: "loose", into: "tagged"), a = fetch(server, "plain"), b = fetch(server, "marked")
+        try await check(both, parts, "both in one")
+        try await check(apart, parts, "picture and sound apart")
+        try await check(tagged, parts, "sound that says when it plays")
+        // What comes before the advert is shorter on the disk than in the playlist. The gap stays where it was.
+        var gap = parts
+        gap[0].pictures.removeAll { $0.piece == 2 }; gap[0].sounds.removeAll { $0.time / 90_000 == 2 }
+        try await check(lost, gap, "a piece isn’t there any more")
+        let (one, other) = try await (a, b)
+        XCTAssertEqual(one.tracks.map(\.data), other.tracks.map(\.data)); XCTAssertEqual(one.tracks.map(\.shown), other.tracks.map(\.shown))
+        // Everything had been fetched, and then somebody quit.
+        try await check(fetch(server, "both"), parts, "the next day")
+    }
+
+    /// Clips one after the other, each with a clock of its own, and where each of them begins.
+    private func stitched(_ clips: [Clip], _ clocks: [Double], hasPicture: Bool = true, hasSound: Bool = true, _ change: (inout Clip.Shape) -> Void = { _ in }) -> (data: Data, turns: [Int]) {
+        var stream = Packer(), turns: [Int] = []
+        for (clip, clock) in zip(clips, clocks) {
+            var shape = Clip.Shape()
+            shape.clock = Int64(clock * 90_000)
+            change(&shape)
+            if !stream.data.isEmpty { turns.append(stream.data.count) }
+            clip.pack(shape, hasPicture: hasPicture, hasSound: hasSound, into: &stream)
+        }
+        return (stream.data, turns)
+    }
+    /// The same with sound in pieces of its own. Only the first second of a clip has a tag.
+    private func loose(_ clips: [Clip], _ clocks: [Double]) -> (data: Data, turns: [Int]) {
+        var all = Data(), turns: [Int] = []
+        for (clip, clock) in zip(clips, clocks) {
+            if !all.isEmpty { turns.append(all.count) }
+            all += clip.cut(0..<1).loose(Int64(clock * 90_000)) + clip.cut(1..<10).loose(nil)
+        }
+        return (all, turns)
+    }
+
+    /// However far the clock jumps at a place that the playlist has named, what comes there follows right after what was before.
+    func testAnotherClockAtATurn() throws {
+        let film = Clip(seconds: 8, seed: 6), parts = [film.cut(0..<4), Clip(seconds: 3, seed: 5), film.cut(4..<8)]
+        for jump in [-0.8, 0.7, 2, 11, 19.5, 600] {
+            let clocks = [10, 2, 5 + jump], both = stitched(parts, clocks), eye = stitched(parts, clocks, hasSound: false), ear = stitched(parts, clocks, hasPicture: false), tagged = loose(parts, clocks)
+            try check(joined(both.data, turns: [both.turns]), parts, "\(jump) s, both in one")
+            try check(joined(eye.data, ear.data, turns: [eye.turns, ear.turns]), parts, "\(jump) s, apart")
+            try check(joined(eye.data, tagged.data, turns: [eye.turns, tagged.turns]), parts, "\(jump) s, sound that says when it plays")
+            // If only one of them knows, both go by their clocks, as if nobody had said anything. They have to stay together.
+            let one = try joined(eye.data, ear.data, turns: [eye.turns]), none = try joined(eye.data, ear.data)
+            XCTAssertEqual(one.tracks.map(\.shown), none.tracks.map(\.shown), "\(jump) s")
+        }
+    }
+
+    /// The playlist can name places where the clock just goes on, and nothing may move there. Not even if the pictures or the sound come in large steps.
+    func testATurnThatIsNone() throws {
+        var slides = Clip(seconds: 8)
+        slides.pictures = slides.pictures.filter(\.isKey)
+        for i in slides.pictures.indices { slides.pictures[i].shown = slides.pictures[i].time }
+        for clip in [Clip(seconds: 8), slides] {
+            let parts = [0..<2, 2..<3, 3..<8].map(clip.cut), clocks = [5, 7, 8.0], large: (inout Clip.Shape) -> Void = { $0.perPacket = 40 }
+            let both = stitched(parts, clocks, large), eye = stitched(parts, clocks, hasSound: false), ear = stitched(parts, clocks, hasPicture: false, large), tagged = loose(parts, clocks)
+            XCTAssertEqual(try joined(both.data, turns: [both.turns]).tracks.map(\.shown), try joined(both.data).tracks.map(\.shown))
+            for sound in [ear, tagged] { XCTAssertEqual(try joined(eye.data, sound.data, turns: [eye.turns, sound.turns]).tracks.map(\.shown), try joined(eye.data, sound.data).tracks.map(\.shown)) }
+            // A piece of the picture is missing right there, and the sound goes on. So that is a gap after all.
+            let hole = stitched([parts[0], parts[2]], [5, 8], hasSound: false), film = try joined(hole.data, ear.data, turns: [hole.turns, [ear.turns[1]]])
+            XCTAssertEqual(film.tracks.map(\.shown), try joined(hole.data, ear.data).tracks.map(\.shown))
+            XCTAssertEqual(film.tracks[1].data, clip.sounds.map(\.data))
+        }
+    }
+
+    /// Sound in pieces of its own tells the time only once for each of them, and they can be long. What counts is when a piece ends, not when it has begun.
+    func testSoundInLongPieces() throws {
+        let advert = Clip(seconds: 4, seed: 5), film = Clip(seconds: 8, seed: 6)
+        // An advert of a single piece, and then the clock begins anew.
+        let front = [advert, film.cut(0..<4), film.cut(4..<8)]
+        try check(joined(stitched(front, [1, 1, 5], hasSound: false).data, loose(front, [1, 1, 5]).data), [advert, film])
+        // A long hole stays a hole, in both of them.
+        let halves = [film.cut(0..<4), film.cut(4..<8)], eye = stitched(halves, [1, 23], hasSound: false), apart = try joined(eye.data, loose(halves, [1, 23]).data), both = try joined(stitched(halves, [1, 23]).data)
+        XCTAssertEqual(apart.tracks[0].shown, both.tracks[0].shown)
+        XCTAssertEqual(apart.tracks[1].shown.last!, both.tracks[1].shown.last!, accuracy: 0.0113)
     }
 
     /// A loop hardly ever has a whole number of moments of sound. What is too much or too little adds up, and after an hour

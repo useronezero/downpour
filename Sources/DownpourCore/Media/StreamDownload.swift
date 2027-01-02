@@ -212,7 +212,7 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
         announce()
         if case .zip(let entries) = source { return try unpack(entries, files, plan) }
         lock.withLock { phase = .processing("Joining video") }
-        let film = try await Muxer.mux(zip(files, plan.tracks).map { .init(url: $0, container: $1.container, isVideo: $1.isVideo) }, in: work, soundOnly: plan.isSoundOnly) { [self] text in lock.withLock { note = [note, text].compactMap { $0 }.joined(separator: " ") } }
+        let film = try await Muxer.mux(zip(files, plan.tracks).map { .init(url: $0, container: $1.container, isVideo: $1.isVideo, turns: PieceDownload.turns(in: $0, of: $1, work)) }, in: work, soundOnly: plan.isSoundOnly) { [self] text in lock.withLock { note = [note, text].compactMap { $0 }.joined(separator: " ") } }
         // Where only the pictures and the sound were encrypted, everything around them looks right, whatever the key was.
         var closed: [(at: Double, lasts: Double)] = []
         for track in plan.tracks { _ = track.parts?.reduce(0.0) { if $1.key?.method.isInside == true { closed.append(($0, $1.duration)) }; return $0 + $1.duration } }

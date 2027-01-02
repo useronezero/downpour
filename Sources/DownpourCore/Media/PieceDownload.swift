@@ -128,6 +128,19 @@ final class PieceDownload: PartJob, @unchecked Sendable {
         return "\(tracks[t].container) \(parts[t].count) " + hash.finalize().prefix(8).map { String(format: "%02x", $0) }.joined()
     }
 
+    /// Where in the finished file of a track something else begins, according to the playlist. A piece that was lost doesn't take up any room.
+    static func turns(in file: URL, of track: StreamPlan.Track, _ work: URL) -> [Int] {
+        guard let parts = track.parts, parts.contains(where: \.isTurn), let noted = try? String(contentsOf: work.appendingPathComponent(track.name + ".ledger"), encoding: .utf8) else { return [] }
+        let sizes = noted.split(separator: "\n").dropFirst().map { max(0, Int64($0) ?? 0) }
+        guard sizes.count == parts.count, sizes.reduce(0, { $0.plus($1) }) == size(file) else { return [] }
+        var end: Int64 = 0, turns: [Int] = []
+        for (part, size) in zip(parts, sizes) {
+            if part.isTurn, end > 0 { turns.append(Int(end)) }
+            end += size
+        }
+        return turns
+    }
+
     /// Finds out what an earlier run has left behind.
     private func restore() throws {
         var found: [[Piece]] = []

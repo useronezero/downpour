@@ -15,14 +15,21 @@ enum MP4Joiner {
     /// - Parameters:
     ///   - inputs: one file with everything, or one with the picture and one with the sound.
     ///   - soundOnly: leaves out the picture.
+    ///   - turns: the places in these files where the playlist says that something else begins, such as an advert.
     ///   - say: gets a sentence for the user if something is missing.
     /// - Returns: the new file, in the folder `work`.
-    static func join(_ inputs: [URL], in work: URL, soundOnly: Bool = false, say: (String) -> Void = { _ in }) throws -> URL {
+    static func join(_ inputs: [URL], in work: URL, soundOnly: Bool = false, turns: [URL: [Int]] = [:], say: (String) -> Void = { _ in }) throws -> URL {
         func isStream(_ url: URL) -> Bool { Muxer.container(of: url) != "mp4" }
-        func open(_ url: URL, _ isPicture: Bool) throws -> Track? {
-            try isStream(url) ? StreamTrack.open(url, only: isPicture).first : FileTrack(url, isPicture: isPicture)
+        func open(_ turns: [URL: [Int]]) throws -> [Track] {
+            func track(_ url: URL, _ isPicture: Bool) throws -> Track? {
+                try isStream(url) ? StreamTrack.open(url, only: isPicture, turns: turns[url] ?? []).first : FileTrack(url, isPicture: isPicture, turns: turns[url] ?? [])
+            }
+            if soundOnly { return Array(try inputs.lazy.compactMap { try track($0, false) }.prefix(1)) }
+            return inputs.count == 1 && isStream(inputs[0]) ? try StreamTrack.open(inputs[0], turns: turns[inputs[0]] ?? []) : try JoinInput.pick(inputs, track)
         }
-        let tracks = soundOnly ? Array(try inputs.lazy.compactMap { try open($0, false) }.prefix(1)) : inputs.count == 1 && isStream(inputs[0]) ? try StreamTrack.open(inputs[0]) : try JoinInput.pick(inputs, open)
+        var tracks = try open(turns)
+        // A picture and a sound with a file each have to find the same parts, or they couldn't stay together. If they don't, only their clocks count.
+        if !turns.isEmpty, Set(tracks.map(\.parts.count)).count > 1 { tracks = try open([:]) }
         guard !tracks.isEmpty else { throw DownloadError.unsupported("This video has no sound.") }
         lineUp(tracks)
         // The pieces of a stream count from when that began, which can be days ago. A video begins with its first picture, not with
@@ -397,6 +404,8 @@ enum MP4Joiner {
     /// wanted. So all of them find the same parts, also where one is missing.
     private struct Course {
         private(set) var part = -1
+        /// The playlist says that something else begins.
+        var isTurn = false
         private var isInterrupted = true
         /// For each track, how many ticks a second has, in which part it was last, and when it goes on there.
         private var clocks: [UInt64: (ticks: Int64, part: Int, next: Int64)] = [:]
@@ -413,8 +422,8 @@ enum MP4Joiner {
         /// the count can start anew.
         mutating func start(_ track: UInt64, at time: Int64) {
             guard let c = clocks[track] else { return }
-            let step = time - c.next
-            if c.part == part, step < -c.ticks || step > min(60 * c.ticks, 1 << 31) { part += 1 }
+            let step = time - c.next, most = isTurn ? c.ticks / 2 : min(60 * c.ticks, 1 << 31)
+            if c.part == part { if step < -min(c.ticks, most) || step > most { part += 1 }; isTurn = false }
             clocks[track] = (c.ticks, part, time)
         }
 
@@ -432,9 +441,10 @@ enum MP4Joiner {
         private var id: UInt64 = 0, ticks: Int64 = 1, known: [UInt8] = [], usual: [UInt64: [UInt64]] = [:]
 
         /// Nil if there is none of the kind in this file.
-        init?(_ url: URL, isPicture: Bool) throws {
+        init?(_ url: URL, isPicture: Bool, turns: [Int]) throws {
             file = try JoinInput(url)
             super.init(isPicture: isPicture)
+            var turns = turns[...]
             // Where the last piece is, and what there was before it. And how much makes no sense, in bytes.
             var at = 0, last = 0, before = (state, course), pieces = 0, damaged = 0, lost = 0
             while at < file.count {
@@ -443,6 +453,7 @@ enum MP4Joiner {
                     guard let b = try file.box(at, file.count), !isInPieces || b.isLikely else { throw DownloadError.damaged }
                     // The end of the file can be missing.
                     if b.type == "moov", !b.isCut { try readHeader(b) }
+                    while let next = turns.first, next <= at, b.type == "moof" { course.isTurn = true; turns.removeFirst() }
                     if b.type == "moof", !b.isCut { (last, before, pieces, isCut) = (at + 8, (state, course), pieces + 1, false); try readPiece(b) }
                     if b.type == "mdat" { last = b.contents.lowerBound }
                     at = b.contents.upperBound

@@ -33,6 +33,8 @@ struct StreamPlan: Equatable {
         var bytes: Data?
         /// Says how to read what follows, which is worth nothing without it.
         var isHead = false
+        /// The playlist says that something else begins here: an advert, or the film after it.
+        var isTurn = false
     }
     struct Track: Equatable {
         var isVideo: Bool
@@ -216,7 +218,7 @@ extension StreamPlan {
                 parts.append(Part(url: map.url, range: map.range, key: key(map.key), isHead: true))
                 currentMap = map
             }
-            parts.append(Part(url: s.url, range: s.range, key: key(s.key), duration: s.duration))
+            parts.append(Part(url: s.url, range: s.range, key: key(s.key), duration: s.duration, isTurn: s.isTurn))
         }
         guard !parts.isEmpty else { throw DownloadError.unsupported("This playlist is empty.") }
         let ext = list.segments.first?.url.pathExtension.lowercased() ?? ""
