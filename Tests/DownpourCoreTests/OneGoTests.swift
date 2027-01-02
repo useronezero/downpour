@@ -82,6 +82,23 @@ final class OneGoTests: XCTestCase {
 
     // MARK: - Damage
 
+    /// A filter on the way that damages something now and then does so for as long as it takes. With thousands of requests, that adds up, but it is no reason to throw everything away.
+    func testDamageNowAndThen() async throws {
+        let server = try RawServer(size: 12_000_000), body = server.body
+        server.answer = { r in
+            // Sixteen bytes are missing in the middle, and those behind them come sooner.
+            guard r.number % 10 == 0, r.range.count > 20_000, r.range.upperBound + 16 < body.count else { return [.say(r.part)] }
+            let middle = r.range.lowerBound + r.range.count / 2
+            return [.say(r.head() + body[r.range.lowerBound..<middle] + body[middle + 16..<r.range.upperBound + 16])]
+        }
+        let run = Run(server.url, part, state) { $0.largestRequest = 32 << 10 }, end = try await run.end
+        XCTAssertEqual(end, "finished"); XCTAssertTrue(got == body)
+        XCTAssertGreaterThan(run.job.repairs, 30, "there was nothing to put up with")
+        XCTAssertTrue(server.requests.allSatisfy { $0.head.contains("Range: bytes=") }, "it has given up, and fetched everything in one go")
+        // Only what has arrived damaged comes again, and not everything that came before it as well.
+        XCTAssertLessThan(server.requests.count, 390 + run.job.repairs * 4, "\(run.job.repairs) repairs")
+    }
+
     /// Nearly everything arrives damaged, so it comes in one go at last, with only its last bytes to compare. They are still there if that breaks off once.
     func testABreakDoesNotMakeDamageLookSound() async throws {
         for isSoundLater in [false, true] {

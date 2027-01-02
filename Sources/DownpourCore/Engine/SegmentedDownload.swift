@@ -93,6 +93,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     private static let mostTailTries = 5
     private var completeSince: Double?
     private var mismatches = 0
+    /// How much had to be thrown away because of them, and how much was there when that was last little compared with what has come.
+    private var damaged: Int64 = 0, soundBefore: Int64 = 0
     /// How many ranges have ended without anything to compare them with.
     private var reopened = 0
     /// The parts wouldn't fit together, so the file is being fetched in one go.
@@ -835,9 +837,11 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             skip = Int(min(Int64(data.count), mine.written - start))
             lock.unlock()
             guard file.matches(Data(data.prefix(skip)), at: start) else { c.cancel(.mismatch); return }
-            if skip == data.count { return }
             lock.lock()
             guard map != nil else { lock.unlock(); return } // everything has begun again meanwhile
+            // So whatever is found to be damaged later came after this.
+            if skip >= 64 { map!.confirm(c.index, upTo: start + Int64(skip)) }
+            if skip == data.count { lock.unlock(); return }
         }
 
         let position = start + Int64(skip)
@@ -931,11 +935,13 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             return (ready, file)
         }
         for s in ready where target?.matches(s.bytes, at: s.at) == false {
-            guard mismatch() else { return }
-            lock.withLock {
+            let lost = lock.withLock { () -> Int64 in
+                let before = map?.received ?? 0
                 map?.discard(s.suspect)
                 forget(s.suspect)
+                return before - (map?.received ?? 0)
             }
+            guard mismatch(lost) else { return }
             saveAtOnce()
         }
     }
@@ -950,10 +956,15 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     /// Returns true if fetching the damaged range again is enough. If the parts keep disagreeing, the
     /// server is probably handing out different versions, and only an uninterrupted stream will do.
     /// The end of the file, fetched earlier, still shows whether that one arrived whole.
-    private func mismatch() -> Bool {
-        mismatches += 1
-        lock.withLock { repairCount += 1 }
+    /// - Parameter lost: how much has been thrown away.
+    private func mismatch(_ lost: Int64) -> Bool {
+        let sound = lock.withLock { repairCount += 1; return map?.received ?? 0 }
         completeSince = nil
+        // Something on the way that damages a stream now and then does so for as long as the download takes. As long as it gets ahead by more than twice
+        // of what that costs, it goes on. With two versions of a file behind one address, half of everything is lost, and that shows soon.
+        damaged += lost
+        if !inOneGo, sound - soundBefore > 2 * damaged { (mismatches, damaged, soundBefore) = (0, 0, sound) }
+        mismatches += 1
         // Without the end of the file, nothing could check what comes in one go. So that has to be there first, if it can be had at all.
         if !inOneGo, mismatches <= 24 || mismatches <= 48 && lock.withLock({ tail == nil }) { return true }
         if inOneGo, mismatches > 8 { fatal(.damaged); return false }
@@ -1001,11 +1012,12 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             return fill()
         }
         if reason == .mismatch {
-            guard mismatch() else { return }
-            lock.withLock {
-                if let mine = map?.segment(ownedBy: c.index), mine.written > mine.start { forget(mine.start..<mine.written) }
-                map?.rewind(c.index)
+            let lost = lock.withLock { () -> Int64 in
+                guard let range = map?.rewind(c.index), !range.isEmpty else { return 0 }
+                forget(range)
+                return Int64(range.count)
             }
+            guard mismatch(lost) else { return }
             saveAtOnce()
             return next(c)
         }

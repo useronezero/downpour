@@ -16,6 +16,8 @@ public struct SegmentMap: Equatable {
         /// Bytes up to here have been handed to a writer but may not be in the file yet.
         fileprivate var reserved: Int64
         public fileprivate(set) var owner: Int?
+        /// Up to here, it has been compared with what came after it. Zero if nobody has done that yet.
+        fileprivate var sound: Int64 = 0
 
         public var isDone: Bool { written >= end }
         public var remaining: Int64 { end - written }
@@ -250,11 +252,23 @@ public struct SegmentMap: Equatable {
         return range.upperBound <= total
     }
 
-    /// Forgets what this connection's range contains, because it turned out to be wrong.
-    public mutating func rewind(_ owner: Int) {
-        guard let i = segments.firstIndex(where: { $0.owner == owner }) else { return }
-        segments[i].written = segments[i].start
-        segments[i].reserved = segments[i].start
+    /// Notes that what this connection's range contains, up to `offset`, lines up with what has come after it.
+    public mutating func confirm(_ owner: Int, upTo offset: Int64) {
+        guard let i = segments.firstIndex(where: { $0.owner == owner }), segments[i].written == offset else { return }
+        segments[i].sound = offset
+    }
+
+    /// Forgets what this connection's range contains, because it turned out to be wrong. What had been found to be sound before that stays. If
+    /// nothing has come since then, it can't have been that sound after all.
+    /// - Returns: what has to come again.
+    @discardableResult
+    public mutating func rewind(_ owner: Int) -> Range<Int64> {
+        guard let i = segments.firstIndex(where: { $0.owner == owner }) else { return 0..<0 }
+        let s = segments[i], back = s.sound < s.written ? max(s.start, s.sound) : s.start
+        segments[i].written = back
+        segments[i].reserved = back
+        if back == s.start { segments[i].sound = 0 }
+        return back..<s.written
     }
 
     /// Marks a finished stretch as missing, so that it is fetched again.
