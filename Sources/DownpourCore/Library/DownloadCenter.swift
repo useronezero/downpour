@@ -375,11 +375,8 @@ public final class DownloadCenter {
     public func begin(_ d: Download) {
         // One that has been removed can still have something waiting to be done with it.
         guard d.job == nil, d.status != .finished, downloads.contains(where: { $0 === d }) else { return }
-        if let file = d.record.ready {
-            // Everything is there. Only moving it to its folder went wrong. Unless the disk has gone at that moment, and lost what came last.
-            if FileManager.default.fileExists(atPath: file.path), d.record.source != nil || PartFile.gaps(in: file).isEmpty { d.record.status = .finished; d.record.error = nil; return settle(d) }
-            d.record.ready = nil
-        }
+        // Everything is there. Only moving it to its folder went wrong. Unless the disk has gone at that moment, and lost what came last.
+        if let file = d.record.ready, FileManager.default.fileExists(atPath: file.path), d.record.source != nil || PartFile.gaps(in: file).isEmpty { d.record.status = .finished; d.record.error = nil; return settle(d) }
         if dataLimitUntil != nil, !d.isProvisional {
             d.record.waitsForData = true
             d.record.status = d.record.inQueue ? .queued : .paused
@@ -404,11 +401,13 @@ public final class DownloadCenter {
         // In a queue, the others would have to wait for it, and it gets another turn anyway.
         options.patience = d.record.inQueue ? 180 : 3600
         let limiters = [limiter, d.limiter]
+        if let lost = lostPart(of: d) { return failed(d, .partGone(file: lost.lastPathComponent, folder: FileManager.default.displayName(atPath: lost.deletingLastPathComponent().path))) }
         do {
             try FileManager.default.createDirectory(at: d.record.part.deletingLastPathComponent(), withIntermediateDirectories: true)
         } catch {
             return failed(d, .cannotWrite(error.localizedDescription))
         }
+        d.record.ready = nil
 
         let job: any DownloadJob
         switch d.record.source {
@@ -440,6 +439,20 @@ public final class DownloadCenter {
         dirty = true
         job.start()
         updateActivity()
+    }
+
+    /// What has arrived of a file, if it isn't where it was. To begin again without a word would throw all of it away, and the folder that is made for that
+    /// would be in the way of whoever wants to put it back. A disk that isn't there is another matter. What Downpour keeps in a place of its own, nobody
+    /// moves.
+    private func lostPart(of d: Download) -> URL? {
+        let file = d.record.ready ?? d.record.part
+        guard d.record.source == nil, !FileManager.default.fileExists(atPath: file.path), d.record.ready != nil || SegmentedDownload.received(state(d)) > 0 else { return nil }
+        return Self.isDiskThere(file) ? file : nil
+    }
+
+    private nonisolated static func isDiskThere(_ file: URL) -> Bool {
+        let path = file.standardizedFileURL.pathComponents
+        return path.count < 3 || path[1] != "Volumes" || FileManager.default.fileExists(atPath: "/Volumes/" + path[2])
     }
 
     /// Fills in what the user has told us before: for the server in the link, and for others that they have signed

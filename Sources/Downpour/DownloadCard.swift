@@ -515,7 +515,11 @@ struct DownloadCard: View {
     /// What most people want next. While it downloads, that is nothing, so no button stands out then, and none belongs to Return.
     @ViewBuilder private var next: some View {
         if d.canPause { Button("Pause") { center.pause(d) }.help("It carries on later from the same place") }
-        else if d.status == .failed, d.record.error?.needsRestart == true { Button("Start over…") { put(.startOver, ifMoreThan: 1_000_000) } }
+        else if d.status == .failed, d.record.error?.needsRestart == true {
+            Button("Start over…") { put(.startOver, ifMoreThan: 1_000_000) }
+            // By now, somebody may have put it back.
+            if case .partGone? = d.record.error { primary("Try again") { center.begin(d) } }
+        }
         else if d.canResume {
             let title = d.status == .failed ? "Try again" : "Resume"
             // The same link won't do, or the user wants another one. Then the way on is further up.

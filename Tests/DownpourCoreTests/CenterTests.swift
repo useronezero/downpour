@@ -207,6 +207,61 @@ final class CenterTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: c[id]!.record.file), server.body)
     }
 
+    /// Somebody tidies up their folders, and something in there isn't finished yet.
+    func testTheUnfinishedFileIsSomewhereElse() async throws {
+        let server = try MiniServer(size: 6_000_000), fm = FileManager.default, archive = home.appendingPathComponent("Archive"), support = home.appendingPathComponent("support")
+        server.speed = 100_000
+        var c = center()
+        c.settings.connections = 4
+        let id = c.add(.init(request: RequestSpec(url: server.url))).id, folder = c[id]!.record.folder, part = c[id]!.record.part.lastPathComponent
+        c.begin(c[id]!)
+        try await wait { c[id]!.received > 1_000_000 }
+        c.pause(c[id]!)
+        try await wait { c[id]!.live.phase == .stopped }
+        func saysSo() async throws {
+            try await wait(15, "a word about it") { c[id]?.status == .failed }
+            let error = c[id]?.record.error
+            XCTAssertTrue(error?.needsRestart == true && error?.message.contains("“\(part)” isn’t in “Compressed”") == true, error?.message ?? "-")
+            XCTAssertGreaterThan(c[id]?.received ?? 0, 1_000_000)
+            XCTAssertFalse(fm.fileExists(atPath: folder.path), "a new one is in the way of whoever wants to put it back")
+        }
+        try fm.moveItem(at: folder, to: archive)
+        c.begin(c[id]!)
+        try await saysSo()
+        try fm.moveItem(at: archive, to: folder)
+        let had = c[id]!.received
+        c.begin(c[id]!)
+        try await wait { c[id]!.live.phase == .downloading && c[id]!.received > had }
+        // This time, the app is closed when it happens.
+        await quit(c)
+        try fm.moveItem(at: folder, to: archive)
+        c = DownloadCenter(home: support)
+        try await saysSo()
+        try fm.moveItem(at: archive, to: folder)
+        server.speed = 0
+        c.begin(c[id]!)
+        try await wait { c[id]?.status == .finished && c[id]?.record.ready == nil }
+        XCTAssertEqual(try Data(contentsOf: c[id]!.record.file), server.body)
+
+        // Somebody has thrown it away. It is the same with FTP, and before anybody is asked for anything.
+        var map = SegmentMap(total: 1000)
+        _ = map.claim(by: 1, minSplit: 1) { _ in nil }; _ = map.reserve(0, count: 500, for: 1); map.commit(for: 1)
+        func begun(_ url: String, in folder: URL? = nil) throws -> Download {
+            let d = c.add(.init(request: RequestSpec(url: URL(string: url)!), folder: folder))
+            try JSONEncoder().encode(SegmentedDownload.SavedState(map: map, etag: nil, lastModified: nil, finalURL: d.record.request.url)).write(to: support.appendingPathComponent("State/" + note(d)))
+            c.begin(d)
+            return d
+        }
+        let old = try begun("ftp://127.0.0.1:9/old.zip")
+        XCTAssertTrue(old.status == .failed && old.record.error?.needsRestart == true)
+        c.startOver(old)
+        XCTAssertTrue(old.isRunning)
+        c.pause(old)
+        // With a disk that isn't connected, something else is wrong.
+        let far = try begun("ftp://127.0.0.1:9/far.zip", in: URL(fileURLWithPath: "/Volumes/\(UUID().uuidString)/Films"))
+        guard case .cannotWrite = far.record.error else { return XCTFail("\(String(describing: far.record.error))") }
+    }
+
     /// Some servers have a page for browsers, or nothing, and the file for programs. Whoever goes on later says the same as before, also when the app has quit.
     func testTheNameThatGotTheFileIsKept() async throws {
         let server = try MiniServer(size: 6_000_000)
@@ -1139,7 +1194,13 @@ final class CenterTests: XCTestCase {
         c.save()
         try FileManager.default.removeItem(at: blocked)
         let again = DownloadCenter(home: home.appendingPathComponent("support"))
-        let e = try XCTUnwrap(again[d.id])
+        let e = try XCTUnwrap(again[d.id]), folder = e.record.part.deletingLastPathComponent(), archive = home.appendingPathComponent("Archive")
+        // Nor because somebody has renamed the folder that it is in.
+        try FileManager.default.moveItem(at: folder, to: archive)
+        again.begin(e)
+        try await wait(10) { e.status == .failed }
+        XCTAssertEqual(e.record.error?.needsRestart, true, "\(String(describing: e.record.error))")
+        try FileManager.default.moveItem(at: archive, to: folder)
         again.begin(e)
         try await wait { e.status == .finished && e.record.ready == nil }
         XCTAssertEqual(try Data(contentsOf: blocked.appendingPathComponent("file.zip")), server.body)
