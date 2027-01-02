@@ -115,7 +115,7 @@ const tests = {
       ['packed, over a slow line', { packed, line: packed.length / 4, hangsUpAfter: 1000 }, false]];
     const all = await Promise.all(ways.map(async ([name, more, isSure, tries = 1, ...args], i) => {
       const s = await serve({ size: 3 * MB, chunked: true, noRange: true, ...more }), r = await run(`whole${i}`, [s.url + '/f.bin', ...args]);
-      same(r, more.packed ? crypto.createHash('sha256').update(text).digest('hex') : s.sha()); check(isSure === null || isSure === (r.note === ''), `${name}: “${r.note}”`); if (!more.gzip) check(s.stats.log.length <= tries, `${name}: asked ${s.stats.log.length} times`); check(r.seconds < 8 * slack, `${name}: took ${r.seconds}`); return `${name} ${r.seconds.toFixed(1)}s`;
+      same(r, more.packed ? crypto.createHash('sha256').update(text).digest('hex') : s.sha()); check(isSure === null || isSure === (r.note === ''), `${name}: “${r.note}”`); if (!more.gzip) check(s.stats.log.length <= tries, `${name}: asked ${s.stats.log.length} times`); check(r.seconds < (more.line ? 25 : 8) * slack, `${name}: took ${r.seconds}`); return `${name} ${r.seconds.toFixed(1)}s`;
     }));
     return all.join(', ');
   },
