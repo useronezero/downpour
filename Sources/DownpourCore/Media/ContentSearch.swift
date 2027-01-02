@@ -350,14 +350,22 @@ final class ContentSearch: @unchecked Sendable {
 
     /// How often a server has had enough or hasn't answered, and when it may be asked again. `wish` is how long it wants to
     /// be left alone, in seconds.
-    private struct Break { var count = 0; var until = Date.distantPast; var isForGood = false; var wish: Double? }
-    private struct Declined: Error {}
+    private struct Break { var count = 0; var until = Date.distantPast; var why = Declined.busy; var isForGood = false; var wish: Double? }
+    /// Why a server isn't asked: it has had enough for now, or it doesn't answer. Neither says anything about what it has.
+    private enum Declined: Error { case busy, silent }
+
+    /// The same for an answer, or what came instead of one. Nil if it does say something.
+    private static func trouble(_ error: Error) -> Declined? {
+        if let error = error as? Declined { return error }
+        if [.http(429), .http(502), .http(503), .http(504)].contains(DownloadError(error)) { return .busy }
+        return (error as? DownloadError) == late || [.timedOut, .cannotConnectToHost, .networkConnectionLost].contains((error as? URLError)?.code) ? .silent : nil
+    }
 
     /// Asks a server something, but not while it wants a break. After a few of those, it is left alone for good.
     private func asking<T>(_ url: URL, _ body: () async throws -> T) async throws -> T {
         let host = url.host?.lowercased() ?? ""
         while let pause = lock.withLock({ breaks[host] }) {
-            if pause.isForGood { throw Declined() }
+            if pause.isForGood { throw pause.why }
             guard pause.until > Date() else { break }
             try await Task.sleep(for: .seconds(pause.until.timeIntervalSinceNow))
         }
@@ -367,10 +375,8 @@ final class ContentSearch: @unchecked Sendable {
             lock.withLock { if let pause = breaks[host], begun > pause.until { breaks[host] = nil } }
             return result
         } catch {
-            guard !Task.isCancelled else { throw error }
-            let code = (error as NSError).domain == NSURLErrorDomain ? (error as NSError).code : 0, isLate = code == NSURLErrorTimedOut || (error as? DownloadError) == Self.late
-            let isSilent = isLate || [NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost].contains(code)
-            guard isSilent || [.http(429), .http(502), .http(503), .http(504)].contains(DownloadError(error)) else { throw error }
+            guard !Task.isCancelled, let why = Self.trouble(error) else { throw error }
+            let isLate = (error as? URLError)?.code == .timedOut || (error as? DownloadError) == Self.late
             lock.withLock {
                 var pause = breaks[host] ?? Break()
                 // The others that were on their way at the same time say nothing new.
@@ -378,10 +384,11 @@ final class ContentSearch: @unchecked Sendable {
                 let wish = pause.wish ?? 0
                 pause.count += 1
                 pause.until = Date().addingTimeInterval(isLate ? 0.1 : max(2 * Double(pause.count), wish))
-                pause.isForGood = pause.count > (isSilent ? 1 : 2) || wish > 10
+                pause.why = why
+                pause.isForGood = pause.count > (why == .silent ? 1 : 2) || wish > 10
                 pause.wish = nil
                 breaks[host] = pause
-                if pause.isForGood, progress.note == nil { progress.note = isSilent ? "One of the servers doesn’t answer, so some sizes are missing." : "One of the servers doesn’t want to be asked this often, so some sizes are missing." }
+                if pause.isForGood, progress.note == nil { progress.note = why == .silent ? "One of the servers doesn’t answer, so some sizes are missing." : Self.tooOften }
             }
             throw error
         }
@@ -914,6 +921,9 @@ final class ContentSearch: @unchecked Sendable {
     }
 
     private static let more = "This page has more links than Downpour can try, so there may be more files."
+    private static let tooOften = "One of the servers doesn’t want to be asked this often, so some sizes are missing."
+    /// Something is left out that may well be there. The sizes aren't the only thing that is missing then.
+    private func mayBeMore() { lock.withLock { if progress.note == Self.tooOften { progress.note = "One of the servers doesn’t want to be asked this often, so there may be more files. Look again later." } } }
 
     /// Finds out whether something is a file at all, and lists it if it is.
     private func tryOut(_ tip: Tip) async {
@@ -944,8 +954,11 @@ final class ContentSearch: @unchecked Sendable {
                 lock.withLock { habits[pattern, default: Habit()].pages += 1 }
                 if let answer, isDoor(tip), lock.withLock({ spend("landings", Most.landings) }) { return scanLanding(answer, tip) }
             case .refused: lock.withLock { if refused.count < 500 { refused.append(tip) } }
-            // Nobody could be asked, but the page says that this is a file.
-            case .unclear: if tip.way == .link, tip.name != nil || ContentFinder.isUnusual(tip.url) || ContentFinder.saysDownload(tip.url, tip.text) { return list(tip, Self.guess(tip), isAsked: true) }
+            // Nobody could be asked, but the page says that this is a file, or the browser has played it.
+            case .unclear:
+                if tip.way == .link, tip.name != nil || ContentFinder.isUnusual(tip.url) || ContentFinder.saysDownload(tip.url, tip.text) { return list(tip, Self.guess(tip), isAsked: true) }
+                if tip.way == .file, let verdict = ContentFinder.judge(tip.url, type: "video/mp4", title: name(for: tip)) { return list(tip, verdict, isAsked: true) }
+                mayBeMore()
             case .gone: break
             }
         }
@@ -967,10 +980,8 @@ final class ContentSearch: @unchecked Sendable {
     private func inspect(_ tip: Tip, _ known: Answer?) async {
         guard lock.withLock({ !finds.isInner(ContentFinder.key(tip.url)) }) else { return }
         guard lock.withLock({ spend("playlists", Most.playlists) }) else {
-            // There are too many to read them all. Once the user wants one of the rest, the engine finds out what is in it.
-            guard !tip.isDoubtful else { return lock.withLock { progress.note = progress.note ?? Self.more } }
-            let choices = MediaInspector.standardChoices(for: tip.url, seconds: nil, soundOnly: false), find = stream(tip, at: tip.url, choices, spec(for: tip))
-            return lock.withLock { _ = add(find, Finds.Note(tip: tip, origin: .stream, isAsked: true), or: ownName(find)) }
+            // There are too many to read them all.
+            return tip.isDoubtful ? lock.withLock { progress.note = progress.note ?? Self.more } : listUnread(tip)
         }
         guard await border.mayPass(tip.url), !Task.isCancelled else { return }
         var answer = known
@@ -984,7 +995,9 @@ final class ContentSearch: @unchecked Sendable {
                     guard attempt == 2 || e.isPermanent || error is Declined else { continue }
                     if let spare = tip.spare { var other = tip; other.url = spare; other.spare = nil; return await inspect(other, nil) }
                     if e == .http(403) { lock.withLock { if refused.count < 500 { refused.append(tip) } } }
-                    return
+                    // Nobody could be asked. It is there all the same if the browser has got it, or if the page shows it and the server has only had enough for now.
+                    guard let why = Self.trouble(error), why == .busy || tip.way == .stream else { return }
+                    return tip.isDoubtful ? mayBeMore() : listUnread(tip)
                 }
             }
         }
@@ -1002,8 +1015,10 @@ final class ContentSearch: @unchecked Sendable {
         // The first is the page's own, for a key that is kept there. The others come with the pieces.
         let stream: MediaInspector.Stream
         do { stream = try await MediaInspector.stream(spec(for: tip, led: address, all: []), proxy: proxy, border: border, known: (answer.data, address)) } catch {
-            if !Task.isCancelled { lock.withLock { remark(DownloadError(error).message) } }
-            return
+            guard !Task.isCancelled else { return }
+            // The overview is there. It is only that the server has no time for what is in it.
+            if Self.trouble(error) == .busy { return listUnread(tip) }
+            return lock.withLock { remark(DownloadError(error).message) }
         }
         var choices = await MediaInspector.open(stream.offer.choices, border)
         guard !Task.isCancelled, var best = choices.first else { return }
@@ -1015,6 +1030,12 @@ final class ContentSearch: @unchecked Sendable {
         lock.withLock {
             if stream.inner.isEmpty { singles.append((find, note)) } else if let id = add(find, note, or: ownName(find)) { finds.alias(ContentFinder.key(address), of: id) }
         }
+    }
+
+    /// Lists a stream that nobody has read. Once the user wants it, the engine finds out what is in it.
+    private func listUnread(_ tip: Tip) {
+        let choices = MediaInspector.standardChoices(for: tip.url, seconds: nil, soundOnly: false), find = stream(tip, at: tip.url, choices, spec(for: tip))
+        lock.withLock { _ = add(find, Finds.Note(tip: tip, origin: .stream, isAsked: true), or: ownName(find)) }
     }
 
     /// - Parameter address: where its playlist is, which can be somewhere else than the page says.

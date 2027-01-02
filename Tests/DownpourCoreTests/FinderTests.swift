@@ -1413,6 +1413,41 @@ final class FinderTests: XCTestCase {
         XCTAssertNil(progress.note)
     }
 
+    /// The server doesn't want to be asked any more. What the page shows or the browser has played is there all the same.
+    func testStreamsOnAServerThatHasHadEnough() async throws {
+        let list = "application/vnd.apple.mpegurl", busy = PageServer.Reply(body: Data(), headers: ["Retry-After": "120"], status: 429), usual = ["Best quality", "1080p", "720p", "480p", "Audio only"]
+        var replies = Dictionary(uniqueKeysWithValues: (1...40).map { ("/\($0).zip", busy) })
+        for path in ["/late/v.m3u8", "/one/master.m3u8", "/play/7", "/example.m3u8"] { replies[path] = text(Self.inner, list) }
+        replies["/"] = html("<title>Concert</title>" + (1...40).map { "<a href=/\($0).zip>x</a>" }.joined())
+        // Three servers, as far as their names go. The second lets an overview through, but not what is in it. The third isn't there.
+        let site = try PageServer(replies), page = site.base.appendingPathComponent("/")
+        let second = try PageServer(["/half/master.m3u8": text("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000,RESOLUTION=1280x720\n720.m3u8", list), "/half/720.m3u8": busy, "/shy.m3u8": .init(body: Data(), status: 403),
+                                     "/player/1": html("<base href='\(site.base)/'><script>play({file:'/example.m3u8'})</script>"), "/player/2": html("<base href='\(site.base)/'><script>play({file:'/example.mp4'})</script>")])
+        func at(_ path: String) -> URL { URL(string: path.hasPrefix("/") ? site.base.absoluteString + path : path.replacingOccurrences(of: "second/", with: "http://localhost:\(second.base.port!)/").replacingOccurrences(of: "third/", with: "http://[::1]:1/"))! }
+        func videos(_ finds: [Found]) -> [String: [String]] { Dictionary(uniqueKeysWithValues: finds.filter { $0.kind == .video }.map { ($0.url.path, $0.choices.map(\.label)) }) }
+        func finder(_ leads: [Lead]) -> ContentFinder { ContentFinder(page: page, leads: leads, border: Border(around: page, isLocal: { _ in false }, leadsHome: { _ in false })) { _, _, _ in throw Engine.nothing } }
+        let f = finder([Lead(url: at("second/half/master.m3u8"), way: .media), Lead(url: at("third/dead.m3u8"), way: .media)]), first = try await finish(f)
+        XCTAssertEqual(first.left.filter { $0.kind == .archive }.count, 40)
+        XCTAssertEqual(videos(first.left), ["/half/master.m3u8": usual], "where nobody is there at all, there is no video either")
+        XCTAssertEqual(first.progress.note?.contains("sizes are missing"), true)
+        // The browser has got the last one. But two of the others aren't there.
+        f.add([Lead(url: at("/late/v.m3u8"), way: .stream), Lead(url: at("/one/master.m3u8"), way: .media), Lead(url: at("/play/7"), way: .stream), Lead(url: at("/play/8"), way: .file), Lead(url: at("second/gone.m3u8"), way: .stream), Lead(url: at("second/shy.m3u8"), way: .stream), Lead(url: at("third/live.m3u8"), way: .stream)])
+        let then = try await finish(f)
+        XCTAssertEqual(videos(then.left), ["/late/v.m3u8": usual, "/one/master.m3u8": usual, "/play/7": usual, "/play/8": [], "/live.m3u8": usual])
+        for find in then.left where !find.choices.isEmpty { guard case .tool(find.url, "", _, _)? = find.choices.first?.source else { XCTFail("only the engine can find out what is in it"); continue } }
+        XCTAssertTrue(site.requests.allSatisfy { $0 == "/" || $0.hasSuffix(".zip") }, "it was asked all the same")
+        XCTAssertEqual(then.progress.note?.contains("sizes are missing"), true)
+        // What only a script names may be an example, or long gone.
+        for n in 1...2 {
+            let g = finder([])
+            _ = try await finish(g)
+            g.add([Lead(url: at("second/player/\(n)"), way: .frame)])
+            let last = try await finish(g)
+            XCTAssertEqual(last.left, [])
+            XCTAssertEqual(last.progress.note?.contains("there may be more files"), true, "\(n)")
+        }
+    }
+
     /// Larger versions are written in the page, but they aren't on the server any more. Whichever turns up first, the one that
     /// is there stays.
     func testALargerPictureThatIsNotThere() async throws {
