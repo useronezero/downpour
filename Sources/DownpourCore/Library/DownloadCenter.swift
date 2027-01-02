@@ -65,6 +65,11 @@ public final class DownloadCenter {
     @ObservationIgnored private var hasEnded = false
     /// Queues that have downloaded something since they were started.
     @ObservationIgnored private var busyQueues = Set<String>()
+    /// When each queue was started, and when each server last had an answer for somebody.
+    @ObservationIgnored private var starts: [String: Double] = [:]
+    @ObservationIgnored private var answers: [Site?: Double] = [:]
+    /// Some are only waiting because there was nobody to be reached.
+    @ObservationIgnored private var isCut = false
     /// Downloads that were started together. All of them end with one message, and not each with its own.
     private struct Batch { var queue: String?; var ids: Set<UUID> }
     @ObservationIgnored private var batches: [Batch] = []
@@ -76,6 +81,8 @@ public final class DownloadCenter {
     @ObservationIgnored var retryDelay: TimeInterval = 30
     /// For how long the Mac waits for something that gets nowhere. TorBox only looks every three hours whose turn it is.
     @ObservationIgnored var patience: TimeInterval = 4 * 3600
+    /// For how long a queue goes on trying while nobody can be reached. Downloads outside of queues do that for as long.
+    @ObservationIgnored var longestCut: TimeInterval = 3600
     @ObservationIgnored private var lastSave = Date.distantPast
     @ObservationIgnored private var lastScheduleCheck = Date()
     /// For schedules. The tests don't wait until two at night.
@@ -457,6 +464,7 @@ public final class DownloadCenter {
         d.live = JobSnapshot()
         d.live.phase = .connecting
         d.news = (0, nil, monotonicNow())
+        d.begun = monotonicNow()
         d.isStuck = false
         d.record.status = .running
         d.record.error = nil
@@ -484,6 +492,7 @@ public final class DownloadCenter {
     private func handle(_ event: JobEvent, _ d: Download) {
         switch event {
         case .ready(let info):
+            heard(from: d)
             d.record.previousRequest = nil
             d.record.previousSource = nil
             if d.record.source == nil, info.askedAs != nil || d.record.request.hasOwnName { d.record.request.userAgent = info.askedAs }
@@ -552,6 +561,7 @@ public final class DownloadCenter {
 
     private func finished(_ d: Download, _ file: URL) {
         let last = d.job?.snapshot() ?? d.live
+        heard(from: d)
         count(last, for: d)
         absorb(last, into: d)
         if isForService(d, file) { return }
@@ -687,12 +697,15 @@ public final class DownloadCenter {
         if case .diskFull(let needed) = error, needed > 0, d.record.source == nil, d.record.total == nil, d.record.received == 0 { d.record.total = needed }
         dirty = true
         updateActivity()
+        switch error { case .http, .linkExpired, .authRequired: heard(from: d); default: break }
         let queue = settings.queue(d.record.queue)
-        if d.record.inQueue, runningQueues.contains(queue.id), !error.isPermanent, d.record.tries < queue.retries {
+        if d.record.inQueue, runningQueues.contains(queue.id), !error.isPermanent, d.record.tries < queue.retries || queue.retries > 0 && isCutOff(d, error, in: queue.id) {
             // Perhaps the server is only having a bad moment. Let the others go first.
             d.record.tries += 1
             d.record.status = .queued
-            d.record.notBefore = Date().addingTimeInterval(retryDelay)
+            if d.record.tries > queue.retries { isCut = true }
+            // While nobody can be reached, the pauses get longer, up to five minutes.
+            d.record.notBefore = Date().addingTimeInterval(retryDelay * min(10, pow(2, Double(max(0, d.record.tries - queue.retries)))))
             if let i = downloads.firstIndex(where: { $0 === d }) { downloads.append(downloads.remove(at: i)) }
         } else {
             d.record.status = .failed
@@ -701,6 +714,30 @@ public final class DownloadCenter {
         }
         // Not right now: if every download in the queue fails at once, each would start the next from in here.
         advanceSoon(d.record.queue)
+    }
+
+    /// A server has answered. So nobody has to wait any longer only because there was none to be reached.
+    private func heard(from d: Download) {
+        answers[Site(d.record.request.url)] = monotonicNow()
+        guard isCut else { return }
+        isCut = false
+        for other in downloads where other.status == .queued && runningQueues.contains(other.record.queue) && other.record.tries > settings.queue(other.record.queue).retries {
+            (other.record.tries, other.record.notBefore) = (0, nil)
+            advanceSoon(other.record.queue)
+        }
+    }
+
+    /// Whether nobody at all has got an answer for as long as this one has tried. Then that isn't its fault: the line is down, or its server is away for a
+    /// while. Both are worth waiting for.
+    private func isCutOff(_ d: Download, _ error: DownloadError, in id: String) -> Bool {
+        let last = answers.values.max() ?? 0, start = starts[id] ?? 0, silence = monotonicNow() - max(last, start)
+        guard case .network = error, last < d.begun, !downloads.contains(where: { $0 !== d && $0.isRunning && $0.live.speed > 0 }) else { return false }
+        if d.record.version != nil || d.record.received > 0 { return silence < longestCut }
+        // A server that has never answered this one may not exist, and nobody should have to wait for that. It takes others that fail as well.
+        guard downloads.contains(where: { $0 !== d && $0.record.tries > 0 && $0.record.inQueue && $0.record.queue == id && ($0.isRunning || $0.status == .queued) }) else { return false }
+        if answers[Site(d.record.request.url)] != nil { return silence < longestCut }
+        // Since the queue was started, no server at all has answered. Perhaps none of them exists, so this doesn't last as long.
+        return last < start && silence < longestCut / 4
     }
 
     private func advanceSoon(_ id: String) {
@@ -783,6 +820,7 @@ public final class DownloadCenter {
             if !isTurn { pausedTogether.insert(d.id) }
             halt(d, leaving: isTurn ? .queued : .paused) {}
         }
+        runningQueues.forEach(forgetTries)
         runningQueues = []
         batches = []
         callOff()
@@ -1090,10 +1128,15 @@ public final class DownloadCenter {
 
     private func run(_ id: String) {
         pausedQueues.remove(id)
-        if runningQueues.insert(id).inserted { busyQueues.remove(id) }
-        for d in waiting(in: id) { d.record.notBefore = nil; d.record.tries = 0 }
+        if runningQueues.insert(id).inserted { busyQueues.remove(id); starts[id] = monotonicNow() }
+        forgetTries(in: id)
         if settings.queue(id).keepsUpToDate { lookForChanges(in: id) }
         advance(id)
+    }
+
+    /// The next time that it is at work, a queue begins to count anew. Until then, nothing is tried again, and nobody should say so.
+    private func forgetTries(in id: String) {
+        for d in waiting(in: id) where d.record.tries > 0 || d.record.notBefore != nil { (d.record.tries, d.record.notBefore) = (0, nil) }
     }
 
     public func stopQueue(_ id: String = Queue.main) { stop(id); callOff() }
@@ -1108,6 +1151,8 @@ public final class DownloadCenter {
             if d.isAllOrNothing, d.live.received > 0 { continue }
             halt(d, leaving: .queued) {}
         }
+        forgetTries(in: id)
+        for d in waiting(in: id) where d.record.waitsForData { d.record.waitsForData = false }
     }
 
     private func advance(_ id: String) {

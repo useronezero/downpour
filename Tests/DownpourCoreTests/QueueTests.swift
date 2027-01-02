@@ -197,6 +197,22 @@ final class QueueTests: XCTestCase {
         XCTAssertEqual(goodbyes, [.sleep])
     }
 
+    /// What waits for its next try doesn't get it from a queue that has been stopped. It must not go on saying so.
+    func testNothingIsTriedAgainInAStoppedQueue() throws {
+        let c = center { $0.queues[0].maxActive = 0 }, d = add(c, try serving(1000))[0] // at work, but nothing begins
+        c.enqueue([d])
+        for stop in [{ c.stopQueue() }, { c.pauseAll() }] {
+            c.startQueue()
+            (d.record.tries, d.record.notBefore) = (2, Date().addingTimeInterval(30))
+            stop()
+            XCTAssertTrue(d.status == .queued && d.record.tries == 0 && d.record.notBefore == nil)
+        }
+        c.startQueue()
+        d.record.waitsForData = true
+        c.stopQueue()
+        XCTAssertFalse(d.record.waitsForData, "it doesn’t go on by itself once the limit is over")
+    }
+
     // MARK: The order
 
     func testMovingWithinAQueue() throws {
@@ -452,5 +468,41 @@ final class QueueTests: XCTestCase {
             try await wait("the goodbye") { goodbye == .shutDown }
             XCTAssertFalse(other.record.waitsForData)
         }
+    }
+
+    /// For a few minutes, nobody can be reached, although the Mac has a network. That is the fault of none of them.
+    func testAQueueOutlastsACutLine() async throws {
+        let server = try RawServer(size: 60_000)
+        server.isAway = true
+        let all = ["comes back", "stays away", "once only"].map { name in center(name) { $0.queues[0].retries = name == "once only" ? 0 : 1; $0.queues[0].after = .shutDown } }
+        var goodbyes = [0, 0, 0]
+        for (n, c) in all.enumerated() {
+            c.retryDelay = 0.2
+            c.onAllDone = { _ in goodbyes[n] += 1 }
+            c.enqueue(c.add((0..<3).map { _ in .init(request: RequestSpec(url: server.url)) })); c.startQueue()
+        }
+        all[1].longestCut = 4
+        try await wait("more tries than there are") { all[0].downloads.allSatisfy { $0.record.tries > 1 } || all[0].downloads.contains { $0.status == .failed } }
+        XCTAssertFalse(all[0].downloads.contains { $0.status == .failed })
+        XCTAssertTrue(all[0].isRunning(queue: Queue.main) && goodbyes[0] == 0)
+        // Nobody waits for ever, and some don't want to wait at all.
+        try await wait("the end of hope") { all[1...].allSatisfy { $0.downloads.allSatisfy { $0.status == .failed } } && goodbyes == [0, 1, 1] }
+        XCTAssertEqual(all[2].downloads.map(\.record.tries), [0, 0, 0])
+        server.isAway = false
+        try await wait("all files") { all[0].downloads.allSatisfy { $0.status == .finished } && goodbyes[0] == 1 }
+    }
+
+    /// Two servers that don't exist are given up like before, even if nothing else is left to do.
+    func testServersThatDoNotExistHoldNobodyUp() async throws {
+        let server = try serving(50_000), c = center { $0.queues[0].retries = 1 }
+        c.retryDelay = 0.2
+        var done = false
+        c.onQueueDone = { _ in done = true }
+        // Nothing listens there.
+        let gone = c.add(["a", "b"].map { .init(request: RequestSpec(url: URL(string: "http://127.0.0.1:9/\($0).zip")!)) }), good = add(c, server, 3)
+        c.enqueue(good + gone); c.startQueue()
+        try await wait("the end") { done }
+        XCTAssertEqual((good + gone).map(\.status), [.finished, .finished, .finished, .failed, .failed])
+        XCTAssertEqual(gone.map(\.record.tries), [1, 1])
     }
 }
