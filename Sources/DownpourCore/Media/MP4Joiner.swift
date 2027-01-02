@@ -103,23 +103,48 @@ enum MP4Joiner {
         return hasTable && at == file.count
     }
 
-    /// HEVC video goes by two names. "hvc1" promises that all of the decoder's settings are at the front of the file, and
-    /// macOS plays nothing else. In nearly every file that is called "hev1" they are there too, so that the other name is
-    /// just as true. Nil if there is nothing to rename.
+    /// HEVC video goes by two names, and H.264 does as well. "hvc1" and "avc1" promise that all of the decoder's settings are at the front of
+    /// the file, and macOS plays nothing else. In nearly every file that is called "hev1" or "avc3" they are there too, so that the other
+    /// name is just as true. Nil if there is nothing to rename.
     private static func renamed(_ kind: Data) -> Data? {
-        guard kind.dropFirst(4).starts(with: Data("hev1".utf8)), let start = kind.range(of: Data("hvcC".utf8))?.upperBound, start + 23 <= kind.count else { return nil }
-        var at = start + 23, found = Set<UInt8>()
-        for _ in 0..<kind[start + 22] {
-            guard at + 3 <= kind.count else { return nil }
-            let type = kind[at] & 63, count = Int(kind[at + 1]) << 8 | Int(kind[at + 2])
-            at += 3
+        guard let (format, start) = loose(kind), case let isHEVC = format == .hevc, start + 23 <= kind.count || !isHEVC else { return nil }
+        // HEVC says how many lists there are, and what is in each. H.264 always has these two.
+        var at = start + (isHEVC ? 23 : 5), found = Set<UInt8>()
+        for n in 0..<(isHEVC ? Int(kind[start + 22]) : 2) {
+            guard at + (isHEVC ? 3 : 1) <= kind.count else { return nil }
+            var type: UInt8 = n == 0 ? 7 : 8, count = Int(n == 0 ? kind[at] & 31 : kind[at])
+            if isHEVC { (type, count) = (kind[at] & 63, Int(kind[at + 1]) << 8 | Int(kind[at + 2])) }
+            at += isHEVC ? 3 : 1
             for _ in 0..<count {
                 guard at + 2 <= kind.count else { return nil }
                 at += 2 + (Int(kind[at]) << 8 | Int(kind[at + 1]))
                 if at <= kind.count { found.insert(type) }
             }
         }
-        return found.isSuperset(of: [32, 33, 34]) ? kind.prefix(4) + Data("hvc1".utf8) + kind.dropFirst(8) : nil
+        return found.isSuperset(of: format.settings) ? kind.prefix(4) + Data((isHEVC ? "hvc1" : "avc1").utf8) + kind.dropFirst(8) : nil
+    }
+
+    /// Whether it goes by the name that macOS doesn't play, and where the decoder's settings are in it.
+    private static func loose(_ kind: Data) -> (StreamReader.Format, Int)? {
+        let names: [String: (StreamReader.Format, String)] = ["hev1": (.hevc, "hvcC"), "avc3": (.h264, "avcC")]
+        guard let (format, box) = names[String(decoding: kind.dropFirst(4).prefix(4), as: UTF8.self)] else { return nil }
+        return kind.range(of: Data(box.utf8)).map { (format, $0.upperBound) }
+    }
+
+    /// Some have the decoder's settings only in their pictures. Then every one that stands alone brings them along, and one is enough to write
+    /// the description that macOS wants to see. Nil if there is nothing to do, or nothing to be found.
+    private static func settled(_ kind: Data, by picture: () throws -> Data) rethrows -> Data? {
+        // Each part of a picture has its length in front, in four bytes.
+        guard let (format, start) = loose(kind), case let at = start + (format == .hevc ? 21 : 4), at < kind.count, kind[at] & 3 == 3 else { return nil }
+        let d = try picture()
+        var sets: [[UInt8]] = [], i = 0
+        while i + 4 < d.count {
+            let n = d[i..<i + 4].reduce(0) { $0 << 8 | Int($1) }, type = format == .hevc ? d[i + 4] >> 1 & 63 : d[i + 4] & 31
+            guard n > 0, n <= d.count - i - 4 else { return nil }
+            if format.settings.contains(type), sets.count < 100, case let set = [UInt8](d[i + 4..<i + 4 + n]), !sets.contains(set) { sets.append(set) }
+            i += 4 + n
+        }
+        return StreamReader.entry(format, sets)
     }
 
     /// A silent moment of AAC for as many loudspeakers. It says what there is for each of them, and that there is nothing in it.
@@ -162,9 +187,9 @@ enum MP4Joiner {
         var at = 0
         while let b = try? file.box(at, file.count) {
             for d in b.type == "moov" ? file.descriptions(in: b) : [] {
-                guard d.contents.count < 1 << 20, let kind = try? file.data(d.whole), renamed(kind) != nil, let output = try? FileHandle(forWritingTo: url) else { continue }
+                guard d.contents.count < 1 << 20, let kind = try? file.data(d.whole), let new = renamed(kind), let output = try? FileHandle(forWritingTo: url) else { continue }
                 try? output.seek(toOffset: UInt64(d.start + 4))
-                try? output.write(contentsOf: Data("hvc1".utf8))
+                try? output.write(contentsOf: new[4..<8])
                 try? output.close()
             }
             at = b.contents.upperBound
@@ -471,6 +496,10 @@ enum MP4Joiner {
             if kinds.isEmpty || seen == 0 && damaged == 0 && lost == 0 && (isInPieces || usual.isEmpty) { return nil }
             isDamaged = damaged > 0
             guard !samples.isEmpty, samples.count > seen / 10 * 9, damaged <= max(1, pieces / 10), lost <= file.count / 8 else { throw DownloadError.damaged }
+            for n in isPicture ? kinds.indices : 0..<0 {
+                guard let first = samples.first(where: { Int($0.kind) == n && $0.isKey }), first.size < 64 << 20 else { continue }
+                kinds[n] = try MP4Joiner.settled(kinds[n], by: { try file.data(first.at..<first.at + Int(first.size)) }) ?? kinds[n]
+            }
             // Every track has as many parts as the others, also if it ends before them.
             if course.part > 0 { begin(clock, part: course.part) }
         }

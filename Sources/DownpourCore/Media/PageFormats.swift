@@ -62,11 +62,14 @@ struct PageFormat {
     /// Whether QuickTime and the rest of macOS can show it. Other players show everything.
     var playsOnMac: Bool {
         guard hasPicture else { return ["m4a", "mp4", "mp3", "aac", "wav", "aif", "aiff", "flac", "caf"].contains(ext) }
-        guard ["mp4", "m4v", "mov", "3gp"].contains(ext) else { return false }
-        guard let codec = picture?.lowercased() else { return true }
-        return isAV1 ? Self.hasAV1 : !["vp8", "vp9", "vp08", "vp09"].contains { codec.hasPrefix($0) }
+        return ["mp4", "m4v", "mov", "3gp"].contains(ext) && Self.plays(picture)
     }
-    private var isAV1: Bool { picture.map { $0.lowercased().hasPrefix("av01") || $0.lowercased() == "av1" } ?? false }
+    /// The same for all the codecs that a playlist or a manifest names. If it names none, there is no reason to doubt it.
+    static func plays(_ codecs: String?) -> Bool {
+        (codecs ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.allSatisfy { c in isAV1(c) ? hasAV1 : !["vp8", "vp9", "vp08", "vp09"].contains { c.hasPrefix($0) } }
+    }
+    private var isAV1: Bool { picture.map(Self.isAV1) ?? false }
+    private static func isAV1(_ codec: String) -> Bool { codec.lowercased().hasPrefix("av01") || codec.lowercased() == "av1" }
     /// Newer Macs have it built into the chip.
     nonisolated(unsafe) static var hasAV1 = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) // the tests are for both kinds of Macs
 
@@ -170,10 +173,15 @@ extension MediaInspector {
     }
 
     private static func note(_ options: [Option]) -> String? {
-        let videos = options.filter { $0.id != "audio" }, labels = videos.filter { $0.picture?.playsOnMac == false }.map(\.label)
+        let videos = options.filter { $0.id != "audio" }
+        return note(videos.filter { $0.picture?.playsOnMac == false }.map(\.label), of: videos.count)
+    }
+
+    /// - Parameter labels: the qualities that macOS can't show, of so many.
+    static func note(_ labels: [String], of count: Int) -> String? {
         guard let last = labels.last else { return nil }
         let player = "a player such as IINA or VLC."
-        if labels.count == videos.count { return "This video needs \(player)" }
+        if labels.count == count { return "This video needs \(player)" }
         return labels.count == 1 ? "\(last) needs \(player)" : "\(labels.dropLast().joined(separator: ", ")) and \(last) need \(player)"
     }
 }
