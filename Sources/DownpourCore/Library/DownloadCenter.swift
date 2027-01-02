@@ -1119,10 +1119,11 @@ public final class DownloadCenter {
         if d.isLetIn, d.live.allowed != nil, crowds[site] == nil { crowds[site] = Crowd(seen: monotonicNow()) }
         return crowds[site] != nil || !d.isAlone
     }
-    /// Whether nobody else should ask there for the moment.
+    /// Whether it shouldn't ask there for the moment. Whoever hasn't done that yet only waits while somebody has to ask alone. Otherwise a few bad ones would be in
+    /// the way of all the good ones behind them.
     private func isFull(_ d: Download) -> Bool {
         guard !crowds.isEmpty, let site = site(of: d), let c = crowds[site] else { return false }
-        return c.isAsked || c.next > monotonicNow()
+        return c.isAsked || turnedAway[d.id] != nil && c.next > monotonicNow()
     }
     private func isInside(_ d: Download) -> Bool { if case .processing = d.phase { false } else { d.job != nil && (d.isLetIn || d.phase == .downloading) } }
     /// In there, or waiting for the first answer.
