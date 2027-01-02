@@ -144,12 +144,13 @@ struct RealDebrid: LinkService {
             let marks = Set(t["files"].list.filter { $0["selected"].flag == true }.compactMap { $0["id"].text }), chosen = files.filter { marks.contains($0.id) }
             // They don't always turn up all at once. But a single one can also be an archive with everything in it, and only opening it
             // tells. That is done when it is new, and not each time.
-            let later = links.count < chosen.count ? patience(ticket) : nil
+            let isShort = links.isEmpty || links.count < chosen.count, later = isShort ? patience(ticket, has: links.count) : nil
             let one = links.count == 1 && later != ticket ? try? await unlock(links[0], ticket) : nil
             if let one, Self.isArchive(one, of: chosen) { return .ready(ticket: ticket, RemoteFile.inFolder(name, [one])) }
             (work.stage, work.share) = (.finishing, nil)
             if let later { return .working(ticket: later, work) }
-            if !links.isEmpty { return .ready(ticket: ticket, await ready(links, chosen, one?.address, name, ticket)) }
+            guard !links.isEmpty else { throw noFiles }
+            return .ready(ticket: ticket, await ready(links, chosen, one?.address, name, ticket))
         case "magnet_error", "error", "dead": throw ServiceProblem(.gone)
         case "virus": throw ServiceProblem(.gone, "Real-Debrid has found a virus in this torrent.")
         // Until it has found out more, each of them is called "Magnet".

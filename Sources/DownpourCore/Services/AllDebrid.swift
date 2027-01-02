@@ -147,8 +147,9 @@ struct AllDebrid: LinkService {
             let all = isComplete(t["files"]) ? t["files"] : try await tree(number), files = self.files(in: all, ticket)
             work.stage = .finishing
             // It is ready a little earlier than the links to its files.
-            if !isComplete(all), let later = patience(ticket) { return .working(ticket: later, work) }
-            if !files.isEmpty { return .ready(ticket: ticket, RemoteFile.inFolder(work.name, files)) }
+            if files.isEmpty || !isComplete(all), let later = patience(ticket, has: files.count) { return .working(ticket: later, work) }
+            guard !files.isEmpty else { throw noFiles }
+            return .ready(ticket: ticket, RemoteFile.inFolder(work.name, files))
         case 5...15: throw ServiceProblem(.gone, line.words(said))
         default:
             // It can stand at nothing for ten minutes without a name or a size, and still get there. That isn't a failure.

@@ -326,7 +326,7 @@ public struct ServiceRefusal: Error, Equatable, Sendable {
         case .premium: "This \(name) account isn’t premium, or not any more."
         case .unsupported: own ?? "\(name) can’t fetch this."
         case .hostDown: "\(name) can’t reach this site right now."
-        case .gone: "\(name) says that the file isn’t there any more."
+        case .gone: own ?? "\(name) says that the file isn’t there any more."
         case .hostLimit: "\(name) has reached its limit for this site today."
         case .limit: "Your \(name) account has reached its limit for now."
         case .tooFast: "\(name) wants a break: there were too many requests."

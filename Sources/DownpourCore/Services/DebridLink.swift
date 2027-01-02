@@ -122,6 +122,8 @@ struct DebridLink: LinkService {
         if isDone(all) {
             let ready = files.filter { $0.address != nil }
             if !ready.isEmpty { return .ready(ticket: t.text, ready) }
+            guard let later = patience(t.text, has: 0) else { throw noFiles }
+            return .working(ticket: later, work(all, t["name"]))
         }
         return .working(ticket: t.text, work(all, t["name"]))
     }

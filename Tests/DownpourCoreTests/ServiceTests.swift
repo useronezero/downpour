@@ -607,6 +607,13 @@ final class ServiceTests: XCTestCase {
         }
     }
 
+    /// Where Downpour knows more than the service says, people get to read that.
+    func testWhatPeopleRead() {
+        for (kind, words, message) in [(.gone, "Real-Debrid has found a virus in this torrent.", "Real-Debrid has found a virus in this torrent."), (.gone, "No such torrent for this user.", "Real-Debrid says that the file isn’t there any more."), (.gone, nil, "Real-Debrid says that the file isn’t there any more."), (.unsupported, "Bad link", "Real-Debrid can’t fetch this.")] as [(ServiceProblem.Kind, String?, String)] {
+            XCTAssertEqual(ServiceRefusal(.realDebrid, ServiceProblem(kind, words)).message, message)
+        }
+    }
+
     // MARK: - Torrents
 
     private static func bencoded(_ value: Any) -> Data {
@@ -806,6 +813,36 @@ final class ServiceTests: XCTestCase {
         let asked = desk.questions.count
         try await ad.choose(["1"], of: ticket)
         XCTAssertEqual(desk.questions.count, asked, "it always fetches everything")
+    }
+
+    /// It is finished, and there is nothing to fetch. That can take some minutes, or stay like that for ever.
+    func testATorrentThatIsDoneWithoutAnyFiles() async throws {
+        let now = Int(Date().timeIntervalSince1970)
+        let cases: [(ServiceID, Replies)] = [
+            (.realDebrid, ["GET /torrents/info/1": [#"{"id":"1","filename":"Rain","status":"downloaded","files":[{"id":1,"path":"/a.mkv","bytes":5,"selected":1},{"id":2,"path":"/b.mkv","bytes":5,"selected":1}],"links":[]}"#]]),
+            (.realDebrid, ["GET /torrents/info/1": [#"{"id":"1","filename":"Rain","status":"downloaded","files":[],"links":[]}"#]]),
+            (.allDebrid, ["POST /v4.1/magnet/status": [#"{"status":"success","data":{"magnets":{"id":1,"filename":"Rain","size":5,"statusCode":4,"files":[{"n":"a.mkv","s":5,"l":""}]}}}"#], "POST /v4/magnet/files": [#"{"status":"success","data":{"magnets":[{"id":"1","files":[{"n":"a.mkv","s":5}]}]}}"#]]),
+            (.allDebrid, ["POST /v4.1/magnet/status": [#"{"status":"success","data":{"magnets":{"id":1,"filename":"Rain","size":5,"statusCode":4}}}"#], "POST /v4/magnet/files": [#"{"status":"success","data":{"magnets":[{"id":"1","files":[{"n":"Empty","e":[]}]}]}}"#]]),
+            (.debridLink, ["GET /seedbox/activity": [#"{"success":true,"value":{"1":{"status":100,"downloadPercent":100,"files":[100]}}}"#], "GET /seedbox/list": [#"{"success":true,"value":[{"id":"1","name":"Rain","status":100,"downloadPercent":100,"files":[{"id":"1-1","name":"a.mkv","size":5,"downloadUrl":"","downloadPercent":100}]}]}"#]]),
+            (.torBox, ["GET /torrents/myitem": [#"{"success":true,"error":null,"data":{"id":1,"name":"Rain","download_state":"cached","download_finished":true,"download_present":true,"files":[]}}"#]]),
+        ]
+        for (id, replies) in cases {
+            let (c, _) = try ask(id, replies), early = work(try await c.look(atTorrent: "torrent=1"))
+            XCTAssertEqual(early.1.stage, .finishing, "\(id)")
+            expect(work(try await c.look(atTorrent: early.ticket)).ticket, early.ticket, "\(id)")
+            // For some of the files, a minute is enough. As long as there are none at all, there is no hurry.
+            expect(work(try await c.look(atTorrent: "torrent=1&short=\(now - 120)")).1.stage, .finishing, "\(id)")
+            let never = await problem("\(id)") { try await c.look(atTorrent: "torrent=1&short=\(now - 400)") }
+            XCTAssertEqual(never?.kind, .gone, "\(id)")
+            XCTAssertEqual(ServiceRefusal(id, never!).message, "\(id.name) says that it is done, but has no files for you. Trying again adds it once more.")
+        }
+        // Each link that is added is a sign that there are more to come, so the minute begins again.
+        let (rd, desk) = try ask(.realDebrid, [:]), info: (String) -> PreparedServer.Reply = { .init(stringLiteral: #"{"id":"1","filename":"Rain","status":"downloaded","files":[{"id":1,"path":"/a.mkv","bytes":5,"selected":1},{"id":2,"path":"/b.mkv","bytes":5,"selected":1},{"id":3,"path":"/c.mkv","bytes":5,"selected":1}],"links":[\#($0)]}"#) }
+        desk.prepare("POST /unrestrict/link", #"{"filename":"a.mkv","download":"https://x.com/a"}"#)
+        desk.prepare("GET /torrents/info/1", info(#""https://real-debrid.com/d/A","https://real-debrid.com/d/B""#))
+        let more = work(try await rd.look(atTorrent: "torrent=1&short=\(now - 200)&had=1")).ticket
+        expect(work(try await rd.look(atTorrent: more)).ticket, more)
+        expect(files(try await rd.look(atTorrent: "torrent=1&short=\(now - 61)&had=2")).count, 2)
     }
 
     func testTorrentsOfDebridLink() async throws {

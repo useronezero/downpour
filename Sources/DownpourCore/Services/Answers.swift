@@ -150,14 +150,17 @@ extension LinkService {
     }
 
     /// A torrent is finished, but not all of its files can be fetched. That may take another moment, or some of them never can.
-    /// - Returns: the ticket to ask with again, or nil after a minute, because what there is has to do then.
-    func patience(_ ticket: String) -> String? {
+    /// - Parameter count: how many can be by now. Each that is added is a sign that there are more to come.
+    /// - Returns: the ticket to ask with again, or nil after a minute, because what there is has to do then. Without any it is worth waiting longer.
+    func patience(_ ticket: String, has count: Int) -> String? {
         var t = ServiceTicket(ticket)
         let now = Int(Date().timeIntervalSince1970)
-        if let since = t["short"].flatMap(Int.init) { return (0..<60).contains(now - since) ? ticket : nil }
-        t["short"] = "\(now)"
+        if let since = t["short"].flatMap(Int.init), count <= t["had"].flatMap(Int.init) ?? count { return (-60..<(count == 0 ? 300 : 60)).contains(now - since) ? ticket : nil }
+        (t["short"], t["had"]) = ("\(now)", "\(count)")
         return t.text
     }
+    /// It is finished, and even after that there is nothing to fetch. By then, a ticket is so old that the next try begins anew.
+    var noFiles: ServiceProblem { ServiceProblem(.gone, "\(id.name) says that it is done, but has no files for you. Trying again adds it once more.") }
 
     /// Something isn't in any list. It may just be on its way from one to another, so that only counts the second time.
     func missing(_ ticket: ServiceTicket, _ work: ServiceAnswer.Work) throws -> ServiceAnswer {
