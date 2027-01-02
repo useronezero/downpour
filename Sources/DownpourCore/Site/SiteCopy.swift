@@ -10,6 +10,10 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
     private let work: URL
     private let limiters: [RateLimiter]
     private let session: URLSession
+    /// Seconds without anything new until a request is given up.
+    private let silence: Double
+    /// Requests at a time. With more than there are connections to a server, some would only wait for one, which looks just like silence.
+    private static let most = 6
     private static let mostItems = 20_000
     /// Bytes. Nothing that belongs to a page is larger, but a radio station never ends.
     private static let largest: Int64 = 200 << 20
@@ -44,15 +48,18 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
     private var phase = JobPhase.idle
     private var received: Int64 = 0
     private var speeds = SpeedMeter()
+    /// Goes up when there is no point in waiting any longer, because there is another speed limit.
+    private var news = 0
     private var task: Task<Void, Never>?
     private var stopping: [() -> Void] = []
 
     init(spec: RequestSpec, plan: GrabPlan, work: URL, options: EngineOptions, limiters: [RateLimiter]) {
         self.spec = spec; self.plan = plan; self.work = work; self.limiters = limiters
-        connections = min(8, options.connections)
+        connections = min(Self.most, options.connections)
+        silence = options.stallTimeout * 3
         let jar = URLSessionConfiguration.ephemeral.httpCookieStorage
         spec.fill(jar)
-        session = URLSession(configuration: .download(jar: jar, proxy: options.proxy, perHost: 6), delegate: SessionGuard(spec), delegateQueue: nil)
+        session = URLSession(configuration: .download(jar: jar, proxy: options.proxy, perHost: Self.most), delegate: SessionGuard(spec), delegateQueue: nil)
     }
 
     deinit { session.invalidateAndCancel() }
@@ -96,8 +103,8 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
         waiting.forEach { $0() }
     }
 
-    func setConnections(_ count: Int) { lock.withLock { connections = max(1, min(8, count)) } }
-    func limitChanged() {}
+    func setConnections(_ count: Int) { lock.withLock { connections = max(1, min(Self.most, count)) } }
+    func limitChanged() { lock.withLock { news += 1 } }
     func reconnect() {}
 
     func snapshot() -> JobSnapshot {
@@ -142,7 +149,7 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
         }
 
         try await withThrowingTaskGroup(of: Void.self) { group in
-            for n in 0..<8 { group.addTask { try await self.keepFetching(n) } }
+            for n in 0..<Self.most { group.addTask { try await self.keepFetching(n) } }
             // Not `waitForAll`: that would leave the others waiting for work after one has failed.
             while try await group.next() != nil {}
         }
@@ -201,41 +208,42 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
     }
 
     private func fetch(_ index: Int) async throws {
-        let item = lock.withLock { items[index] }
+        let item = lock.withLock { items[index] }, file = work.appendingPathComponent("\(index).part")
+        defer { try? FileManager.default.removeItem(at: file) }
         var request = spec.urlRequest(to: item.url)
-        request.timeoutInterval = 30
         request.setValue("gzip, deflate, br", forHTTPHeaderField: "Accept-Encoding")
         request.setValue(item.from.flatMap { RequestSpec.referrer(from: $0, to: item.url) }, forHTTPHeaderField: "Referer")
 
         var attempt = 0
         while true {
-            let watch = Watch(spec)
+            let watch = Watch(spec, silence)
             let timer = Task {
-                let began = monotonicNow()
                 while !Task.isCancelled {
                     try? await Task.sleep(for: .seconds(1))
-                    watch.look(after: monotonicNow() - began, most: Self.largest)
+                    watch.look(most: Self.largest)
                 }
             }
             defer { timer.cancel() }
+            var count: Int64 = 0
             do {
-                let (file, response) = try await session.download(for: request, delegate: watch)
-                defer { try? FileManager.default.removeItem(at: file) }
+                let (body, response) = try await session.bytes(for: request, delegate: watch)
+                watch.forgive(0) // it has said something
                 guard let http = response as? HTTPURLResponse else { throw DownloadError.network("Unexpected answer.") }
-                guard (200..<300).contains(http.statusCode) else { throw DownloadError.http(http.statusCode) }
-                var pause = try keep(file, http, index)
-                while pause > 0 { try await Task.sleep(for: .seconds(min(pause, 1))); pause -= 1 }
+                guard (200..<300).contains(http.statusCode) else { body.task.cancel(); throw DownloadError.http(http.statusCode) }
+                try await take(body, into: file, watch, &count)
+                try keep(file, http, index)
                 return
             } catch {
+                lock.withLock { received -= count }
                 try Task.checkCancellation()
-                if watch.hasGivenUp { throw DownloadError.unsupported("Too large for a page.") }
+                if let problem = watch.problem, problem.isPermanent { throw problem }
                 if !Reachability.shared.isOnline {
                     lock.withLock { phase = .offline }
                     while !Reachability.shared.isOnline { try await Task.sleep(for: .milliseconds(500)) }
                     lock.withLock { phase = .downloading }
                     continue
                 }
-                let e = DownloadError(error)
+                let e = watch.problem ?? DownloadError(error)
                 attempt += 1
                 if e.isPermanent || attempt >= 4 { throw e }
                 try await Task.sleep(for: .seconds(pow(2, Double(attempt - 1))))
@@ -243,26 +251,59 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
         }
     }
 
-    /// Ends requests that would never end by themselves.
-    private final class Watch: SessionGuard, @unchecked Sendable {
-        private let lock = NSLock()
-        private var task: URLSessionTask?
-        private var gaveUp = false
-        var hasGivenUp: Bool { lock.withLock { gaveUp } }
-
-        func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) { lock.withLock { self.task = task } }
-
-        func look(after seconds: Double, most: Int64) {
-            guard let task = lock.withLock({ self.task }) else { return }
-            let isEndless = task.countOfBytesExpectedToReceive < 0 && seconds > 90
-            guard isEndless || task.countOfBytesReceived > most || task.countOfBytesExpectedToReceive > most else { return }
-            lock.withLock { gaveUp = true }
-            task.cancel()
+    /// Puts what comes into a file. With a speed limit, it waits after every piece, so that other downloads get their turn in between.
+    private func take(_ body: URLSession.AsyncBytes, into file: URL, _ watch: Watch, _ count: inout Int64) async throws {
+        try Data().write(to: file)
+        let handle = try FileHandle(forWritingTo: file)
+        defer { try? handle.close() }
+        var piece: [UInt8] = [], isLast = false, bytes = body.makeAsyncIterator()
+        piece.reserveCapacity(32 << 10)
+        while !isLast {
+            while piece.count < 32 << 10 { if let byte = try await bytes.next() { piece.append(byte) } else { isLast = true; break } }
+            try handle.write(contentsOf: piece)
+            count += Int64(piece.count)
+            lock.withLock { received += Int64(piece.count) }
+            let pause = limiters.map { $0.charge(piece.count) }.max() ?? 0
+            if pause > 0 { watch.forgive(pause); try await rest(pause) }
+            piece.removeAll(keepingCapacity: true)
         }
     }
 
-    /// Returns how many seconds to wait, to stay within a speed limit.
-    private func keep(_ file: URL, _ http: HTTPURLResponse, _ index: Int) throws -> Double {
+    private func rest(_ seconds: Double) async throws {
+        let before = lock.withLock { news }, end = monotonicNow() + seconds
+        while monotonicNow() < end, lock.withLock({ news }) == before { try await Task.sleep(for: .seconds(min(0.2, max(0, end - monotonicNow())))) }
+    }
+
+    /// Ends requests that would never end by themselves, and those from which nothing comes any more. URLSession could do that as well, but it would also take it
+    /// for silence when the speed limit holds one back.
+    private final class Watch: SessionGuard, @unchecked Sendable {
+        private let lock = NSLock(), silence: Double
+        private var task: URLSessionTask?
+        private var began = monotonicNow(), heard = monotonicNow(), count: Int64 = 0
+        private var reason: DownloadError?
+        /// Why it was ended.
+        var problem: DownloadError? { lock.withLock { reason } }
+
+        init(_ spec: RequestSpec, _ silence: Double) { self.silence = silence; super.init(spec) }
+
+        func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) { lock.withLock { self.task = task } }
+        /// For so long, it is only held back.
+        func forgive(_ seconds: Double) { lock.withLock { began += seconds; heard = monotonicNow() + seconds } }
+
+        func look(most: Int64) {
+            let end: URLSessionTask? = lock.withLock {
+                guard let task, reason == nil else { return nil }
+                let now = monotonicNow(), expected = task.countOfBytesExpectedToReceive
+                if task.countOfBytesReceived != count { (count, heard) = (task.countOfBytesReceived, max(heard, now)) }
+                if count > most || expected > most || expected < 0 && now - began > 90 { reason = .unsupported("Too large for a page.") }
+                else if now - heard > silence { reason = .network("The connection was lost.") }
+                return reason == nil ? nil : task
+            }
+            end?.cancel()
+        }
+    }
+
+    private func keep(_ file: URL, _ http: HTTPURLResponse, _ index: Int) throws {
         let item = lock.withLock { items[index] }
         let type = http.value(forHTTPHeaderField: "Content-Type"), address = http.url ?? item.url
         let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int64) ?? 0
@@ -290,12 +331,10 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
             items[index].isDone = true
             // Links are relative to where the server sent us, not to where we asked.
             items[index].from = address
-            received += size
             defer { phase = .downloading }
             return phase == .connecting
         }
         if isFirst { onEvent?(.ready(ResourceInfo(finalURL: address, total: nil, mime: nil, dispositionName: nil, etag: nil, lastModified: nil))) }
-        return limiters.map { $0.charge(Int(size)) }.max() ?? 0
     }
 
     private static let readable: Set<String> = Set(Category.defaults.filter { ["pictures", "documents"].contains($0.id) }.flatMap(\.extensions))

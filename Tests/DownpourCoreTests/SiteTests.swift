@@ -4,7 +4,7 @@ import XCTest
 
 /// A small website, given as a list of pages. Records what was asked for.
 final class PageServer: @unchecked Sendable {
-    struct Reply { var type = "text/html; charset=utf-8"; var body: Data; var headers: [String: String] = [:]; var status = 200 }
+    struct Reply { var type = "text/html; charset=utf-8"; var body: Data; var headers: [String: String] = [:]; var status = 200; var length: Int? }
     private let listener: NWListener
     private let queue = DispatchQueue(label: "pages")
     private let replies: [String: Reply]
@@ -63,7 +63,7 @@ final class PageServer: @unchecked Sendable {
                 body = r.body.subdata(in: a..<b + 1); status = 206; extra = "Content-Range: bytes \(a)-\(b)/\(r.body.count)\r\n"
             }
             for (k, v) in r.headers { extra += "\(k): \(v)\r\n" }
-            let header = "HTTP/1.1 \(status) X\r\nContent-Type: \(r.type)\r\nContent-Length: \(body.count)\r\n\(extra)\r\n"
+            let header = "HTTP/1.1 \(status) X\r\nContent-Type: \(r.type)\r\nContent-Length: \(r.length ?? body.count)\r\n\(extra)\r\n"
             c.send(content: Data(header.utf8) + body, completion: .contentProcessed { _ in self.read(c, Data()) })
         }
     }
@@ -341,6 +341,50 @@ final class SiteTests: XCTestCase {
         XCTAssertTrue(may("https://new.example/manual/en/a.html") && may("https://old.example/docs/a.html") && !may("https://new.example/manual/") && !may("https://old.example/manual/en/a.html"))
         plan.arrival = URL(string: "https://old.example/")!
         XCTAssertTrue(may("https://old.example/docs/a.html") && !may("https://old.example/about"))
+    }
+
+    /// Nothing more comes, and nobody says so. That is noticed, but not when it is only the speed limit that holds something back.
+    func testSilenceOnAPage() async throws {
+        let film = file(3_000_000, "video/mp4")
+        let site = try PageServer(["/": html("<img src=/stuck.png><video src=/film.mp4></video>"), "/stuck.png": file(500, "image/png"), "/film.mp4": film])
+        nonisolated(unsafe) var asked = 0
+        site.instead = { path, _ in if path == "/stuck.png" { asked += 1 }; return path == "/stuck.png" && asked == 1 ? .init(type: "image/png", body: Data(count: 100), length: 500) : nil }
+        var options = EngineOptions()
+        options.stallTimeout = 1
+        let limiter = RateLimiter(bytesPerSecond: 100_000), plan = GrabPlan(start: site.base.appendingPathComponent("/"))
+        let job = SiteCopy(spec: RequestSpec(url: plan.start), plan: plan, work: workFolder(), options: options, limiters: [limiter]), saving = Task { try await job.run() }
+        func wait(for bytes: Int64) async throws { for _ in 0..<2000 where job.snapshot().received < bytes { try await Task.sleep(for: .milliseconds(10)) } }
+        try await wait(for: 60_000)
+        // Another download has just had a great deal, so this one has to wait for longer than anybody may be silent.
+        _ = limiter.charge(350_000)
+        try await wait(for: 200_000)
+        limiter.limit = 0
+        job.limitChanged()
+        let copy = try await saving.value
+        XCTAssertEqual(try Data(contentsOf: copy.appendingPathComponent("127.0.0.1/stuck.png")).count, 500)
+        XCTAssertEqual(try Data(contentsOf: copy.appendingPathComponent("127.0.0.1/film.mp4")).count, film.body.count)
+        XCTAssertEqual(site.requests.filter { $0 == "/film.mp4" }.count, 1, "took the limit for silence")
+    }
+
+    /// A large file on a page takes turns with everything else that arrives, instead of coming all at once and making the others wait until it has been paid for.
+    func testASiteKeepsToTheSpeedLimit() async throws {
+        let size = 3_000_000, site = try PageServer(["/": html("<video src=/film.mp4></video><video src=/radio></video>"), "/film.mp4": file(size, "video/mp4"), "/radio": .init(type: "video/mp4", body: Data(count: 100), length: 300 << 20)])
+        let limiter = RateLimiter(bytesPerSecond: 100_000), plan = GrabPlan(start: site.base.appendingPathComponent("/")), work = workFolder()
+        let job = SiteCopy(spec: RequestSpec(url: plan.start), plan: plan, work: work, options: .init(), limiters: [limiter])
+        let saving = Task { try await job.run() }
+        var longest = 0.0
+        for _ in 0..<1000 where job.snapshot().received < 100_000 { longest = max(longest, limiter.charge(0)); try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertLessThan(longest, 3, "what others have to wait for")
+        XCTAssertLessThan(job.snapshot().received, Int64(size))
+
+        // At this speed, the rest would take another half a minute.
+        limiter.limit = 0
+        job.limitChanged()
+        let began = monotonicNow(), copy = try await saving.value
+        XCTAssertLessThan(monotonicNow() - began, 15)
+        XCTAssertEqual(try Data(contentsOf: copy.appendingPathComponent("127.0.0.1/film.mp4")).count, size)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: copy.appendingPathComponent("127.0.0.1/radio").path), "far too large for a page")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: work.path).sorted(), ["originals", "site", "site.json"], "nothing is left over")
     }
 
     func testNastyPagesDoNotTakeForEver() {
