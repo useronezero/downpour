@@ -21,7 +21,7 @@ final class ResumeTests: XCTestCase {
 
     /// Fetches about a third of the file, and is paused then.
     private func begin(_ server: RawServer, connections: Int = 4) async throws -> Int64 {
-        server.speed = 2_000_000
+        server.speed = 500_000 // for each of them, so that there is time to stop it even on a slow Mac
         let run = Run(server.url, part, state) { $0.connections = connections }
         try await run.reach(Int64(server.body.count) / 3); await run.stop()
         server.speed = 0
@@ -116,9 +116,10 @@ final class ResumeTests: XCTestCase {
     /// There is a button for that.
     @MainActor func testContinueAnyway() async throws {
         let server = try RawServer(size: 3_000_000), c = DownloadCenter(home: folder.appendingPathComponent("support"))
-        (server.speed, server.answer) = (1_000_000, { Self.answer($0, Self.version(1)) })
+        (server.speed, server.answer) = (200_000, { Self.answer($0, Self.version(1)) })
         c.settings.folder = folder.appendingPathComponent("Downloads").path
         let d = c.add(.init(request: RequestSpec(url: server.url)))
+        d.record.connections = 4
         c.begin(d); try await wait { d.received > 1_000_000 }
         c.pause(d); try await wait { d.status == .paused }
         (server.speed, server.answer) = (0, { Self.answer($0, Self.version(2)) })
@@ -126,6 +127,64 @@ final class ResumeTests: XCTestCase {
         XCTAssertEqual(d.record.error, .fileChanged); XCTAssertGreaterThan(d.received, 900_000)
         c.continueAnyway(d); try await wait { d.status != .running && d.record.ready == nil }
         XCTAssertEqual(d.status, .finished, "\(d.record.error as Any)"); XCTAssertTrue(try Data(contentsOf: d.record.file) == server.body)
+    }
+
+    /// The link has expired, and the new one leads to another server. That one has its own idea of how old the file is. So its size counts, and what is in it.
+    @MainActor func testANewLinkToAnotherServer() async throws {
+        for (name, isSame, before) in [("another server", true, nil), ("a file that is just as large", false, nil), ("no longer over FTP", true, "20240101000000")] as [(String, Bool, String?)] {
+            let old = try RawServer(size: 3_000_000), new = try RawServer(size: 3_000_000), body = isSame ? old.body : Data(old.body.reversed()), wrong = try RawServer(size: 2_000_000)
+            (old.speed, old.answer) = (200_000, { Self.answer($0, Self.version(1)) })
+            new.answer = { r in r.head.contains("Range: bytes=") ? Self.say("206 Partial Content", "Content-Range: bytes \(r.range.lowerBound)-\(r.range.upperBound - 1)/\(r.size)\r\n\(Self.version(2))", body.subdata(in: r.range)) : Self.say("200 OK", Self.version(2), body) }
+            let home = folder.appendingPathComponent(name), c = DownloadCenter(home: home), d = c.add(.init(request: RequestSpec(url: old.url)))
+            c.settings.folder = home.appendingPathComponent("Downloads").path
+            (d.record.folder, d.record.connections) = (URL(fileURLWithPath: c.settings.folder), 4)
+            c.begin(d); try await wait { d.received > 1_000_000 }
+            c.pause(d); try await wait { d.status == .paused }
+            // FTP writes down dates in its own way.
+            if let before { SegmentedDownload.edit(home.appendingPathComponent("State/\(d.id.uuidString).json")) { ($0.finalURL, $0.etag, $0.lastModified) = (URL(string: "ftp://127.0.0.1/file.zip")!, nil, before) } }
+            else {
+                // One that is no good changes nothing. If there is another version behind the old link by now, that still shows.
+                c.updateLink(d, to: wrong.url); try await wait { d.status == .failed }
+                XCTAssertEqual(d.record.error, .differentFile); XCTAssertEqual(d.record.request.url, old.url)
+                old.answer = { Self.answer($0, Self.version(2)) }
+                c.begin(d); try await wait { d.status == .failed }
+                XCTAssertEqual(d.record.error, .fileChanged, name)
+            }
+            c.updateLink(d, to: before == nil ? URL(string: "http://localhost:\(new.url.port!)/file.zip")! : new.url)
+            try await wait { d.status == .finished && d.record.ready == nil || d.status == .failed }
+            XCTAssertEqual(d.status, .finished, "\(name): \(d.record.error as Any)")
+            if d.status == .finished { XCTAssertTrue(try Data(contentsOf: d.record.file) == body, name) }
+            if isSame { XCTAssertFalse(new.requests.contains { $0.range.lowerBound == 0 }, "\(name): it has begun again") }
+        }
+    }
+
+    /// The server sends all of it, without a word about whether it could also begin in the middle, and there is no way to find out. Then nobody may be told that it can be paused.
+    @MainActor func testNobodyKnowsWhetherItCouldGoOn() async throws {
+        for (name, says, toOthers, connections, wanted) in [("one at a time", "", "503 Service Unavailable", 4, false), ("only one connection", "", nil, 1, false), ("it promises that", "Accept-Ranges: bytes\r\n", "503 Service Unavailable", 4, nil), ("it can", "", nil, 4, true)] as [(String, String, String?, Int, Bool?)] {
+            let server = try RawServer(size: 3_000_000)
+            server.speed = 1_000_000
+            // It takes a moment to say so, and until then, nobody has to be worried.
+            server.answer = { r in r.number == 1 ? Self.say("200 OK", says, server.body) : toOthers.map { Self.say($0, "") } ?? [.wait(0.6), .say(r.part)] }
+            let run = Run(server.url, part, state) { $0.connections = connections; $0.stallTimeout = 50 }
+            var seen: [Bool?] = [], s = run.job.snapshot()
+            for _ in 0..<4000 where s.received < 1_000_000 || wanted != nil && s.resumable != wanted {
+                try await Task.sleep(for: .milliseconds(5)); s = run.job.snapshot()
+                if s.received > 0, seen.last != s.resumable { seen.append(s.resumable) }
+            }
+            XCTAssertEqual(s.resumable, wanted, "\(name): \(seen)")
+            if wanted != false { XCTAssertFalse(seen.contains(false), "\(name): \(seen)") }
+            await run.stop()
+            try? FileManager.default.removeItem(at: part); try? FileManager.default.removeItem(at: state)
+        }
+        // So whoever pauses everything doesn't lose it, and whoever quits hears about it.
+        let server = try RawServer(size: 3_000_000), c = DownloadCenter(home: folder.appendingPathComponent("support"))
+        (server.speed, server.answer) = (1_000_000, { r in r.number == 1 ? Self.say("200 OK", "", server.body) : Self.say("503 Service Unavailable", "") })
+        c.settings.folder = folder.appendingPathComponent("Downloads").path
+        let d = c.add(.init(request: RequestSpec(url: server.url)))
+        c.begin(d); try await wait { d.received > 1_100_000 }
+        XCTAssertEqual(c.atStake.map(\.id), [d.id]); c.pauseAll(); XCTAssertEqual(d.status, .running)
+        try await wait { d.status == .finished && d.record.ready == nil }
+        XCTAssertTrue(try Data(contentsOf: d.record.file) == server.body)
     }
 
     /// The Mac has started again, and the router hasn't yet. Whoever has got something from this link before waits for it, even if nothing of that is left. With one that has never
