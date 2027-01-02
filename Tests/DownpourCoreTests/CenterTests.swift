@@ -353,6 +353,25 @@ final class CenterTests: XCTestCase {
         XCTAssertEqual(c.name(of: film, typed: "Lecture 12.2025"), "Lecture 12.2025.m4a")
     }
 
+    /// It was typed for tonight, before the server had said what kind of file it is. Until then, the app may be updated, and every update is a restart.
+    func testANewNameKeepsTheTypeAfterARestart() async throws {
+        let server = try MiniServer(size: 300_000), c = center(), folder = c.settings.folder(for: .other); server.fileName = "photos-2026.zip"
+        let d = c.add(.init(request: RequestSpec(url: URL(string: "download?id=12", relativeTo: server.url)!.absoluteURL)), provisional: true)
+        c.confirm(d, name: "Lisbon with Eva", folder: folder, later: true)
+        XCTAssertEqual(d.record.name, "Lisbon with Eva")
+        c.save()
+        let quit = expectation(description: "quit"); c.shutDown { quit.fulfill() }; await fulfillment(of: [quit], timeout: 5)
+        let again = DownloadCenter(home: home.appendingPathComponent("support")), e = try XCTUnwrap(again.downloads.first)
+        again.startQueue()
+        try await wait { e.status == .finished && e.record.ready == nil }
+        XCTAssertEqual(e.record.file.path, folder.appendingPathComponent("Compressed/Lisbon with Eva.zip").path); XCTAssertNil(e.typed)
+        // Whoever renames it after that has the last word.
+        let f = again.add(.init(request: RequestSpec(url: URL(string: "download?id=13", relativeTo: server.url)!.absoluteURL)), provisional: true)
+        again.confirm(f, name: "Lisbon", folder: folder, later: true); again.rename(f, to: "Porto"); again.startQueue()
+        try await wait { f.status == .finished && f.record.ready == nil }
+        XCTAssertEqual(f.record.name, "Porto")
+    }
+
     /// A link that somebody has pasted leads to a file, but only for those who are signed in there. The browser is.
     func testARefusedLinkGoesOnFromTheBrowser() async throws {
         let server = try MiniServer(size: 300_000), c = center()

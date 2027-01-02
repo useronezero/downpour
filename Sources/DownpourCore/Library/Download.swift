@@ -55,6 +55,8 @@ public struct Record: Codable, Identifiable, Equatable, Sendable {
     public var previousSource: MediaSource?
     /// What the user should know about it, such as that it has another quality than they had chosen.
     public var note: String?
+    /// The name that somebody has typed, as long as the server hasn't said what kind of file it is. That may take until after the next restart.
+    public var typed: String?
 
     /// Said like this even where it is a folder. Otherwise the disk would be asked each time, and one in the network can take minutes to answer.
     public var file: URL { folder.appendingPathComponent(name, isDirectory: false) }
@@ -88,6 +90,7 @@ public struct Record: Codable, Identifiable, Equatable, Sendable {
         previousRequest = try? c.decodeIfPresent(RequestSpec.self, forKey: .previousRequest)
         previousSource = try? c.decodeIfPresent(MediaSource.self, forKey: .previousSource)
         note = try? c.decodeIfPresent(String.self, forKey: .note)
+        typed = try? c.decodeIfPresent(String.self, forKey: .typed)
     }
 }
 
@@ -162,7 +165,7 @@ public final class Download: Identifiable {
     /// The name that Downpour has come up with. As long as it still has that one, nobody has chosen another.
     @ObservationIgnored var suggested: String?
     /// What somebody has typed instead, as long as the server hasn't said what kind of file it is.
-    @ObservationIgnored var typed: String?
+    var typed: String? { get { record.typed } set { if record.typed != newValue { record.typed = newValue } } }
     /// What has arrived since the job began, and for how many seconds something did. Becomes part of the record when the job ends.
     @ObservationIgnored var recent: (received: Int64?, seconds: Double) = (nil, 0)
     /// What had arrived and how far a service was when there was last something new, and when that was. The clock stands still while the
