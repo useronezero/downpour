@@ -113,6 +113,7 @@ public final class DownloadCenter {
         if let data = try? Data(contentsOf: self.home.appendingPathComponent("downloads.json")) {
             if let records = try? decoder.decode([Record].self, from: data) {
                 downloads = records.map(Download.init)
+                busyBefore = Set(downloads.filter { $0.record.inQueue && ($0.status == .running || $0.record.waitsForData) }.map(\.record.queue))
                 catchUp()
             } else {
                 // Never lose the list to a damaged file: set it aside.
@@ -135,6 +136,8 @@ public final class DownloadCenter {
     }
 
     @ObservationIgnored private var interrupted: [Download] = []
+    /// The queues that something was running in, although that may have arrived since.
+    @ObservationIgnored private var busyBefore = Set<String>()
 
     /// Takes up what was going on when the app was last closed.
     public func startWorking() {
@@ -156,7 +159,7 @@ public final class DownloadCenter {
         let over = Set(settings.queues.filter { isDue($0) == false }.map(\.id))
         checkSchedules()
         // Older versions haven't noted down which queues were at work.
-        let atWork = notes?.running ?? Set(list.filter(\.record.inQueue).map(\.record.queue)), goOn = atWork.subtracting(over)
+        let atWork = notes?.running ?? busyBefore, goOn = atWork.subtracting(over)
         guard settings.resumeAtLaunch else { return pausedQueues.formUnion(goOn.subtracting(runningQueues)) }
         list.filter { isOnItsOwn($0, atWork.union(over)) }.forEach(begin)
         goOn.forEach(run)

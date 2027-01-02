@@ -507,11 +507,12 @@ final class CenterTests: XCTestCase {
         func isIn(_ folder: URL) -> Set<String> { Set((try? fm.contentsOfDirectory(atPath: folder.path)) ?? []) }
         /// What the app finds when it starts again.
         func start() async throws -> Download {
-            let again = DownloadCenter(home: crashed), d = again.downloads[0]
-            try await wait(20, "the end") { d.status == .failed || d.status == .finished && d.record.ready == nil && !again.isBusy }
+            let again = DownloadCenter(home: crashed)
+            func isOver(_ d: Download) -> Bool { d.status == .failed || d.status == .finished && d.record.ready == nil }
+            try await wait(20, "the end") { again.downloads.allSatisfy(isOver) && !again.isBusy }
             try await Task.sleep(for: .milliseconds(200))
             await quit(again)
-            return d
+            return again.downloads[0]
         }
 
         // The app ends right after the file has been put in its place, and the list is from before that.
@@ -550,6 +551,20 @@ final class CenterTests: XCTestCase {
         let third = try await start()
         XCTAssertEqual(third.status, .finished, third.record.error?.message ?? ""); XCTAssertEqual(isIn(films), ["file.zip"]); XCTAssertEqual(server.asked, asked, "it was fetched again")
 
+        // All that its queue was busy with has arrived. The next one still has its turn.
+        try list { ($0.status, $0.ready, $0.inQueue) = (.running, nil, true) }
+        var next = try JSONDecoder().decode([Record].self, from: Data(contentsOf: crashed.appendingPathComponent("downloads.json")))
+        next.append(next[0])
+        (next[1].id, next[1].name, next[1].part, next[1].status) = (UUID(), "next.zip", films.appendingPathComponent("next.zip.downpour"), .queued)
+        try JSONEncoder().encode(next).write(to: crashed.appendingPathComponent("downloads.json"))
+        try? fm.removeItem(at: crashed.appendingPathComponent("queues.json"))
+        try Data("{\"from\": \"\(d.record.part.absoluteString)\", \"to\": \"\(d.record.file.absoluteString)\"}".utf8).write(to: crashed.appendingPathComponent("State/" + note(d)))
+        _ = try await start()
+        XCTAssertEqual(isIn(films), ["file.zip", "next.zip"])
+        try fm.removeItem(at: films.appendingPathComponent("next.zip"))
+        try JSONEncoder().encode([next[0]]).write(to: crashed.appendingPathComponent("downloads.json"))
+        try list { $0.status = .finished }
+
         // Somebody wanted it on another disk, and half of it is there already. It can't be told from the outside what that is.
         let there = home.appendingPathComponent("Disk"), half = there.appendingPathComponent(".\(d.id.uuidString).moving"), foreign = there.appendingPathComponent(".\(UUID().uuidString).moving")
         try fm.createDirectory(at: there, withIntermediateDirectories: false)
@@ -557,6 +572,7 @@ final class CenterTests: XCTestCase {
         try Data("{\"from\": \"\(d.record.file.absoluteString)\", \"to\": \"\(there.appendingPathComponent("file.zip").absoluteString)\"}".utf8).write(to: crashed.appendingPathComponent("State/" + note(d)))
         let fourth = try await start()
         XCTAssertEqual(fourth.record.file, d.record.file, "it has never left"); XCTAssertEqual(isIn(films), ["file.zip"])
+        try await wait { !fm.fileExists(atPath: half.path) }
         XCTAssertEqual(isIn(there), [foreign.lastPathComponent], "nobody knows whose that is")
     }
 
