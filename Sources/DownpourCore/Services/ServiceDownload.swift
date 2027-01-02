@@ -273,12 +273,12 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
         guard let wanted = lock.withLock({ wanted }) else { return files }
         func name(_ path: String) -> String { (path as NSString).lastPathComponent }
         let paths = Set(wanted), some = files.filter { paths.contains($0.path) }
-        if !some.isEmpty { return some }
         // Another service can have other names for the folders.
-        let names = Set(wanted.map(name)), alike = files.filter { names.contains(name($0.path)) }
-        if !alike.isEmpty { return alike }
-        guard isTold else { throw DownloadError.unsupported("The chosen files aren’t there any more.") }
-        return files
+        let names = Set(wanted.map(name)), known = some.isEmpty ? files.filter { names.contains(name($0.path)) } : some
+        // Whoever was told has nothing else. What isn't recognised then is called differently there, or has no name yet.
+        if isTold, known.count < wanted.count { return files }
+        guard !known.isEmpty else { throw DownloadError.unsupported("The chosen files aren’t there any more.") }
+        return known
     }
 
     private func say(_ text: String, _ share: Double? = nil, _ pace: Double? = nil) { lock.withLock { phase = .processing(text); isWaiting = true; self.share = share; self.pace = pace } }
