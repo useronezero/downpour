@@ -20,8 +20,16 @@ final class PartFile {
         let folder = url.deletingLastPathComponent(), kind = Self.kind(of: folder)
         hasGaps = Self.hasGaps(folder)
         if startOver { unlink(url.path) }
-        fd = open(url.path, O_RDWR | O_CREAT | O_CLOEXEC, 0o644)
-        guard fd >= 0 else { throw DownloadError.cannotWrite(String(cString: strerror(errno))) }
+        // A disk that is full to the last byte has no room for the name either. macOS may be clearing something away, see `waitsForRoom`, but nobody waits for that as long here.
+        let start = monotonicNow()
+        var opened = open(url.path, O_RDWR | O_CREAT | O_CLOEXEC, 0o644), why = errno
+        while opened < 0, why == ENOSPC, monotonicNow() - start < 5, !Task.isCancelled, Self.mostRoom(folder) >= 50_000_000 {
+            usleep(250_000)
+            opened = open(url.path, O_RDWR | O_CREAT | O_CLOEXEC, 0o644)
+            why = errno
+        }
+        fd = opened
+        guard fd >= 0 else { throw why == ENOSPC ? DownloadError.diskFull(needed: size ?? 0) : .cannotWrite(String(cString: strerror(why))) }
 
         var info = stat()
         fstat(fd, &info)
