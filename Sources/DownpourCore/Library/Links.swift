@@ -4,6 +4,28 @@ public enum Links {
     /// What Downpour can download from.
     public static let schemes: Set<String> = ["http", "https", "ftp", "ftps"]
 
+    /// An address as it is written in browsers, pages and letters. Those leave "[" and "|" as they are, also next to "%20", and many write the letters of their
+    /// language. `URL` would then encode all of that part once more, and the server would look for "My%2520File".
+    public static func url(_ text: String, relativeTo base: URL? = nil) -> URL? {
+        guard text.utf8.contains(where: { $0 == UInt8(ascii: "%") || $0 == UInt8(ascii: "\\") || $0 < 32 }), URL(string: text, encodingInvalidCharacters: false) == nil else { return URL(string: text, relativeTo: base)?.absoluteURL }
+        let b = Array(text.utf8), isHex = { (i: Int) in i < b.count && Character(UnicodeScalar(b[i])).isHexDigit }
+        // What comes before the path has rules of its own: "http://[::1]:80", "https://müller.de".
+        let path = text.range(of: #"^(?:[A-Za-z][A-Za-z\d+.-]*:)?(?://[^/\\?#]*)?"#, options: .regularExpression).map { text[..<$0.upperBound].utf8.count } ?? 0
+        var out = Array(b[..<path]), isPath = true, hasFragment = false
+        for (i, c) in b.enumerated().dropFirst(path) {
+            if c == UInt8(ascii: "?") || c == UInt8(ascii: "#") { isPath = false }
+            // Like browsers, which leave out ends of lines and take a backslash for a slash.
+            if c == 9 || c == 10 || c == 13 { continue }
+            if c == UInt8(ascii: "\\"), isPath { out.append(UInt8(ascii: "/")) }
+            else if plain.contains(c) || c == UInt8(ascii: "%") && isHex(i + 1) && isHex(i + 2) || c == UInt8(ascii: "#") && !hasFragment { out.append(c) }
+            else { out += String(format: "%%%02X", c).utf8 }
+            if c == UInt8(ascii: "#") { hasFragment = true }
+        }
+        return URL(string: String(decoding: out, as: UTF8.self), relativeTo: base)?.absoluteURL
+    }
+    /// What can stand in a path and behind it as it is.
+    private static let plain = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?@!$&'()*+,;=".utf8)
+
     /// Finds web addresses in pasted text, one or many. Magnet links as well, which name a torrent.
     public static func find(in text: String) -> [URL] {
         var seen = Set<URL>()
@@ -29,7 +51,7 @@ public enum Links {
     public static func expand(_ pattern: String, room: Int = 10_000, patterns: Int = 4) -> [URL] {
         // A torrent can be called "Rain [01-12]".
         guard !pattern.lowercased().hasPrefix("magnet:"), let match = pattern.range(of: #"\[(\d+-\d+|[a-z]-[a-z]|[A-Z]-[A-Z])\]"#, options: .regularExpression) else {
-            return URL(string: pattern).map { [$0] } ?? []
+            return url(pattern).map { [$0] } ?? []
         }
         guard patterns > 0 else { return [] }
         let bounds = pattern[match].dropFirst().dropLast().split(separator: "-").map(String.init)
@@ -162,7 +184,7 @@ public enum Links {
             let page = Links.text(of: html)
             for r in PageScan.html(page, at: base).references where (r.kind == .link || r.kind == .media) && r.url.host != base.host {
                 // Some file hosts keep the key to a file behind the "#".
-                add(r.fragment.flatMap { URL(string: r.url.absoluteString + "#" + $0) } ?? r.url, r.text?.trimmingCharacters(in: .whitespacesAndNewlines), isLoose: false)
+                add(r.fragment.flatMap { url(r.url.absoluteString + "#" + $0) } ?? r.url, r.text?.trimmingCharacters(in: .whitespacesAndNewlines), isLoose: false)
             }
             if page.contains("magnet:?") { find(in: page.replacingOccurrences(of: "&amp;", with: "&")).filter(\.isMagnet).forEach { add($0, nil, isLoose: false) } }
         }
@@ -227,7 +249,7 @@ public enum Links {
             case "referer":
                 current!.request.referrer = value
                 // This can be opened from the list, so it has to be a web page and nothing else.
-                current!.page = URL(string: value).flatMap { ["http", "https"].contains($0.scheme?.lowercased() ?? "") ? $0 : nil }
+                current!.page = url(value).flatMap { ["http", "https"].contains($0.scheme?.lowercased() ?? "") ? $0 : nil }
             case "user-agent": current!.request.userAgent = value
             case "cookie", "cookies":
                 let host = current!.request.url.host ?? ""

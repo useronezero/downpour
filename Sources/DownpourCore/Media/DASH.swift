@@ -123,7 +123,7 @@ public struct DASHManifest {
     /// Vimeo says the same things in a format of its own. The beginning of each track is written right into it.
     private mutating func readVimeo(_ data: Data, _ base: URL) throws {
         guard let top = try? JSONSerialization.jsonObject(with: data) as? [String: Any], top["video"] is [Any] || top["audio"] is [Any] else { throw DownloadError.unsupported("This playlist couldn’t be understood.") }
-        func place(_ path: Any?, _ parent: URL) -> URL { (path as? String).flatMap { $0.isEmpty ? nil : URL(string: $0, relativeTo: parent)?.absoluteURL } ?? parent }
+        func place(_ path: Any?, _ parent: URL) -> URL { (path as? String).flatMap { $0.isEmpty ? nil : Links.url($0, relativeTo: parent) } ?? parent }
         let root = place(top["base_url"], base)
         for (key, kind) in [("video", Representation.Kind.video), ("audio", .audio)] {
             for t in (top[key] as? [[String: Any]] ?? []).prefix(200) {
@@ -192,7 +192,7 @@ public struct DASHManifest {
                 }
                 rest = rest[rest.index(after: b)...]
             }
-            return URL(string: out + rest, relativeTo: base)?.absoluteURL
+            return Links.url(out + rest, relativeTo: base)
         }
 
         var parts: [StreamPlan.Part] = []
@@ -232,12 +232,12 @@ public struct DASHManifest {
         }
         var parts: [StreamPlan.Part] = []
         if let i = list.all("Initialization").first {
-            let url = i.value("sourceURL").flatMap { URL(string: $0, relativeTo: base)?.absoluteURL } ?? base
+            let url = i.value("sourceURL").flatMap { Links.url($0, relativeTo: base) } ?? base
             parts.append(.init(url: url, range: range(i.value("range")), isHead: true))
         }
         let length = ((Double(list.value("duration") ?? "") ?? 0) / (Double(list.value("timescale") ?? "") ?? 1)).within(0...longest)
         for s in list.all("SegmentURL") {
-            let url = s.value("media").flatMap { URL(string: $0, relativeTo: base)?.absoluteURL } ?? base
+            let url = s.value("media").flatMap { Links.url($0, relativeTo: base) } ?? base
             parts.append(.init(url: url, range: range(s.value("mediaRange")), duration: length))
         }
         return parts
@@ -247,7 +247,7 @@ public struct DASHManifest {
 
     private static func base(_ e: XMLElement, _ parent: URL) -> URL {
         guard let text = e.all("BaseURL").first?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return parent }
-        return URL(string: text, relativeTo: parent)?.absoluteURL ?? parent
+        return Links.url(text, relativeTo: parent) ?? parent
     }
 
     private static func fraction(_ s: String) -> Double? {

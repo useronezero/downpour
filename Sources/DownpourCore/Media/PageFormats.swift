@@ -228,14 +228,14 @@ extension StreamPlan {
 
     /// Nil if it is served in a way that isn't worth building in.
     private static func track(_ f: PageFormat, lasting seconds: Double?, proxy: ProxySettings?) async throws -> Track? {
-        guard let url = (f.info["url"] as? String).flatMap(URL.init(string:)), ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return nil }
+        guard let url = (f.info["url"] as? String).flatMap({ Links.url($0) }), ["http", "https"].contains(url.scheme?.lowercased() ?? "") else { return nil }
         let me = request(for: f.info, at: url)
         var track = Track(isVideo: f.hasPicture, request: me, container: f.isWebM ? "webm" : f.ext, id: f.id)
         if f.isHLS { track = try await hlsTrack(url, isVideo: f.hasPicture, lasting: seconds, Fetcher(me, proxy: proxy)); track.id = f.id }
         else if f.way == "http_dash_segments" {
-            let base = (f.info["fragment_base_url"] as? String).flatMap(URL.init(string:)), fragments = f.info["fragments"] as? [[String: Any]] ?? []
+            let base = (f.info["fragment_base_url"] as? String).flatMap { Links.url($0) }, fragments = f.info["fragments"] as? [[String: Any]] ?? []
             track.parts = fragments.prefix(200_000).enumerated().compactMap { i, p in
-                ((p["url"] ?? p["path"]) as? String).flatMap { URL(string: $0, relativeTo: base)?.absoluteURL }.map { Part(url: $0, duration: (p["duration"] as? NSNumber)?.doubleValue ?? 0, isHead: i == 0) }
+                ((p["url"] ?? p["path"]) as? String).flatMap { Links.url($0, relativeTo: base) }.map { Part(url: $0, duration: (p["duration"] as? NSNumber)?.doubleValue ?? 0, isHead: i == 0) }
             }
             guard track.parts?.isEmpty == false, track.parts?.count == fragments.count else { return nil }
         } else if !f.isFile { return nil }

@@ -65,7 +65,7 @@ public struct HLSPlaylist {
         guard lines.first?.replacingOccurrences(of: "\u{FEFF}", with: "").hasPrefix("#EXTM3U") == true else {
             throw DownloadError.unsupported("That isn’t a video playlist.")
         }
-        func resolve(_ s: String) -> URL? { URL(string: s, relativeTo: base)?.absoluteURL }
+        func resolve(_ s: String) -> URL? { Links.url(s, relativeTo: base) }
 
         var pendingVariant: Variant?
         var duration = 0.0

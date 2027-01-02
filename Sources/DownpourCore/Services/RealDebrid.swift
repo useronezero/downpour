@@ -95,7 +95,7 @@ struct RealDebrid: LinkService {
             return RemoteFile(id: link, path: own ?? Self.name(of: link), size: known[n]?["filesize"].size, ticket: ticket, isNamed: own != nil)
         }
     }
-    private static func name(of link: String) -> String { URL(string: link).map { FileNaming.name(disposition: nil, url: $0, mime: nil) } ?? "download" }
+    private static func name(of link: String) -> String { Links.url(link).map { FileNaming.name(disposition: nil, url: $0, mime: nil) } ?? "download" }
 
     // MARK: Torrents
 

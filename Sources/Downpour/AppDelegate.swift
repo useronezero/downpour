@@ -176,7 +176,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if url.isFileURL { windows.showMain(); continue }
             var target = url
             if url.scheme == "downpour" {
-                guard let inner = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "url" })?.value.flatMap(URL.init(string:)) else { continue }
+                guard let inner = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "url" })?.value.flatMap({ Links.url($0) }) else { continue }
                 target = inner
             }
             guard Links.schemes.contains(target.scheme?.lowercased() ?? "") else { continue }

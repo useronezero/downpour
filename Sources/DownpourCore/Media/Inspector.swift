@@ -117,7 +117,7 @@ public enum MediaInspector {
         }
         // Words and small pictures have playlists of their own.
         let others = text.split(whereSeparator: \.isNewline).filter { $0.hasPrefix("#EXT-X-MEDIA:") || $0.hasPrefix("#EXT-X-I-FRAME-STREAM-INF:") }.prefix(1000)
-            .compactMap { HLSPlaylist.attributes(String($0.drop { $0 != ":" }.dropFirst()))["URI"].flatMap { URL(string: $0, relativeTo: base)?.absoluteURL } }
+            .compactMap { HLSPlaylist.attributes(String($0.drop { $0 != ":" }.dropFirst()))["URI"].flatMap { Links.url($0, relativeTo: base) } }
         return Stream(offer: MediaOffer(choices: choices, seconds: sample.duration), inner: list.variants.map(\.url) + others, pieces: pieces(sample))
     }
 

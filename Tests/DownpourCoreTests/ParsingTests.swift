@@ -248,6 +248,32 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(Links.find(in: "ftp://files.example.com/pub/a.iso").first?.host, "files.example.com")
     }
 
+    /// Browsers leave "[" and "|" in an address as they are, also next to "%20". Here it has to lead to the same file.
+    func testAddressesAsBrowsersWriteThem() {
+        for (written, address) in [("https://x.com/My%20File%20[1].zip", "https://x.com/My%20File%20%5B1%5D.zip"), ("https://x.com/get?name=My%20File&ids[]=3", "https://x.com/get?name=My%20File&ids%5B%5D=3"), ("https://x.com/get?sig=a%2Fb|c", "https://x.com/get?sig=a%2Fb%7Cc"), ("ftp://x.com/a%20[1].zip", "ftp://x.com/a%20%5B1%5D.zip"),
+                                   ("https://x.com/Gr%C3%B6ße.zip", "https://x.com/Gr%C3%B6%C3%9Fe.zip"), ("https://x.com/файл%20[1].zip?a=%7B^%7D", "https://x.com/%D1%84%D0%B0%D0%B9%D0%BB%20%5B1%5D.zip?a=%7B%5E%7D"),
+                                   // Nothing has to be done for these.
+                                   ("https://x.com/a%2Fb/c%5B1%5D?d=%25&e=(f)", "https://x.com/a%2Fb/c%5B1%5D?d=%25&e=(f)"), ("https://x.com/a[1].zip", "https://x.com/a%5B1%5D.zip"), ("https://u:p%40q@x.com:81/a%20b", "https://u:p%40q@x.com:81/a%20b"),
+                                   // The name of a server has rules of its own.
+                                   ("https://müller.test/a%20[1].zip", "https://xn--mller-kva.test/a%20%5B1%5D.zip"), ("http://[::1]:8080/a%20[1].zip", "http://[::1]:8080/a%20%5B1%5D.zip"), ("https://x.com?a=%20[1]", "https://x.com?a=%20%5B1%5D"),
+                                   // A percent sign that only stands for itself.
+                                   ("https://x.com/100%/My%20File.zip", "https://x.com/100%25/My%20File.zip"), ("https://x.com/50%zz%20%4.zip", "https://x.com/50%25zz%20%254.zip")] {
+            XCTAssertEqual(Links.find(in: written).map(\.absoluteString), [address]); XCTAssertEqual(Links.entered(written).map(\.absoluteString), [address]); XCTAssertEqual(Links.url(written)?.absoluteString, address)
+            if written.hasPrefix("http") { XCTAssertEqual(Links.offers(in: Data("<a href='\(written)'>x</a>".utf8)).map(\.request.url.absoluteString), [address], "in a page") }
+        }
+        XCTAssertEqual(Links.entered("x.com/My%20File%20[1].zip").map(\.absoluteString), ["https://x.com/My%20File%20%5B1%5D.zip"])
+        // On a page, most are only a part of an address.
+        let here = URL(string: "https://x.com/files/list.html?all=1")!
+        for (written, address) in [("My%20File%20[1].zip", "https://x.com/files/My%20File%20%5B1%5D.zip"), ("/a%20|b.zip#c%20|", "https://x.com/a%20%7Cb.zip"), ("?a=%20[1]", "https://x.com/files/list.html?a=%20%5B1%5D"), ("//cdn.x.com/a%20[1].zip", "https://cdn.x.com/a%20%5B1%5D.zip"), ("../a b%20c.zip", "https://x.com/a%20b%20c.zip"),
+                                   // Somebody has written the page by hand, perhaps on Windows.
+                                   ("a\n  b%20c.zip", "https://x.com/files/a%20%20b%20c.zip"), ("old\\new%20[1].zip?a=\\", "https://x.com/files/old/new%20%5B1%5D.zip?a=%5C"), ("https://", nil), ("%", "https://x.com/files/%25")] as [(String, String?)] { XCTAssertEqual(PageScan.resolve(written, here)?.absoluteString, address) }
+        // The part after the "#" can hold the key to a file, and a magnet link the addresses of its trackers.
+        XCTAssertEqual(Links.find(in: "https://x.com/file/a%20b#k%20|#l").map(\.absoluteString), ["https://x.com/file/a%20b#k%20%7C%23l"])
+        let magnet = Links.find(in: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=[Marsh]%20Rain%20[01-12]&tr=udp%3A%2F%2Ft.test%3A80").first
+        XCTAssertEqual(magnet?.magnetName, "[Marsh] Rain [01-12]"); XCTAssertEqual(magnet?.absoluteString.hasSuffix("&tr=udp%3A%2F%2Ft.test%3A80"), true)
+        XCTAssertEqual(Links.expand("https://x.com/My%20[x]%20[09-10].zip").map(\.absoluteString), ["https://x.com/My%20%5Bx%5D%2009.zip", "https://x.com/My%20%5Bx%5D%2010.zip"])
+    }
+
     func testToolErrorsAreReadable() {
         XCTAssertEqual(EngineRoom.explain("WARNING: x\nERROR: [youtube] dQw4w9WgXcQ: Private video. Sign in").text, "The site says: Private video. Sign in")
         XCTAssertEqual(EngineRoom.explain("ERROR: Unsupported URL: https://x").text, "No downloadable video was found on this page.")
