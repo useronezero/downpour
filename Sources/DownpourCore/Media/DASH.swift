@@ -32,7 +32,7 @@ public struct DASHManifest {
 
     public init(_ data: Data, base: URL) throws {
         if data.first(where: { $0 > 32 }) == UInt8(ascii: "{") { try readVimeo(data, base); return }
-        guard let document = try? XMLDocument(data: data, options: [.nodeLoadExternalEntitiesNever]),
+        guard data.isShallowXML, let document = try? XMLDocument(data: data, options: [.nodeLoadExternalEntitiesNever]),
               let mpd = document.rootElement(), mpd.localName == "MPD" else {
             throw DownloadError.unsupported("That isn’t a DASH manifest.")
         }
@@ -129,7 +129,7 @@ public struct DASHManifest {
 
     /// Vimeo says the same things in a format of its own. The beginning of each track is written right into it.
     private mutating func readVimeo(_ data: Data, _ base: URL) throws {
-        guard let top = try? JSONSerialization.jsonObject(with: data) as? [String: Any], top["video"] is [Any] || top["audio"] is [Any] else { throw DownloadError.unsupported("This playlist couldn’t be understood.") }
+        guard data.isShallowJSON, let top = try? JSONSerialization.jsonObject(with: data) as? [String: Any], top["video"] is [Any] || top["audio"] is [Any] else { throw DownloadError.unsupported("This playlist couldn’t be understood.") }
         func place(_ path: Any?, _ parent: URL) -> URL { (path as? String).flatMap { $0.isEmpty ? nil : Links.url($0, relativeTo: parent) } ?? parent }
         let root = place(top["base_url"], base)
         for (key, kind) in [("video", Representation.Kind.video), ("audio", .audio)] {
