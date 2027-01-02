@@ -36,6 +36,8 @@ final class CrowdedServerTests: XCTestCase {
             self.speed = speed
             server = try FlexServer { [unowned self] q in
                 if q.path.contains("bad") { return .init(status: 403) }
+                // This one only comes in one go, and takes its time.
+                if q.path.contains("whole") { return .init(status: 200, headers: ["Accept-Ranges": "none"], body: Data(count: 2_500_000), speed: 50_000) }
                 let now = monotonicNow(), speed = q.path.contains("slow") ? self.speed / 4 : self.speed
                 left.removeAll { $0 < now }
                 guard server.active <= places, left.count < places else { return .init(status: status) }
@@ -151,11 +153,36 @@ final class CrowdedServerTests: XCTestCase {
     func testNextToOneWithManyConnections() async throws {
         let server = try Crowded(99, speed: 100_000, body: Data(count: 12_000_000)), c = center(), large = add(c, server.server.url("/large"), "large.bin"), bad = add(c, server.server.url("/bad"), "bad.bin")
         c.begin(large)
-        try await wait("many connections") { large.live.connections.count { $0.status == .receiving } > 4 }
+        try await wait("many connections") { large.live.connections.count { $0.status == .receiving } > 4 && monotonicNow() - large.begun > 3.5 }
         c.begin(bad)
         try await wait("the answer", 10) { isRefused(bad) }
         XCTAssertTrue(large.isRunning)
         c.remove(c.downloads, deleteFiles: true)
+    }
+
+    /// Each has one connection, and together they have all that there are. That is no sign of places enough.
+    func testManySmallOnes() async throws {
+        let crowded = try Crowded(6), c = center(), list = (1...16).map { add(c, crowded.server.url("/\($0)"), "\($0).bin") }
+        list.forEach(c.begin)
+        try await wait("all of them") { list.allSatisfy { isDone($0) || $0.status == .failed } }
+        XCTAssertEqual(list.filter(isDone).count, 16)
+        XCTAssertEqual(problems, [])
+    }
+
+    /// Somebody knows how many connections the server allows, and has chosen that many. So it never has to turn one away.
+    func testAsManyConnectionsAsThereAre() async throws {
+        let crowded = try Crowded(6, speed: 100_000, body: Data(count: 6_000_000)), c = center()
+        c.settings.connections = 6
+        let pair = (1...2).map { add(c, crowded.server.url("/\($0)"), "\($0).bin") }
+        c.begin(pair[0])
+        try await wait("all places") { pair[0].live.connections.count { $0.status == .receiving } == 6 && monotonicNow() - pair[0].begun > 3.5 }
+        c.begin(pair[1])
+        try await wait("the refusal", 10) { pair[1].phase == .retrying || !pair[1].isRunning }
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertTrue(pair[0].isRunning && pair[1].isRunning && problems.isEmpty)
+        crowded.speed = 4_000_000
+        try await wait("both") { pair.allSatisfy { isDone($0) || $0.status == .failed } }
+        XCTAssertEqual(pair.map(isDone), [true, true])
     }
 
     func testGoodAndBadInOneQueue() async throws {
@@ -170,7 +197,7 @@ final class CrowdedServerTests: XCTestCase {
 
     /// Many bad ones come first, and something else from there takes a long time. Whoever hasn't asked yet doesn't have to wait for them.
     func testBadOnesAreNotInTheWay() async throws {
-        let server = try Crowded(99, speed: 16_000), c = center(), list = (["slow"] + (1...9).map { "bad\($0)" } + (1...4).map { "good\($0)" }).map { add(c, server.server.url("/" + $0), $0 + ".bin") }
+        let server = try Crowded(99, speed: 16_000), c = center(), list = (["whole"] + (1...9).map { "bad\($0)" } + (1...4).map { "good\($0)" }).map { add(c, server.server.url("/" + $0), $0 + ".bin") }
         c.enqueue(list); c.startQueue()
         try await wait("the good ones", 15) { list.suffix(4).allSatisfy { $0.received > 0 } }
         XCTAssertTrue(list[0].isRunning)
