@@ -682,7 +682,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             if ranges == .unknown, isPart || !isBusy { ranges = isPart ? .yes : .no }
             if !isPart, !isBusy { c.failure = .cannotResume }
             // That of another version would make ours look damaged. So it is asked again later.
-            return isPart && info.map { isOther(ResourceInfo(http), than: $0, lenient: true) } != true
+            return isPart && info?.differs(from: ResourceInfo(http), lenient: true) != true
         }
 
         // Nobody may replace what has come before with a page, or with a few words about why there is nothing more.
@@ -753,9 +753,9 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         if validated {
             // Mirrors behind one name often disagree about ETags for identical files, so an ETag
             // alone doesn't disqualify a connection. A different date as well does.
-            if let info, isOther(candidate, than: info, lenient: true) { c.failure = refused(candidate); return false }
+            if let info, info.differs(from: candidate, lenient: true) { c.failure = refused(candidate); return false }
         } else {
-            if let saved, isOther(candidate, than: ResourceInfo(saved)) { c.failure = .fileChanged; return false }
+            if isOther(candidate) { c.failure = .fileChanged; return false }
             c.failure = reopen(candidate, size: expected)
             guard c.failure == nil else { return false }
         }
@@ -764,9 +764,9 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         return true
     }
 
-    /// Whether the server says that this is another version of the file. Many make up an ETag out of the date and the size, so both are new when somebody has
-    /// only put the same file there again. The user can say so, and then only the size counts, and what is compared where the parts meet.
-    private func isOther(_ now: ResourceInfo, than known: ResourceInfo, lenient: Bool = false) -> Bool { !options.ignoresDates && known.differs(from: now, lenient: lenient) }
+    /// Whether the server says that this is another version than the one of which there is a part. Many make up an ETag out of the date and the size, so both are
+    /// new when somebody has only put the same file there again. The user can say so, and then only the size counts, and what is compared where the parts meet.
+    private func isOther(_ now: ResourceInfo) -> Bool { !options.goesOnAnyway && saved.map { ResourceInfo($0).differs(from: now, lenient: options.ignoresDates) } ?? false }
 
     /// Somebody has got another version than the others. Where several servers share a name, the right one has its turn again before long. But if nobody gets
     /// anything else any more, the file has been replaced, and it is for the user to say whether it goes on.
@@ -799,7 +799,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         let isPage = isPageInstead(candidate.mime)
 
         // It was never more than a hope that this could go on, or hardly anything is lost. So it begins again, and this is already the beginning.
-        if !validated, let old = saved, old.isProven.map({ !$0 }) ?? (old.map.received < 4 << 20), !isPage, candidate.total == old.map.total, !isOther(candidate, than: ResourceInfo(old)) {
+        if !validated, let old = saved, old.isProven.map({ !$0 }) ?? (old.map.received < 4 << 20), !isPage, candidate.total == old.map.total, !isOther(candidate) {
             removeSavedState()
             saved = nil
             lock.withLock { map = nil }

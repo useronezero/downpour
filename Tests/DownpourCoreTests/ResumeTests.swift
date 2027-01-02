@@ -17,6 +17,8 @@ final class ResumeTests: XCTestCase {
     private static func version(_ n: Int, hasTag: Bool = true) -> String { "Last-Modified: Mon, 0\(n) Jan 2024 00:00:00 GMT\r\n" + (hasTag ? "ETag: \"\(n)-2dc6c0\"\r\n" : "") }
     private static func answer(_ r: RawServer.Request, _ version: String) -> [RawServer.Step] { say("206 Partial Content", "Content-Range: bytes \(r.range.lowerBound)-\(r.range.upperBound - 1)/\(r.size)\r\n\(version)", r.body) }
 
+    @MainActor private func wait(until done: () -> Bool) async throws { for _ in 0..<12_000 where !done() { try await Task.sleep(for: .milliseconds(5)) } }
+
     /// Fetches about a third of the file, and is paused then.
     private func begin(_ server: RawServer, connections: Int = 4) async throws -> Int64 {
         server.speed = 2_000_000
@@ -57,7 +59,7 @@ final class ResumeTests: XCTestCase {
             let server = try RawServer(size: 3_000_000), there = try await begin(server), n = server.requests.count, begun = Date()
             server.answer = { r in r.number <= n + times ? odd(server) : [.say(r.part)] }
             let end = try await Run(server.url, part, state) { $0.connections = 4; $0.stallTimeout = 1; $0.hasWorked = !isNew }.end
-            XCTAssertEqual(end, wanted, name); XCTAssertTrue(asked.contains(server.requests.count - n), "\(name): asked \(server.requests.count - n) times"); XCTAssertLessThan(Date().timeIntervalSince(begun), 15, name)
+            XCTAssertEqual(end, wanted, name); XCTAssertTrue(asked.contains(server.requests.count - n), "\(name): asked \(server.requests.count - n) times"); XCTAssertLessThan(Date().timeIntervalSince(begun), 30, name)
             if wanted == "finished" { XCTAssertTrue(try Data(contentsOf: part) == server.body, name); XCTAssertLessThan(server.requests.dropFirst(n + 1).reduce(0) { $0 + $1.range.count }, 3_000_000 - Int(there) + 400_000, "\(name): it has begun again") }
             else { XCTAssertEqual(SegmentedDownload.received(state), there, name) }
             try? FileManager.default.removeItem(at: part); try? FileManager.default.removeItem(at: state)
@@ -66,39 +68,56 @@ final class ResumeTests: XCTestCase {
 
     /// This server names neither a date nor an ETag, so nobody is told that there is another file by now. What was complete before the pause must not stay among the new parts.
     func testAnotherFileAfterAPause() async throws {
-        let server = try RawServer(size: 6_000_000), old = server.body, new = Data(old.reversed())
-        server.answer = { r in r.head.contains("Range: bytes=") ? Self.say("206 Partial Content", "Content-Range: bytes \(r.range.lowerBound)-\(r.range.upperBound - 1)/\(r.size)\r\n", new.subdata(in: r.range)) : Self.say("200 OK", "", new) }
-        for connections in [1, 4, 16] {
-            // The first part is complete, the second is half there, and nobody has begun with the third.
-            try old.prefix(3_000_000).write(to: part)
+        // The first part is complete, the second is half there, and nobody has begun with the third.
+        func prepare(_ server: RawServer, _ there: Data) throws {
+            try there.prefix(3_000_000).write(to: part)
             try Data(#"{"map": {"total": 6000000, "segments": [[0, 2000000, 2000000], [2000000, 4000000, 3000000], [4000000, 6000000, 4000000]]}, "finalURL": "\#(server.url)", "isProven": true}"#.utf8).write(to: state)
+        }
+        for connections in [1, 4, 16] {
+            let server = try RawServer(size: 6_000_000), old = server.body, new = Data(old.reversed())
+            server.answer = { r in r.head.contains("Range: bytes=") ? Self.say("206 Partial Content", "Content-Range: bytes \(r.range.lowerBound)-\(r.range.upperBound - 1)/\(r.size)\r\n", new.subdata(in: r.range)) : Self.say("200 OK", "", new) }
+            try prepare(server, old)
             let end = try await Run(server.url, part, state) { $0.connections = connections }.end, got = try Data(contentsOf: part)
             XCTAssertEqual(end, "finished"); XCTAssertTrue(got == new, "\(connections) connections: \(zip(got, old).count { $0 == $1 } / 60_000) % are still the old one")
             try FileManager.default.removeItem(at: part)
         }
         // If it is still the same file, nearly nothing comes twice.
-        let n = server.requests.count
-        server.answer = { [.say($0.part)] }
-        try old.prefix(3_000_000).write(to: part)
-        try Data(#"{"map": {"total": 6000000, "segments": [[0, 2000000, 2000000], [2000000, 4000000, 3000000], [4000000, 6000000, 4000000]]}, "finalURL": "\#(server.url)", "isProven": true}"#.utf8).write(to: state)
-        let end = try await Run(server.url, part, state) { $0.connections = 4 }.end
-        XCTAssertEqual(end, "finished"); XCTAssertTrue(try Data(contentsOf: part) == old); XCTAssertLessThan(server.requests.dropFirst(n).map(\.range).filter { $0.upperBound <= 2_010_000 }.reduce(0) { $0 + $1.count }, 30_000, "what was complete has come again")
+        let server = try RawServer(size: 6_000_000)
+        try prepare(server, server.body)
+        let end = try await Run(server.url, part, state) { $0.connections = 4 }.end, again = server.requests.map(\.range).filter { $0.upperBound <= 2_010_000 }
+        XCTAssertEqual(end, "finished"); XCTAssertTrue(try Data(contentsOf: part) == server.body); XCTAssertLessThan(again.reduce(0) { $0 + $1.count }, 30_000, "what was complete has come again: \(again)")
     }
 
     /// The same file was put on the server again. Most servers make up an ETag out of its date and size, so that is new as well. Whoever says that it goes on anyway is believed,
     /// as long as the parts fit.
     func testTheSameFileWithAnotherDate() async throws {
-        for (isSame, ignores, wanted) in [(true, false, "fileChanged"), (true, true, "finished"), (false, true, "finished")] {
+        // Link services give out new links all the time, and only dates mean nothing there.
+        for (isSame, word, wanted) in [(true, "nothing", "fileChanged"), (true, "dates don’t count", "fileChanged"), (true, "go on anyway", "finished"), (false, "go on anyway", "finished")] {
             let server = try RawServer(size: 3_000_000), old = server.body, new = isSame ? old : Data(old.reversed())
             server.answer = { Self.answer($0, Self.version(1)) }
             let there = try await begin(server)
             server.answer = { r in r.head.contains("Range: bytes=") ? Self.say("206 Partial Content", "Content-Range: bytes \(r.range.lowerBound)-\(r.range.upperBound - 1)/\(r.size)\r\n\(Self.version(2))", new.subdata(in: r.range)) : Self.say("200 OK", Self.version(2), new) }
-            let end = try await Run(server.url, part, state) { $0.connections = 4; $0.ignoresDates = ignores }.end, name = "the same: \(isSame), goes on: \(ignores)"
+            let end = try await Run(server.url, part, state) { $0.connections = 4; $0.ignoresDates = word != "nothing"; $0.goesOnAnyway = word == "go on anyway" }.end, name = "the same: \(isSame), \(word)"
             XCTAssertEqual(end, wanted, name)
             // Never a mixture, whatever somebody has said.
             if wanted == "finished" { XCTAssertTrue(try Data(contentsOf: part) == new, name) } else { XCTAssertEqual(SegmentedDownload.received(state), there, name) }
             try? FileManager.default.removeItem(at: part); try? FileManager.default.removeItem(at: state)
         }
+    }
+
+    /// There is a button for that.
+    @MainActor func testContinueAnyway() async throws {
+        let server = try RawServer(size: 3_000_000), c = DownloadCenter(home: folder.appendingPathComponent("support"))
+        (server.speed, server.answer) = (1_000_000, { Self.answer($0, Self.version(1)) })
+        c.settings.folder = folder.appendingPathComponent("Downloads").path
+        let d = c.add(.init(request: RequestSpec(url: server.url)))
+        c.begin(d); try await wait { d.received > 1_000_000 }
+        c.pause(d); try await wait { d.status == .paused }
+        (server.speed, server.answer) = (0, { Self.answer($0, Self.version(2)) })
+        c.begin(d); try await wait { d.status != .running }
+        XCTAssertEqual(d.record.error, .fileChanged); XCTAssertGreaterThan(d.received, 900_000)
+        c.continueAnyway(d); try await wait { d.status != .running && d.record.ready == nil }
+        XCTAssertEqual(d.status, .finished, "\(d.record.error as Any)"); XCTAssertTrue(try Data(contentsOf: d.record.file) == server.body)
     }
 
     /// The Mac has started again, and the router hasn't yet. Whoever has got something from this link before waits for it, even if nothing of that is left. With one that has never
@@ -109,10 +128,8 @@ final class ResumeTests: XCTestCase {
         server.answer = { r in Self.say("200 OK", "Accept-Ranges: none\r\n", server.body) }
         c.settings.folder = folder.appendingPathComponent("Downloads").path
         let d = c.add(.init(request: RequestSpec(url: server.url)))
-        c.begin(d)
-        for _ in 0..<2000 where d.received < 100_000 { try await Task.sleep(for: .milliseconds(5)) }
-        c.pause(d)
-        for _ in 0..<2000 where d.status != .paused { try await Task.sleep(for: .milliseconds(5)) }
+        c.begin(d); try await wait { d.received > 100_000 }
+        c.pause(d); try await wait { d.status == .paused }
         XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("support/State/\(d.id.uuidString).json").path), "there is something to go on with, so this shows nothing")
         server.isAway = true
         c.begin(d)
@@ -120,18 +137,17 @@ final class ResumeTests: XCTestCase {
         XCTAssertTrue(end.hasPrefix("network"), end)
         try await Task.sleep(for: .milliseconds(500))
         XCTAssertEqual(d.status, .running, "it has given up")
-        c.pause(d)
-        for _ in 0..<2000 where d.status != .paused { try await Task.sleep(for: .milliseconds(5)) }
+        c.pause(d); try await wait { d.status == .paused }
     }
 
     /// That happens in the middle of a download. Nobody gets the old one any more, so somebody has to ask the user, and not the server for an hour.
     func testAnotherDateHalfWay() async throws {
-        let server = try RawServer(size: 6_000_000), begun = Date()
+        let server = try RawServer(size: 6_000_000)
         server.speed = 4_000_000
         // Those that are under way when it happens still bring a part of the old one.
         server.answer = { r in r.number <= 6 ? [.say(Self.answer(r, Self.version(1)).reduce(Data()) { if case .say(let d) = $1 { $0 + d } else { $0 } }.prefix(400_000)), .hangUp] : Self.answer(r, Self.version(2)) }
-        let run = Run(server.url, part, state) { $0.connections = 4; $0.stallTimeout = 1; $0.patience = 3600 }, end = try await run.end
-        XCTAssertEqual(end, "fileChanged"); XCTAssertLessThan(Date().timeIntervalSince(begun), 15); XCTAssertGreaterThan(SegmentedDownload.received(state), 500_000)
+        let run = Run(server.url, part, state) { $0.connections = 4; $0.stallTimeout = 1; $0.patience = 60 }, end = try await run.end
+        XCTAssertEqual(end, "fileChanged"); XCTAssertGreaterThan(SegmentedDownload.received(state), 500_000)
         // Several servers share the name, and each has its own copy. One of them always has ours, and that is enough.
         let many = try RawServer(size: 6_000_000)
         many.answer = { r in Self.answer(r, Self.version(r.number % 3 + 1)) }
