@@ -706,7 +706,9 @@ async function grab(ref) {
 
 // ---------------------------------------------------------------- Links on a page
 
-function collect(selectedOnly) {
+/** Runs in a frame. If its page is still coming in, the rest of that gets a moment to arrive. */
+async function collect(selectedOnly) {
+  if (document.readyState === 'loading') await Promise.race([new Promise(r => document.addEventListener('DOMContentLoaded', r)), new Promise(r => setTimeout(r, 2000))]);
   const selection = getSelection();
   const out = [];
   const push = (url, text) => { if (/^https?:/.test(url)) out.push({ url: url.split('#')[0], text: (text ?? '').replace(/\s+/g, ' ').trim().slice(0, 200) }); };
@@ -717,9 +719,10 @@ function collect(selectedOnly) {
 
 async function chooseLinks(tab, selectedOnly) {
   if (isFromStore && storeForbids(tab.url)) return false;
-  const frames = await chrome.scripting.executeScript({ target: { tabId: tab.id, allFrames: true }, func: collect, args: [selectedOnly] }).catch(() => []);
+  // Each frame is asked by itself, and nobody waits until it has loaded: one further down may not do that before somebody scrolls there.
+  const frames = await Promise.all([...await framesOf(tab)].map(([, { target }]) => run(tab, target, collect, 4, 'ISOLATED', [selectedOnly])));
   const links = new Map();
-  for (const l of frames.flatMap(f => f.result ?? [])) if (l.url !== tab.url && !links.has(l.url) && !(isFromStore && storeForbids(l.url))) links.set(l.url, l);
+  for (const l of frames.flat().flatMap(f => f.result ?? [])) if (l.url !== tab.url.split('#')[0] && !links.has(l.url) && !(isFromStore && storeForbids(l.url))) links.set(l.url, l);
   if (!links.size) return false;
   const one = [...links.values()];
   const perHost = new Map(one.map(l => [hostOf(l.url), l.url]));
@@ -734,9 +737,9 @@ async function grabSite(tab) {
 
 // ---------------------------------------------------------------- The deep search
 
-/** Runs a function of dig.js in the page. Whatever goes wrong or takes too long, others shouldn't have to wait for it. */
-const run = (tab, target, func, seconds, world = 'ISOLATED') => Promise.race([
-  Promise.resolve().then(() => chrome.scripting.executeScript({ target: { tabId: tab.id, ...target }, func, injectImmediately: true, ...(world === 'MAIN' ? { world } : {}) })).catch(() => []),
+/** Runs a function in the page, such as those of dig.js. Whatever goes wrong or takes too long, others shouldn't have to wait for it. */
+const run = (tab, target, func, seconds, world = 'ISOLATED', args = []) => Promise.race([
+  Promise.resolve().then(() => chrome.scripting.executeScript({ target: { tabId: tab.id, ...target }, func, args, injectImmediately: true, ...(world === 'MAIN' ? { world } : {}) })).catch(() => []),
   sleep(seconds * 1000).then(() => []),
 ]);
 

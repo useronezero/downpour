@@ -227,6 +227,10 @@ const site = http.createServer(async (req, res) => {
       v.onplay = () => fetch('/video/enc/index.m3u8'); new IntersectionObserver(([e]) => { if (e.isIntersecting && end.id) { end.removeAttribute('id'); document.body.insertAdjacentHTML('beforeend', '<a href=/files/' + ['wo', 'ken'].join('') + '.zip>What the scrolling woke</a>'); } }).observe(end)</script>`, 'Deep'), { 'set-cookie': 'theme=dark; Path=/' });
     case '/inner': return html(page(`<a href=/files/inner.zip>The storm of April</a><script>fetch('/films.json?inner')</script>`));
     case '/lazy': return html(page(`<a href=/files/lazy.zip>The storm of May</a>`));
+    // One of its frames never comes, and one not before somebody scrolls there.
+    case '/unfinished': return html(page(`<a href=/files/near.zip>near</a><iframe src="http://localhost:${port}/inner" width=300 height=100></iframe><div style="height:4000px"></div><iframe loading=lazy src="http://localhost:${port}/lazy" width=300 height=100></iframe>
+      <script>onload = () => document.body.append(Object.assign(document.createElement('iframe'), { src: '/never' }))</script>`, 'Unfinished'));
+    case '/never': return;
     case '/embeds': return html(page(`<a href=/files/fine.zip>fine</a><a href="http://youtube.localhost:${port}/watch?v=1">theirs</a><iframe src="http://youtube.localhost:${port}/closed" width=700 height=420></iframe><script>fetch('/video/ts/master.m3u8')</script>`, 'Embeds'));
     // A playlist that comes with a pass, without which there are no pieces. And one that is dressed up as a style sheet.
     case '/guard': return html(page(`<video id=v width=640 height=360 autoplay muted controls src=/video/src360.mp4?guard${u.search.slice(1)}></video><script>fetch('${u.search ? '/dressed/style.css' : '/guarded/720.m3u8'}')</script>`, 'Guarded'));
@@ -711,11 +715,13 @@ const tests = {
     copy('Two and three', '<p><a href="https://example.org/two.zip">Two</a> and <a href="https://hoster.test/file/three333">three</a> and <a href="https://example.org/about">more</a></p>'); await until('a card', () => cards().at(-1) === 'card https://example.org/two.zip https://hoster.test/file/three333');
   },
   async 'links on a page open the chooser'() {
-    await browser.page(base + '/');
-    const tab = await worker.evaluate(`chrome.tabs.query({}).then(l => l.find(t => t.url === '${base}/').id)`);
-    const popup = await browser.page(`chrome-extension://${id}/popup.html?tab=${tab}`);
-    await sleep(700); await popup.evaluate(`document.getElementById('links').click()`);
-    await until('the window', () => /window Downloads on “Test page”/.test(fs.readFileSync(trace, 'utf8')));
+    for (const [address, title] of [['/', 'Test page'], ['/unfinished', 'Unfinished']]) {
+      await browser.page(base + address); const tab = await worker.evaluate(`chrome.tabs.query({}).then(l => l.find(t => t.url === '${base}${address}').id)`);
+      const popup = await browser.page(`chrome-extension://${id}/popup.html?tab=${tab}`);
+      await sleep(700); await popup.evaluate(`document.getElementById('links').click()`);
+      await until('the window', () => fs.readFileSync(trace, 'utf8').includes(`window Downloads on “${title}”`));
+    }
+    const { links } = told('links').find(m => m.title === 'Unfinished'); check(links.map(l => l.url).join() === `${base}/files/near.zip,http://localhost:${port}/files/inner.zip`, JSON.stringify(links));
   },
   async 'a whole website, from the popup'() {
     const p = await browser.page(base + '/');

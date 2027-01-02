@@ -439,6 +439,27 @@ test('what is switched while the app is closed holds when it is back', async () 
   assert.deepEqual(b.told.filter(m => m.type === 'settings').map(({ id, type, ...change }) => change), [{ captureOn: false }, { skipHost: 'bank.test' }]); assert.deepEqual(saved(), [false, ['shop.test', 'bank.test'], []]);
 });
 
+test('a frame that isn’t there yet doesn’t keep the links of the others', async () => {
+  const link = name => ({ url: `https://files.test/${name}.zip`, text: name }), never = new Promise(() => {}), real = globalThis.setTimeout;
+  const found = async hangs => {
+    // The browser waits until every frame has loaded, unless it is told not to. One that hangs says nothing even then.
+    const b = await start({ runs: async ({ target, injectImmediately, func }) => {
+      const id = target.frameIds?.[0] ?? +target.documentIds?.[0]; if (!injectImmediately || hangs && id !== 0) return never;
+      return (target.allFrames ? [0, 7] : [id]).map(frameId => ({ frameId, documentId: `${frameId}`, result: func.name === 'collect' ? [link(frameId ? 'inner' : 'own')] : [page, 5] }));
+    } });
+    await b.load({ url: 'https://player.test/embed', type: 'sub_frame', frameId: 7 });
+    globalThis.setTimeout = (f, ms, ...more) => real(f, ms / 20, ...more); // it would take some seconds
+    await b.fire('menu', { menuItemId: 'page' }, { id: 1, url: page, title: 'A film' });
+    for (let n = 0; n < 200 && !b.told.some(m => m.type === 'links'); n++) await sleep(10); globalThis.setTimeout = real; return b.told.find(m => m.type === 'links')?.links.map(l => l.text);
+  };
+  try { assert.deepEqual(await found(false), ['own', 'inner']); assert.deepEqual(await found(true), ['own']); } finally { globalThis.setTimeout = real; }
+});
+
+test('a page isn’t one of its own links, wherever in it the user is', async () => {
+  const b = await start({ runs: async ({ func }) => [{ frameId: 0, documentId: 'a', result: func.name === 'collect' ? [page, page + '?2', 'https://files.test/a.zip'].map(url => ({ url, text: '' })) : [page, 5] }] });
+  for (const url of [page, page + '#chapter-2']) { b.told.length = 0; await b.fire('menu', { menuItemId: 'page' }, { id: 1, url, title: 'A film' }); await sleep(20); assert.deepEqual(b.told.find(m => m.type === 'links')?.links.map(l => l.url), [page + '?2', 'https://files.test/a.zip'], url); }
+});
+
 test('a search goes on when only the address changes, but not when the user or another page does', async () => {
   const found = n => ({ items: [{ url: `https://site.test/files/${n}.zip`, way: 'link' }], frames: [] }), second = async during => {
     let birth = 5, digs = 0, woken, hasWoken = new Promise(r => { woken = r; });
