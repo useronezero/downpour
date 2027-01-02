@@ -9,8 +9,8 @@ import Foundation
 final class PieceDownload: PartJob, @unchecked Sendable {
     private enum Piece: Equatable { case waiting, active, here(Int64), added(Int64), missing }
     private struct Place: Hashable { var track: Int, index: Int }
-    /// How often a piece has been tried in vain, how often of that it did come but was no good, and when to try again.
-    private struct Trouble { var tries = 0, spoiled = 0, again = 0.0, print: SHA256.Digest? }
+    /// How often a piece has been tried in vain, how often of that it did come but was no good, when to try again, and whether another one could be had meanwhile.
+    private struct Trouble { var tries = 0, spoiled = 0, again = 0.0, isAlone = false, print: SHA256.Digest? }
 
     /// So little that nobody minds fetching it again.
     static let little: Int64 = 1 << 20
@@ -291,14 +291,22 @@ final class PieceDownload: PartJob, @unchecked Sendable {
                     else if worker.owed > 3 { usual.time /= 2 }
                 }
             } catch {
+                let isSilent = counted == 0 && !DownloadError(error).isPermanent
                 guard try lock.withLock({ received -= counted; return try failed(place, error, came: counted > 0) }) else { continue }
-                guard let sample = lock.withLock({ sample(of: place.track) }) else { throw error }
+                guard let sample = lock.withLock({ sample(of: place.track) }) else {
+                    // The others are still on their way. Once one of them is there, it will show.
+                    if lock.withLock({ alive != nil && pieces[place.track].contains(.active) }) { continue }
+                    throw error
+                }
                 do { _ = try await again(sample, using: worker) } catch {
-                    // For a while, that can be the network. After that, nothing works any more.
-                    if DownloadError(error).isPermanent || lock.withLock({ trouble[place]?.tries ?? 0 }) > 20 { throw error }
+                    // For a while, that can be the network. After that, nothing works any more. If this one doesn't say anything either, `failed` knows how long that is.
+                    if DownloadError(error).isPermanent || !isSilent && lock.withLock({ trouble[place]?.tries ?? 0 }) > 20 { throw error }
                     continue
                 }
-                try lock.withLock { try goWithout(place, or: error) }
+                try lock.withLock {
+                    // The network may have come back just in between. So if the server hasn't said anything, this one gets another chance.
+                    if isSilent, trouble[place]?.isAlone == false { trouble[place]!.isAlone = true } else { try goWithout(place, or: error) }
+                }
             }
         }
     }
@@ -380,7 +388,8 @@ final class PieceDownload: PartJob, @unchecked Sendable {
         // As long as the regular engine would keep trying. Nobody wants to wait minutes for a server that doesn't exist.
         let most = switch e { case .network, .http(429), .http(503): patience; default: 180.0 }
         if e.isPermanent || t.tries > 3 && silence > (received > 0 ? most : 10) { throw e }
-        return false
+        // Hardly anything else is missing, and for a minute, nobody has got this one. One that is there will show whether it is the network.
+        return t.tries > 2 && canDoWithout(place) && isNearlyDone && (t.isAlone || silence > min(60, patience / 3))
     }
 
     /// Whether only so few fail again and again that one could do without them. With the lock.

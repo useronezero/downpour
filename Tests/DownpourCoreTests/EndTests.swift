@@ -153,7 +153,8 @@ final class EndTests: XCTestCase {
     private func video(_ server: URL, _ count: Int) -> [StreamPlan.Track] {
         [.init(isVideo: true, request: RequestSpec(url: server), parts: (0..<count).map { .init(url: server.appendingPathComponent("\($0).ts"), duration: 1) }, container: "ts", id: "x")]
     }
-    /// A whole piece to answer with.
+    /// Which piece somebody asks for, and a whole one to answer with.
+    private func number(_ r: RawServer.Request) -> Int { Int(r.head.dropFirst(5).prefix { $0.isNumber }) ?? -1 }
     private func whole(_ r: RawServer.Request) -> RawServer.Step { .say(Data("HTTP/1.1 200 OK\r\nContent-Length: \(r.size)\r\n\r\n".utf8) + r.body) }
 
     /// A piece comes as fast as the line can bring it, and can have a few megabytes. Whoever asks for many of them at once makes use of the whole line, and the
@@ -187,6 +188,39 @@ final class EndTests: XCTestCase {
         XCTAssertEqual(server.requests.count, 13, "somebody was hung up on")
         task.cancel()
         _ = await task.result
+    }
+
+    /// On most lines it takes longer for the first pieces to come than to find out that one of them isn't there.
+    func testAMissingPieceBeforeTheOthersAreThere() async throws {
+        let piece = Data(repeating: 200, count: 200_000), server = try FlexServer { $0.path == "/3.ts" ? .init(status: 404) : .init(status: 200, body: piece, speed: 200_000) }
+        let job = PieceDownload(video(server.url("/"), 10), work: folder, connections: 16, proxy: nil, limiters: [], pause: 0.01), files = try await job.run {}
+        XCTAssertEqual(job.lost.0, 1)
+        XCTAssertEqual(PartFile.size(of: files), 1_800_000)
+        XCTAssertEqual(Set(server.log.map(\.path)).count, 10); XCTAssertEqual(server.log.count { $0.path == "/7.ts" }, 1, "the others were hung up on")
+    }
+
+    /// Nobody wants to wait for an hour, and then have nothing, because a server doesn't say anything when it is asked for one piece.
+    func testAPieceForWhichThereIsNoAnswer() async throws {
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for comesBack in [false, true] {
+                let server = try RawServer(size: 50_000), folder = folder.appendingPathComponent("\(comesBack)")
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                nonisolated(unsafe) var last = 0
+                // It can also be the network, and that comes back at the very moment in which somebody looks whether it is there.
+                server.answer = { [self] r in
+                    if number(r) == 9 { last += 1 }
+                    return number(r) == 5 && !(comesBack && last > 1) ? [.hangUp] : [whole(r)]
+                }
+                let job = PieceDownload(video(server.url.deletingLastPathComponent(), 10), work: folder, connections: 16, proxy: nil, limiters: [], patience: 6, pause: 0.02)
+                group.addTask {
+                    let files = try await job.run {}
+                    XCTAssertEqual(job.lost.0, comesBack ? 0 : 1, "\(comesBack)")
+                    XCTAssertEqual(PartFile.size(of: files), comesBack ? 500_000 : 450_000, "\(comesBack)")
+                    withExtendedLifetime(server) {}
+                }
+            }
+            try await group.waitForAll()
+        }
     }
 
     /// Of a stream, there is always another piece to ask for. That is no reason to ask for one after the other as fast as the server can say no.
