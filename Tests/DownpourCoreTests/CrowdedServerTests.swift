@@ -141,6 +141,7 @@ final class CrowdedServerTests: XCTestCase {
         c.begin(asking)
         try await wait("the answer", 10) { isRefused(asking) && bad.phase == .retrying }
         XCTAssertTrue(bad.isRunning && slow.isRunning && !problems.isEmpty)
+        XCTAssertTrue(bad.live.isRefused && !bad.live.isBusy, "its window says so")
         try await wait("the free place") { isDone(slow) }
         try await wait("the last answer", 10) { isRefused(bad) }
         XCTAssertEqual(problems.count, 6)
@@ -165,6 +166,16 @@ final class CrowdedServerTests: XCTestCase {
         XCTAssertEqual(list.map(isDone), (1...16).map { $0 % 4 != 0 })
         XCTAssertEqual(problems.count, 4)
         XCTAssertLessThan(crowded.server.log.count, 200, "asked too often")
+    }
+
+    /// Many bad ones come first, and something else from there takes a long time. Whoever hasn't asked yet doesn't have to wait for them.
+    func testBadOnesAreNotInTheWay() async throws {
+        let server = try Crowded(99, speed: 16_000), c = center(), list = (["slow"] + (1...9).map { "bad\($0)" } + (1...4).map { "good\($0)" }).map { add(c, server.server.url("/" + $0), $0 + ".bin") }
+        c.enqueue(list); c.startQueue()
+        try await wait("the good ones", 15) { list.suffix(4).allSatisfy { $0.received > 0 } }
+        XCTAssertTrue(list[0].isRunning)
+        XCTAssertEqual(problems, [], "nobody can be sure yet")
+        c.remove(list, deleteFiles: true)
     }
 
     // MARK: While it waits

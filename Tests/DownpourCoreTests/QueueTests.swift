@@ -598,6 +598,50 @@ final class QueueTests: XCTestCase {
         try await wait("the goodbye") { goodbyes == 1 }
     }
 
+    // MARK: Keeping files up to date
+
+    /// Somebody pauses one of them for a moment, or doesn't want to wait for its turn. Later, its queue still looks for newer versions of it.
+    func testWhatWasPausedIsKeptUpToDate() async throws {
+        func list(_ text: UInt8, _ size: Int, _ day: Int) throws -> PageServer { try PageServer(["/list.txt": .init(type: "text/plain", body: Data(repeating: text, count: size), headers: ["Last-Modified": "Mon, 0\(day) Jan 2024 00:00:00 GMT"])]) }
+        let old = try list(65, 5000, 1), newer = try list(66, 7000, 8), file = home.appendingPathComponent("support/downloads.json")
+        var c = center { s in s.queues[0].keepsUpToDate = true; s.queues[0].after = .shutDown; s.queues.append(Queue(id: "night", name: "Night")); s.queues[1].keepsUpToDate = true }
+        let ids = c.add((0..<7).map { .init(request: RequestSpec(url: old.base.appendingPathComponent("list.txt"), headers: ["X-Token": "\($0)"]), name: "\($0).txt") }).map(\.id)
+        func some(_ n: Int...) -> [Download] { n.compactMap { c[ids[$0]] } }
+        func areDone(_ of: [Download]) -> Bool { of.allSatisfy { $0.status == .finished && $0.record.ready == nil } }
+        // The first two are in the main queue, and the next two in the other one. Paused, and then resumed after a restart, or started before their turn.
+        c.enqueue(some(0, 1)); c.enqueue(some(2, 3), to: "night")
+        c.pause(some(0, 2))
+        c = await reopened(c)
+        var goodbyes = 0, alone = 0
+        c.onAllDone = { _ in goodbyes += 1 }
+        c.onFinished = { if !$0.record.inQueue { alone += 1 } }
+        c.resume(some(0, 2)); some(1, 3).forEach(c.startNow)
+        XCTAssertTrue(some(0, 1, 2, 3).allSatisfy { $0.isRunning && !$0.record.inQueue } && c.runningQueues.isEmpty, "until they have arrived, they are on their own")
+        try await wait("all four") { areDone(some(0, 1, 2, 3)) }
+        XCTAssertEqual(alone, 4, "somebody has started them, and wants to hear of it")
+
+        // An older version has left these behind: one that is done and one that is paused, both from the other queue, and one that may never have been in any.
+        some(4, 5).forEach { $0.record.queue = "night" }
+        some(4, 6).forEach(c.begin)
+        try await wait("two more") { areDone(some(4, 6)) }
+        try await moment()
+        XCTAssertEqual(goodbyes, 0)
+        await withCheckedContinuation { done in c.shutDown { done.resume() } }
+        var records = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [[String: Any]])
+        for i in records.indices where i > 3 { records[i]["inQueue"] = false; records[i]["comesBack"] = nil }
+        try JSONSerialization.data(withJSONObject: records).write(to: file)
+        c = center()
+        c.resume(some(5))
+        try await wait("the last one") { areDone(some(5)) }
+
+        XCTAssertEqual(ids.map { c[$0]!.record.inQueue }, [true, true, true, true, true, true, false])
+        XCTAssertEqual(some(0, 1, 2, 3, 5).map { $0.record.request.headers["X-Token"] }, ["0", "1", "2", "3", "5"], "still needed for the next look")
+        for d in c.downloads { d.record.request.url = newer.base.appendingPathComponent("list.txt") }
+        c.startQueue(); c.startQueue("night")
+        try await wait("the newer version", 20) { some(0, 1, 2, 3, 4, 5).allSatisfy { areDone([$0]) && (try? Data(contentsOf: $0.record.file))?.count == 7000 } }
+        XCTAssertEqual(try Data(contentsOf: some(6)[0].record.file).count, 5000)
+    }
+
     // MARK: Waiting for better times
 
     /// The data limit is over by the time Downpour is opened again, and nothing goes on by itself there.

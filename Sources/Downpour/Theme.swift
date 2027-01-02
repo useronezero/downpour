@@ -101,7 +101,7 @@ enum Words {
         case .running:
             switch d.phase {
             case .connecting, .idle: return "Connecting"
-            case .retrying: return d.live.isBusy ? "The server is busy, trying again soon" : "Trying again"
+            case .retrying: return d.live.isRefused ? "Refused for now. Trying again when the others are done" : d.live.isBusy ? "The server is busy, trying again soon" : "Trying again"
             case .offline: return "Waiting for network"
             case .processing(let what): return what
             default: return percent(d.progress) ?? "Downloading"

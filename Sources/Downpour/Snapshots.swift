@@ -729,6 +729,13 @@ enum Snapshots {
         w.close("main"); await wait(0.3); w.showMain(); await wait(0.6)
         await check("a new window starts with everything", w.main !== state && w.main.selection.isEmpty && w.main.search.isEmpty)
 
+        // The server has something to say against a second one, as long as the first one is coming.
+        let first = c.add(offer("/whole?size=90000000&pace=0.1", "h.zip")), second = c.add(offer("/members", "i.zip")); c.begin(first)
+        for _ in 0..<60 where !first.isAllOrNothing { await wait(0.1) }
+        c.begin(second)
+        for _ in 0..<60 where second.phase != .retrying && second.isRunning { await wait(0.1) }
+        await check("what is refused next to another one says so, and when it goes on", first.isRunning && Words.status(second) == "Refused for now. Trying again when the others are done", Words.status(second))
+
         // The queue wants Downpour to quit after that. While this is counted down, somebody changes their mind.
         c.remove(c.downloads, deleteFiles: false); c.settings.queues[0].after = .quit
         c.enqueue([c.add(offer("/quick?size=10000&name=g.pdf", "g.pdf"))]); c.startQueue()

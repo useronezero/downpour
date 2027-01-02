@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 public final class DownloadCenter {
     public private(set) var downloads: [Download] = []
     /// The queues that are at work.
-    public private(set) var runningQueues = Set<String>() { didSet { if runningQueues != oldValue { dirty = true } } }
+    public private(set) var runningQueues = Set<String>() { didSet { if runningQueues != oldValue { dirty = true; quiet.formIntersection(runningQueues.union(pausedQueues)) } } }
     public private(set) var speed: Double = 0
     /// Total speed over the last minute and a half, oldest first.
     public private(set) var history: [Double] = []
@@ -99,6 +99,8 @@ public final class DownloadCenter {
     @ObservationIgnored private var unsaved: [UUID: (error: DownloadError, at: Double)] = [:]
     /// Since when a queue has had nothing to do but to wait for a disk.
     @ObservationIgnored private var stranded: [String: Double] = [:]
+    /// Queues that only go on because a disk is there again. Nobody has started them, so nothing follows from that.
+    @ObservationIgnored private var quiet = Set<String>()
     /// For how long a disk may be away before somebody has to know.
     @ObservationIgnored var diskPatience: TimeInterval = 10
     /// Downloads that were started together. All of them end with one message, and not each with its own.
@@ -151,6 +153,8 @@ public final class DownloadCenter {
         }
         // If the settings couldn't be read, their queues are gone. What waits in one that doesn't exist would be shown nowhere.
         for d in downloads where !settings.queues.contains(where: { $0.id == d.record.queue }) { d.record.queue = Queue.main }
+        // Older versions have forgotten that these belong to a queue. In the main one, nobody can tell them from what was never in any.
+        for d in downloads where !d.record.inQueue && !d.record.comesBack && d.record.queue != Queue.main { if d.status == .finished { d.record.inQueue = true } else { d.record.comesBack = true } }
         limiter.limit = settings.limitOn ? settings.limit : 0
         ProxySettings.current = settings.proxy
         if let saved = (try? Data(contentsOf: self.home.appendingPathComponent("data-use.json"))).flatMap({ try? decoder.decode(DataUse.self, from: $0) }) { data = saved }
@@ -272,7 +276,9 @@ public final class DownloadCenter {
         d.record.folder = target.deletingLastPathComponent()
         found.append((target, d.record.request.url, d.record.page ?? d.record.request.referrer.flatMap(URL.init(string:))))
         put(d, target, SavedFile(target))
+        comeBack(d)
     }
+    private func comeBack(_ d: Download) { if d.record.comesBack { (d.record.inQueue, d.record.comesBack) = (true, false) } }
 
     /// Every connection and every unfinished file counts as an open file, and macOS allows an app only 256 of
     /// them unless it asks for more.
@@ -678,10 +684,12 @@ public final class DownloadCenter {
         let list = downloads.filter { unsaved[$0.id] != nil || $0.missingDisk != nil }
         guard !list.isEmpty else { return }
         let disks = Self.connected(), now = monotonicNow()
+        var back: [Download] = []
         for d in list {
             let was = d.missingDisk, missing = Self.missingDisk(of: place(of: d), among: disks)
             if missing != was { d.missingDisk = missing }
-            if was != nil, missing == nil, unsaved[d.id] != nil || d.status == .failed { begin(d); continue }
+            if was != nil, missing == nil, unsaved[d.id] != nil { begin(d); continue }
+            if was != nil, missing == nil, d.status == .failed { back.append(d) }
             guard let (error, at) = unsaved[d.id] else { continue }
             if missing != nil, d.record.inQueue, runningQueues.contains(d.record.queue) { unsaved[d.id] = nil; d.record.status = .queued; advanceSoon(d.record.queue) }
             else if now - at > (missing == nil ? min(2, diskPatience) : diskPatience) {
@@ -689,6 +697,15 @@ public final class DownloadCenter {
                 d.record.error = missing.map(Self.isAway) ?? error
                 giveUp(d, d.record.error ?? error)
             }
+        }
+        for (id, list) in Dictionary(grouping: back, by: \.record.queue) {
+            // A queue that has hours keeps to them.
+            let queue = settings.queue(id), waits = queue.schedule.isOn && !runningQueues.contains(id) && !isOpen(queue)
+            if waits { for d in list where d.record.inQueue { d.record.status = .queued; d.record.error = nil } }
+            let (some, others) = split(waits ? list.filter { !$0.record.inQueue } : list)
+            if !some.isEmpty, !runningQueues.contains(id) { quiet.insert(id) }
+            takeTurns(some)
+            others.forEach(begin)
         }
     }
 
@@ -703,7 +720,7 @@ public final class DownloadCenter {
 
     /// Starts one that was waiting in a queue. From now on it is on its own.
     public func startNow(_ d: Download) {
-        d.record.inQueue = false
+        if d.record.inQueue { (d.record.inQueue, d.record.comesBack) = (false, true) }
         leaveBatch([d])
         begin(d)
     }
@@ -925,6 +942,7 @@ public final class DownloadCenter {
                 dirty = true
                 hasEnded = true
                 onFinished?(d)
+                comeBack(d)
                 if let script = settings.script { Tool.handOver(target, to: script) }
                 let next = d.record.after
                 d.record.after = .nothing
@@ -940,7 +958,7 @@ public final class DownloadCenter {
     }
 
     /// Whether its queue looks for newer versions of it, as in `lookForChanges`.
-    private func staysCurrent(_ d: Download) -> Bool { d.record.source == nil && d.record.inQueue && settings.queue(d.record.queue).keepsUpToDate }
+    private func staysCurrent(_ d: Download) -> Bool { d.record.source == nil && (d.record.inQueue || d.record.comesBack) && settings.queue(d.record.queue).keepsUpToDate }
 
     /// Writes into the list that it is there now.
     private func put(_ d: Download, _ target: URL, _ saved: SavedFile?) {
@@ -1035,7 +1053,7 @@ public final class DownloadCenter {
             turnedAway[d.id] = error
             d.record.error = nil
             var live = d.live
-            (live.phase, live.isBusy, live.speed, live.received) = (.retrying, true, 0, d.record.received)
+            (live.phase, live.isBusy, live.isRefused, live.speed, live.received) = (.retrying, !error.isPermanent, error.isPermanent, 0, d.record.received)
             d.live = live
         } else if !isUrgent, isPerhapsAway(d, error) {
             unsaved[d.id] = (error, monotonicNow())
@@ -1106,10 +1124,11 @@ public final class DownloadCenter {
         if d.isLetIn, d.live.allowed != nil, crowds[site] == nil { crowds[site] = Crowd(seen: monotonicNow()) }
         return crowds[site] != nil || !d.isAlone
     }
-    /// Whether nobody else should ask there for the moment.
+    /// Whether it shouldn't ask there for the moment. Whoever hasn't done that yet only waits while somebody has to ask alone. Otherwise a few bad ones would be in
+    /// the way of all the good ones behind them.
     private func isFull(_ d: Download) -> Bool {
         guard !crowds.isEmpty, let site = site(of: d), let c = crowds[site] else { return false }
-        return c.isAsked || c.next > monotonicNow()
+        return c.isAsked || turnedAway[d.id] != nil && c.next > monotonicNow()
     }
     private func isInside(_ d: Download) -> Bool { if case .processing = d.phase { false } else { d.job != nil && (d.isLetIn || d.phase == .downloading) } }
     /// In there, or waiting for the first answer.
@@ -1195,8 +1214,7 @@ public final class DownloadCenter {
         guard !list.isEmpty else { return }
         leaveBatch(list)
         for d in list {
-            if d.record.inQueue { taken.insert(d.id) }
-            d.record.inQueue = false
+            if d.record.inQueue { taken.insert(d.id); (d.record.inQueue, d.record.comesBack) = (false, true) }
             d.record.waitsForData = false
             if d.status == .queued { turnedAway[d.id] = nil; if runningQueues.contains(d.record.queue) { hasEnded = false }; d.record.status = .paused; dirty = true } else { halt(d) {} }
         }
@@ -1601,7 +1619,7 @@ public final class DownloadCenter {
         parked.subtract(list.map(\.id))
         for d in list where d.status != .running && d.status != .finished {
             d.record.status = .queued
-            d.record.inQueue = true
+            (d.record.inQueue, d.record.comesBack) = (true, false)
             d.record.queue = settings.queue(id).id
             d.record.tries = 0
             d.record.notBefore = nil
@@ -1639,6 +1657,7 @@ public final class DownloadCenter {
 
     public func startQueue(_ id: String = Queue.main) {
         parked.subtract(waiting(in: id).map(\.id))
+        quiet.remove(id)
         run(id)
     }
 
@@ -1673,6 +1692,13 @@ public final class DownloadCenter {
         for d in waiting(in: id) where d.record.waitsForData { d.record.waitsForData = false }
     }
 
+    /// Whatever a queue has dealt with belongs to its message at the end.
+    private func take(_ d: Download, into id: String) {
+        if !quiet.contains(id) { busyQueues.insert(id) }
+        leaveBatch([d])
+        if let i = batches.firstIndex(where: { $0.queue == id }) { batches[i].ids.insert(d.id) } else { batches.append(Batch(queue: id, ids: [d.id])) }
+    }
+
     private func advance(_ id: String) {
         guard runningQueues.contains(id) else { return }
         let queue = settings.queue(id), now = Date()
@@ -1685,13 +1711,20 @@ public final class DownloadCenter {
             let place = place(of: d), missing = Self.disk(of: place) == nil ? nil : Self.missingDisk(of: place, among: disks)
             if missing != d.missingDisk { d.missingDisk = missing }
             if missing != nil { isStranded = true; continue }
-            busyQueues.insert(id)
-            leaveBatch([d])
-            if let i = batches.firstIndex(where: { $0.queue == id }) { batches[i].ids.insert(d.id) } else { batches.append(Batch(queue: id, ids: [d.id])) }
+            take(d, into: id)
             begin(d)
             if d.isRunning { running += 1 }
         }
         stranded[id] = running == 0 && !isWaiting && isStranded ? stranded[id] ?? monotonicNow() : nil
+        if let since = stranded[id], monotonicNow() - since > longestCut {
+            // Otherwise the queue would never be through, and what is to follow never come. They go on all the same once their disk is there.
+            for d in turns(in: id) {
+                guard let disk = d.missingDisk else { continue }
+                take(d, into: id)
+                d.record.error = Self.isAway(disk)
+                giveUp(d, Self.isAway(disk))
+            }
+        }
         guard running == 0, !isWaiting, !isStranded, !queuesToAdvance.contains(id) else { return }
         runningQueues.remove(id)
         onQueueDone?(queue)
@@ -1880,6 +1913,12 @@ public final class DownloadCenter {
         return start == nil ? nil : true
     }
 
+    /// Whether a queue that has hours would be at work now.
+    private func isOpen(_ q: Queue) -> Bool {
+        let now = clock()
+        return q.schedule.start(after: now.addingTimeInterval(-24 * 3600), until: now).map { q.schedule.stop(after: $0, until: now) == nil } ?? false
+    }
+
     // MARK: - Housekeeping
 
     private func tick() {
@@ -1922,8 +1961,8 @@ public final class DownloadCenter {
         if isStuck, !d.isProvisional { hasEnded = true }
     }
 
-    /// Whether something is downloading, will try again in a moment, or is on its way to its folder. Nobody has to stay awake for hours because of a disk.
-    public var isBusy: Bool { dataLimitUntil == nil && runningQueues.contains { stranded[$0].map { monotonicNow() - $0 < longestCut } ?? true } || !destinations.isEmpty || downloads.contains(where: isUnderWay) }
+    /// Whether something is downloading, will try again in a moment, or is on its way to its folder.
+    public var isBusy: Bool { dataLimitUntil == nil && !runningQueues.isEmpty || !destinations.isEmpty || downloads.contains(where: isUnderWay) }
     /// Not while the user is being asked which files of a torrent they want. If nobody is there to say so, that never ends.
     private func isUnderWay(_ d: Download) -> Bool { (d.job != nil || d.isRunning && turnedAway[d.id] != nil || unsaved[d.id] != nil) && !d.isStuck && !(d.isProvisional && d.live.isAsking) }
 
