@@ -1716,6 +1716,7 @@ public final class DownloadCenter {
         downloads.filter { !$0.isProvisional || isWorthKeeping($0) }.map { d in
             var r = d.upToDate
             if d.isProvisional, r.status == .running { r.status = .paused }
+            if d.isProvisional { r.replaces = nil }
             return r
         }
     }

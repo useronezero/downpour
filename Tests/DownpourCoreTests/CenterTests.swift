@@ -560,6 +560,22 @@ final class CenterTests: XCTestCase {
         XCTAssertEqual(isIn(there), [foreign.lastPathComponent], "nobody knows whose that is")
     }
 
+    /// The window was still asking when the app crashed. What had been chosen there until then, nobody has agreed to.
+    func testWhatWasOnlyChosenIsNoAnswer() async throws {
+        let server = try MiniServer(size: 200_000), c = center(), d = c.add(.init(request: RequestSpec(url: server.url)), provisional: true), mine = Data("mine".utf8)
+        try FileManager.default.createDirectory(at: d.record.folder, withIntermediateDirectories: true)
+        try mine.write(to: d.record.file)
+        c.begin(d)
+        try await wait { d.status == .finished }
+        d.record.replaces = d.record.file
+        c.save()
+        let again = DownloadCenter(home: home.appendingPathComponent("support"))
+        again.trash = c.trash
+        try await wait { again.downloads[0].status == .finished && again.downloads[0].record.ready == nil && !again.isBusy }
+        XCTAssertEqual(try Data(contentsOf: d.record.file), mine); XCTAssertEqual(thrownAway, [])
+        XCTAssertEqual(try Data(contentsOf: again.downloads[0].record.file), server.body)
+    }
+
     /// Without an answer, it is a no. Then nothing of it stays behind, and after a crash it is at least in the list.
     func testNothingIsLeftOfWhatNobodyHasAnswered() async throws {
         let server = try MiniServer(size: 6_000_000), quick = try MiniServer(size: 200_000)
