@@ -113,6 +113,8 @@ private final class Played: LinkService, @unchecked Sendable {
 final class ServiceTroubleTests: XCTestCase {
     private var home: URL!
     private var service: Played!
+    /// TorBox, which is asked after the first one. And how long all pauses are.
+    private var other: Played?, tempo = 1.0
     private let link = URL(string: "https://www.hoster.test/file/abc123")!, magnet = URL(string: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Rain")!
 
     override func setUp() async throws {
@@ -123,19 +125,22 @@ final class ServiceTroubleTests: XCTestCase {
     override func tearDown() async throws { try? FileManager.default.removeItem(at: home) }
     private var support: URL { home.appendingPathComponent("support") }
     private func center(_ change: (inout Settings) -> Void = { _ in }) async throws -> DownloadCenter {
-        let service = service!
-        let c = DownloadCenter(home: support, desk: ServiceDesk(home: support) { _, _, _ in service })
+        let service = service!, other = other, desk = ServiceDesk(home: support) { id, _, _ in id == .torBox ? other ?? service : service }
+        desk.tempo = tempo
+        let c = DownloadCenter(home: support, desk: desk)
         c.settings.folder = home.appendingPathComponent("Downloads").path
         c.settings.sortByCategory = false
         change(&c.settings)
-        c.settings.services = [ServiceChoice(.realDebrid, isOn: true)]
+        c.settings.services = [ServiceChoice(.realDebrid, isOn: true)] + (other == nil ? [] : [ServiceChoice(.torBox, isOn: true)])
         c.serviceKey = { _ in "key" }
-        try await until { !c.desk.services(for: self.link).isEmpty }
+        try await until { c.desk.services(for: self.link).count == c.desk.inUse.count }
         return c
     }
     /// One of the real ones, at a server that says what a test wants.
     private func center(_ id: ServiceID, at api: JSONServer) -> DownloadCenter {
-        let c = DownloadCenter(home: support, desk: ServiceDesk(home: support) { _ in api.url })
+        let desk = ServiceDesk(home: support) { _ in api.url }
+        desk.tempo = 0.05
+        let c = DownloadCenter(home: support, desk: desk)
         c.settings.folder = home.appendingPathComponent("Downloads").path
         c.settings.sortByCategory = false
         c.settings.services = [ServiceChoice(id, isOn: true)]
@@ -403,6 +408,124 @@ final class ServiceTroubleTests: XCTestCase {
         try await until { self.isOver(e) }
         XCTAssertEqual(e.status, .finished)
         XCTAssertEqual(service.calls.filter { $0 == "add magnet" }.count, 1, "in the user's list at the service it is there twice now: \(service.calls)")
+    }
+
+    /// A service has many servers for its files. One of them doesn't answer, and the next address leads to another.
+    func testAServerThatNobodyCanReach() async throws {
+        let body = Self.noise(400_000, 1), server = try FlexServer { FlexServer.file(body, $0) }
+        tempo = 0.1
+        let c = try await center()
+        service.toLink = { _ in .ready(ticket: "", [RemoteFile(id: "1", path: "A.bin", size: 400_000)]) }
+        service.toAddress = { _, n in DirectAddress(url: n == 0 ? URL(string: "http://127.0.0.1:9/f.bin")! : server.url()) }
+        let d = c.add(.init(request: RequestSpec(url: link))); c.begin(d)
+        try await until { self.isOver(d) }
+        XCTAssertEqual(d.status, .finished, "\(String(describing: d.record.error)), asked \(service.calls)")
+    }
+
+    /// The Mac has just been started and has no network yet, or a service has a bad moment. Nobody else begins with the torrent from nothing because of that.
+    func testABadMomentIsNoReasonToBeginSomewhereElse() async throws {
+        let body = Self.noise(200_000, 1), server = try FlexServer { FlexServer.file(body, $0) }, second = Played(.torBox)
+        (other, tempo) = (second, 0.05)
+        let c = try await center(), ready = ServiceAnswer.ready(ticket: "t1", [RemoteFile(id: "1", path: "One.bin", size: 200_000, ticket: "t1")])
+        func others() -> [String] { second.calls.filter { $0 != "hosts" } }
+        service.toTorrent = { _ in .working(ticket: "t1", .init(stage: .fetching, share: 0.9, pause: 0.1)) }
+        second.toTorrent = { _ in .working(ticket: "t2", .init(stage: .fetching, share: 0, pause: 0.1)) }
+        let d = c.add(.init(request: RequestSpec(url: magnet))); c.begin(d)
+        try await until { d.live.fraction == 0.9 }
+        await withCheckedContinuation { done in c.shutDown { done.resume() } }
+        let seen = service.calls.filter { $0.hasPrefix("look") }.count
+        service.toTorrent = { n in if n < seen + 2 { throw ServiceProblem(n == seen ? .network : .later) }; return ready }
+        // It has the files, but can't say where they are for a moment.
+        service.toAddress = { _, n in if n == 0 { throw ServiceProblem(.tooMany) }; return DirectAddress(url: server.url()) }
+        let again = try await center(), e = try XCTUnwrap(again.downloads.first)
+        try await until { self.isOver(e) }
+        XCTAssertEqual(e.status, .finished, "\(String(describing: e.record.error))")
+        XCTAssertEqual(others(), [], "TorBox has begun from nothing")
+        XCTAssertEqual(service.calls.filter { $0 == "add magnet" }.count, 1, "\(service.calls)")
+    }
+
+    /// After a few minutes it is more than a bad moment, and then the next one is asked as well. At once if the first won't be able to for longer than that.
+    func testSomebodyElseTakesOver() async throws {
+        let body = Self.noise(200_000, 1), server = try FlexServer { FlexServer.file(body, $0) }, second = Played(.torBox), ready = ServiceAnswer.ready(ticket: "t1", [RemoteFile(id: "1", path: "One.bin", size: 200_000, ticket: "t1")])
+        (other, tempo) = (second, 0.005)
+        for s in [service!, second] { s.toAddress = { _, _ in DirectAddress(url: server.url()) } }
+        second.toTorrent = { _ in ready }
+        func looks() -> Int { service.calls.filter { $0.hasPrefix("look") }.count }
+        for (problem, isAtOnce) in [(ServiceProblem(.later), false), (ServiceProblem(.limit), true), (ServiceProblem(.tooFast, pause: 3600), true)] {
+            let c = try await center(), before = looks(), had = second.calls.filter { $0 == "add magnet" }.count
+            service.toTorrent = { _ in throw problem }
+            let d = try torrent(#"{"service":"real-debrid","ticket":"t1","files":[]}"#, in: c); c.begin(d)
+            try await until { self.isOver(d) }
+            XCTAssertEqual(d.status, .finished, "\(String(describing: d.record.error))")
+            XCTAssertEqual(second.calls.filter { $0 == "add magnet" }.count, had + 1)
+            if isAtOnce { XCTAssertEqual(looks(), before + 1, "\(problem)") } else { XCTAssertGreaterThan(looks(), before + 1, "\(problem)") }
+            await withCheckedContinuation { done in c.shutDown { done.resume() } }
+        }
+        // The next one can't do it at all. Then the first one goes on with what it has, as soon as it can.
+        let c = try await center(), before = looks()
+        var isRefused = false
+        service.toTorrent = { n in if n < before + 6 { throw ServiceProblem(.network) }; return ready }
+        second.toTorrent = { _ in isRefused = true; throw ServiceProblem(.blocked) }
+        let d = try torrent(#"{"service":"real-debrid","ticket":"t1","files":[]}"#, in: c); c.begin(d)
+        try await until { self.isOver(d) }
+        XCTAssertEqual(d.status, .finished, "\(String(describing: d.record.error))")
+        XCTAssertTrue(isRefused); XCTAssertFalse(service.calls.contains("add magnet"), "it had that one already")
+    }
+
+    /// Hours without any network say nothing about a service. When it is back, the first question can still go wrong.
+    func testWithoutANetworkNobodyIsToBlame() async throws {
+        let body = Self.noise(200_000, 1), server = try FlexServer { FlexServer.file(body, $0) }, second = Played(.torBox)
+        (other, tempo) = (second, 0.005); defer { Reachability.shared.become(true) }
+        let c = try await center()
+        var isBack = false, before = 0
+        service.toTorrent = { n in if !isBack { before = n }; if !isBack || n == before + 1 { throw ServiceProblem(.network) }; return .ready(ticket: "t1", [RemoteFile(id: "1", path: "One.bin", size: 200_000, ticket: "t1")]) }
+        service.toAddress = { _, _ in DirectAddress(url: server.url()) }
+        second.toTorrent = { _ in .working(ticket: "t2", .init(stage: .fetching, share: 0, pause: 0.1)) }
+        // What macOS says about the real network can still come in between.
+        Reachability.shared.become(false)
+        let d = try torrent(#"{"service":"real-debrid","ticket":"t1","files":[]}"#, in: c); c.begin(d)
+        let end = Date().addingTimeInterval(2.5) // twice as long as anybody waits for a service here
+        while Date() < end || d.live.phase != .offline { Reachability.shared.become(false); try await Task.sleep(for: .milliseconds(20)) }
+        isBack = true
+        try await until { Reachability.shared.become(true); return self.isOver(d) }
+        XCTAssertEqual(d.status, .finished, "\(String(describing: d.record.error))"); XCTAssertEqual(second.calls.filter { $0 != "hosts" }, [])
+    }
+
+    /// It may take a while until the service has another address. What is here doesn't look as if it were gone.
+    func testWhatHasArrivedStaysInSight() async throws {
+        let body = Self.noise(4_000_000, 1)
+        var isOver = false, trouble: ServiceProblem.Kind? = .later
+        let old = try FlexServer { q in isOver ? .init(status: 403) : FlexServer.file(body, q, speed: 100_000) }, new = try FlexServer { FlexServer.file(body, $0) }
+        tempo = 0.1
+        let c = try await center()
+        service.toLink = { _ in .ready(ticket: "", [RemoteFile(id: "1", path: "A.bin", size: 4_000_000)]) }
+        service.toAddress = { _, n in if n == 0 { return DirectAddress(url: old.url()) }; if let trouble { throw ServiceProblem(trouble) }; return DirectAddress(url: new.url()) }
+        let d = c.add(.init(request: RequestSpec(url: link))); c.begin(d)
+        try await until { d.live.received > 500_000 }
+        isOver = true; c.reconnectAll()
+        try await until { self.service.calls.filter { $0.hasPrefix("address") }.count > 1 && d.live.phase == .retrying }
+        XCTAssertGreaterThan(d.live.received, 500_000)
+        trouble = .tooMany
+        try await until { d.live.phase == .processing("Real-Debrid is already working on as much as your account allows. Trying again soon.") }
+        XCTAssertGreaterThan(d.live.received, 500_000); XCTAssertEqual(d.live.total, 4_000_000); XCTAssertFalse(d.live.isElsewhere)
+        trouble = nil
+        try await until { self.isOver(d) }
+        XCTAssertEqual(d.status, .finished, "\(String(describing: d.record.error))"); XCTAssertTrue((try? Data(contentsOf: file("A.bin"))) == body)
+    }
+
+    /// Two that can't be reached when a link is new. The user wants the first one to be asked first, also after that.
+    func testTheFirstServiceStaysTheFirst() async throws {
+        let body = Self.noise(200_000, 1), server = try FlexServer { FlexServer.file(body, $0) }, second = Played(.torBox)
+        (other, tempo) = (second, 0.02)
+        let c = try await center()
+        for s in [service!, second] {
+            s.toLink = { n in if n == 0 { throw ServiceProblem(.network) }; return .ready(ticket: "", [RemoteFile(id: "1", path: "A.bin", size: 200_000)]) }
+            s.toAddress = { _, _ in DirectAddress(url: server.url()) }
+        }
+        let d = c.add(.init(request: RequestSpec(url: link))); c.begin(d)
+        try await until { self.isOver(d) }
+        XCTAssertEqual(d.status, .finished, "\(String(describing: d.record.error))")
+        XCTAssertEqual([service!, second].map { $0.calls.filter { $0.hasPrefix("open") }.count }, [2, 1])
     }
 
     /// The service calls a torrent finished, but has fewer links than files. What there is arrives, and the user hears about the rest.

@@ -614,6 +614,11 @@ final class ServiceTests: XCTestCase {
         }
     }
 
+    /// What it means for a service if its own servers say no, or nothing at all.
+    func testWhoseFaultItIs() {
+        for (error, kind) in [(.network("No answer."), .network), (.http(429), .later), (.http(500), .later), (.http(502), .later), (.http(503), .later), (.http(504), .later), (.http(404), .gone), (.http(410), .gone), (.linkExpired(403), .gone), (.cannotResume, .gone)] as [(DownloadError, ServiceProblem.Kind)] { XCTAssertEqual(ServiceDownload.problem(error).kind, kind, "\(error)") }
+    }
+
     // MARK: - Torrents
 
     private static func bencoded(_ value: Any) -> Data {

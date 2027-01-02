@@ -52,6 +52,8 @@ public final class ServiceDesk: @unchecked Sendable {
     /// How long to wait before the next try, where the first one has brought no list.
     private var pauses: [ServiceID: TimeInterval] = [:]
     var firstPause: TimeInterval = 30
+    /// How long the pauses of a download are, compared with what they should be. The tests don't have that much time.
+    var tempo = 1.0
 
     private let file: URL?
     private let writer = DispatchQueue(label: "downpour.hosts", qos: .utility)
