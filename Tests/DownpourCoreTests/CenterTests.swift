@@ -576,6 +576,16 @@ final class CenterTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: again.downloads[0].record.file), server.body)
     }
 
+    /// It was complete, but its disk has gone before it could be put in its folder. In another folder, it begins again.
+    func testAnotherFolderForWhatHasGoneWithItsDisk() async throws {
+        let server = try MiniServer(size: 200_000), c = center(), d = c.add(.init(request: RequestSpec(url: server.url))), disk = URL(fileURLWithPath: "/Volumes/\(UUID().uuidString)/Films"), films = home.appendingPathComponent("Films")
+        (d.record.folder, d.record.part, d.record.ready) = (disk, disk.appendingPathComponent("file.zip.downpour"), disk.appendingPathComponent("file.zip.downpour"))
+        (d.record.status, d.record.received, d.record.total, d.record.error) = (.failed, 200_000, 200_000, .cannotWrite("It isn’t there."))
+        c.begin(d, in: films)
+        try await wait(20, "the end") { d.status == .failed || d.status == .finished && d.record.ready == nil }
+        XCTAssertEqual(d.status, .finished, d.record.error?.message ?? ""); XCTAssertEqual(try? Data(contentsOf: films.appendingPathComponent("file.zip")), server.body)
+    }
+
     /// Without an answer, it is a no. Then nothing of it stays behind, and after a crash it is at least in the list.
     func testNothingIsLeftOfWhatNobodyHasAnswered() async throws {
         let server = try MiniServer(size: 6_000_000), quick = try MiniServer(size: 200_000)

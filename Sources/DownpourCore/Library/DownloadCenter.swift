@@ -381,6 +381,8 @@ public final class DownloadCenter {
     /// Where there is no room for a file, or nothing can be saved, another folder may do.
     public func begin(_ d: Download, in folder: URL) {
         guard d.record.source == nil || d.record.ready != nil else { return }
+        // It was on a disk that has gone.
+        if d.record.source == nil, let file = d.record.ready, !FileManager.default.fileExists(atPath: file.path) { d.record.ready = nil }
         // What is complete only has to be put there.
         let isElsewhere = d.record.ready == nil && isOnAnotherDisk(d, than: folder)
         d.record.folder = folder
