@@ -26,6 +26,8 @@ final class ToolDownload: PartJob, @unchecked Sendable {
     private var kept: [String: (count: Int64, size: Int64)] = [:]
     /// The film that it is at: how many pieces there are, which ones the server has refused, with what answer, and which are left out.
     private var count = 0, refused = Set<Int>(), refusal = 404, skipped = Set<Int>()
+    /// The pieces that it has to do without, because the server only has a message in their place.
+    private var gone = Set<String>()
     /// The films that it has put together, and what it has left out of them because the server doesn't have it.
     private var films: [String: (file: URL, skipped: Set<Int>, refused: Set<Int>, count: Int)] = [:]
     /// How many pieces each film had the first time.
@@ -78,27 +80,37 @@ final class ToolDownload: PartJob, @unchecked Sendable {
         defer { clearUp() }
         if let known = try? JSONDecoder().decode([String: Int].self, from: Data(contentsOf: note)) { lock.withLock { counts = known } }
 
-        var most = there(), news = monotonicNow(), tries = 0, leavesOut = false, before = Set<Int>(), divisor = 1
+        var most = there(), news = monotonicNow(), tries = 0, leavesOut = false, before = Set<Int>(), suspects = Set<String>(), divisor = 1
         while true {
             let many = max(1, lock.withLock { connections } / divisor), result: Tool.Result
+            // It leaves out a piece with nothing in it.
+            for name in gone { fm.createFile(atPath: work.appendingPathComponent(name).path, contents: nil) }
             do { result = try await fetch(left(), over: many, leavesOut: leavesOut, isNew: most == 0) } catch DownloadError.fileChanged where most < PieceDownload.little {
                 // So little can be fetched again.
                 try? fm.removeItem(at: work)
                 try fm.createDirectory(at: work, withIntermediateDirectories: true)
-                (most, tries) = (there(), 0)
-                lock.withLock { counts = [:] }
+                (most, tries, leavesOut) = (there(), 0, false)
+                lock.withLock { counts = [:]; gone = [] }
                 continue
             }
+            // Some sites send a page or a message in place of a piece, and call it a success. yt-dlp would put that into the film.
+            let messages = Set(names.filter { Self.isPiece($0) && (try? Data(contentsOf: work.appendingPathComponent($0), options: .mappedIfSafe)).map(PieceCheck.isMessage) == true })
+            for name in messages { try? fm.removeItem(at: work.appendingPathComponent(name)) }
+            // Once may have been a bad moment. What is a message twice in a row stays one.
+            let hopeless = messages.intersection(suspects); suspects = messages
             // If it had to stop at the first piece that it can't get, and didn't, all of them are in the film. If it may leave some out, that is only
             // certain with a single connection. With several, it can put another piece in the place of a missing one.
             for t in left() {
-                guard let film = lock.withLock({ films[tracks[t].id] }), leavesOut ? many == 1 && film.skipped.isSubset(of: film.refused) && Self.isBearable(film.skipped, of: film.count) : result.status == 0 else { continue }
+                guard let film = lock.withLock({ films[tracks[t].id] }), !messages.contains(where: { Self.film(of: $0) == film.file.lastPathComponent }), leavesOut ? many == 1 && film.skipped.isSubset(of: film.refused) && Self.isBearable(film.skipped, of: film.count) : result.status == 0 else { continue }
                 try put(film.file, t)
                 lock.withLock { missing = (missing.lost + film.skipped.count, missing.of + film.count) }
             }
             if left().isEmpty { try? fm.removeItem(at: work); return }
 
-            let trouble = EngineRoom.explain(result.errors), isOnline = Reachability.shared.isOnline, now = there(), refused = lock.withLock { self.refused }
+            let trouble = EngineRoom.explain(result.errors), code = trouble.code ?? (messages.isEmpty && gone.isEmpty ? nil : 403), isOnline = Reachability.shared.isOnline, now = there()
+            var refused = lock.withLock { self.refused }
+            // With the first message, the server had had enough. The others only follow from that.
+            if let first = messages.compactMap(Self.number).min() { refused.insert(first) }
             if now > most { (most, news, tries) = (now, monotonicNow(), 0) } else if isOnline { tries += 1 }
             if result.errors.contains("No space left on device") {
                 let s = snapshot(), total = s.total ?? 0, needed = total > 0 ? max(1, total - s.received).plus(total) : 0
@@ -106,27 +118,35 @@ final class ToolDownload: PartJob, @unchecked Sendable {
                 if most == 0 || tries > 3 { throw DownloadError.diskFull(needed: needed) }
                 try PartFile.makeSure(of: needed, in: work)
             }
-            if !isOnline || trouble.isTemporary || leavesOut && result.status == 0 && many == 1 {
+            if !isOnline || trouble.isTemporary || leavesOut && result.status == 0 && many == 1 && messages.isEmpty {
                 // As long as the regular engine would keep trying. Nobody wants to wait minutes for a server that has never sent anything.
                 guard !isOnline || monotonicNow() - news < (most > 0 ? patience : min(patience, 30)) else { throw trouble.code.map(DownloadError.http) ?? .network("The site can’t be reached at the moment.") }
                 leavesOut = false
+                lock.withLock { gone = [] }
                 // It has had enough. Perhaps it puts up with fewer connections.
                 if trouble.code != nil, tries > 0, many > 1 { divisor *= 2 }
-            } else if leavesOut, result.status == 0 {
+            } else if leavesOut, result.status == 0, messages.isDisjoint(with: gone) {
                 // Everything else is here now, and only has to be put together.
                 divisor = .max
+                lock.withLock { gone.formUnion(hopeless) }
             } else if !leavesOut, !refused.isEmpty, most > 0 {
                 // Addresses expire, and it gets new ones every time it starts. If the same pieces are refused again, it isn't that. Then they are gone,
                 // or the server puts up with fewer connections.
                 if !refused.isDisjoint(with: before) || tries > 2 {
-                    if trouble.code == 404 || trouble.code == 410 || many == 1 || tries > 1 { leavesOut = true } else { divisor *= 2 }
+                    if code == 404 || code == 410 || many == 1 || tries > 1 {
+                        leavesOut = true
+                        lock.withLock { gone = hopeless }
+                        // If nothing stopped it, everything else is here.
+                        if result.status == 0 { divisor = .max }
+                    } else { divisor *= 2 }
                 }
                 before = refused
-            } else if most == 0 || tries > (trouble.code == nil ? 6 : 1) {
+            } else if most == 0 || tries > (code == nil ? 6 : 1) {
+                if most == 0, !messages.isEmpty { throw Self.onlyAPage }
                 // It says nothing about one of several files that isn't on offer.
-                if result.status == 0 || result.errors.contains("Requested format is not available") { throw StreamPlan.gone }
-                throw trouble.code.map(DownloadError.http) ?? trouble.asDownloadError
-            } else if trouble.code == nil {
+                if messages.isEmpty, result.status == 0 || result.errors.contains("Requested format is not available") { throw StreamPlan.gone }
+                throw code.map(DownloadError.http) ?? trouble.asDownloadError
+            } else if code == nil {
                 // Something has come from this page before, so part of the site may be in trouble. Or it can't go on with a piece that was cut off.
                 for name in names where name.hasSuffix(".part") && Self.film(of: name) != nil { try? fm.removeItem(at: work.appendingPathComponent(name)) }
             }
@@ -197,6 +217,7 @@ final class ToolDownload: PartJob, @unchecked Sendable {
     /// Whether all of it is there. A part of one has another ending.
     private static func isPiece(_ name: String) -> Bool { name.range(of: #"\.part-Frag\d+$"#, options: .regularExpression) != nil }
     private static func film(of piece: String) -> String? { piece.range(of: ".part-Frag").map { String(piece[..<$0.lowerBound]) } }
+    private static func number(of piece: String) -> Int? { piece.range(of: ".part-Frag").flatMap { Int(piece[$0.upperBound...]) } }
 
     /// Takes away everything that nobody can rely on. What is left are the pieces, and the beginnings of plain files.
     /// - Returns: how much that is.
@@ -217,8 +238,9 @@ final class ToolDownload: PartJob, @unchecked Sendable {
         let isPage = Muxer.isWebPage(file)
         if isPage { try? FileManager.default.removeItem(at: file) } else { try FileManager.default.moveItem(at: file, to: files[t]) }
         for name in names where name.hasPrefix(file.lastPathComponent + ".part-Frag") { try? FileManager.default.removeItem(at: work.appendingPathComponent(name)) }
-        if isPage { throw DownloadError.unsupported("The site sent a web page instead of the video.") }
+        if isPage { throw Self.onlyAPage }
     }
+    private static let onlyAPage = DownloadError.unsupported("The site sent a web page instead of the video.")
 
     /// One lost piece is a small jump in the picture. Many means something is wrong, and without the first there is no film.
     private static func isBearable(_ lost: Set<Int>, of count: Int) -> Bool { lost.count <= max(1, count / 100) && lost.allSatisfy { $0 > 2 } }
@@ -260,6 +282,9 @@ final class ToolDownload: PartJob, @unchecked Sendable {
                 whole = Int64(checked: Double(got) / Double(max(old.count, number(6) ?? 0) + 1) * Double(all)) ?? got
                 if count == 0 {
                     count = Int(all)
+                    let lost = gone.filter { Self.film(of: $0) == film }.compactMap(Self.number)
+                    if !lost.isEmpty { refused.formUnion(lost); skipped.formUnion(lost); refusal = 403 }
+                    if !Self.isBearable(skipped.intersection(refused), of: count) { verdict = .http(refusal); stop?() }
                     // The site has another film now, or other adverts in it. Their pieces don't fit together.
                     if let first = counts[film] { if first != count { verdict = .fileChanged; stop?() } } else {
                         counts[film] = count

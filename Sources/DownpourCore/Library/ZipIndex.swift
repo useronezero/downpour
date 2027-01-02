@@ -16,11 +16,15 @@ public struct ZipIndex: Equatable, Sendable {
         var crc: UInt32
         var isEncrypted: Bool
         public var modified: Date?
+        /// What kind of file it is, and who may do what with it, as Unix and the Mac say it. Nil if it was packed elsewhere.
+        var mode: UInt16?
 
         public var id: Int64 { offset }
         public var name: String { path.split(separator: "/").last.map(String.init) ?? path }
         public var folder: String { path.split(separator: "/").dropLast().joined(separator: "/") }
         public var isFolder: Bool { path.hasSuffix("/") }
+        /// There is nothing in a link but the path that it leads to.
+        var isLink: Bool { (mode ?? 0) & S_IFMT == S_IFLNK }
         /// Whether it can be fetched on its own: not encrypted, and packed in the usual way.
         public var canBePicked: Bool { !isEncrypted && (method == 0 || method == 8) }
     }
@@ -30,14 +34,24 @@ public struct ZipIndex: Equatable, Sendable {
 
     /// Looks inside an archive on a server.
     public static func read(_ spec: RequestSpec, proxy: ProxySettings? = nil) async throws -> ZipIndex {
-        let info = try await Probe.look(spec, proxy: proxy)
+        let info = try await patiently { try await Probe.look(spec, proxy: proxy) }
         guard let total = info.total else { throw DownloadError.unsupported("This server doesn’t say how large the file is, so Downpour can’t look inside.") }
         let fetcher = Fetcher(spec, proxy: proxy)
         return try await read(total: total) { range in
-            let (data, http) = try await fetcher.piece(of: info.finalURL, range)
+            let (data, http) = try await patiently { try await fetcher.piece(of: info.finalURL, range) }
             guard http.statusCode == 206, data.count == range.count else { throw DownloadError.unsupported("This server only sends whole files, so Downpour can’t look inside.") }
             return data
         }
+    }
+
+    /// The server is usually busy with the download itself at the same time. So if it says no, or a connection breaks off, it is asked again. But not if it took
+    /// long to say so, because somebody is waiting for this.
+    private static func patiently<T>(_ ask: () async throws -> T) async throws -> T {
+        let began = monotonicNow()
+        for pause in [0.5, 1.5] {
+            do { return try await ask() } catch where !DownloadError(error).isPermanent && monotonicNow() - began < 8 { try await Task.sleep(for: .seconds(pause)) }
+        }
+        return try await ask()
     }
 
     public static func read(_ file: URL) async throws -> ZipIndex {
@@ -97,8 +111,10 @@ public struct ZipIndex: Equatable, Sendable {
             // Larger than any disk, or than the archive it is in: then it isn't a size.
             guard position >= 0, position < start - shift, packed >= 0, packed <= total, real >= 0, real <= 1 << 50 else { throw notZip }
             position += shift
+            // Others have something else there.
+            let mode = [3, 19].contains(index.u8(at + 5)) ? index.u16(at + 40) : nil
             entries.append(Entry(path: name.replacingOccurrences(of: "\\", with: "/"), size: real, packedSize: packed, offset: position, end: start,
-                                 method: index.u16(at + 10), crc: index.u32(at + 16), isEncrypted: flags & 1 != 0, modified: Self.date(index.u16(at + 14), index.u16(at + 12))))
+                                 method: index.u16(at + 10), crc: index.u32(at + 16), isEncrypted: flags & 1 != 0, modified: Self.date(index.u16(at + 14), index.u16(at + 12)), mode: mode))
             at += 46 + nameLength + extraLength + commentLength
         }
         guard Int64(entries.count) == count || count == 0xFFFF else { throw notZip }
@@ -118,7 +134,10 @@ public struct ZipIndex: Equatable, Sendable {
 
     private static func date(_ day: UInt16, _ time: UInt16) -> Date? {
         guard day != 0 else { return nil }
-        return Calendar.current.date(from: DateComponents(year: 1980 + Int(day >> 9), month: Int(day >> 5 & 15), day: Int(day & 31), hour: Int(time >> 11), minute: Int(time >> 5 & 63), second: Int(time & 31) * 2))
+        // Always this calendar, whichever one the Mac goes by. But its time zone, because the archive doesn't say which one was meant.
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        return calendar.date(from: DateComponents(year: 1980 + Int(day >> 9), month: Int(day >> 5 & 15), day: Int(day & 31), hour: Int(time >> 11), minute: Int(time >> 5 & 63), second: Int(time & 31) * 2))
     }
 }
 

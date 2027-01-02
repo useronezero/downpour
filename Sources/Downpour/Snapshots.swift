@@ -42,6 +42,7 @@ enum Snapshots {
             if part == "hands" { await hands(app, base); exit(0) }
             if part == "fields" { await fields(app, base); exit(0) }
             if part == "away" { await away(app, base); exit(0) }
+            if part == "leave" { await leaves(app, offer); exit(0) }
             if !isDark { shoot("main", "main-empty") }
 
             let finished = ["annual-report-2026.pdf": "/quick?size=4200000", "Field recordings.zip": "/quick?size=88000000", "Keynote handout.pages": "/quick?size=1900000"].map { c.add(offer($0.value, $0.key)) }
@@ -161,9 +162,15 @@ enum Snapshots {
         w.showNew(for: offer("/bundle.zip", "Holiday photos.zip"), startNow: false)
         let linkedZip = c.downloads.last!, first = size(later)
         let running = start("/slow?size=94000000&pace=0.1", "ubuntu-26.04-desktop-arm64.iso"), whole = start("/whole?size=90000000&pace=0.1", "source-code.zip"), gone = start("/dies?size=40000000&pace=0.1", "design-assets.7z"), refused = start("/members?3", "Lecture 12 - Slides.pdf"), pasted = start("/members?4", "handout.pdf", hasPage: false), changed = start("/changes?size=40000000&pace=0.1", "dataset.csv")
-        await wait(2); c.pause(changed); await wait(1); c.begin(changed)
+        // After a while, nothing can be saved in the folder of this one any more. And the server of the other has no time for a look inside.
+        let trips = DownloadCenter.defaultHome.appendingPathComponent("Backup/Field trips"); var there = offer("/slow?size=44000000&pace=0.5", "Recordings 2026.wav"); there.folder = trips
+        let stuck = c.add(there), busy = await ask("/bundle.zip?busy=99", "Holiday photos.zip"); c.begin(stuck); w.showProgress(stuck)
+        await wait(2); c.pause(changed); c.pause(stuck); await wait(1)
+        for (file, mode) in [(stuck.record.part, 0o444), (trips, 0o555)] { try? FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: file.path) }
+        c.begin(changed); c.begin(stuck)
         await wait(3.5)
-        for (d, name) in [(coming, "asking"), (small, "here"), (little, "small"), (later, "here-later"), (linked, "linked"), (linkedZip, "linked-zip"), (running, "running"), (whole, "whole"), (gone, "expired"), (refused, "refused"), (turnedAway, "refused-asking"), (pasted, "refused-pasted"), (changed, "changed")] { shoot("card-\(d.id)", "card-\(name)-\(end)") }
+        for (d, name) in [(coming, "asking"), (small, "here"), (little, "small"), (later, "here-later"), (linked, "linked"), (linkedZip, "linked-zip"), (running, "running"), (whole, "whole"), (gone, "expired"), (refused, "refused"), (turnedAway, "refused-asking"), (pasted, "refused-pasted"), (changed, "changed"), (stuck, "locked"), (busy, "inside-busy")] { shoot("card-\(d.id)", "card-\(name)-\(end)") }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: trips.path) // or nobody could clear up after this
         print("while asking: \(first), and once it is here: \(size(later))")
         // A website that has had enough, and what there is of it.
         let site = URL(string: base + "/closed/")!, closed = c.add(.init(request: RequestSpec(url: site), name: "fieldguide.example", source: .site(plan: GrabPlan(start: site)), page: site)); c.begin(closed); w.showProgress(closed)
@@ -218,6 +225,7 @@ enum Snapshots {
             (window(d)?.contentView.flatMap { ask($0, "accessibilityChildren") } as? [Any] ?? []).filter { ["AXButton", "AXMenuButton"].contains(ask($0, "accessibilityRole") as? String) }.map { o in (["accessibilityLabel", "accessibilityTitle"].compactMap { ask(o, $0) as? String }.first { !$0.isEmpty } ?? "?", (o as? NSObject)?.value(forKey: "accessibilityEnabled") as? Bool ?? true, { (o as? NSObject)?.perform(NSSelectorFromString("accessibilityPerformPress")) }) }
         }
         @MainActor func titles(_ d: Download) -> String { buttons(d).map { $0.title + ($0.isOn ? "" : " (off)") }.joined(separator: ", ") }
+        @MainActor func says(_ d: Download) -> String { (window(d)?.contentView.flatMap { ask($0, "accessibilityChildren") } as? [Any] ?? []).compactMap { ask($0, "accessibilityValue") as? String ?? ask($0, "accessibilityLabel") as? String }.joined(separator: " ") }
         @MainActor func click(_ title: String, in d: Download) async { if let b = buttons(d).first(where: { $0.title == title }) { b.press() } else { print("     no button \(title) among \(titles(d))") }; await wait(0.4) }
 
         // Otherwise the keys would go there.
@@ -263,6 +271,22 @@ enum Snapshots {
         await press("\r", 36, in: form); await wait(0.5)
         await check("with one click", form.status == .finished && form.record.ready == nil && FileManager.default.fileExists(atPath: form.record.file.path) && window(form) == nil, form.status)
 
+        // Whoever has chosen a type has chosen the folder, and can still think of another name.
+        let tax = await ask("/quick?size=182000&n=2", "report.zip")
+        if let types = window(tax)?.contentView.flatMap({ find(NSPopUpButton.self, in: $0) })?.menu { types.performActionForItem(at: types.indexOfItem(withTitle: "Documents")); await wait(0.3) } else { print("FAIL no menu with the types") }
+        await type("Tax 2026", in: tax); await press("\r", 36, in: tax)
+        await check("a folder that was chosen stays when the name changes", tax.record.name == "Tax 2026.zip" && tax.record.folder.lastPathComponent == "Documents", tax.record.file.path)
+
+        // Some of the files in a ZIP, by a name of one's own. The server has no time for that at first.
+        let photos = await ask("/bundle.zip?busy=3", "Holiday photos.zip")
+        for _ in 0..<60 where !titles(photos).contains("Try again") { await wait(0.1) }
+        await check("where looking inside has failed, there is another try", titles(photos) == "Try again, Choose…, Cancel, Download later, Download", titles(photos))
+        await type("Lisbon with Eva", in: photos); await click("Try again", in: photos)
+        for _ in 0..<60 where !titles(photos).contains("Take the whole file") { await wait(0.1) }
+        await check("which shows what is inside", titles(photos).hasSuffix("Choose…, Cancel, Download later, Download 3 files"), titles(photos))
+        await press("\r", 36, in: photos)
+        await check("and the files that are chosen go by the name that was typed", !photos.isProvisional && photos.record.name == "Lisbon with Eva", photos.record.name); c.remove([photos], deleteFiles: false); w.closeCard(photos)
+
         let whole = await ask("/whole?size=90000000&pace=0.1", "source.zip")
         await press("\r", 36, in: whole); for _ in 0..<40 where !whole.isAllOrNothing { await wait(0.1) }
         await wait(0.3)
@@ -287,6 +311,21 @@ enum Snapshots {
         await type(base + "/slow?size=40000000&pace=0.1&new", in: dying); await press("\r", 36, in: dying); await wait(1)
         await check("and it goes on from where it was", dying.isProvisional && dying.isRunning && dying.received >= had && titles(dying) == "Choose…, Cancel, Download later, Download", (dying.status, dying.received, had, titles(dying))); w.closeCard(dying)
 
+        // Somebody wants a new link for one that is in the list, and clicks it in their browser.
+        func address(_ n: Int) -> String { base + "/slow?size=40000000&pace=0.1&film=\(n)" }
+        let film = c.add(.init(request: RequestSpec(url: URL(string: address(1))!), name: "film.mkv", page: URL(string: base + "/page"))); c.begin(film); w.showProgress(film)
+        for _ in 0..<60 where film.received == 0 { await wait(0.1) }
+        c.pause(film); await wait(0.5); w.updateLink(film)
+        await check("a window asks for a new link if somebody wants that", titles(film).contains("Continue (off)"), titles(film))
+        // What “Open web page” does, without a browser.
+        c.awaitLink(for: film)
+        if let line = browserIsConnected(app) {
+            _ = "{\"type\":\"download\",\"id\":\"1\",\"url\":\"\(address(2))\",\"name\":\"film.mkv\",\"size\":40000000}\n".withCString { write(line, $0, strlen($0)) }
+            for _ in 0..<60 where !film.isRunning { await wait(0.1) }
+            await check("and no more once the browser has sent it", film.isRunning && film.record.request.url.absoluteString == address(2) && !titles(film).contains("Continue"), titles(film)); close(line)
+        } else { print("FAIL no line to the app") }
+        c.remove([film], deleteFiles: false); w.closeCard(film)
+
         // A folder where nothing can be saved, as on a disk that isn't there, and then another one.
         let locked = DownloadCenter.defaultHome.appendingPathComponent("locked"), compressed = c.settings.categories.firstIndex { $0.id == "compressed" }!
         try? FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o555])
@@ -297,6 +336,10 @@ enum Snapshots {
         await check("in another folder, it can", titles(map) == "Choose…, Cancel, Download later, Download", titles(map))
         await press("\r", 36, in: map); for _ in 0..<40 where map.status != .finished || map.record.ready != nil { await wait(0.1) }
         await check("and Return downloads it there", map.record.folder.lastPathComponent == "Documents" && FileManager.default.fileExists(atPath: map.record.file.path), map.record.error as Any); w.closeCard(map)
+        // The same for one that is in the list already.
+        let chart = c.add(.init(request: RequestSpec(url: URL(string: base + "/quick?size=182000&pace=1&n=3")!), name: "chart.zip")); c.begin(chart); w.showProgress(chart)
+        for _ in 0..<40 where chart.status != .failed { await wait(0.1) }
+        await check("its window has a way on, too", titles(chart) == "Choose another folder…, Cancel, Options, Hide, Try again", titles(chart)); c.remove([chart], deleteFiles: false); w.closeCard(chart)
         c.settings.categories[compressed].folder = nil
 
         // Never with the disk of whoever runs this.
@@ -312,8 +355,21 @@ enum Snapshots {
         await press("\r", 36, in: large); for _ in 0..<60 where large.status != .finished || large.record.ready != nil { await wait(0.1) }
         await check("and Return downloads it", FileManager.default.fileExists(atPath: disk.appendingPathComponent("Compressed/Season archive.7z").path), large.record)
 
-        // There would be enough for this one, but not next to another one that is under way.
+        // Some of this one is there when the disk gets full. That there is room in the folder where it will go in the end is of no use to the rest.
         c.remove([large], deleteFiles: false); try? FileManager.default.removeItem(at: disk.appendingPathComponent("Compressed/Season archive.7z")); w.closeCard(large)
+        let moved = c.add(.init(request: RequestSpec(url: URL(string: base + "/slow?size=30000000&pace=0.05&n=3")!), name: "Season 3.7z")); c.begin(moved); w.showProgress(moved)
+        for _ in 0..<100 where moved.received < 1_500_000 { await wait(0.1) }
+        c.pause(moved); await wait(0.5)
+        // On such a disk, the file keeps the room that it has been given for the rest. A copy of it has none.
+        let unfinished = moved.record.part, copy = unfinished.appendingPathExtension("copy")
+        try? FileManager.default.copyItem(at: unfinished, to: copy); try? FileManager.default.removeItem(at: unfinished); try? FileManager.default.moveItem(at: copy, to: unfinished)
+        try? Data(count: max(0, Int(DownloadCenter.room(in: disk)?.now ?? 0) - 3_000_000)).write(to: ballast)
+        c.move(moved, to: DownloadCenter.defaultHome.appendingPathComponent("Elsewhere")); c.begin(moved)
+        for _ in 0..<60 where moved.lacksRoom == nil { await wait(0.1) }
+        await check("one that is under way needs room where it is", moved.lacksRoom != nil && moved.received > 0 && says(moved).contains("Make some room, and it goes on where it is"), (moved.status, moved.received, says(moved)))
+        c.remove([moved], deleteFiles: false); w.closeCard(moved); try? FileManager.default.removeItem(at: ballast)
+
+        // There would be enough for this one, but not next to another one that is under way.
         let first = c.add(.init(request: RequestSpec(url: URL(string: base + "/slow?size=40000000&pace=0.01")!), name: "Season 1.7z")); c.begin(first)
         for _ in 0..<60 where first.received == 0 { await wait(0.1) }
         let second = await ask("/quick?size=30000000&pace=1&n=2", "Season 2.7z"); await wait(1)
@@ -534,13 +590,16 @@ enum Snapshots {
         await check("and every file still has its own picture", pictures() == before, pictures().filter { before[$0.key] != $0.value }.map(\.key.absoluteString))
 
         // Many people click twice on everything. By the second time, the arrow is gone.
-        let line = table.convert(table.rect(ofRow: model.lines.firstIndex { $0.holds(1) }!), to: nil), arrow = NSPoint(x: line.maxX - 24, y: line.midY)
-        for n in 1...2 {
-            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] { NSApp.postEvent(NSEvent.mouseEvent(with: type, location: arrow, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: n, pressure: 1)!, atStart: false) }
+        func line(_ id: Int) -> NSRect { table.convert(table.rect(ofRow: model.lines.firstIndex { $0.holds(id) }!), to: nil) }
+        func click(_ p: NSPoint, _ count: Int = 1, _ flags: NSEvent.ModifierFlags = []) async {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] { NSApp.postEvent(NSEvent.mouseEvent(with: type, location: p, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: count, pressure: 1)!, atStart: false) }
             await wait(0.15)
         }
+        for n in 1...2 { await click(NSPoint(x: line(1).maxX - 24, y: line(1).midY), n) }
         await check("the second click on an arrow shows how far it is", app.windows.open.keys.contains { $0.hasPrefix("card-") }, Array(app.windows.open.keys))
         await check("together they are one download, and nothing is ticked for another", model.downloads.count == 1 && model.list.taken == [1] && model.list.ticked.isEmpty, (model.downloads.count, model.list.ticked))
+        await wait(0.6); await click(NSPoint(x: line(0).minX + 200, y: line(0).midY)); await click(NSPoint(x: line(2).minX + 200, y: line(2).midY), 1, .shift)
+        await check("Shift-click leaves out what is on its way between the two", model.list.ticked == [0, 2], model.list.ticked)
         app.center.remove(Array(model.downloads.values), deleteFiles: true)
         app.windows.open.filter { $0.key.hasPrefix("card-") }.values.forEach { $0.close() }
         window.close()

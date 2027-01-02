@@ -16,7 +16,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     public var onEvent: ((JobEvent) -> Void)?
 
     private let spec: RequestSpec
-    private let partURL: URL
+    private var partURL: URL
     private let stateURL: URL
     private var options: EngineOptions
     private let limiters: [RateLimiter]
@@ -36,6 +36,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     private var kept: Int64?
     private var seams: [Seam] = []
     private var tail: Data?
+    /// What the end of the file was the first time, while somebody fetches it once more.
+    private var formerTail: Data?
     private var repairCount = 0
     private var wireCount = 0
     private var published = JobSnapshot()
@@ -87,17 +89,23 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     private var answerTimes: [Double] = []
     /// The same for connections that were already open, which saves them the handshakes.
     private var quickAnswerTimes: [Double] = []
-    /// Since when only web pages have come in place of the file.
+    /// Since when only web pages, or all of the file, have come in place of the rest of it.
     private var politeSince: Double?
+    /// Another version of the file than ours, if that is all that there has been lately: how often in a row, and since when.
+    private var otherVersion: (said: ResourceInfo, times: Int, since: Double)?
     private var everAnswered = false
     /// Whether the name that asks first has got the file before, and whether that one has only been hung up on this time.
     private var isNameGood = false, wasHungUpOn = false
     private var nextTry: Double?
+    /// The file seems to have changed, and somebody has looked what there is now.
+    private var hasLooked = false
     /// The last bytes of the file are fetched separately, to check the range that has no neighbour.
     private var askedForTail = false
     private var tailTries = 0
     private var tailAt = 0.0
     private static let mostTailTries = 5
+    /// The last range has disagreed with the end of the file, which has been asked for once more because of that.
+    private var hasAskedAgain = false
     private var completeSince: Double?
     private var mismatches = 0
     /// How much had to be thrown away because of them, and how much was there when that was last little compared with what has come.
@@ -185,6 +193,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             // Everything has come, and the server is only being asked whether that was all.
             if running, isMakingSure { finish(Self.unclear) }
             if running {
+                _ = watched.map { follow($0.place(after: partURL)) }
                 shutDown()
                 save(wait: true)
                 phase = .stopped
@@ -288,6 +297,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     private func finish() {
         guard running else { return }
         if lock.withLock({ file })?.barrier() == false { return fatal(.cannotWrite(String(cString: strerror(EIO)))) }
+        if let why = watched.flatMap({ follow($0.place(after: partURL)) }) { return fatal(why) }
         shutDown()
         let size = lock.withLock { () -> Int64 in
             let size = map?.total ?? streamed
@@ -297,10 +307,37 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             return size
         }
         info?.total = size
-        removeSavedState()
+        if options.isListed { saver.sync {} } else { removeSavedState() }
         phase = .finished
         publish()
         onEvent?(.finished(partURL))
+    }
+
+    /// The file, if somebody can have moved it.
+    private var watched: PartFile? { options.isListed ? lock.withLock { file } : nil }
+
+    /// Asks where the file is by now. A slow disk takes a while to answer, and nobody else has to wait for that.
+    private func lookForFile() {
+        guard let file = watched else { return }
+        saver.async { [self, partURL] in
+            let place = file.place(after: partURL)
+            queue.async { [self] in
+                // It may have begun again meanwhile, and then the old one has been deleted on purpose.
+                if running, watched === file, let why = follow(place) { fatal(why) }
+            }
+        }
+    }
+
+    /// Goes on with the file where it is now.
+    /// - Returns: what to say if it is gone.
+    private func follow(_ place: PartFile.Place) -> DownloadError? {
+        if case .at(let url) = place { partURL = url; return nil }
+        // Out of the Trash it can be put back, and then it goes on.
+        if place == .inTrash, ranges != .no, lock.withLock({ map != nil }) { return .partGone(partURL) }
+        // Nothing of what was noted down is true any more. If somebody finds a copy of it, that may lack what came last.
+        lock.withLock { kept = nil }
+        startOver()
+        return .partDeleted(file: partURL.lastPathComponent)
     }
 
     private static let unclear = "The server didn’t say how large this file is, so Downpour can’t tell whether it’s complete."
@@ -324,7 +361,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         lock.withLock {
             if let old = kept { kept = max(old, streamed) }
             map = nil; file = nil; streamed = 0; streamer = nil; seams = []
-            if !inOneGo { tail = nil }
+            tail = inOneGo ? tail ?? formerTail : nil
+            formerTail = nil
         }
         askedForTail = inOneGo
         completeSince = nil
@@ -391,8 +429,12 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         return c
     }
 
-    /// Whether it is possible to ask for the end of the file, and worth it.
-    private var canCheckEnd: Bool { ranges != .no && options.connections > 1 && lock.withLock { map?.total ?? 0 } >= 64 << 10 }
+    /// Whether it is possible to ask for the end of the file, and worth it. Where there is only one connection, its turn comes when it has nothing else to do, and only if the
+    /// server can do that.
+    private var canCheckEnd: Bool {
+        let (total, isInDoubt) = lock.withLock { (map?.total ?? 0, formerTail != nil) }
+        return (ranges != .no || inOneGo && isInDoubt) && (options.connections > 1 || completeSince != nil && (canGoOn || isInDoubt)) && total >= 64 << 10
+    }
 
     /// Fetches the end of the file. Besides checking the last range, the answer shows whether a server
     /// that sent the whole file when asked for "everything from 0" can do ranges after all.
@@ -479,7 +521,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     }
 
     private func open(_ c: Connection, from: Int64, to: Int64?, isTail: Bool) {
-        let r = request(from: from, to: to)
+        let r = request(from: from, to: to, isTail: isTail)
         c.open(r, from: from, to: to, isTail: isTail, overWire: to != nil && mayUseWire(for: r, c))
     }
 
@@ -576,8 +618,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     /// Going straight to where the redirects led avoids repeating them for every connection.
     private var target: URL { skipRedirectShortcut ? spec.url : (info?.finalURL ?? saved?.finalURL ?? spec.url) }
 
-    private func request(from: Int64, to: Int64?) -> URLRequest {
-        let range = sendRangeHeader ? "bytes=\(from)-\(to.map { String($0 - 1) } ?? "")" : nil
+    private func request(from: Int64, to: Int64?, isTail: Bool = false) -> URLRequest {
+        let range = sendRangeHeader || isTail ? "bytes=\(from)-\(to.map { String($0 - 1) } ?? "")" : nil
         return visitor.urlRequest(to: target, range: range)
     }
 
@@ -623,6 +665,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     }
 
     private static func isPage(_ mime: String?) -> Bool { mime?.lowercased().contains("html") == true }
+    /// Whether this is a page, and neither is ours nor does the link look as if it led to one.
+    private func isPageInstead(_ mime: String?) -> Bool { Self.isPage(mime) && !Self.isPage(info?.mime) && !spec.url.isPageItself }
 
     // MARK: - Answers from the server
 
@@ -662,11 +706,12 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         if c.isTail {
             let whole = lock.withLock { map?.total }
             let r = ContentRange(http.value(forHTTPHeaderField: "Content-Range"))
-            let ok = http.statusCode == 206 && r?.start == c.from && (r?.total == nil || r?.total == whole) && !Self.isPacked(http)
+            let isPart = http.statusCode == 206 && r?.start == c.from && (r?.total == nil || r?.total == whole) && !Self.isPacked(http)
             let isBusy = Self.isBusy(http)
-            if ranges == .unknown, ok || !isBusy { ranges = ok ? .yes : .no }
-            if !ok, !isBusy { c.failure = .cannotResume }
-            return ok
+            if ranges == .unknown, isPart || !isBusy { ranges = isPart ? .yes : .no }
+            if !isPart, !isBusy { c.failure = .cannotResume }
+            // That of another version would make ours look damaged. So it is asked again later.
+            return isPart && info.map { isOther(ResourceInfo(http), than: $0, lenient: true) } != true
         }
 
         // Nobody may replace what has come before with a page, or with a few words about why there is nothing more.
@@ -725,7 +770,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             begin(on: c)
             return true
         }
-        if let total = r.total, total != expected { c.failure = .fileChanged; return false }
+        if let total = r.total, total != expected { c.failure = isPageInstead(candidate.mime) ? .http(403) : .fileChanged; return false }
         if isPacked {
             if validated { c.failure = .network("A mirror has a different version of the file."); return false }
             // What has been noted down came in the same way, and is no good.
@@ -737,15 +782,27 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         if validated {
             // Mirrors behind one name often disagree about ETags for identical files, so an ETag
             // alone doesn't disqualify a connection. A different date as well does.
-            if let info, info.differs(from: candidate, lenient: true) { c.failure = .network("A mirror has a different version of the file."); return false }
+            if let info, isOther(candidate, than: info, lenient: true) { c.failure = refused(candidate); return false }
         } else {
-            if let saved, ResourceInfo(saved).differs(from: candidate, lenient: options.ignoresDates) { c.failure = .fileChanged; return false }
+            if let saved, isOther(candidate, than: ResourceInfo(saved)) { c.failure = .fileChanged; return false }
             c.failure = reopen(candidate, size: expected)
             guard c.failure == nil else { return false }
         }
         ranges = .yes
         succeeded(c)
         return true
+    }
+
+    /// Whether the server says that this is another version of the file. Many make up an ETag out of the date and the size, so both are new when somebody has
+    /// only put the same file there again. The user can say so, and then only the size counts, and what is compared where the parts meet.
+    private func isOther(_ now: ResourceInfo, than known: ResourceInfo, lenient: Bool = false) -> Bool { !options.ignoresDates && known.differs(from: now, lenient: lenient) }
+
+    /// Somebody has got another version than the others. Where several servers share a name, the right one has its turn again before long. But if nobody gets
+    /// anything else any more, the file has been replaced, and it is for the user to say whether it goes on.
+    private func refused(_ other: ResourceInfo) -> DownloadError {
+        let now = monotonicNow(), before = otherVersion.flatMap { $0.said.etag == other.etag && $0.said.lastModified == other.lastModified ? $0 : nil }
+        otherVersion = (other, (before?.times ?? 0) + 1, before?.since ?? now)
+        return receiving == 0 && otherVersion!.times > 8 && now - otherVersion!.since > options.stallTimeout / 2 ? .fileChanged : .network("A mirror has a different version of the file.")
     }
 
     /// Whether this can't be the file of which an earlier try has brought a part.
@@ -768,10 +825,10 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         let encoding = http.value(forHTTPHeaderField: "Content-Encoding")?.lowercased() ?? "identity"
         let compressed = encoding != "identity" && encoding != ""
         candidate.total = compressed ? nil : http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init)
-        let isPage = Self.isPage(candidate.mime) && !Self.isPage(info?.mime) && !spec.url.isPageItself
+        let isPage = isPageInstead(candidate.mime)
 
         // It was never more than a hope that this could go on, or hardly anything is lost. So it begins again, and this is already the beginning.
-        if !validated, let old = saved, old.isProven.map({ !$0 }) ?? (old.map.received < 4 << 20), !isPage, candidate.total == old.map.total, !ResourceInfo(old).differs(from: candidate, lenient: options.ignoresDates) {
+        if !validated, let old = saved, old.isProven.map({ !$0 }) ?? (old.map.received < 4 << 20), !isPage, candidate.total == old.map.total, !isOther(candidate, than: ResourceInfo(old)) {
             removeSavedState()
             saved = nil
             lock.withLock { map = nil }
@@ -786,15 +843,19 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             begin(on: c)
             return true
         }
+        let now = monotonicNow()
         if isPage, validated ? ranges == .yes : saved != nil {
             // A page in place of the rest. A busy server may say so politely, but if it keeps doing that, the link has been used up.
-            let now = monotonicNow()
             politeSince = politeSince ?? now
             c.failure = .http(now - politeSince! > 12 && receiving == 0 ? 403 : 503)
         } else if validated, ranges == .yes {
             c.failure = .http(503) // it does support ranges, just not on this connection
-        } else if saved != nil {
-            c.failure = .cannotResume
+        } else if let saved {
+            // It has given out parts before. One of several servers behind a name, or a cache that hasn't got the file yet, may not do that just now. Unless a new link
+            // leads to something else.
+            politeSince = politeSince ?? now
+            let isOurs = options.hasWorked || candidate.total == nil || candidate.total == saved.map.total
+            c.failure = isOurs && now - politeSince! < options.stallTimeout * 0.7 ? .http(503) : .cannotResume
         } else {
             ranges = .no
             c.failure = .network("The connection was lost.")
@@ -821,7 +882,13 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     private func reopen(_ candidate: ResourceInfo, size: Int64) -> DownloadError? {
         do {
             let opened = try PartFile(url: partURL, size: size, startOver: false)
-            lock.withLock { file = opened; if map != nil { Self.keepTogether(&map!, in: opened, options) } }
+            // What was complete before the pause has no neighbours to compare it with any more. So unless the server says that this is still the same file, somebody has to look.
+            let isSame = saved.map { $0.etag != nil && $0.etag == candidate.etag || $0.lastModified != nil && $0.lastModified == candidate.lastModified } ?? false
+            lock.withLock {
+                file = opened
+                if !isSame { map?.doubtAll(last: Self.overlap) }
+                if map != nil { Self.keepTogether(&map!, in: opened, options) }
+            }
         } catch { return DownloadError(error) }
         let candidate = signed(candidate)
         info = candidate
@@ -860,6 +927,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         // Whoever has dialled ahead was only a part of the way there. It takes others at least as long, and probably longer.
         if c.wasOpen { quickAnswerTimes = quickAnswerTimes.suffix(19) + [took] } else if !c.cameAhead || took > Self.usual(answerTimes) { answerTimes = answerTimes.suffix(19) + [took] }
         politeSince = nil
+        otherVersion = nil
         phase = .downloading
         if receiving + 1 > proven {
             proven = receiving + 1
@@ -986,8 +1054,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
 
     /// Compares every join whose two sides are both in the file.
     private func checkSeams() {
-        let (ready, target): ([Seam], PartFile?) = lock.withLock {
-            guard let map else { return ([], nil) }
+        let (ready, target, total): ([Seam], PartFile?, Int64) = lock.withLock {
+            guard let map else { return ([], nil, 0) }
             var ready: [Seam] = []
             for i in seams.indices where !seams[i].isChecked {
                 if seams[i].bytes.isEmpty { // the end of the file
@@ -998,9 +1066,10 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
                 seams[i].isChecked = true
                 ready.append(seams[i])
             }
-            return (ready, file)
+            return (ready, file, map.total)
         }
         for s in ready where target?.matches(s.bytes, at: s.at) == false {
+            if s.suspect.upperBound == total, asksForEndAgain() { continue }
             let lost = lock.withLock { () -> Int64 in
                 let before = map?.received ?? 0
                 map?.discard(s.suspect)
@@ -1010,6 +1079,20 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             guard mismatch(lost) else { return }
             saveAtOnce()
         }
+    }
+
+    /// The end of the file came all alone, and can be as wrong as anything else. If the last range disagrees with it, the end comes once more before that is
+    /// thrown away. It is only a few kilobytes, and the range can be all of the file.
+    /// - Returns: whether it does. Not twice in a row: then it is the range.
+    private func asksForEndAgain() -> Bool {
+        hasAskedAgain.toggle()
+        guard hasAskedAgain else { return false }
+        lock.withLock {
+            (formerTail, tail) = (tail, nil)
+            for i in seams.indices where seams[i].suspect.upperBound == map?.total { seams[i].bytes = Data(); seams[i].isChecked = false }
+        }
+        (askedForTail, tailTries, tailAt, completeSince) = (false, 0, 0, nil)
+        return true
     }
 
     /// These bytes are about to be replaced, so joins that were compared with them have to be compared
@@ -1054,7 +1137,10 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         // wait for ever.
         let isComing = connections.contains { $0.isTail && $0.isBusy } || !askedForTail && canCheckEnd
         let waiting = lock.withLock { seams.contains { !$0.isChecked } } && isComing && now - completeSince! < 4
-        if !waiting { finish() }
+        if waiting { return }
+        // It doesn't come again. Then what it was the first time counts.
+        if lock.withLock({ guard let formerTail else { return false }; (tail, self.formerTail) = (formerTail, nil); return true }) { askedForTail = true; return finishIfSound() }
+        finish()
     }
 
     fileprivate func ended(_ c: Connection, error: Error?) {
@@ -1067,7 +1153,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         if c.isTail {
             c.isTail = false
             let bytes = c.takeCollected()
-            if bytes.count == Int(Self.overlap) { lock.withLock { tail = bytes } }
+            if bytes.count == Int(Self.overlap) { lock.withLock { (tail, formerTail) = (bytes, nil) } }
             // Stopped, broken off, or a server that is busy: that is no answer. And without one, nobody would notice that the end of
             // the file has arrived damaged.
             // So it is asked again, after longer and longer pauses as long as there is something else to do.
@@ -1320,13 +1406,14 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             if case .http(let code) = error, [401, 403, 404, 410].contains(code), lock.withLock({ (map?.received ?? 0) > 0 }) {
                 return fatal(.linkExpired(code))
             }
+            if error == .fileChanged, !hasLooked { return look() }
             return fatal(error)
         }
 
         // Don't make someone wait minutes to learn that a server doesn't exist.
         // A server that is busy, or has been asked too often, will have time again, and has shown that it has the file.
         isBusy = if case .http(let code) = error { [429, 500, 502, 503, 504, 509].contains(code) && lock.withLock { (map?.received ?? 0) > 0 } } else { false }
-        let isKnown = everAnswered || saved != nil, passes = if case .network = error { true } else { isBusy }
+        let isKnown = everAnswered || saved != nil || options.hasWorked, passes = if case .network = error { true } else { isBusy }
         guard attempts < (isKnown ? options.maxAttempts : 4) || isKnown && passes && now - lastNews < options.patience else { return fatal(error) }
         // Come back at the level that worked, or lower if the server is turning everything away.
         cap = max(1, min(proven, options.connections))
@@ -1334,6 +1421,21 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         phase = .retrying
         // Some only forgive when nobody has asked for minutes, and every question counts.
         nextTry = now + max(c.retryAfter ?? 0, min(isBusy ? max(30, options.patience / 12) : 30, 0.5 * pow(2, Double(min(attempts, 11) - 1))))
+    }
+
+    /// A link that has expired often leads to a page where people can log in. Where that is a file as well, asking for what comes after its end gets the same answer
+    /// as if ours had become shorter. But with a new link, ours goes on, and nothing of it is lost.
+    private func look() {
+        hasLooked = true
+        nextTry = .infinity
+        Task { [weak self, visitor, proxy = options.proxy] in
+            var mime: String?, code = 0
+            do { mime = try await Probe.look(visitor, proxy: proxy, timeout: 10).mime } catch DownloadError.http(let status) { code = status } catch {}
+            self?.queue.async { [weak self, mime, code] in
+                guard let self, running, nextTry == .infinity else { return }
+                fatal(isPageInstead(mime) ? .linkExpired(403) : [401, 403, 404, 410].contains(code) ? .linkExpired(code) : .fileChanged)
+            }
+        }
     }
 
     private func networkChanged(_ online: Bool) {
@@ -1380,7 +1482,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         meter.sample(received, at: now)
 
         climb()
-        if now - lastSave > 2 { save(wait: false) }
+        if now - lastSave > 2 { save(wait: false); lookForFile() }
         if lock.withLock({ map?.isComplete ?? false }) {
             // Don't let one slow connection hold up the end just for the few bytes used for checking, or one that waits for the speed limit.
             for c in connections where c.isBusy && !c.isTail && (c.isSleeping || now - lock.withLock({ c.lastActivity }) > 1.5) { stop(c, .rangeDone) }
@@ -1402,6 +1504,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         s.allowed = refusals > 0 && cap < options.connections ? cap : nil
         s.isBusy = isBusy && phase == .retrying
         s.note = note
+        if options.isListed { s.part = partURL }
         lock.withLock {
             s.received = map?.received ?? streamed
             s.total = map?.total ?? info?.total

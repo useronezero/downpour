@@ -224,6 +224,7 @@ public struct Settings: Codable, Equatable, Sendable {
         // What had been written there as "https://example.com/" or ".zip" was kept like that, and had no effect.
         for i in sites.indices { sites[i].host = Self.host(in: sites[i].host) }
         skipHosts = skipHosts.map(Self.host).filter { !$0.isEmpty }; skipExtensions = Self.types(in: skipExtensions.joined(separator: " "))
+        if let host = proxy?.host { proxy?.understand(host) }
         if categories.isEmpty { categories = Category.defaults }
         // The one from before had a dot on it that looked like a message waiting.
         for i in categories.indices where categories[i].id == "programs" && categories[i].symbol == "app.badge" { categories[i].symbol = "macwindow" }

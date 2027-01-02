@@ -83,6 +83,10 @@ const tests = {
     const s = await press('w'); same([s.ticked, s.taken], [0, 1], 'afterwards'); await press('w', 'tick last'); same((await press('w')).ticked, 1, 'once more, on purpose');
     await until('the file', () => fs.existsSync(path.join(ours, 'Compressed/twice.zip')), 20);
   },
+  async 'Shift leaves out what is on its way, as “Select all” does'() {
+    await find('x1', 'x', ['one.zip', 'two.zip', 'three.zip'].map(n => link(n))); await shows('x', 3); await press('x', 'click the last arrow twice');
+    const s = await press('x', 'click the first, and the last with Shift'); same([s.ticked, s.taken], [2, 1], 'ticked and taken');
+  },
   async 'what is ticked stays ticked, and so does what is on its way'() {
     if (process.env.FINDER !== 'real') return; // only the real search finds out that two are the same
     // The second address turns out to lead to the first one's file. By then the user has ticked it.

@@ -154,6 +154,12 @@ extension Snapshots {
         // After that, the app doesn't wait for anything any more.
         await write("300", in: limit); NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: NSApp); let then = c.settings.quota.bytes
         await check("so does quitting", then == 300_000_000_000, then)
+        // A switch leaves the keyboard where it is.
+        func middle(_ v: NSView) -> NSPoint { let r = v.convert(v.bounds, to: nil); return NSPoint(x: r.midX, y: r.midY) }
+        if let other = window.contentView.flatMap({ find(NSSwitch.self, in: $0) }) {
+            await write("350", in: limit); await hands.click(middle(other))
+            await check("a click on a switch makes it count too", !c.settings.limitOn && c.settings.quota.bytes == 350_000_000_000, (c.settings.limitOn, c.settings.quota.bytes))
+        } else { print("FAIL no switch") }
         await write("400", in: limit); w.showSettings(.browser); await wait(0.6)
         await check("so does another page of the settings", c.settings.quota.bytes == 400_000_000_000, c.settings.quota.bytes)
 
@@ -164,8 +170,48 @@ extension Snapshots {
         await check("file types are understood however they are written", c.settings.skipExtensions == ["zip", "iso", "rar"] && shown(types) == "zip iso rar", (c.settings.skipExtensions, shown(types)))
         await write("https://www.Bank.com/login, *.shop.example intranet", in: sites); await hands.press("\r", 36)
         await check("and so are websites", c.settings.skipHosts == ["bank.com", "shop.example", "intranet"] && shown(sites) == "bank.com shop.example intranet", (c.settings.skipHosts, shown(sites)))
+        // What somebody has of a proxy is often a whole address.
+        c.settings.proxy = ProxySettings(kind: .http, host: "", port: 8080); w.showSettings(.network); await wait(0.6)
+        for (text, kind, port) in [("socks5://proxy.example:1080", ProxySettings.Kind.socks, 1080), ("http://proxy.example:3128/", .http, 3128), ("proxy.example:8081", .http, 8081), ("proxy.example", .http, 8081)] {
+            await write(text, in: 0); await hands.press("\r", 36)
+            await check("a proxy is understood when it is written as \(text)", c.settings.proxy == ProxySettings(kind: kind, host: "proxy.example", port: port) && shown(0) == "proxy.example" && shown(1) == "\(port)", (c.settings.proxy as Any, shown(0), shown(1)))
+        }
+        c.settings.proxy = nil; w.showSettings(.browser); await wait(0.6)
         await write("rain.example", in: sites); w.close("settings"); await wait(0.6)
         await check("closing the window makes it count as well", c.settings.skipHosts == ["rain.example"], c.settings.skipHosts)
+    }
+
+    /// Somebody has left a question open and has gone to bed. An update, or a Mac that is to be shut down when everything is done, can't wait for the answer.
+    static func leaves(_ app: AppDelegate, _ offer: (String, String) -> DownloadCenter.Offer) async {
+        let c = app.center, w = app.windows, state = w.main, list = (1...6).map { c.add(offer("/quick?size=10000&n=\($0)", "\($0).pdf")) }; var asked = 0
+        w.close("browser")
+        // It isn't to quit yet. All there is to know at first is whether macOS lets it get that far.
+        guard let m = class_getInstanceMethod(AppDelegate.self, #selector(NSApplicationDelegate.applicationShouldTerminate(_:))) else { return print("FAIL nobody to ask") }
+        let real = method_setImplementation(m, imp_implementationWithBlock({ _, _ in asked += 1; return NSApplication.TerminateReply.terminateCancel.rawValue } as @convention(block) (AnyObject, AnyObject) -> UInt))
+        // A question is a window of its own, which nobody is to see either.
+        let hiding = NotificationCenter.default.addObserver(forName: NSWindow.willBeginSheetNotification, object: nil, queue: nil) { _ in MainActor.assumeIsolated { NSApp.windows.forEach(hide) } }
+        defer { NotificationCenter.default.removeObserver(hiding) }
+        func quits(_ what: String, _ window: NSWindow?, asks: Bool = true) async {
+            window?.setFrameOrigin(NSPoint(x: -9000, y: -9000))
+            for _ in 0..<100 where (window?.attachedSheet != nil) != asks { await wait(0.1) }
+            let before = asked, isOpen = window?.attachedSheet != nil
+            Power.quit()
+            for _ in 0..<50 where asked == before { await wait(0.1) }
+            await check(what, isOpen == asks && asked == before + 1, (isOpen, asked - before, window?.attachedSheet.map { "\($0.frame) \($0.alphaValue)" } as Any))
+        }
+        guard let main = w.open["main"] else { return print("FAIL no window") }
+        await quits("without a question, it quits", main, asks: false)
+        state.removing = [list[0]]; await quits("so it does while it asks whether to remove something", main); state.removing = []
+        await quits("and once that is answered", main, asks: false)
+        state.opening = list; await quits("while it asks whether to open so many at once", main); state.opening = []
+        w.showSettings(.links); await wait()
+        for _ in 0..<20 where w.open["settings"]?.attachedSheet == nil { _ = await voices(in: w.open["settings"]?.contentView, pressing: "Set up Real-Debrid") }
+        await quits("and while it waits for the key of a link service", w.open["settings"])
+        // Now it does, with that still open.
+        method_setImplementation(m, real)
+        Power.quit()
+        for _ in 0..<300 { await wait(0.1) }
+        print("FAIL it is still here")
     }
 
     /// The files are on a disk that may not answer for minutes, such as one in the network when the Mac isn't there any more. Then nothing in the app may wait
@@ -174,13 +220,15 @@ extension Snapshots {
         let c = app.center, w = app.windows, folder = DownloadCenter.defaultHome.appendingPathComponent("Far away")
         w.close("main"); w.close("browser")
         (c.settings.folder, c.settings.sortByCategory, c.settings.showCompleteWindow, c.settings.showProgressWindow) = (folder.path, false, false, false)
-        let list = ["one.pdf", "two.pdf", "three.pdf", "four.pdf", "five.zip", "Rain.app"].map { c.add(.init(request: RequestSpec(url: URL(string: base + "/quick?size=10000&name=\($0)")!), name: $0)) }
+        let list = ["Photos", "one.pdf", "two.pdf", "three.pdf", "four.pdf", "five.zip", "Rain.app"].map { c.add(.init(request: RequestSpec(url: URL(string: base + "/quick?size=10000&name=\($0)")!), name: $0)) }
         for d in list { c.begin(d); for _ in 0..<200 where d.status != .finished || d.record.ready != nil { await wait(0.05) } }
-        let rain = list[5].record.file, inside = rain.appendingPathComponent("Contents/Resources")
-        try? FileManager.default.removeItem(at: rain)
+        let photos = list[0].record.file, rain = list[6].record.file, inside = rain.appendingPathComponent("Contents/Resources")
+        for file in [photos, rain] { try? FileManager.default.removeItem(at: file) }
+        try? FileManager.default.createDirectory(at: photos, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(at: inside, withIntermediateDirectories: true)
         try? FileManager.default.copyItem(at: Bundle.main.url(forResource: "AppIcon", withExtension: "icns")!, to: inside.appendingPathComponent("AppIcon.icns"))
         try? PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": "org.example.rain", "CFBundlePackageType": "APPL", "CFBundleIconFile": "AppIcon"], format: .xml, options: 0).write(to: rain.appendingPathComponent("Contents/Info.plist"))
+        NSWorkspace.shared.setIcon(NSImage(systemSymbolName: "umbrella.fill", accessibilityDescription: nil), forFile: list[2].record.file.path)
 
         // Whoever asks about one of them on the main thread would hold up everything else.
         nonisolated(unsafe) var waited: [String] = []
@@ -197,25 +245,46 @@ extension Snapshots {
         w.showMain()
         let visit = PanelVisit(), panel = NSWindow(contentViewController: NSHostingController(rootView: MenuBarPanel(center: c, windows: w, visit: visit) {}))
         hide(panel); panel.orderFront(nil)
-        for _ in 0..<200 where list.contains(where: { $0.icon === IconCache.icon(for: $0.record.name) }) { await wait(0.1) }
-        await check("the icons of the files come by themselves", list.allSatisfy { $0.icon !== IconCache.icon(for: $0.record.name) })
-        await check("an app has its own", pixels(list[5].icon) != nil && pixels(list[5].icon) != pixels(NSWorkspace.shared.icon(for: .application)))
+        func isLikeOthers(_ d: Download) -> Bool { d.icon === IconCache.icon(for: d.record.name) }
+        let special = [list[0], list[2], list[6]]
+        for _ in 0..<200 where special.contains(where: isLikeOthers) { await wait(0.1) }
+        await check("a folder, an app and what has been given an icon come by themselves", !special.contains(where: isLikeOthers), list.map(isLikeOthers))
+        await check("all others share the one of their type", list.filter(isLikeOthers).count == 4, list.map(isLikeOthers))
+        await check("an app has its own", pixels(list[6].icon) != nil && pixels(list[6].icon) != pixels(NSWorkspace.shared.icon(for: .application)))
         /// What can be opened in the panel, once this is among it.
         func offered(with name: String) async -> [String] { var all: [String] = []; for _ in 0..<15 where !all.contains(where: { $0.hasPrefix(name) }) { all = await voices(in: panel.contentView).filter { $0.hasPrefix("AXButton Open ") }.map { String($0.dropFirst(14)) } }; return all }
         let before = await offered(with: "Rain.app")
         await check("the newest are in the menu bar", ["Rain.app", "five.zip", "four.pdf", "three.pdf", "two.pdf"].allSatisfy { name in before.contains { $0.hasPrefix(name) } } && !before.contains { $0.hasPrefix("one.pdf") }, before)
         // It is a folder, and only the disk can have said so.
-        if list[5].record.file.hasDirectoryPath { waited.append("the address of Rain.app") }
+        if list[6].record.file.hasDirectoryPath { waited.append("the address of Rain.app") }
         await check("nobody has waited for the disk", waited.isEmpty, waited)
         await check("nor to say where something is", Words.folder(URL(fileURLWithPath: "/Volumes/Marsh/Downloads/Compressed", isDirectory: true)) == "Downloads › Compressed" && waited.isEmpty, waited)
         try? FileManager.default.removeItem(at: rain)
-        for _ in 0..<100 where list[5].icon !== IconCache.icon(for: "Rain.app") { await wait(0.1) }
-        await check("one that has been deleted looks like any other", list[5].icon === IconCache.icon(for: "Rain.app"))
+        for _ in 0..<100 where !isLikeOthers(list[6]) { await wait(0.1) }
+        await check("one that has been deleted looks like any other", isLikeOthers(list[6]))
         visit.began = Date()
         let then = await offered(with: "one.pdf")
         await check("and in the menu bar, the next one takes its place", !then.contains { $0.hasPrefix("Rain.app") } && then.contains { $0.hasPrefix("one.pdf") }, then)
-        await check("still without waiting for the disk", waited.isEmpty, waited)
         panel.close()
+
+        // The list keeps all its rows, not only those in view, and each of them draws itself again when its icon comes.
+        let home = DownloadCenter.defaultHome.appendingPathComponent("Many"), there = folder.appendingPathComponent("Many"), names = (1...300).map { "\($0)." + ($0 % 10 == 0 ? "app" : "pdf") }
+        try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: there, withIntermediateDirectories: true)
+        for name in names { let file = there.appendingPathComponent(name, isDirectory: false); if name.hasSuffix("app") { try? FileManager.default.createDirectory(at: file, withIntermediateDirectories: false) } else { try? Data().write(to: file) } }
+        try? JSONSerialization.data(withJSONObject: names.map { ["id": UUID().uuidString, "name": $0, "folder": there.absoluteString, "part": there.absoluteString, "status": "finished", "request": ["url": base]] as [String: Any] }).write(to: home.appendingPathComponent("downloads.json"))
+        let many = DownloadCenter(home: home, startsWorking: false), apps = many.downloads.filter { $0.record.name.hasSuffix(".app") }
+        let window = NSWindow(contentViewController: NSHostingController(rootView: MainView(center: many, windows: w, state: MainState(center: many, windows: w))))
+        window.isReleasedWhenClosed = false; window.setContentSize(NSSize(width: 900, height: 620)); hide(window)
+        window.orderFront(nil)
+        for _ in 0..<200 where apps.contains(where: isLikeOthers) { await wait(0.1) }
+        await check("the apps among hundreds get theirs", apps.count == 30 && !apps.contains(where: isLikeOthers), apps.count { isLikeOthers($0) })
+        func used() -> Double { var u = rusage(); getrusage(RUSAGE_SELF, &u); return Double(u.ru_utime.tv_sec + u.ru_stime.tv_sec) + Double(u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1_000_000 }
+        var least = 9.0
+        for _ in 0..<15 where least > 0.2 { let before = used(); await wait(1); least = min(least, used() - before) }
+        await check("and then the window comes to rest", least <= 0.2, least)
+        window.close()
+        await check("still without waiting for the disk", waited.isEmpty, waited)
     }
 
     private static func adds(_ app: AppDelegate, _ base: String) async {

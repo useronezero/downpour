@@ -50,6 +50,8 @@ public struct JobSnapshot: Equatable, Sendable {
     public var isBusy = false
     /// What the user should know about the result, in a sentence.
     public var note: String?
+    /// Where the unfinished file is by now, if people can move it.
+    public var part: URL?
     /// A link service is still busy with it. The progress is that of the service, and nothing arrives here yet.
     public var isElsewhere = false
     /// How fast it gets it, if it says so.
@@ -167,12 +169,17 @@ public struct EngineOptions: Sendable {
     /// Seconds to wait for the first answer. Some servers build the file on demand.
     public var firstAnswerTimeout: Double = 60
     public var proxy: ProxySettings?
+    /// The link has led to the file before. So if nobody can be reached, it isn't because there is nobody.
+    public var hasWorked = false
     /// Continue even if the server now gives the file another date.
     public var ignoresDates = false
     /// The most to ask for at a time. Some servers are slow for those who want more.
     public var largestRequest: Int64?
     /// The address has something in it that is worth more than the file. What is written down about an unfinished download leaves that out.
     public var isSecret = false
+    /// It is a file of its own in the list, and people can see it while it arrives. So they can rename its folder, move it or throw it away. And what is
+    /// noted down about it stays until the list has been saved, which knows better then.
+    public var isListed = false
     /// The server is known to give out parts of a file. So if it turns down a request, that isn't what it doesn't understand.
     public var knowsRanges = false
     /// Whether the engine may make connections of its own, where it can.
@@ -188,6 +195,17 @@ public struct ProxySettings: Codable, Equatable, Sendable {
     public var port: Int
 
     public init(kind: Kind, host: String, port: Int) { self.kind = kind; self.host = host; self.port = port }
+
+    /// What somebody has written where the name of the server goes. Often that is a whole address, such as "http://proxy.example:8080", and that also says the rest.
+    public mutating func understand(_ text: String) {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines), address = URLComponents(string: text.contains("://") ? text : "//" + text)
+        guard let address, let name = address.encodedHost, !name.isEmpty else { host = text; return }
+        let scheme = address.scheme?.lowercased() ?? "", isSocks = scheme.hasPrefix("socks")
+        host = name
+        if isSocks { kind = .socks } else if scheme.hasPrefix("http") { kind = .http }
+        // 8080 is only what the field begins with, and these are usually somewhere else.
+        if let given = address.port { port = given } else if isSocks, port == 8080 { port = 1080 }
+    }
 
     /// The one in the settings, for requests that don't belong to a download.
     static var current: ProxySettings? {

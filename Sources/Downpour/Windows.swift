@@ -67,6 +67,9 @@ final class WindowManager: NSObject, NSWindowDelegate {
         lookAround()
         // The windows themselves would hear of it too late: macOS presses the button that a key belongs to before that.
         NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in (e.window as? FloatingPanel)?.isTooSoon(e) == true ? nil : e }
+        // While a window asks something, macOS turns down everybody who wants to quit the app, and tells nobody. An update would wait for the answer for ever, and a
+        // Mac that is to be shut down at night would stay on. With such a question, nothing is lost but the question.
+        NotificationCenter.default.addObserver(forName: NSWindow.willBeginSheetNotification, object: nil, queue: nil) { _ in MainActor.assumeIsolated { NSApp.windows.forEach { $0.preventsApplicationTerminationWhenModal = false } } }
     }
 
     // MARK: Full windows
@@ -203,6 +206,11 @@ final class WindowManager: NSObject, NSWindowDelegate {
         showProgress(d)
         cards[d.id]?.isUpdatingLink = true
     }
+    /// It goes on with another link, so its window doesn't have to ask for one any more. If that is no good either, the download itself says so.
+    func showRenewed(_ d: Download) {
+        cards[d.id]?.isUpdatingLink = false
+        showProgress(d, takesKeyboard: false)
+    }
 
     private func showCard(_ d: Download, floating: Bool, takesKeyboard: Bool = true) {
         let key = "card-\(d.id)", state = cards[d.id] ?? CardState(d)
@@ -221,7 +229,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
     func accept(_ d: Download, name: String, folder: URL, later: Bool, queue: String = Queue.main, picking: [ZipIndex.Entry]? = nil, files: [String]? = nil) {
         let isHere = d.status == .finished && picking == nil
         if isHere { saved.insert(d.id) }
-        if let picking { center.confirm(d, picking: picking, folder: folder, later: later, queue: queue) }
+        if let picking { center.confirm(d, picking: picking, name: name, folder: folder, later: later, queue: queue) }
         else { center.confirm(d, name: name, folder: folder, later: later, queue: queue, files: files) }
         guard !later, !isHere, center.settings.showProgressWindow, let w = open["card-\(d.id)"] as? FloatingPanel else { return closeCard(d) }
         w.title = d.record.name
@@ -515,6 +523,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
         case "stop": model.stop()
         case "look again": model.lookAgain()
         case "tick last": if let id = model.shown.last { model.setTicked(id, true) }
+        case "click the first, and the last with Shift": if let a = model.shown.first, let b = model.shown.last { model.click(a, count: 1, shift: false); model.click(b, count: 1, shift: true) }
         // By the second click, there is a line in the place of its arrow.
         case "click the last arrow twice": if let id = model.shown.last { model.download([id], .atOnce); model.click(id, count: 2, shift: false) }
         case "close": close(key)

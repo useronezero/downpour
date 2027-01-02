@@ -467,6 +467,17 @@ final class MP4Tests: XCTestCase {
         }
     }
 
+    /// How many pictures macOS can decode.
+    private func count(_ url: URL) async throws -> Int {
+        let asset = AVURLAsset(url: url)
+        guard try await asset.load(.isPlayable), let track = try await asset.loadTracks(withMediaType: .video).first else { return 0 }
+        let reader = try AVAssetReader(asset: asset), output = AVAssetReaderTrackOutput(track: track, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
+        reader.add(output); reader.startReading()
+        var n = 0
+        while let s = output.copyNextSampleBuffer() { if CMSampleBufferGetImageBuffer(s) != nil { n += 1 } }
+        return n
+    }
+
     /// The decoder's settings are at the front of the file in any case, but macOS goes by the name.
     func testHEVCGetsTheNameThatMacOSPlays() async throws {
         let file = folder.appendingPathComponent("a.mp4"), writer = try AVAssetWriter(outputURL: file, fileType: .mp4), size = (width: 320, height: 240)
@@ -487,16 +498,6 @@ final class MP4Tests: XCTestCase {
         await writer.finishWriting()
         guard writer.status == .completed else { throw XCTSkip("this Mac can't encode HEVC") }
 
-        /// How many pictures macOS can decode.
-        func count(_ url: URL) async throws -> Int {
-            let asset = AVURLAsset(url: url)
-            guard try await asset.load(.isPlayable), let track = try await asset.loadTracks(withMediaType: .video).first else { return 0 }
-            let reader = try AVAssetReader(asset: asset), output = AVAssetReaderTrackOutput(track: track, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
-            reader.add(output); reader.startReading()
-            var n = 0
-            while let s = output.copyNextSampleBuffer() { if CMSampleBufferGetImageBuffer(s) != nil { n += 1 } }
-            return n
-        }
         let plain = try Data(contentsOf: file), other = plain.replacing("hvc1", "hev1")
         try other.write(to: file)
         let before = try await count(file)
@@ -510,6 +511,24 @@ final class MP4Tests: XCTestCase {
         let empty = Reel.entry("hev1", el("hvcC", Data(count: 23)))
         var picture = Reel.picture(); picture.kind = empty
         XCTAssertEqual(try joined(picture.inPieces).tracks[0].kinds, [empty])
+    }
+
+    /// H.264 has two names as well. With the one that macOS doesn't play, the decoder's settings can also be in the pictures, or only there.
+    func testH264GetsTheNameThatMacOSPlays() async throws {
+        let clip = try await Clip.encoded(seconds: 2, width: 320, height: 180, in: folder), kind = try joined(clip.packed()).tracks[0].kinds[0], empty = el("avcC", Data([1, 0x64, 0, 0x1E, 0xFF, 0xE0, 0]))
+        func inMP4(_ units: [Data]) -> Data { units.reduce(Data()) { $0 + be(UInt32($1.count)) + $1 } }
+        func reel(_ kind: Data, _ data: (Clip.Picture) -> Data) -> Reel { Reel(isPicture: true, scale: 90_000, moments: clip.pictures.map { .init(time: $0.time, length: 3000, shift: Int32($0.shown - $0.time), isKey: $0.isKey, data: data($0)) }, kind: kind, perPiece: 30, start: 90_000) }
+        let front = reel(kind) { $0.inMP4 }.inPieces, whole = try Data(contentsOf: join(front)), inside = reel(be(UInt32(86 + empty.count)) + Data("avc3".utf8) + kind[8..<86] + empty) { ($0.isKey ? inMP4(clip.settings) : Data()) + $0.inMP4 }
+        for (name, file) in [("at the front", front.replacing("avc1", "avc3")), ("at the front of a complete file", whole.replacing("avc1", "avc3")), ("only in the pictures", inside.inPieces)] {
+            let url = folder.appendingPathComponent("a.mp4")
+            try file.write(to: url)
+            let result = try await Muxer.mux([.init(url: url, container: "mp4", isVideo: true)], in: folder), n = try await count(result)
+            XCTAssertEqual(n, clip.pictures.count, name)
+        }
+        // Nobody knows the settings. The other name would be a lie.
+        var picture = Reel.picture()
+        picture.kind = inside.kind
+        XCTAssertEqual(try joined(picture.inPieces).tracks[0].kinds, [inside.kind])
     }
     private func sub(_ name: String) throws -> URL { let url = folder.appendingPathComponent(name); try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true); return url }
 

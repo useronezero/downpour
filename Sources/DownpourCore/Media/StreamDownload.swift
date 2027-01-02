@@ -238,11 +238,28 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
         lock.withLock { phase = .processing("Unpacking") }
         let folder = work.appendingPathComponent("files", isDirectory: true)
         try? FileManager.default.removeItem(at: folder)
-        var taken = Set<String>(), files: [URL] = []
+        var taken = Set<String>(), files: [URL] = [], bad: ZipIndex.Entry?
+        defer { if files.count < entries.count { try? FileManager.default.removeItem(at: folder) } }
         for (stretch, track) in zip(stretches, plan.tracks) {
-            files += try Unzip.unpack(track.entries, from: stretch, base: track.entries[0].offset, into: folder, taken: &taken)
+            let base = track.entries[0].offset
+            do { files += try Unzip.unpack(track.entries, from: stretch, base: base, into: folder, taken: &taken) } catch let damage as Unzip.Damaged {
+                // All that lies before this file is good. So that stays, and the next try goes on from there.
+                let good = min(damage.entry.offset - base, PartFile.size(of: [stretch])), part = work.appendingPathComponent(track.name + ".part")
+                rename(stretch.path, part.path)
+                truncate(part.path, good)
+                bad = bad ?? damage.entry
+            }
         }
-        return entries.count == 1 ? files[0] : folder
+        if let bad { throw DownloadError.unsupported("“\(bad.name)” arrived damaged. Try again to fetch it once more. If that doesn’t help, the ZIP file itself is damaged.") }
+        if entries.count == 1 {
+            guard entries[0].isLink else { return files[0] }
+            let goal = Unzip.goal(of: files[0]).map { "“\(FileNaming.visible($0))”" } ?? "another file"
+            throw DownloadError.unsupported("“\(entries[0].name)” is only a link to \(goal). Pick that one instead, or take the whole file.")
+        }
+        let left = Unzip.makeLinks(plan.tracks.flatMap(\.entries), at: files, below: folder)
+        Unzip.joinTwins(files)
+        if let one = left.first { lock.withLock { note = left.count == 1 ? "“\(one.name)” is a link that leads out of this ZIP, so it was left out." : "\(left.count) links lead out of this ZIP, so they were left out." } }
+        return folder
     }
 
     // MARK: - Progress

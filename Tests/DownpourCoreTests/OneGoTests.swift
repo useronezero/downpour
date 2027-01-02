@@ -14,12 +14,12 @@ final class OneGoTests: XCTestCase {
     private var state: URL { folder.appendingPathComponent("state") }
 
     /// One download, and how it ends.
-    private final class Run: @unchecked Sendable {
+    final class Run: @unchecked Sendable {
         let job: SegmentedDownload
         private let answer = Answer<String>()
         init(_ url: URL, _ part: URL, _ state: URL, _ change: (inout EngineOptions) -> Void = { _ in }) {
             var options = EngineOptions(); change(&options)
-            job = SegmentedDownload(spec: RequestSpec(url: url), part: part, state: state, options: options)
+            job = SegmentedDownload(spec: RequestSpec(url: url, userAgent: "Mozilla/5.0 (Test)"), part: part, state: state, options: options)
             job.onEvent = { [answer] in switch $0 { case .ready: break; case .finished: answer.give(.success("finished")); case .failed(let e): answer.give(.success("\(e)")) } }
             job.start()
         }
@@ -136,8 +136,9 @@ final class OneGoTests: XCTestCase {
             XCTAssertTrue(FileManager.default.fileExists(atPath: state.path))
             server.speed = 0
             let n = server.requests.count, second = Run(server.url, part, state) { $0.connections = 1 }, end = try await second.end
-            XCTAssertEqual(end, "finished"); XCTAssertTrue(got == body); XCTAssertEqual(server.requests.count, n + 1)
-            XCTAssertEqual(server.requests.last!.range.lowerBound > 0, true, "it should have tried to go on")
+            // Where it can go on, the end is asked for as well, to compare.
+            XCTAssertEqual(end, "finished"); XCTAssertTrue(got == body); XCTAssertEqual(server.requests.count, n + (canGoOn ? 2 : 1))
+            XCTAssertGreaterThan(server.requests[n].range.lowerBound, 0, "it should have tried to go on")
         }
     }
 
@@ -148,7 +149,7 @@ final class OneGoTests: XCTestCase {
         for (isProven, size, wanted) in [(nil, 300_000, "finished"), (nil, 6_000_000, "cannotResume"), (true, 300_000, "cannotResume"), (false, 6_000_000, "finished")] as [(Bool?, Int, String)] {
             try body.prefix(size).write(to: part)
             try Data(#"{"map": {"total": 8000000, "segments": [[0, 8000000, \#(size)]]}, "finalURL": "\#(server.url)"\#(isProven.map { ", \"isProven\": \($0)" } ?? "")}"#.utf8).write(to: state)
-            let end = try await Run(server.url, part, state).end, name = "\(isProven.map(String.init) ?? "nobody knows"), \(size)"
+            let end = try await Run(server.url, part, state) { $0.stallTimeout = 1 }.end, name = "\(isProven.map(String.init) ?? "nobody knows"), \(size)"
             XCTAssertEqual(end, wanted, name)
             if wanted == "finished" { XCTAssertTrue(got == body, name); XCTAssertFalse(FileManager.default.fileExists(atPath: state.path), name) } else { XCTAssertEqual(got?.count, size, name); XCTAssertTrue(FileManager.default.fileExists(atPath: state.path), name) }
         }
@@ -194,6 +195,56 @@ final class OneGoTests: XCTestCase {
             XCTAssertEqual(end, isSoundLater ? "finished" : "damaged"); if isSoundLater { XCTAssertTrue(got == body) }
             XCTAssertGreaterThan(whole, 1)
         }
+    }
+
+    /// The last bytes of the file come all alone, and nobody can say whether they are right. If they are the ones that are wrong, that mustn't cost everything else.
+    func testAWrongEnd() async throws {
+        for connections in [1, 4, 16] {
+            let server = try RawServer(size: 3_000_000), body = server.body, end = body.count - 8192
+            nonisolated(unsafe) var times = 0
+            server.answer = { r in
+                guard r.range == end..<body.count else { return [.say(r.part)] }
+                times += 1
+                return [.say(r.head() + (times == 1 ? Data(r.body.map { $0 ^ 0x5A }) : r.body))]
+            }
+            let run = Run(server.url, part, state) { $0.connections = connections }, said = try await run.end
+            XCTAssertEqual(said, "finished", "\(connections)"); XCTAssertTrue(got == body); XCTAssertEqual(times, 2)
+            XCTAssertEqual(run.job.repairs, 0, "something else was thrown away for it"); XCTAssertTrue(server.requests.allSatisfy { $0.head.contains("Range: bytes=") }, "everything was")
+        }
+    }
+
+    /// Somebody puts a new file on the server in the middle of it. There is no ETag to tell, so the parts don't fit, and it comes in one go. But the end is still that of the old one.
+    func testAnotherFileHalfWay() async throws {
+        let server = try RawServer(size: 6_000_000), old = server.body, new = Data(server.body.reversed())
+        nonisolated(unsafe) var after = 0 // how many have asked since somebody has got the end
+        server.answer = { r in
+            if after > 0 || r.range.lowerBound == old.count - 8192 { after += 1 }
+            let isNew = after > 3, body = isNew ? new : old, date = "Last-Modified: \(isNew ? "Tue, 02" : "Mon, 01") Jan 2024 00:00:00 GMT\r\n"
+            guard r.head.contains("Range: bytes=") else { return [.say(Self.head(body.count, date) + body)] }
+            return [.say(Data("HTTP/1.1 206 Partial Content\r\nContent-Length: \(r.range.count)\r\nContent-Range: bytes \(r.range.lowerBound)-\(r.range.upperBound - 1)/\(body.count)\r\n\(date)\r\n".utf8) + body[r.range.lowerBound..<r.range.upperBound])]
+        }
+        // In small pieces, as under a speed limit. So the end comes early.
+        let run = Run(server.url, part, state) { $0.largestRequest = 200_000 }, said = try await run.end
+        XCTAssertEqual(said, "finished"); XCTAssertTrue(got == new, got == old ? "the old one" : "a mixture"); XCTAssertLessThan(server.requests.count { !$0.head.contains("Range: bytes=") }, 4, "it has come again and again")
+    }
+
+    /// With one connection, nobody has a neighbour, so the end is all there is to compare with. Only where that costs nobody anything.
+    func testDamageWithOneConnection() async throws {
+        for (name, isDamaged, hasRanges, requests) in [("damaged", true, true, 4...5), ("sound", false, true, 2...2), ("no ranges", false, false, 1...1)] {
+            let server = try RawServer(size: 1_000_000), body = server.body
+            server.answer = { r in
+                guard hasRanges else { return [.say(Self.head(body.count) + body)] }
+                // The first 64 KB come twice, and then the length is used up.
+                return [.say(r.head() + (isDamaged && r.number == 1 ? (r.body.prefix(65_343) + r.body).prefix(r.body.count) : r.body))]
+            }
+            let run = Run(server.url, part, state) { $0.connections = 1 }, said = try await run.end
+            XCTAssertEqual(said, "finished", name); XCTAssertTrue(got == body, name); XCTAssertTrue(requests.contains(server.requests.count), "\(name): \(server.requests.count) requests")
+        }
+        // A link that only works once is no worse off for it.
+        let server = try RawServer(size: 1_000_000), body = server.body
+        server.answer = { r in r.number == 1 ? [.say(r.part)] : [.say(Data("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".utf8))] }
+        let said = try await Run(server.url, part, state) { $0.connections = 1 }.end
+        XCTAssertEqual(said, "finished"); XCTAssertTrue(got == body)
     }
 
     // MARK: - Who is asking

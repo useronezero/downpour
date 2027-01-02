@@ -125,6 +125,8 @@ public struct FileVersion: Codable, Equatable, Sendable {
 @MainActor @Observable
 public final class Download: Identifiable {
     public nonisolated let id: UUID
+    /// What the app shows for its file. It is kept here so that it is gone when nobody has this download any more.
+    @ObservationIgnored public var picture: AnyObject?
     /// Every view that shows a name or a status depends on this, down to the menus of the main window. So it only changes when
     /// there is something new in it, and not with every piece that arrives.
     public internal(set) var record: Record { didSet { isUnsaved = true } }

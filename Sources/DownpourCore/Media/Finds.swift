@@ -36,6 +36,8 @@ struct Tip: Sendable {
     /// Named by somebody else than the searched website, such as an advert in a frame. That must not have anything fetched
     /// there with the user's login.
     var isForeign = false
+    /// The order on the page, for what can only be listed once its server has answered. Zero for what is in the list at once.
+    var turn = 0
 }
 
 /// What has been found on a page: everything once, the best version of it, and under a name of its own.
@@ -230,6 +232,25 @@ struct Finds {
         followUp(id)
     }
 
+    /// This address leads to a file. If another one in here does as well, only one of the two stays, and who was answered first has no
+    /// say in it: it is the one whose own address that is, then the page's own, then the one that has been in the list for longer. Two
+    /// that nobody could list before they were answered go by their order on the page.
+    mutating func arrive(_ id: Int, at key: String) {
+        guard let other = places[key].map({ standing(for: $0) }), other != id else { return alias(key, of: id) }
+        let (a, b) = (notes[other].tip, notes[id].tip)
+        let stays = notes[other].origin != .file || ContentFinder.key(list[other].url) == key || (a.isForeign != b.isForeign ? b.isForeign : a.turn > 0 && b.turn > 0 ? a.turn < b.turn : other < id)
+        if stays { return join(id, to: other) }
+        join(other, to: id)
+        isUnsettled = true // the other one can have been part of a video
+    }
+
+    /// The one that is in the list for it, if that is another address of the same file.
+    func standing(for id: Int) -> Int {
+        var id = id
+        while let twin = notes[id].twin, !notes[twin].isMissing { id = twin }
+        return id
+    }
+
     /// Two addresses have led to the very same file.
     mutating func join(_ id: Int, to other: Int) {
         var other = other
@@ -238,6 +259,10 @@ struct Finds {
         notes[id].twin = other
         twins[other, default: []].append(id)
         if notes[id].tip.way == .link { offer(other, nil) }
+        // What one of them says and shows is right for the other as well.
+        let (find, text) = (list[other], notes[id].tip.text)
+        if find.title.map(ContentFinder.isPhrase) ?? true, let text, !ContentFinder.isPhrase(text) || find.title == nil { change(other) { $0.title = text } }
+        if find.picture == nil, let picture = list[id].picture, picture != find.url { change(other) { $0.picture = picture } }
         update(id)
     }
 
@@ -312,8 +337,7 @@ struct Finds {
         func top(_ id: Int) -> Int { var id = id; while let next = keepers[id] { id = next }; return id }
         /// The file or stream with this address, or the one that stands for it.
         func holder(_ key: String) -> Int? {
-            guard var x = places[key] else { return nil }
-            while let twin = notes[x].twin, !notes[twin].isMissing { x = twin }
+            guard let x = places[key].map({ standing(for: $0) }) else { return nil }
             return notes[x].origin == .engine || notes[x].isMissing || list[x].kind == .picture ? nil : x
         }
         let streams = clips.filter { notes[$0].origin == .stream && !notes[$0].isMissing }, videos = clips.filter { notes[$0].origin == .engine && !notes[$0].isMissing }

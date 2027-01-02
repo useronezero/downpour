@@ -18,6 +18,7 @@ func flag(_ name: String) -> Bool {
 }
 
 var options = EngineOptions()
+options.isListed = true
 if let n = option("-n").flatMap(Int.init) { options.connections = n }
 if let n = option("--stall").flatMap(Double.init) { options.stallTimeout = n }
 if let n = option("--pause").flatMap(Double.init) { options.longestPause = n }
@@ -118,7 +119,7 @@ job.onEvent = { event in
     switch event {
     case .ready(let info): name = info.suggestedName
     case .finished(let file):
-        try? FileManager.default.removeItem(at: output)
+        for old in [output, output.appendingPathExtension("state")] { try? FileManager.default.removeItem(at: old) }
         try! FileManager.default.moveItem(at: file, to: output)
         report("finished")
     case .failed(let error): report("failed: \(error)")

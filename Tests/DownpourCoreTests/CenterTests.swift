@@ -12,8 +12,8 @@ final class MiniServer: @unchecked Sendable {
     var silentFrom = Int.max
     /// What has to be in the address, and how many have asked without it.
     var needs = "", strangers = 0
-    /// How many it turns down before it knows what they want, and how many have asked for all of it.
-    var early = 0, greedy = 0
+    /// How many it turns down before it knows what they want, how many have asked for all of it, and how many at all.
+    var early = 0, greedy = 0, asked = 0
     /// It only sends the file from the beginning. And what it calls it.
     var sendsAll = false, fileName: String?
     private let listener: NWListener
@@ -46,6 +46,7 @@ final class MiniServer: @unchecked Sendable {
                 let p = head[r].dropFirst(6).split(separator: "-", omittingEmptySubsequences: false)
                 a = Int(p[0])!; b = min(b, Int(p[1]) ?? b)
             }
+            self.asked += 1
             let isStranger = !self.needs.isEmpty && !head.contains(self.needs)
             if isStranger { self.strangers += 1 }
             if !head.contains("bytes=") { self.greedy += 1 }
@@ -400,6 +401,88 @@ final class CenterTests: XCTestCase {
         XCTAssertEqual(notes, [note(d)], "it may still be wanted")
     }
 
+    /// A server that doesn't say how large a file is can break off, and nobody would know. Then the old version is only in the Trash.
+    func testAVersionThatMayNotBeAllOfIt() async throws {
+        let server = try RawServer(size: 900_000), c = center(), d = c.add(.init(request: RequestSpec(url: server.url)))
+        c.settings.queues[0].keepsUpToDate = true
+        func update() async throws { c.startQueue(); try await wait { !c.isRunning(queue: Queue.main) && d.record.ready == nil && !d.isRunning } }
+        c.enqueue([d])
+        try await update()
+        XCTAssertEqual(try Data(contentsOf: d.record.file), server.body)
+        let begun = Data("HTTP/1.1 200 OK\r\nETag: \"2\"\r\nConnection: close\r\n\r\n".utf8) + server.body.prefix(600_000)
+        server.answer = { _ in [.say(begun), .hangUp] }
+        try await update()
+        XCTAssertEqual(d.status, .finished, d.record.error?.message ?? ""); XCTAssertEqual(try Data(contentsOf: d.record.file).count, 600_000); XCTAssertNotNil(d.record.note)
+        XCTAssertEqual(thrownAway, ["file.zip"])
+    }
+
+    /// Some scripts call everything a page, and versions up to 1.4.0 haven't noted down that this one does.
+    func testAListThatItsServerCallsAPage() async throws {
+        func site(_ text: String) throws -> PageServer { try PageServer(["/list.txt": .init(body: Data(text.utf8))]) }
+        let old = try site("one\n"), newer = try site("one\ntwo\n"), closed = try site("<html>Please sign in</html>"), c = center()
+        let d = c.add(.init(request: RequestSpec(url: old.base.appendingPathComponent("list.txt"))))
+        c.settings.queues[0].keepsUpToDate = true
+        func look(at server: PageServer) async throws {
+            d.record.request.url = server.base.appendingPathComponent("list.txt")
+            c.startQueue()
+            try await wait { !c.isRunning(queue: Queue.main) && d.record.ready == nil && !d.isRunning }
+        }
+        c.enqueue([d])
+        try await look(at: old)
+        d.record.version?.type = nil
+        try await look(at: newer)
+        XCTAssertEqual(try String(contentsOf: d.record.file, encoding: .utf8), "one\ntwo\n"); XCTAssertNil(d.record.note)
+        // But not for a real one.
+        d.record.version?.type = nil
+        try await look(at: closed)
+        XCTAssertEqual(try String(contentsOf: d.record.file, encoding: .utf8), "one\ntwo\n"); XCTAssertEqual(thrownAway, [])
+    }
+
+    /// Somebody tidies up in Finder while large files are still arriving.
+    func testTidyingUpWhileItArrives() async throws {
+        let server = try MiniServer(size: 6_000_000), fm = FileManager.default, c = center()
+        server.speed = 100_000
+        c.settings.connections = 4
+        func place(_ path: String) -> URL { home.appendingPathComponent(path) }
+        func begin(_ folder: String) -> Download { let d = c.add(.init(request: RequestSpec(url: server.url), folder: place(folder))); c.begin(d); return d }
+        func isOver(_ d: Download) -> Bool { if d.status == .failed { return true }; return d.status == .finished && d.record.ready == nil }
+        let renamed = begin("Films"), sorted = begin("Inbox"), chosen = begin("Temporary"), thrown = begin("Rubbish"), deleted = begin("Old"), part = thrown.record.part
+        c.move(chosen, to: place("Archive"))
+        try await wait { [renamed, sorted, chosen, thrown, deleted].allSatisfy { self.noted($0) > 300_000 } }
+        for folder in [".Trash", "Sorted"] { try fm.createDirectory(at: place(folder), withIntermediateDirectories: false) }
+        try fm.moveItem(at: place("Films"), to: place("Movies")); try fm.moveItem(at: place("Temporary"), to: place("Later"))
+        try fm.moveItem(at: part, to: place(".Trash/" + part.lastPathComponent)); try fm.removeItem(at: deleted.record.part)
+
+        // Nobody has to wait for the end to learn that it was in vain.
+        try await wait(12, "a word about those that are gone") { [thrown, deleted].allSatisfy { $0.status == .failed } }
+        XCTAssertTrue(thrown.record.error?.message.contains("“\(part.lastPathComponent)” isn’t in “Rubbish” any more") == true, thrown.record.error?.message ?? "-")
+        XCTAssertTrue(deleted.record.error?.message.contains("was deleted") == true, deleted.record.error?.message ?? "-")
+        XCTAssertGreaterThan(thrown.received, 300_000); XCTAssertEqual(deleted.received, 0); XCTAssertEqual(noted(deleted), 0)
+        // The others go on, and the list knows where. That is good for a pause as well, and after a restart.
+        try await wait(12, "the list to know") { renamed.record.folder.lastPathComponent == "Movies" && chosen.record.part.path.contains("/Later/") }
+        XCTAssertTrue(renamed.record.part.path.contains("/Movies/")); XCTAssertTrue(renamed.isRunning); XCTAssertTrue(chosen.isRunning)
+        XCTAssertEqual(chosen.record.folder.lastPathComponent, "Archive", "that is where it was to go")
+        c.pause(renamed)
+        try await wait { renamed.live.phase == .stopped }
+        c.begin(renamed)
+        // And one in the last moment.
+        try fm.moveItem(at: sorted.record.part, to: place("Sorted/" + sorted.record.part.lastPathComponent))
+        server.speed = 0
+        try await wait(30, "the end") { [renamed, sorted, chosen].allSatisfy(isOver) }
+        for (d, folder) in [(renamed, "Movies"), (sorted, "Sorted"), (chosen, "Archive")] {
+            XCTAssertEqual(d.record.file.deletingLastPathComponent().lastPathComponent, folder, d.record.error?.message ?? "")
+            XCTAssertEqual(try? Data(contentsOf: place(folder + "/" + d.record.name)), server.body, folder)
+        }
+        XCTAssertFalse(["Films", "Temporary"].contains { fm.fileExists(atPath: place($0).path) }, "the old folder is back")
+
+        // What was thrown away by mistake goes on once it is back. What is gone begins again.
+        try fm.moveItem(at: place(".Trash/" + part.lastPathComponent), to: part)
+        XCTAssertGreaterThan(noted(thrown), 300_000)
+        for d in [thrown, deleted] { c.begin(d) }
+        try await wait { [thrown, deleted].allSatisfy(isOver) }
+        for d in [thrown, deleted] { XCTAssertEqual(try Data(contentsOf: d.record.file), server.body) }
+    }
+
     /// What has arrived of each file is noted down in a place of its own, with the address, which can have a secret in it.
     private var notes: Set<String> { Set((try? FileManager.default.contentsOfDirectory(atPath: home.appendingPathComponent("support/State").path)) ?? []) }
     private func note(_ d: Download) -> String { d.id.uuidString + ".json" }
@@ -408,6 +491,115 @@ final class CenterTests: XCTestCase {
         let quit = expectation(description: "quit")
         c.shutDown(isAlone: isAlone) { quit.fulfill() }
         await fulfillment(of: [quit], timeout: 30)
+    }
+
+    /// The list is only saved every now and then. What has finished since then is there all the same when the app starts again after a crash.
+    func testWhatHadJustFinishedBeforeACrash() async throws {
+        let server = try MiniServer(size: 3_000_000), fm = FileManager.default, support = home.appendingPathComponent("support"), crashed = home.appendingPathComponent("crashed"), films = home.appendingPathComponent("Films")
+        server.speed = 500_000
+        let c = center()
+        func list(_ change: (inout Record) -> Void) throws {
+            let file = crashed.appendingPathComponent("downloads.json")
+            var all = try JSONDecoder().decode([Record].self, from: Data(contentsOf: file))
+            for i in all.indices { change(&all[i]) }
+            try JSONEncoder().encode(all).write(to: file)
+        }
+        func isIn(_ folder: URL) -> Set<String> { Set((try? fm.contentsOfDirectory(atPath: folder.path)) ?? []) }
+        /// What the app finds when it starts again.
+        func start() async throws -> Download {
+            let again = DownloadCenter(home: crashed)
+            func isOver(_ d: Download) -> Bool { d.status == .failed || d.status == .finished && d.record.ready == nil }
+            try await wait(20, "the end") { again.downloads.allSatisfy(isOver) && !again.isBusy }
+            try await Task.sleep(for: .milliseconds(200))
+            await quit(again)
+            return again.downloads[0]
+        }
+
+        // The app ends right after the file has been put in its place, and the list is from before that.
+        let d = c.add(.init(request: RequestSpec(url: server.url), folder: films))
+        c.begin(d)
+        try await wait { d.received > 1_000_000 }
+        c.save()
+        c.onFinished = { _ in try? fm.copyItem(at: support, to: crashed) }
+        server.speed = 0
+        try await wait { fm.fileExists(atPath: crashed.path) }
+        let asked = server.asked
+        try list { $0.status = .running; $0.ready = nil }
+        let first = try await start()
+        XCTAssertEqual(first.status, .finished); XCTAssertEqual(first.record.file, d.record.file); XCTAssertEqual(first.received, 3_000_000); XCTAssertEqual(first.record.savedAs, d.record.savedAs)
+        XCTAssertEqual(isIn(films), ["file.zip"]); XCTAssertEqual(server.asked, asked, "it was fetched again")
+        XCTAssertEqual(isIn(crashed.appendingPathComponent("State")), [], "that is in the list now")
+
+        // Or the list says that it is complete, and not where it is.
+        try fm.removeItem(at: crashed); try fm.copyItem(at: support, to: crashed)
+        try list { $0.status = .finished; $0.ready = d.record.part; $0.savedAs = nil }
+        try Data("{\"from\": \"\(d.record.part.absoluteString)\", \"to\": \"\(d.record.file.absoluteString)\"}".utf8).write(to: crashed.appendingPathComponent("State/" + note(d)))
+        let second = try await start()
+        XCTAssertEqual(second.status, .finished, second.record.error?.message ?? ""); XCTAssertEqual(second.record.file, d.record.file); XCTAssertEqual(isIn(films), ["file.zip"])
+        // An older version has taken that for a failure.
+        try list { $0.status = .failed; $0.ready = d.record.part; $0.error = .cannotWrite("it isn’t there") }
+        let healed = DownloadCenter(home: crashed)
+        healed.begin(healed.downloads[0])
+        try await wait(20, "the end") { healed.downloads[0].status == .failed || healed.downloads[0].status == .finished && healed.downloads[0].record.ready == nil }
+        XCTAssertEqual(healed.downloads[0].status, .finished, healed.downloads[0].record.error?.message ?? ""); XCTAssertEqual(isIn(films), ["file.zip"])
+        await quit(healed)
+
+        // It is complete, and was still to be put in its place.
+        try fm.moveItem(at: d.record.file, to: d.record.part)
+        try list { $0.status = .running; $0.ready = nil; $0.error = nil; $0.received = 1_000_000 }
+        try Data("{\"from\": \"\(d.record.part.absoluteString)\", \"to\": \"\(d.record.file.absoluteString)\"}".utf8).write(to: crashed.appendingPathComponent("State/" + note(d)))
+        let third = try await start()
+        XCTAssertEqual(third.status, .finished, third.record.error?.message ?? ""); XCTAssertEqual(isIn(films), ["file.zip"]); XCTAssertEqual(server.asked, asked, "it was fetched again")
+
+        // All that its queue was busy with has arrived. The next one still has its turn.
+        try list { ($0.status, $0.ready, $0.inQueue) = (.running, nil, true) }
+        var next = try JSONDecoder().decode([Record].self, from: Data(contentsOf: crashed.appendingPathComponent("downloads.json")))
+        next.append(next[0])
+        (next[1].id, next[1].name, next[1].part, next[1].status) = (UUID(), "next.zip", films.appendingPathComponent("next.zip.downpour"), .queued)
+        try JSONEncoder().encode(next).write(to: crashed.appendingPathComponent("downloads.json"))
+        try? fm.removeItem(at: crashed.appendingPathComponent("queues.json"))
+        try Data("{\"from\": \"\(d.record.part.absoluteString)\", \"to\": \"\(d.record.file.absoluteString)\"}".utf8).write(to: crashed.appendingPathComponent("State/" + note(d)))
+        _ = try await start()
+        XCTAssertEqual(isIn(films), ["file.zip", "next.zip"])
+        try fm.removeItem(at: films.appendingPathComponent("next.zip"))
+        try JSONEncoder().encode([next[0]]).write(to: crashed.appendingPathComponent("downloads.json"))
+        try list { $0.status = .finished }
+
+        // Somebody wanted it on another disk, and half of it is there already. It can't be told from the outside what that is.
+        let there = home.appendingPathComponent("Disk"), half = there.appendingPathComponent(".\(d.id.uuidString).moving"), foreign = there.appendingPathComponent(".\(UUID().uuidString).moving")
+        try fm.createDirectory(at: there, withIntermediateDirectories: false)
+        for f in [half, foreign] { try Data(count: 1000).write(to: f) }
+        try Data("{\"from\": \"\(d.record.file.absoluteString)\", \"to\": \"\(there.appendingPathComponent("file.zip").absoluteString)\"}".utf8).write(to: crashed.appendingPathComponent("State/" + note(d)))
+        let fourth = try await start()
+        XCTAssertEqual(fourth.record.file, d.record.file, "it has never left"); XCTAssertEqual(isIn(films), ["file.zip"])
+        try await wait { !fm.fileExists(atPath: half.path) }
+        XCTAssertEqual(isIn(there), [foreign.lastPathComponent], "nobody knows whose that is")
+    }
+
+    /// The window was still asking when the app crashed. What had been chosen there until then, nobody has agreed to.
+    func testWhatWasOnlyChosenIsNoAnswer() async throws {
+        let server = try MiniServer(size: 200_000), c = center(), d = c.add(.init(request: RequestSpec(url: server.url)), provisional: true), mine = Data("mine".utf8)
+        try FileManager.default.createDirectory(at: d.record.folder, withIntermediateDirectories: true)
+        try mine.write(to: d.record.file)
+        c.begin(d)
+        try await wait { d.status == .finished }
+        d.record.replaces = d.record.file
+        c.save()
+        let again = DownloadCenter(home: home.appendingPathComponent("support"))
+        again.trash = c.trash
+        try await wait { again.downloads[0].status == .finished && again.downloads[0].record.ready == nil && !again.isBusy }
+        XCTAssertEqual(try Data(contentsOf: d.record.file), mine); XCTAssertEqual(thrownAway, [])
+        XCTAssertEqual(try Data(contentsOf: again.downloads[0].record.file), server.body)
+    }
+
+    /// It was complete, but its disk has gone before it could be put in its folder. In another folder, it begins again.
+    func testAnotherFolderForWhatHasGoneWithItsDisk() async throws {
+        let server = try MiniServer(size: 200_000), c = center(), d = c.add(.init(request: RequestSpec(url: server.url))), disk = URL(fileURLWithPath: "/Volumes/\(UUID().uuidString)/Films"), films = home.appendingPathComponent("Films")
+        (d.record.folder, d.record.part, d.record.ready) = (disk, disk.appendingPathComponent("file.zip.downpour"), disk.appendingPathComponent("file.zip.downpour"))
+        (d.record.status, d.record.received, d.record.total, d.record.error) = (.failed, 200_000, 200_000, .cannotWrite("It isn’t there."))
+        c.begin(d, in: films)
+        try await wait(20, "the end") { d.status == .failed || d.status == .finished && d.record.ready == nil }
+        XCTAssertEqual(d.status, .finished, d.record.error?.message ?? ""); XCTAssertEqual(try? Data(contentsOf: films.appendingPathComponent("file.zip")), server.body)
     }
 
     /// Without an answer, it is a no. Then nothing of it stays behind, and after a crash it is at least in the list.
@@ -1379,6 +1571,97 @@ final class CenterTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: blocked.appendingPathComponent("file.zip")), server.body)
     }
 
+    /// Its disk is gone for good, or macOS doesn't let Downpour into the folder any more. Then it has to be able to go on in another one.
+    func testAFolderThatIsLostForGood() async throws {
+        let server = try MiniServer(size: 2_000_000), c = center(), other = home.appendingPathComponent("Other")
+        var folders = 0
+        defer { for n in 0...folders { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: home.appendingPathComponent("Locked \(n)").path) } }
+        func lock(_ isLocked: Bool, _ d: Download) throws {
+            if FileManager.default.fileExists(atPath: d.record.part.path) { try FileManager.default.setAttributes([.posixPermissions: isLocked ? 0o444 : 0o644], ofItemAtPath: d.record.part.path) }
+            try FileManager.default.setAttributes([.posixPermissions: isLocked ? 0o555 : 0o755], ofItemAtPath: d.record.part.deletingLastPathComponent().path)
+        }
+        /// One that can't go on where it is, with something there or nothing.
+        func stuck(_ hasSome: Bool) async throws -> Download {
+            folders += 1
+            let folder = home.appendingPathComponent("Locked \(folders)"), d = c.add(.init(request: RequestSpec(url: server.url), folder: folder))
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            if hasSome {
+                server.speed = 200_000
+                c.begin(d)
+                try await wait(60, "some of it") { d.received > 300_000 }
+                c.pause(d)
+                try await wait(60, "the pause") { d.live.phase == .stopped }
+                server.speed = 0
+            }
+            try lock(true, d)
+            c.begin(d)
+            try await wait(60, "the failure") { d.status == .failed }
+            guard case .cannotWrite = d.record.error else { XCTFail("\(String(describing: d.record.error))"); return d }
+            XCTAssertEqual(d.record.received > 0, hasSome)
+            return d
+        }
+        func arrives(_ d: Download, _ what: String) async throws {
+            try await wait(60, what) { d.status == .failed || d.status == .finished && d.record.ready == nil }
+            XCTAssertNil(d.record.error, what)
+            XCTAssertEqual(d.record.folder.path, other.path, what)
+            XCTAssertEqual(try? Data(contentsOf: d.record.file), server.body, what)
+        }
+        // “Move to…”, and “Try again”. Or “Resume” for one that waits since before its disk was gone.
+        let new = try await stuck(false), waiting = c.add(.init(request: RequestSpec(url: server.url), folder: URL(fileURLWithPath: "/Volumes/\(UUID())/Films")))
+        for d in [new, waiting] { c.move(d, to: other); c.begin(d) }
+        try await arrives(new, "moved with nothing there"); try await arrives(waiting, "moved before it began")
+        // What can't go on begins again anyway. So it does that in the new folder, and leaves nothing in the old one.
+        let whole = c.add(.init(request: RequestSpec(url: server.url), folder: home.appendingPathComponent("Old")))
+        server.sendsAll = true; server.speed = 200_000
+        c.begin(whole)
+        try await wait(60, "some of it") { whole.received > 100_000 }
+        c.pause(whole)
+        try await wait(60, "the pause") { whole.live.phase == .stopped }
+        server.sendsAll = false; server.speed = 0
+        c.move(whole, to: other); c.begin(whole)
+        try await arrives(whole, "one that can't go on")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: home.appendingPathComponent("Old").path), [])
+        // “Choose another folder…” in its window.
+        for hasSome in [false, true] {
+            let d = try await stuck(hasSome)
+            c.begin(d, in: other)
+            try await arrives(d, "another folder, \(hasSome)")
+        }
+        // Nothing is thrown away without a word. The disk may come back, and what is there goes on.
+        let back = try await stuck(true), had = back.record.received
+        c.move(back, to: other)
+        XCTAssertEqual(back.record.received, had)
+        try lock(false, back)
+        c.begin(back)
+        try await wait(60, "it to go on") { back.live.phase == .downloading || back.status != .running }
+        XCTAssertGreaterThanOrEqual(back.received, had / 2, "began again")
+        try await arrives(back, "moved, and the folder is back")
+        // But whoever starts over wants to have it where it is meant to be, and so does whoever chooses that folder once more.
+        for startsOver in [true, false] {
+            let d = try await stuck(true)
+            c.move(d, to: other)
+            if startsOver { c.startOver(d) } else { c.begin(d, in: other) }
+            try await arrives(d, "moved, and starting over: \(startsOver)")
+        }
+    }
+
+    /// All of it is here, but it couldn't be put where it was meant to be. Another folder will do, and nothing has to be fetched again.
+    func testAnotherFolderForWhatIsComplete() async throws {
+        let server = try MiniServer(size: 400_000), c = center(), blocked = home.appendingPathComponent("Blocked"), other = home.appendingPathComponent("Other")
+        try Data().write(to: blocked)
+        let d = c.add(.init(request: RequestSpec(url: server.url)), provisional: true)
+        c.begin(d)
+        try await wait { d.status == .finished }
+        c.confirm(d, name: "file.zip", folder: blocked, later: false)
+        try await wait { d.status == .failed }
+        XCTAssertNotNil(d.record.ready)
+        server.status = 500
+        c.begin(d, in: other)
+        try await wait { d.status == .failed || d.status == .finished && d.record.ready == nil }
+        XCTAssertNil(d.record.error)
+        XCTAssertEqual(try? Data(contentsOf: other.appendingPathComponent("file.zip")), server.body)
+    }
+
     /// As on a disk that isn't there. The unfinished file has to go along, or it would fail there again.
     func testAnotherFolderIfNothingCanBeSavedInTheFirst() async throws {
         let server = try MiniServer(size: 400_000), c = center(), locked = home.appendingPathComponent("Locked"), other = home.appendingPathComponent("Other")
@@ -1414,6 +1697,16 @@ final class CenterTests: XCTestCase {
         c.confirm(early, name: "early.zip", folder: other, later: true)
         try await wait { early.status == .queued && early.live.phase == .stopped }
         XCTAssertEqual(early.record.part.path, "/dev/early.zip.downpour"); XCTAssertEqual(early.received, 0)
+
+        // Nor is it much of a very large one, and there may only be room for that over there.
+        for (received, stays) in [(Int64(600_000_000), false), (7_000_000_000, true)] {
+            let large = c.add(.init(request: RequestSpec(url: server.url)), provisional: true), part = large.record.part
+            (large.record.received, large.record.total) = (received, 60_000_000_000)
+            c.confirm(large, name: "large.zip", folder: other, later: true)
+            try await wait { large.status == .queued }
+            XCTAssertEqual(large.record.part.path, stays ? part.path : "/dev/large.zip.downpour"); XCTAssertEqual(large.received, stays ? received : 0)
+            c.remove([large], deleteFiles: false)
+        }
 
         c.move(late, to: elsewhere)
         server.speed = 0
@@ -1682,6 +1975,47 @@ final class CenterTests: XCTestCase {
         c.confirm(patient, name: "patient.zip", folder: full, later: false)
         try await arrives(patient, "patient.zip", in: full)
         try FileManager.default.removeItem(at: full)
+    }
+
+    /// macOS keeps what is new in memory for a while. If somebody pulls out the disk right after that, it still has to be all there.
+    func testWhatHasArrivedIsReallyOnTheDisk() throws {
+        let disk = try SmallDisk(), fm = FileManager.default, copy = home.appendingPathComponent("copy.dmg"), place = home.appendingPathComponent("copy")
+        defer { disk.giveBack() }
+        @discardableResult func run(_ tool: String, _ arguments: String...) throws -> Data {
+            let p = Process(), out = Pipe()
+            (p.executableURL, p.arguments, p.standardOutput, p.standardError) = (URL(fileURLWithPath: tool), arguments, out, FileHandle.nullDevice)
+            try p.run()
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            return data
+        }
+        // The file that this disk is in has only got what the disk was really given.
+        let images = (try PropertyListSerialization.propertyList(from: run("/usr/bin/hdiutil", "info", "-plist"), format: nil) as? [String: Any])?["images"] as? [[String: Any]] ?? []
+        var image: String?
+        for i in images { for part in i["system-entities"] as? [[String: Any]] ?? [] {
+            if let mounted = part["mount-point"] as? String, URL(fileURLWithPath: mounted).resolvingSymlinksInPath() == disk.url.resolvingSymlinksInPath() { image = i["image-path"] as? String }
+        } }
+        guard let image else { throw XCTSkip("a real disk") }
+
+        let work = home.appendingPathComponent("work"), film = Data((0..<3_000_000).map { UInt8(truncatingIfNeeded: $0 &* 31 >> 3) }), page = Data("<html>".utf8) + film.prefix(4000)
+        try fm.createDirectory(at: work.appendingPathComponent("Site"), withIntermediateDirectories: true)
+        try film.write(to: work.appendingPathComponent("film.mp4")); try film.write(to: disk.url.appendingPathComponent("plain.bin.downpour"))
+        for i in 0..<300 { try page.write(to: work.appendingPathComponent("Site/\(i).html")) }
+        defer { for n in ["Film.mp4", "Site", "plain.bin", "plain.bin.downpour"] { try? fm.removeItem(at: disk.url.appendingPathComponent(n)) } }
+        let start = Date()
+        try DownloadCenter.moveSafely(work.appendingPathComponent("film.mp4"), to: disk.url.appendingPathComponent("Film.mp4"), id: UUID())
+        try DownloadCenter.moveSafely(work.appendingPathComponent("Site"), to: disk.url.appendingPathComponent("Site"), id: UUID())
+        try DownloadCenter.moveSafely(disk.url.appendingPathComponent("plain.bin.downpour"), to: disk.url.appendingPathComponent("plain.bin"), id: UUID())
+        let took = Date().timeIntervalSince(start)
+        try run("/bin/cp", "-c", image, copy.path)
+        print("LOOK moving took \(took) s")
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath: work.path), [], "it was here as well for as long as that took, and isn’t now")
+
+        try fm.createDirectory(at: place, withIntermediateDirectories: false)
+        try run("/usr/bin/hdiutil", "attach", "-quiet", copy.path, "-nobrowse", "-shadow", home.appendingPathComponent("shadow").path, "-mountpoint", place.path)
+        defer { _ = try? run("/usr/bin/hdiutil", "detach", "-quiet", "-force", place.path) }
+        XCTAssertEqual(try? Data(contentsOf: place.appendingPathComponent("Film.mp4")), film); XCTAssertEqual(try? Data(contentsOf: place.appendingPathComponent("plain.bin")), film)
+        XCTAssertEqual((0..<300).filter { (try? Data(contentsOf: place.appendingPathComponent("Site/\($0).html"))) == page }.count, 300)
     }
 
     func testAnotherDiskAndAFullOne() async throws {

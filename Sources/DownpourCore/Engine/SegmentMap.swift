@@ -320,6 +320,17 @@ public struct SegmentMap: Equatable {
         segments.replaceSubrange(i...i, with: parts)
     }
 
+    /// Takes back the last bytes of everything that is complete, because nobody knows whether it still belongs to the same file. Whoever fetches them again
+    /// compares what comes before them first. If that is different, all of that stretch comes again.
+    public mutating func doubtAll(last count: Int64) {
+        compact()
+        for i in segments.indices where segments[i].isDone && segments[i].owner == nil {
+            segments[i].written = max(segments[i].start, segments[i].end - count)
+            segments[i].reserved = segments[i].written
+            segments[i].sound = 0
+        }
+    }
+
     /// Merges finished neighbours so the list stays short on very long downloads.
     private mutating func compact() {
         var merged: [Segment] = []

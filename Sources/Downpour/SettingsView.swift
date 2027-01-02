@@ -98,7 +98,7 @@ struct SettingsPane: View {
                 ForEach($center.settings.sites) { $site in
                     HStack {
                         // By the time that somebody is done with it, it may have been removed.
-                        PatientField(title: "Website", current: site.host, prompt: "example.com") { [id = site.id] text in
+                        PatientField(title: "Website", current: site.host, prompt: "example.com", others: center.settings) { [id = site.id] text in
                             if let i = center.settings.sites.firstIndex(where: { $0.id == id }) { center.settings.sites[i].host = Settings.websites(in: text).first ?? "" }
                         }
                         .labelsHidden()
@@ -180,8 +180,8 @@ struct SettingsPane: View {
                         Text("kB")
                     }
                 }
-                PatientField(title: "File types", current: center.settings.skipExtensions.joined(separator: " "), prompt: "None") { center.settings.skipExtensions = Settings.types(in: $0) }
-                PatientField(title: "Websites", current: center.settings.skipHosts.joined(separator: " "), prompt: "None") { center.settings.skipHosts = Settings.websites(in: $0) }
+                PatientField(title: "File types", current: center.settings.skipExtensions.joined(separator: " "), prompt: "None", others: center.settings) { center.settings.skipExtensions = Settings.types(in: $0) }
+                PatientField(title: "Websites", current: center.settings.skipHosts.joined(separator: " "), prompt: "None", others: center.settings) { center.settings.skipHosts = Settings.websites(in: $0) }
             }
             Section {
                 Toggle(isOn: $center.settings.updatesEngine) {
@@ -196,7 +196,7 @@ struct SettingsPane: View {
     }
 
     private func number(_ title: String, _ current: Double, digits: Int, in range: ClosedRange<Double>, save: @escaping (Double) -> Void) -> PatientField {
-        PatientField(title: title, current: current.formatted(.number.precision(.fractionLength(0...digits)))) { text in
+        PatientField(title: title, current: current.formatted(.number.precision(.fractionLength(0...digits))), others: center.settings) { text in
             if let number = try? Double(text, format: .number), !number.isNaN { save(min(max(number, range.lowerBound), range.upperBound)) }
         }
     }
@@ -212,7 +212,7 @@ struct SettingsPane: View {
                     Text("SOCKS proxy").tag(ProxySettings.Kind?.some(.socks))
                 }
                 if center.settings.proxy != nil {
-                    TextField("Server", text: Binding { center.settings.proxy?.host ?? "" } set: { center.settings.proxy?.host = $0 })
+                    PatientField(title: "Server", current: center.settings.proxy?.host ?? "", others: center.settings) { center.settings.proxy?.understand($0) }
                     TextField("Port", value: Binding { center.settings.proxy?.port ?? 0 } set: { center.settings.proxy?.port = $0 }, format: .number.grouping(.never))
                 }
             }
@@ -228,6 +228,7 @@ private struct PatientField: View {
     /// What is in the settings, the way it is written here.
     let current: String
     var prompt: String?
+    let others: DownpourCore.Settings
     let save: (String) -> Void
     @State private var draft: String?
     @FocusState private var isFocused: Bool
@@ -238,6 +239,8 @@ private struct PatientField: View {
             .onSubmit(finish)
             .onChange(of: isFocused) { if !isFocused { finish() } }
             .onDisappear(perform: finish)
+            // A click on a switch or a menu leaves the keyboard here. But whoever changes something else is done with this.
+            .onChange(of: others) { finish() }
             // Another window is in use now, or the app is about to quit. Nobody would think of coming back for a Return.
             .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in finish() }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in finish() }

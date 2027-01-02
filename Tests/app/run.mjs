@@ -96,12 +96,25 @@ const tests = {
       check(fs.realpathSync(fs.readFileSync(path.join(home, 'app-path'), 'utf8')) === fs.realpathSync(path.join(goal, 'Downpour.app')), 'the browser would look for it in the old place');
     } finally { try { sh('pkill', '-KILL', '-f', moved); } catch {} p.kill('SIGKILL'); }
   },
+  async 'an old disk image doesn’t take the place of a newer one'() {
+    const d = path.join(dir, 'image'), home = path.join(d, 'home'), goal = path.join(d, 'Applications'), from = path.join(d, 'image/Downpour.app'), app = path.join(goal, 'Downpour.app'), trace = path.join(d, 'trace'), runs = () => { try { return !!sh('pgrep', '-f', path.join(app, 'Contents/MacOS/Downpour')).trim(); } catch { return false; } };
+    fs.mkdirSync(home, { recursive: true }); fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({ folder: d, showMenuBarIcon: false })); fs.cpSync(process.argv[2], from, { recursive: true, verbatimSymlinks: true }); later('newer-there', '99.0.0'); fs.mkdirSync(goal); fs.renameSync(path.join(dir, 'newer-there/Downpour.app'), app);
+    const open = answer => spawn(path.join(from, 'Contents/MacOS/Downpour'), ['--background'], { env: { ...process.env, DOWNPOUR_HOME: home, DOWNPOUR_TRACE: trace, DOWNPOUR_MOVE_TO: goal, DOWNPOUR_ANSWER: answer }, stdio: 'ignore' }), asks = () => (fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8') : '').split('\n').filter(l => l.startsWith('asks'));
+    let p = open('no');
+    try {
+      await until('the newer one to open', () => runs() && p.exitCode !== null, 30); check(versionOf(app) === '99.0.0', 'replaced by ' + versionOf(app)); check(asks().join() === 'asks A newer Downpour is in your Applications folder already', asks().join());
+      // Whoever wants to go back can.
+      sh('pkill', '-KILL', '-f', path.join(app, 'Contents/MacOS/Downpour')); await until('it to end', () => !runs()); fs.rmSync(path.join(home, 'bridge.sock'), { force: true }); p = open('yes'); await until('the older one to run there', () => runs() && p.exitCode !== null, 30); check(versionOf(app) === now && asks().length === 2, versionOf(app));
+    } finally { try { sh('pkill', '-KILL', '-f', path.join(app, 'Contents/MacOS/Downpour')); } catch {} p.kill('SIGKILL'); }
+  },
   async 'gets a newer video engine when there is one'() {
     const tool = v => { const d = path.join(dir, 'tool' + v); fs.mkdirSync(path.join(d, '_internal'), { recursive: true }); fs.writeFileSync(path.join(d, 'yt-dlp_macos'), `#!/bin/sh\necho ${v}\n`, { mode: 0o755 }); const z = path.join(dir, v + '.zip'); execFileSync('zip', ['-q', '-r', z, '.'], { cwd: d }); return fs.readFileSync(z); };
     const offer = v => { releases['yt-dlp/yt-dlp'] = { version: v, files: { 'yt-dlp_macos.zip': tool(v) } }; }; offer('2026.12.12');
     const a = await fresh(), tools = path.join(a.home, 'Tools'), at = path.join(tools, 'yt-dlp/yt-dlp_macos');
     // It looks by itself when it starts, because it has none.
     await until('the first one', () => fs.existsSync(at)); check(sh(at).trim() === '2026.12.12', 'does not run');
+    // It may still be at it. Whoever asks now gets an answer about that one, and the next isn't looked for.
+    await a.tell({ type: 'test-engine' }); await a.said('engine');
     offer('2027.01.01'); await a.tell({ type: 'test-engine' }); await a.said('engine 2027.01.01 true'); check(sh(at).trim() === '2027.01.01', 'still the old one');
     await a.tell({ type: 'test-engine' }); await a.said('engine 2027.01.01 false');
     check(fs.existsSync(path.join(tools, 'yt-dlp-2026.12.12')), 'one that may be running was taken away'); a.kill();
@@ -115,6 +128,7 @@ const tests = {
   async 'so does the window of a download'() { await withKeys('cardkeys', process.env.DOWNPOUR_TEST_VOLUME ? 'once they are gone, it is' : 'no small disk'); },
   async 'so do those for links, and the menu bar'() { await withKeys('hands', 'there is a button'); },
   async 'so does the one with what a page has'() { await withKeys('keys', 'closing it lets go of everything'); },
+  async 'a question that is left open doesn’t keep it from quitting'() { await withKeys('leave', 'the key of a link service'); },
   async 'nobody waits for a disk that doesn’t answer'() { await withKeys('away', 'still without waiting for the disk'); },
   async 'what somebody writes in the settings counts once they are done'() {
     const isOn = true, quota = { isOn, bytes: 10e9, hours: 24 }, sinceThen = Date.now() / 1000 - 978307200; // Swift counts from 2001
@@ -177,17 +191,19 @@ const copy = (board, { text, html, marks = [], picture, file }) => sh('osascript
   ${file ? `b.writeObjects($([$.NSURL.fileURLWithPath(${JSON.stringify(file)})]));` : ''} ${text ? `b.setStringForType(${JSON.stringify(text)}, $.NSPasteboardTypeString);` : ''} ${html ? `b.setStringForType(${JSON.stringify(html)}, $.NSPasteboardTypeHTML);` : ''}
   ${picture ? `b.setDataForType($.NSImage.imageNamed('NSApplicationIcon').TIFFRepresentation, $.NSPasteboardTypeTIFF);` : ''} ${marks.map(m => `b.setStringForType('', ${JSON.stringify(m)});`).join(' ')}`);
 const quietly = { askBeforeDownload: false, showProgressWindow: false, showCompleteWindow: false, playSound: false };
-/** A site with what makes life hard: /slow/ stops half way until somebody says so, /whole/ does that and only ever sends a file from the beginning. */
+/** A site with what makes life hard: /slow/ stops half way until somebody says so, /whole/ does that and only ever sends a file from the beginning. /members/ is for
+ *  those who have signed in, /other/ has a file that is different, and /later/ thinks for four seconds. */
 async function site() {
-  const file = Buffer.alloc(3_000_000, 7), waiting = []; let isOpen = false, isGone = false;
-  const s = http.createServer((q, r) => {
-    const kind = q.url.split('/')[1]; if (isGone && kind !== 'quick') { r.writeHead(404); return r.end(); }
-    const g = kind === 'whole' ? null : /bytes=(\d+)-(\d*)/.exec(q.headers.range ?? ''), part = file.subarray(g ? +g[1] : 0, g?.[2] ? +g[2] + 1 : file.length), half = kind === 'quick' || isOpen ? part.length : part.length * 0.7 | 0;
+  const all = Buffer.alloc(3_000_000, 7), other = Buffer.alloc(1_000_000, 8), waiting = []; let isOpen = false, isGone = false, isMember = false;
+  const s = http.createServer(async (q, r) => {
+    const kind = q.url.split('/')[1], file = kind === 'other' ? other : all; if (kind === 'later') await sleep(4000); if (kind === 'members' && !isMember) { r.writeHead(403); return r.end(); }
+    if (isGone && ['slow', 'whole'].includes(kind)) { r.writeHead(404); return r.end(); }
+    const g = kind === 'whole' ? null : /bytes=(\d+)-(\d*)/.exec(q.headers.range ?? ''), part = file.subarray(g ? +g[1] : 0, g?.[2] ? +g[2] + 1 : file.length), half = !['slow', 'whole'].includes(kind) || isOpen ? part.length : part.length * 0.7 | 0;
     r.writeHead(g ? 206 : 200, { 'content-length': part.length, 'accept-ranges': kind === 'whole' ? 'none' : 'bytes', etag: '"1"', ...(g ? { 'content-range': `bytes ${g[1]}-${+g[1] + part.length - 1}/${file.length}` } : {}) });
     r.write(part.subarray(0, half)); if (half === part.length) r.end(); else waiting.push(() => r.end(part.subarray(half)));
   });
   await new Promise(ok => s.listen(0, '127.0.0.1', ok));
-  return { file, url: p => `http://127.0.0.1:${s.address().port}/${p}`, open() { isOpen = true; waiting.splice(0).forEach(f => f()); }, vanish() { isGone = true; s.closeAllConnections(); }, close() { s.closeAllConnections(); s.close(); } };
+  return { file: all, other, signIn() { isMember = true; }, url: p => `http://127.0.0.1:${s.address().port}/${p}`, open() { isOpen = true; waiting.splice(0).forEach(f => f()); }, vanish() { isGone = true; s.closeAllConnections(); }, close() { s.closeAllConnections(); s.close(); } };
 }
 /** Speaks to the app and hears what it says. `card` does what a button in the window of a download does, and tells what is there now. */
 function talk(a) {
@@ -332,6 +348,19 @@ Object.assign(tests, {
       process.kill(a.pid, 'SIGKILL'); t.end(); await sleep(300); b = await again(a); t = talk(b); const c = await t.card('film.zip'); check(c.status === 'paused' && !c.asks && c.count === 1 && fs.existsSync(part), JSON.stringify(c));
     } finally { t.end(); a.kill(); b?.kill(); s.close(); }
   },
+  async 'what had just finished before a crash isn’t fetched again'() {
+    const s = await site(), names = Array.from({ length: 24 }, (_, i) => `f${i + 10}.zip`); let at, b; const a = await fresh((home, d) => {
+      at = path.join(d, 'Files'); const one = (name, i) => ({ id: crypto.randomUUID().toUpperCase(), status: i ? 'queued' : 'running', inQueue: true, queue: 'main', name, folder: `file://${at}/`, part: `file://${at}/${name}.downpour`, request: { url: s.url(`quick/${name}`) } });
+      fs.writeFileSync(path.join(home, 'downloads.json'), JSON.stringify(names.map(one))); return { ...quietly, updatesEngine: false, limitOn: true, limit: 12_000_000 };
+    });
+    const there = () => fs.existsSync(at) ? fs.readdirSync(at).filter(n => n.endsWith('.zip')).sort() : [], list = () => JSON.parse(fs.readFileSync(path.join(a.home, 'downloads.json')));
+    try {
+      await until('a few of them', () => there().length > 6); process.kill(a.pid, 'SIGKILL'); await sleep(300); const had = there().length; check(had < names.length, 'there was nothing left to do');
+      b = await again(a); await until('the others', () => there().length >= names.length && list().every(d => d.status === 'finished' || d.status === 'failed'), 40);
+      check(there().join() === names.join(), `in the folder: ${there()}`); check(list().every(d => d.status === 'finished'), list().map(d => `${d.name} ${d.status}`).join());
+      check(fs.readdirSync(path.join(a.home, 'State')).length === 0, `still noted down: ${fs.readdirSync(path.join(a.home, 'State'))}`);
+    } finally { a.kill(); b?.kill(); s.close(); }
+  },
   async 'what is clicked on the page goes on with a download whose link is dead'() {
     const s = await site(), a = await fresh(() => ({ ...noSound, askBeforeDownload: false, showCompleteWindow: false })), t = talk(a), page = 'https://video.example/1';
     try {
@@ -360,6 +389,33 @@ Object.assign(tests, {
       const answer = await t.ask({ type: 'download', url: s.url('quick/another-address'), name, size: s.file.length, page }); check(answer.taken, JSON.stringify(answer));
       const c = await until('the rest', async () => { const c = await t.card(name); return c.status === 'finished' && c; }, 20); check(c.asks && c.isOpen && c.count === 1, JSON.stringify(c));
       await t.card(name, 'accept'); await until('the file', () => fs.readFileSync(path.join(a.app, '../Compressed', name)).equals(s.file));
+    } finally { t.end(); a.kill(); s.close(); }
+  },
+  async 'a link that was refused once can still be the right one'() {
+    const s = await site(), a = await fresh(() => ({ ...noSound, askBeforeDownload: false, showCompleteWindow: false })), t = talk(a), page = 'https://video.example/1', card = () => t.card('film.zip'), at = f => path.join(a.app, '../Compressed', f);
+    const click = (p, more) => t.ask({ type: 'download', url: s.url(p), page, ...more });
+    try {
+      t.say({ type: 'hello', browser: 'Chrome', version: '0' }); click('slow/film.zip'); await until('some of it', async () => (await card()).status === 'running'); await sleep(1000);
+      s.vanish(); await until('it to fail', async () => (await card()).status === 'failed', 20); await t.card('film.zip', 'open page');
+      // Somebody clicks before they have signed in. The address stays the same after that.
+      const no = await click('members/film.zip', { isFirst: true }); check(no.taken === false && no.kind === 'refused', JSON.stringify(no)); s.signIn();
+      // Another file, of which the browser doesn't know how large it is. It is tried once, and then it is a download of its own.
+      const wrong = await click('other/notes.zip', { isFirst: true }); check(wrong.taken === false, JSON.stringify(wrong)); check((await card()).count === 1, 'a second one too soon');
+      check((await click('other/notes.zip', { name: 'notes.zip', size: s.other.length })).taken, 'not taken'); await until('the other file', () => fs.readFileSync(at('notes.zip')).equals(s.other));
+      check((await card()).status === 'failed', 'the first one has taken it');
+      const yes = await click('members/film.zip', { name: 'film.zip', size: s.file.length }); check(yes.taken, JSON.stringify(yes));
+      await until('the rest', async () => { const c = await card(); check(c.count === 2, `${c.count} downloads`); return c.status === 'finished'; }, 20); await until('it to be in place', () => fs.readFileSync(at('film.zip')).equals(s.file));
+    } finally { t.end(); a.kill(); s.close(); }
+  },
+  async 'the time for an answer begins anew with each link'() {
+    const s = await site(), a = await fresh(() => ({ ...noSound, askBeforeDownload: false, showCompleteWindow: false }), { DOWNPOUR_PATIENCE: '3' }), t = talk(a), card = () => t.card('film.zip');
+    const click = (p, more) => t.ask({ type: 'download', url: s.url(p), page: 'https://video.example/1', ...more });
+    try {
+      t.say({ type: 'hello', browser: 'Chrome', version: '0' }); click('slow/film.zip'); await until('some of it', async () => (await card()).status === 'running'); await sleep(1000);
+      s.vanish(); await until('it to fail', async () => (await card()).status === 'failed', 20); await t.card('film.zip', 'open page');
+      // The first one is refused at once. Its three seconds are over while the server still thinks about the second, which has eleven.
+      const no = await click('members/film.zip', { isFirst: true }); check(!no.taken, JSON.stringify(no));
+      const yes = await click('later/film.zip', { name: 'film.zip', size: s.file.length }); check(yes.taken, JSON.stringify(yes));
     } finally { t.end(); a.kill(); s.close(); }
   },
   async 'asks before quitting or updating throws something away'() {
@@ -426,7 +482,7 @@ Object.assign(tests, {
     try {
       // It starts over as soon as it hears of the new version. The click that it was asking about would come back as a second download.
       say({ type: 'hello', browser: 'Chrome', version: '0.9.0' }); say({ type: 'download', id: '1', url: s.url('first.zip') });
-      await until('the answer', () => heard.some(m => m.type === 'answer')); check(heard[0].type === 'welcome' && heard[0].captureOn && !told().length, JSON.stringify(heard));
+      await until('the answer', () => heard.some(m => m.type === 'answer')); check(heard.find(m => m.type === 'welcome')?.captureOn && !told().length, JSON.stringify(heard)); // the settings can come before that, while the app is still starting
       await sleep(2000); say({ type: 'settings', id: '2' }); await sleep(2000); check(!told().length, 'too early');
       await until('the new version', () => told().length, 4); await sleep(3500); check(told().join() === bundled, told().join());
       heard.length = 0; say({ type: 'hello', browser: 'Chrome', version: bundled }); await until('a welcome', () => told().join() === bundled);

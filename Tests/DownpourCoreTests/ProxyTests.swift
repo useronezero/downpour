@@ -49,6 +49,23 @@ final class ProxyTests: XCTestCase {
         XCTAssertEqual(server.log.count, before)
     }
 
+    /// Whoever has the address of one copies all of it.
+    func testAWholeAddressWhereOnlyTheNameBelongs() throws {
+        let before = ProxySettings(kind: .http, host: "old.example", port: 8080)
+        for (text, kind, host, port) in [("proxy.example", .http, "proxy.example", 8080), ("proxy.example:3128", .http, "proxy.example", 3128), (" http://proxy.example:3128/ ", .http, "proxy.example", 3128), ("https://proxy.example", .http, "proxy.example", 8080),
+                                         ("socks5://proxy.example", .socks, "proxy.example", 1080), ("SOCKS5H://kim:secret@Proxy.example:9050", .socks, "Proxy.example", 9050), ("10.0.0.7:8081", .http, "10.0.0.7", 8081), ("", .http, "", 8080)] as [(String, ProxySettings.Kind, String, Int)] {
+            var proxy = before
+            proxy.understand(text)
+            XCTAssertEqual(proxy, ProxySettings(kind: kind, host: host, port: port), text)
+        }
+        var chosen = ProxySettings(kind: .http, host: "", port: 9050)
+        chosen.understand("socks5://proxy.example")
+        XCTAssertEqual(chosen, ProxySettings(kind: .socks, host: "proxy.example", port: 9050), "somebody has chosen that port")
+        // Up to 1.4.0, it was kept like that, and no download worked.
+        let saved = try JSONDecoder().decode(Settings.self, from: Data(#"{"proxy":{"kind":"http","host":"socks5://proxy.example:9050","port":8080}}"#.utf8))
+        XCTAssertEqual(saved.proxy, ProxySettings(kind: .socks, host: "proxy.example", port: 9050))
+    }
+
     /// A proxy on another computer would look for what is on this Mac on itself, and not find it.
     func testWhatIsOnThisMacIsFetchedWithoutTheProxy() async throws {
         let body = Data((0..<300_000).map { UInt8(truncatingIfNeeded: $0 &* 31) })
