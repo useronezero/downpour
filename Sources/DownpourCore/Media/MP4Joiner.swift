@@ -416,7 +416,7 @@ enum MP4Joiner {
             clocks = ticks.mapValues { (ticks: $0, part: -1, next: 0) }
         }
 
-        mutating func startPiece() { if isInterrupted { (part, isInterrupted) = (part + 1, false) } }
+        mutating func startPiece() { if isInterrupted { (part, isInterrupted, isTurn) = (part + 1, false, false) } }
 
         /// Every piece says when it begins. If one is missing, the last picture stays until the next one. After an advert,
         /// the count can start anew.
@@ -439,6 +439,8 @@ enum MP4Joiner {
         // What the last header says: which track is ours, its ticks and descriptions, and for each track, what goes for samples
         // that say nothing.
         private var id: UInt64 = 0, ticks: Int64 = 1, known: [UInt8] = [], usual: [UInt64: [UInt64]] = [:]
+        /// How much later than after the first header everything is played.
+        private var lag: Int64 = 0
 
         /// Nil if there is none of the kind in this file.
         init?(_ url: URL, isPicture: Bool, turns: [Int]) throws {
@@ -507,19 +509,17 @@ enum MP4Joiner {
                     }
                     known.append(UInt8(n))
                 }
-                guard scale == 0 else { return }
+                guard scale == 0 else {
+                    // Every encoder leaves something out at the beginning, but never more than a few seconds.
+                    lag = zero((try? readEdits(trak, parts)) ?? [], ticks) - zero(edits, scale)
+                    if abs(lag) > 10 * scale { lag = 0 }
+                    return
+                }
 
                 scale = ticks
                 language = try file.data(mdhd, file.isLong(mdhd) ? 32 : 20, 2)
-                if let edts = try file.find("edts", in: trak), let elst = try file.find("elst", in: edts), let mvhd = parts.first(where: { $0.type == "mvhd" }) {
-                    let isLong = try file.isLong(elst), w = isLong ? 8 : 4, unit = try file.ticks(mvhd), count = Int(try file.number(elst, 4))
-                    guard count <= 1000 else { throw DownloadError.damaged }
-                    for at in (0..<count).map({ 8 + $0 * (2 * w + 4) }) {
-                        let from = try file.number(elst, at + w, w)
-                        // Nothing is longer than a million years, so that the sum of all of them stays a number.
-                        edits.append((min(convert(Int64(clamping: try file.number(elst, at, w)), from: unit, to: second), 1 << 48), isLong ? min(Int64(bitPattern: from), 1 << 60) : Int64(Int32(bitPattern: UInt32(from)))))
-                    }
-                } else if !isPicture, let udta = parts.first(where: { $0.type == "udta" }), udta.contents.count < 1 << 20 {
+                edits = try readEdits(trak, parts)
+                if edits.isEmpty, !isPicture, let udta = parts.first(where: { $0.type == "udta" }), udta.contents.count < 1 << 20 {
                     // Apple's own encoder tells in a remark how much silence there is in front of the sound.
                     let remarks = try file.data(udta.contents), at = remarks.range(of: Data("iTunSMPB".utf8))?.upperBound ?? remarks.count
                     let words = String(decoding: remarks.dropFirst(at + 16).prefix(40), as: UTF8.self).split(separator: " ")
@@ -530,6 +530,23 @@ enum MP4Joiner {
             }
             // There is nothing of ours. Another track can have its number now.
             (id, known) = (.max, [])
+        }
+
+        private func readEdits(_ trak: Box, _ moov: [Box]) throws -> [(length: Int64, from: Int64)] {
+            guard let edts = try file.find("edts", in: trak), let elst = try file.find("elst", in: edts), let mvhd = moov.first(where: { $0.type == "mvhd" }) else { return [] }
+            let isLong = try file.isLong(elst), w = isLong ? 8 : 4, unit = try file.ticks(mvhd), count = Int(try file.number(elst, 4))
+            guard count <= 1000 else { throw DownloadError.damaged }
+            return try (0..<count).map { 8 + $0 * (2 * w + 4) }.map { at in
+                let from = try file.number(elst, at + w, w)
+                // Nothing is longer than a million years, so that the sum of all of them stays a number.
+                return (min(convert(Int64(clamping: try file.number(elst, at, w)), from: unit, to: second), 1 << 48), isLong ? min(Int64(bitPattern: from), 1 << 60) : Int64(Int32(bitPattern: UInt32(from))))
+            }
+        }
+
+        /// When the moment is played from which a track counts, in ticks of ours.
+        private func zero(_ edits: [(length: Int64, from: Int64)], _ ticks: Int64) -> Int64 {
+            guard let first = edits.firstIndex(where: { $0.from >= 0 }) else { return 0 }
+            return convert(edits[..<first].reduce(0) { $0 + $1.length }, from: second, to: scale) - convert(edits[first].from, from: ticks, to: scale)
         }
 
         /// The samples of a file that isn't in pieces.
@@ -562,7 +579,7 @@ enum MP4Joiner {
                 if let tfdt = parts.first(where: { $0.type == "tfdt" }) {
                     let time = min(Int64(clamping: try file.number(tfdt, 4, file.isLong(tfdt) ? 8 : 4)), 1 << 60)
                     course.start(owner, at: time)
-                    if isOurs, !isCut { begin(convert(time, from: ticks, to: scale), part: course.part) }
+                    if isOurs, !isCut { begin(convert(time, from: ticks, to: scale) + lag, part: course.part) }
                 }
                 guard isOurs else { return nil }
                 // It can't be the first to be decoded, or it depends on others.
