@@ -290,11 +290,22 @@ final class WindowManager: NSObject, NSWindowDelegate {
         }
     }
 
-    func failed(_ d: Download) {
+    /// Whether somebody can see the window of this download. It may be in the Dock, or behind the browser.
+    func isInView(_ d: Download) -> Bool {
+        guard let w = open["card-\(d.id)"] else { return false }
+        // In the tests, nobody can see any.
+        if Trace.isOn { return ProcessInfo.processInfo.environment["DOWNPOUR_COVERED"] == nil }
+        return !w.isMiniaturized && w.occlusionState.contains(.visible)
+    }
+
+    /// Returns true if it has opened a window for that.
+    func failed(_ d: Download) -> Bool {
         // Whoever has just clicked on “Save” thinks that it is saved.
         let mustKnow = wasSaved(d)
         // An open card already shows what went wrong. Otherwise open one, unless it is one of a batch.
-        if open["card-\(d.id)"] == nil, !d.record.inQueue, !d.isProvisional, !isInFinder(d), center.settings.showProgressWindow || mustKnow { showProgress(d, takesKeyboard: false) }
+        guard open["card-\(d.id)"] == nil, !d.record.inQueue, !d.isProvisional, !isInFinder(d), center.settings.showProgressWindow || mustKnow else { return false }
+        showProgress(d, takesKeyboard: false)
+        return true
     }
 
     // MARK: Who has the keyboard

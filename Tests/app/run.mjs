@@ -714,6 +714,17 @@ Object.assign(tests, {
       await a.tell({ type: 'download', id: '1', url: s.url('alone.zip') }); await a.said('panel alone.zip'); check(messages().length === 3, messages().join());
     } finally { end(); a.kill(); s.close(); }
   },
+  async 'whoever can’t see the window of a download hears that it has failed'() {
+    // In the Dock, or behind the browser.
+    for (const isCovered of [false, true]) {
+      const s = await site(), a = await fresh(() => ({ ...quietly, showProgressWindow: true }), isCovered ? { DOWNPOUR_COVERED: 'yes' } : {}), t = talk(a);
+      try {
+        await a.tell({ type: 'download', id: '1', url: s.url('slow/film.zip') }); await a.said('panel film.zip'); s.vanish(); await until('it to fail', async () => (await t.card('film.zip')).status === 'failed', 25);
+        if (isCovered) await until('the message', () => a.messages().length, 5); else await sleep(1000);
+        check(a.messages().length === +isCovered && a.messages().every(m => m.startsWith('film.zip stopped at ')) && a.lines().join() === 'panel film.zip', `${isCovered ? 'covered' : 'in view'}: ${a.lines().concat(a.messages())}`);
+      } finally { t.end(); a.kill(); s.close(); }
+    }
+  },
   async 'a click on a message opens what it is about'() {
     const s = await files(), a = await fresh(() => quietly), says = l => until(l, () => a.lines().concat(a.messages()).includes(l), 20), click = name => a.tell({ type: 'test-message', name });
     try {
