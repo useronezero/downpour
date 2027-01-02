@@ -4,7 +4,8 @@ import XCTest
 
 /// A small website, given as a list of pages. Records what was asked for.
 final class PageServer: @unchecked Sendable {
-    struct Reply { var type = "text/html; charset=utf-8"; var body: Data; var headers: [String: String] = [:]; var status = 200; var length: Int? }
+    /// `wait` is how many seconds it takes to answer.
+    struct Reply { var type = "text/html; charset=utf-8"; var body: Data; var headers: [String: String] = [:]; var status = 200; var length: Int?; var wait = 0.0 }
     private let listener: NWListener
     private let queue = DispatchQueue(label: "pages")
     private let replies: [String: Reply]
@@ -64,7 +65,8 @@ final class PageServer: @unchecked Sendable {
             }
             for (k, v) in r.headers { extra += "\(k): \(v)\r\n" }
             let header = "HTTP/1.1 \(status) X\r\nContent-Type: \(r.type)\r\nContent-Length: \(r.length ?? body.count)\r\n\(extra)\r\n"
-            c.send(content: Data(header.utf8) + body, completion: .contentProcessed { _ in self.read(c, Data()) })
+            let answer = Data(header.utf8) + body, send = { @Sendable in c.send(content: answer, completion: .contentProcessed { _ in self.read(c, Data()) }) }
+            if r.wait > 0 { self.queue.asyncAfter(deadline: .now() + r.wait, execute: send) } else { send() }
         }
     }
 }
