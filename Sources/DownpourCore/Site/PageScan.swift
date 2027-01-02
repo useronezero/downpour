@@ -30,6 +30,10 @@ enum PageScan {
         var isAlternative = false
         /// A still from this video, or the small picture that stands for this link.
         var picture: URL?
+        /// What the page says about a link besides its text. Often, all there is to see is the picture of a bin.
+        var labels: [String] = []
+        /// Whether the page wants to know first if somebody really means it.
+        var asksFirst = false
     }
 
     struct Size: Equatable, Sendable { var width: Int; var height: Int }
@@ -78,7 +82,10 @@ enum PageScan {
             if starts(b, i, "<!--") { i = find(b, "-->", from: i + 4).map { $0 + 3 } ?? b.count; continue }
             if i + 1 < b.count, b[i + 1] == UInt8(ascii: "/") {
                 if starts(b, i, "</a"), i + 3 >= b.count || !isLetter(b[i + 3]), let open = openLink {
-                    if open < 0 { page.extras[-1 - open].text = tidy(words) } else { page.references[open].text = tidy(words) }
+                    if open < 0 { page.extras[-1 - open].text = tidy(words) } else {
+                        if let title = page.references[open].text { page.references[open].labels.append(title) }
+                        page.references[open].text = tidy(words)
+                    }
                     openLink = nil
                 }
                 if starts(b, i, "</picture"), let first = group { group = nil; choose(&page, from: first) }
@@ -135,6 +142,7 @@ enum PageScan {
                 for i in before..<page.references.count where page.references[i].url != best { page.references[i].instead = best }
             }
 
+            if let open = openLink, open >= 0, tag != "a", page.references[open].labels.count < 5, let said = label("title") ?? label("aria-label") ?? label("alt") { page.references[open].labels.append(said) }
             switch tag {
             case "base":
                 if let href = value("href"), let url = Links.url(href, relativeTo: address) { base = url }
@@ -143,6 +151,8 @@ enum PageScan {
                 let extras = page.extras.count
                 if add("href", .link) == nil { extra(value("href"), .link, ["ftp", "ftps"]) }
                 if tag == "a", page.references.count > before { openLink = before; words = [] } else if tag == "a", page.extras.count > extras { openLink = -1 - extras; words = [] }
+                // With a "data-method", it isn't this address that does it, but the way in which it is asked.
+                if page.references.count > before, label("onclick")?.contains("confirm") == true || attributes["data-confirm"] != nil, attributes["data-method"] == nil { page.references[before].asksFirst = true }
             case "picture": group = before
             case "img":
                 // Where there are several sizes, the plain address is the smallest, or an empty stand-in.

@@ -572,6 +572,40 @@ final class SiteTests: XCTestCase {
         XCTAssertTrue(Set(site.requests).isDisjoint(with: ["/secure/Logout.jspa", "/posts/12.delete"]))
     }
 
+    /// Nobody wants to be signed out, or to lose a message, because a website has words of its own for that.
+    func testRiskyLinksInOtherLanguages() async throws {
+        func at(_ path: String) -> URL { URL(string: "https://x.com" + path.addingPercentEncoding(withAllowedCharacters: CharacterSet(charactersIn: "?=&").union(.urlPathAllowed))!)! }
+        let risky = ["/abmelden", "/beitrag/loeschen?id=7", "/cerrar-sesion", "/deconnexion", "/esci", "/exit", "/foto/eliminar/7", "/konto/kuendigen", "/message/supprimer?id=7", "/odhlasit", "/sair", "/uitloggen", "/usun/7", "/wyloguj"]
+        for s in risky + ["/Konto/Löschen", "/mein-konto-jetzt-löschen", "/kontoloeschen.php?nr=7", "/wiki/Spezial:Abmelden", "/kuendigung?vertrag=7", "/mensagem/excluir/7", "/messaggi/elimina/7", "/bericht/verwijderen/7", "/mesaj/sil/7", "/hesap/çıkış-yap", "/выйти", "/сообщение/удалить/7",
+                          "/删除/7", "/user/退出登录", "/ログアウト", "/アカウントを削除", "/로그아웃", "/댓글-삭제/7", "/index.php?page=logout", "/index.php?aktion=loeschen&id=7", "/deletemessage.php?nr=7"] { XCTAssertTrue(SiteGrabber.isRisky(at(s)), s) }
+        for s in ["/wissen", "/haus-kaufen", "/kuendigung", "/exit-strategy", "/baja-california", "/sortir", "/wie-kann-ich-mein-konto-loeschen", "/search?q=delete", "/suche?q=abmelden", "/supprimer.pdf", "/paint-remover", "/fire-suppression", "/deleted-scenes", "/eliminating-waste",
+                  "/cancellation-policy", "/como-eliminar-fotos-antiguas-del-movil", "/如何在手机上删除旧照片和视频", "/index.php?page=news"] { XCTAssertFalse(SiteGrabber.isRisky(at(s)), s) }
+        for s in ["Delete", "Log me out", "Abmelden", "Diese Nachricht wirklich löschen", "Se déconnecter", "Fermer la session", "Cerrar sesión", "Darse de baja", "Terminar sessão", "Disconnetti", "Uitloggen", "Wyloguj się", "Usuń", "Çıkış yap", "İptal et", "Выйти", "Удалить", "退出登录", "删除这条消息",
+                  "メッセージを削除する", "ログアウト", "댓글 삭제", "Exit"] { XCTAssertTrue(SiteGrabber.soundsRisky(s), s) }
+        for s in ["How to delete old photos", "Wie kann ich mein Konto löschen", "Cómo eliminar fotos", "delete.pdf", "Block C", "Haus kaufen", "Exit strategies", "Wissen", "News", "7", "×", "如何在手机上删除旧照片和视频"] { XCTAssertFalse(SiteGrabber.soundsRisky(s), s) }
+
+        // What the page says counts as well, if its address doesn't. Most often, that is only the picture of a bin, or a question that comes first.
+        let said = ["/m?x=1": "<a href='/m?x=1'>Löschen</a>", "/m?x=2": "<a href='/m?x=2' title='Nachricht löschen'><i class=bin></i></a>", "/m?x=3": "<a href='/m?x=3'><img src=/bin.png alt=Supprimer></a>", "/m?x=4": "<a href='/m?x=4' onclick='return confirm(\"?\")'>X</a>",
+                    "/m?x=5": "<a href='/m?x=5'><i></i></a> <a href='/m?x=5'>退出登录</a>", "/m?x=6": "<a href='/m?x=6'>×</a> <a href='/m?x=6'>x</a> <a href='/m?x=6'>Löschen</a>"]
+        let fine = ["/posts/1": "<a href=/posts/1>My holidays</a> <a href=/posts/1 data-method=delete data-confirm=Sure>Delete</a>", "/haus-kaufen": "<a href=/haus-kaufen>Haus kaufen</a>", "/tips": "<a href=/tips>How to delete old photos</a>"]
+        let home = (risky.map { "<a href='\($0)'>x</a>" } + said.values + fine.values).joined(separator: "\n")
+        let site = try PageServer(Dictionary(uniqueKeysWithValues: (["/"] + risky + said.keys + fine.keys).map { ($0, html($0 == "/" ? home : "Done")) })), plan = GrabPlan(start: site.base.appendingPathComponent("/"))
+        let (progress, _) = try await grab(plan)
+        XCTAssertEqual(progress.pagesRead, 1 + fine.count)
+        let (copy, error, _) = await save(plan, in: workFolder())
+        XCTAssertNil(error)
+        XCTAssertEqual(try FileManager.default.subpathsOfDirectory(atPath: XCTUnwrap(copy).path).filter { $0.hasSuffix(".html") && $0.contains("/") }.sorted(), ["haus-kaufen", "index", "posts/1", "tips"].map { "127.0.0.1/\($0).html" })
+        XCTAssertEqual(Set(site.requests), Set(["/", "/bin.png"] + fine.keys))
+
+        // An older version of the app already has one of them on its list.
+        let work = workFolder(), asked = site.requests.count, pages = ["abmelden", "tips"].map { (site.base.appendingPathComponent($0), plan.start, "page", String?.none) }
+        try leave([(plan.start, plan.start, "page", "127.0.0.1/index.html")] + pages, in: work, pages: ["127.0.0.1/index.html": "<a href=/abmelden>x</a><a href=/tips>Tips</a>"])
+        let (rest, trouble, _) = await save(plan, in: work)
+        XCTAssertNil(trouble)
+        XCTAssertNotNil(rest)
+        XCTAssertEqual(Array(site.requests.dropFirst(asked)), ["/tips"])
+    }
+
     /// Two people at github.io have nothing to do with each other, and neither have two clubs below or.jp.
     func testWhatIsOneWebsite() {
         for (host, home) in ["www.rowing.or.jp": "rowing.or.jp", "files.club.me.uk": "club.me.uk", "anna.github.io": "anna.github.io", "cdn.example.gouv.fr": "example.gouv.fr", "x.school.sch.uk": "school.sch.uk", "a.b.example.co.uk": "example.co.uk", "files.example.de": "example.de",

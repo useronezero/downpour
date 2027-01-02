@@ -407,7 +407,7 @@ extension ContentFinder {
     /// Whether looking could already be too much: the link may only work once, or fetching from it may cost something.
     static func isPrecious(_ url: URL, _ text: String?) -> Bool {
         let host = url.host?.lowercased() ?? "", path = url.path.lowercased(), steps = steps(url), items = URLComponents(url: url, resolvingAgainstBaseURL: true)?.queryItems ?? []
-        if let text, !spoken(text).isDisjoint(with: ["credit", "credits", "coin", "coins", "points", "premium", "costs", "buy", "purchase"]) || text.contains(where: { "€$£".contains($0) }) { return true }
+        if let text, costsSomething(text) { return true }
         if host.hasSuffix("google.com") || host.hasSuffix("googleusercontent.com") || host.hasSuffix("dropbox.com") { return false }
         if items.contains(where: { ["confirm", "pay", "price", "credits"].contains($0.name.lowercased()) }) || steps.contains(where: { $0.lowercased() == "premium" }) { return true }
         // What is there for everybody, or for some time, can be asked about. So can every version of a program's source.
@@ -418,6 +418,15 @@ extension ContentFinder {
             || (steps + items.map(\.name)).contains { ["d", "t"].contains($0.lowercased()) }
         return secrets.contains { isRandom($0, isDoor ? 6 : 16) }
     }
+
+    /// "Download (5 credits)", "Herunterladen (kostet 3 Punkte)", "下载 (扣除 10 积分)" or "Скачать (5 ₽)".
+    private static func costsSomething(_ text: String) -> Bool {
+        text.unicodeScalars.contains { $0.properties.generalCategory == .currencySymbol } || !spoken(SiteGrabber.plain(text)).isDisjoint(with: prices)
+            || text.range(of: #"(?i)\d\s?(?:元|円|원|руб|zł|(?:kr|eur|usd|chf|tl)\b)"#, options: .regularExpression) != nil || ["积分", "積分", "金币", "金幣", "扣除", "付费", "付費", "购买", "購買", "ポイント", "コイン", "クレジット", "有料", "購入", "포인트", "코인", "크레딧", "유료", "구매"].contains(where: text.contains)
+    }
+    private static let prices = Set(("credit credits coin coins points premium costs buy purchase kredit kredite guthaben punkte punkten münzen muenzen kostet kosten kaufen kostenpflichtig jetons coûte acheter payant créditos puntos monedas cuesta comprar pontos moedas custa pago "
+        + "crediti punti monete acquista compra pagamento punten kost kopen kredyty kredytów punkty punktów monety kosztuje kup płatne kredi puan jeton satın ücretli кредит кредита кредитов кредиты балл балла баллов баллы монет монеты очков стоит купить платно руб рублей")
+        .split(separator: " ").map { SiteGrabber.plain(String($0)) })
 
     /// A long number that nobody could guess, such as "8f3a9c" or "dQw4w9WgXcQ". It goes back and forth between digits,
     /// capitals and small letters, which "BigBuckBunny_124" doesn't.

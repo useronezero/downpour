@@ -621,7 +621,7 @@ final class ContentSearch: @unchecked Sendable {
         if way == .mention, tip.type?.contains("rss") == true { return want(tip, .feed, 2) }
 
         // What the page only names or links to, nobody has asked for yet. It is better left alone if that could do something.
-        let isRisky = [.link, .mention, .request].contains(way) && SiteGrabber.isRisky(tip.url, inDoubt: kind == nil && tip.name == nil), isTouchy = isRisky || isLink && ContentFinder.isPrecious(tip.url, tip.text)
+        let isRisky = [.link, .mention, .request].contains(way) && SiteGrabber.isRisky(tip.url, inDoubt: kind == nil && tip.name == nil) || isLink && SiteGrabber.soundsRisky(tip.text), isTouchy = isRisky || isLink && ContentFinder.isPrecious(tip.url, tip.text)
         if let verdict = ContentFinder.judge(tip.url, type: tip.type, wanted: tip.name, title: name(for: tip), isOffered: isLink) {
             // "viewer.html?file=manual.pdf" isn't a document, but it could be one.
             if isLink, kind == nil, tip.type == nil { tip.isDoubtful = true }

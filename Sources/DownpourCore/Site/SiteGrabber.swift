@@ -199,6 +199,8 @@ public final class SiteGrabber: @unchecked Sendable {
         var known: Set<URL> = [plan.start], files = Set<URL>()
         /// What it turned out to be where the address doesn't say it.
         var seen = Lookalikes()
+        /// What is better left alone, going by what a page says about it.
+        var spared = Set<URL>()
         var read = 0, skipped = 0
 
         func list(_ url: URL, on page: URL, text: String?) {
@@ -228,14 +230,16 @@ public final class SiteGrabber: @unchecked Sendable {
                 if let file = r.file {
                     if files.insert(r.stop.url).inserted, plan.wants(file.suggestedName) { add(r.stop.url, on: r.stop.from ?? plan.start, text: r.stop.text, name: file.suggestedName, size: file.total) }
                 } else if r.stop.isUnsure, let problem = r.problem, ![.http(404), .http(410)].contains(problem) { list(r.stop.url, on: r.stop.from ?? plan.start, text: r.stop.text) }
+                let touchy = Self.risky(r.page?.references ?? [])
+                spared.formUnion(touchy)
                 for reference in r.page?.references ?? [] {
                     let url = reference.url, isLink = [.link, .frame].contains(reference.kind), ext = url.pathExtension.lowercased()
                     let depth = r.stop.depth + (reference.kind == .link ? 1 : 0), mayVisit = depth <= plan.depth && plan.mayRead(url)
                     // "film.7z.001" and "john.smith" can be either. Where there is no going there to find out, they are taken for files.
                     let guess = isLink ? GrabPlan.guess(url) : .file, isPage = guess == .page || isLink && mayVisit && GrabPlan.isPage(url)
-                    let isUnsure = (guess == .about || guess == .either && !plan.types.contains(ext)) && !isPage && mayVisit && !seen.isFile(url) && !Self.isRisky(url, asPage: guess == .either)
+                    let isUnsure = (guess == .about || guess == .either && !plan.types.contains(ext)) && !isPage && mayVisit && !seen.isFile(url) && !touchy.contains(url) && !Self.isRisky(url, asPage: guess == .either)
                     if isPage || isUnsure {
-                        guard mayVisit, !Self.isRisky(url), known.insert(url).inserted else { continue }
+                        guard mayVisit, !touchy.contains(url), known.insert(url).inserted else { continue }
                         waiting.append(Stop(url: url, from: r.address, depth: depth, text: reference.text, isUnsure: isUnsure))
                     } else if !reference.isMinor, reference.instead == nil, ![.style, .script].contains(reference.kind), guess == .file || !seen.isPage(url), plan.filesFromElsewhere || plan.mayRead(url) { list(url, on: r.address, text: reference.text) }
                 }
@@ -250,7 +254,7 @@ public final class SiteGrabber: @unchecked Sendable {
         }
         // There was no time to find out about these.
         for stop in waiting[next...] where stop.isUnsure && !seen.isPage(stop.url) { list(stop.url, on: stop.from ?? plan.start, text: stop.text) }
-        if !Task.isCancelled { await measure() }
+        if !Task.isCancelled { await measure(except: spared) }
         lock.withLock { progress.isDone = true }
     }
 
@@ -315,23 +319,55 @@ public final class SiteGrabber: @unchecked Sendable {
             // "delete.pdf" is a file that is called that.
             let isFile = isLast && !ext.isEmpty && !isProgram && !ext.allSatisfy(\.isNumber)
             if isFile, !asPage { continue }
-            let name = isProgram ? (step as NSString).deletingPathExtension : step, words = words(in: name)
+            let name = isProgram ? (step as NSString).deletingPathExtension : step, words = words(in: plain(name))
             guard let first = words.first else { continue }
-            // "how-to-delete-old-photos" is about it, while "delete-photo" does it.
-            if isGrave(words.count <= 3 ? words : Array(words.prefix(2))) { return true }
+            if isDoing(words) { return true }
             if isFile { continue }
+            if isLast, words.count == 1, alone.contains(first) { return true }
             // The milder ones have to be all there is to it: "/video/12/vote", "/like/12", "markAllRead", but not "like-a-stone".
             func hasNumber(_ i: Int) -> Bool { steps.indices.contains(i) && steps[i].contains(where: \.isNumber) }
             guard isLast || i == steps.count - 2 && hasNumber(i + 1), words.count == 1 || !name.contains("-") && !name.contains(" ") else { continue }
             if isProgram && words.contains(where: ambiguous.contains) || mild.contains(first) && (inDoubt || isProgram || words.count > 1 || hasNumber(i - 1) || hasNumber(i + 1) || url.query != nil) { return true }
         }
         for item in URLComponents(url: url, resolvingAgainstBaseURL: true)?.queryItems?.prefix(100) ?? [] {
-            let name = words(in: item.name), value = words(in: String((item.value ?? "").prefix(100)))
+            let name = words(in: plain(item.name)), value = words(in: plain(String((item.value ?? "").prefix(100))))
             if isGrave(name) || name.count == 1 && ["vote", "approve", "accept", "reject", "pay", "add", "qty", "quantity"].contains(name[0]) { return true }
-            if let last = name.last, ["action", "act", "do", "op", "operation", "cmd", "command", "task", "method", "func", "function"].contains(last), isGrave(value) || value.contains(where: { mild.contains($0) || ambiguous.contains($0) }) { return true }
+            if let last = name.last, orders.contains(last), isGrave(value) || value.contains(where: { mild.contains($0) || ambiguous.contains($0) || alone.contains($0) }) { return true }
+            // "index.php?page=logout", but not a search for that.
+            if !searches.contains(name.last ?? ""), soundsRisky(item.value) { return true }
         }
         return false
     }
+
+    /// The same for what a page says about a link: "Delete", "Konto löschen" or "退出登录", but not "How to delete old photos" and "delete.pdf".
+    static func soundsRisky(_ text: String?) -> Bool {
+        guard let text, text.utf8.count < 200 else { return false }
+        let ext = (text as NSString).pathExtension
+        guard ext.isEmpty || ext.count > 5 || ext.contains(" ") else { return false }
+        // "Block C" is a place.
+        let words = words(in: plain(text)).filter { $0 != "block" && !$0.allSatisfy(\.isNumber) }
+        return isDoing(words) || words.count == 1 && alone.contains(words[0])
+    }
+
+    /// Where links on a page lead that could do something, going by the address or by what the page says. In doubt, a page that is missing is nothing compared with
+    /// a message that is gone.
+    static func risky(_ references: [PageScan.Reference]) -> Set<URL> {
+        var risky = Set<URL>(), doubtful = Set<URL>(), pages = Set<URL>()
+        for r in references where [.link, .frame].contains(r.kind) {
+            let said = [r.text].compactMap { $0 } + r.labels
+            if r.asksFirst || isRisky(r.url) { risky.insert(r.url) } else if said.contains(where: soundsRisky) { doubtful.insert(r.url) }
+            else if said.contains(where: { words(in: $0).contains { $0.count > 1 } }) { pages.insert(r.url) }
+        }
+        // Where "My holidays" leads to the same place as "Delete", that is the page about it, and a script does the rest. A "×" says nothing.
+        return risky.union(doubtful.subtracting(pages))
+    }
+
+    /// "Löschen" → "Loschen", "Çıkış" → "Cikis". In addresses, people often leave out the little marks.
+    static func plain(_ s: String) -> String {
+        guard s.utf8.contains(where: { $0 > 127 }) else { return s }
+        return String(s.folding(options: [.diacriticInsensitive, .widthInsensitive], locale: nil).flatMap { bare[$0] ?? [$0] })
+    }
+    private static let bare: [Character: [Character]] = ["ı": ["i"], "ł": ["l"], "Ł": ["L"], "ø": ["o"], "Ø": ["O"], "đ": ["d"], "Đ": ["D"], "ß": ["s", "s"], "æ": ["a", "e"]]
 
     /// "removeFromShare", "remove_from_share" → "remove", "from", "share"
     static func words(in name: String) -> [String] {
@@ -345,23 +381,67 @@ public final class SiteGrabber: @unchecked Sendable {
     }
 
     private static func isGrave(_ words: [String]) -> Bool {
-        words.contains(where: grave.contains) || zip(words, words.dropFirst()).contains { ["log", "sign"].contains($0) && ["out", "off"].contains($1) || $0 == "add" && ["to", "cart", "basket"].contains($1) }
+        // "Log me out", "fermer la session"
+        let close = words.filter { !["me", "la", "ma", "mi", "a", "minha"].contains($0) }
+        return words.contains(where: isGrave) || zip(close, close.dropFirst()).contains { ["log", "sign"].contains($0) && ["out", "off"].contains($1) || $0 == "add" && ["to", "cart", "basket"].contains($1) || pairs.contains($0 + " " + $1) }
     }
-    private static func list(_ s: String) -> Set<String> { Set(s.split(separator: " ").map(String.init)) }
+    private static func isGrave(_ word: String) -> Bool {
+        if grave.contains(word) { return true }
+        let length = word.utf8.count
+        if length > 8, stems.contains(where: { length > $0.utf8.count + 2 && word.hasSuffix($0) || length > $0.utf8.count + 3 && word.hasPrefix($0) }) { return true }
+        return word.count <= 10 && word.unicodeScalars.contains { $0.value > 0xE00 } && unspaced.contains(where: word.contains)
+    }
+    /// "how-to-delete-old-photos" is about it, while "delete-photo" does it. In many languages, the verb comes last: "Diese Nachricht wirklich löschen".
+    private static func isDoing(_ words: [String]) -> Bool {
+        if words.count > 2, ["how", "wie", "como", "come", "hoe", "jak", "как"].contains(words[0]) { return false }
+        return isGrave(words.count <= 3 ? words : Array(words.prefix(2)) + (words.count == 4 ? words.suffix(1) : []))
+    }
+    private static func list(_ s: String) -> Set<String> { Set(plain(s).lowercased().split(whereSeparator: \.isWhitespace).map(String.init)) }
     private static let programs = list("pl py rb cgi ashx axd fcgi dll")
     /// Takes something away, ends something or costs money.
-    private static let grave = list("delete deleteall remove removeall destroy cancel unfollow unsubscribe unlike unfriend unlink unpublish logout logoff signout signoff deactivate block unblock uninstall buy buynow checkout addtocart")
+    private static let grave = list("delete deleteall remove removeall destroy cancel unfollow unsubscribe unlike unfriend unlink unpublish logout logoff signout signoff deactivate block unblock uninstall buy buynow checkout addtocart" + foreign)
+    /// The same in other languages. Words that mean something harmless in another one aren't here, such as "wissen", with which the Dutch erase something.
+    private static let foreign = """
+
+        abmelden abmeldung ausloggen löschen loeschen lösche loesche entfernen entferne kündigen kuendigen kündige kuendige stornieren storniere annullieren abbestellen austragen abbrechen widerrufen verwerfen deaktivieren deinstallieren blockieren entfolgen
+        déconnexion déconnection déconnecter supprimer supprime suppr effacer efface annuler annule retirer enlever résilier désabonner désabonnement désinscrire désactiver désinstaller bloquer détruire
+        eliminar elimina borrar borra suprimir quitar cancelar cancela anular anula retirar desconectar desconectarse desconexión cerrarsesión desuscribir desuscribirse darsedebaja desactivar desinstalar bloquear
+        excluir apagar deletar encerrarsessão terminarsessão desinscrever descadastrar desativar
+        eliminare cancellare cancella rimuovere rimuovi annullare annulla disdire disdici disiscriversi disiscriviti disiscrivi disconnettere disconnetti disconnettersi disconnessione esci disattivare disattiva disinstallare disinstalla bloccare blocca
+        verwijderen verwijder uitloggen afmelden afmelding uitschrijven opzeggen annuleren annuleer deactiveren deactiveer deinstalleren blokkeren blokkeer
+        usuń usunąć skasuj skasować kasuj wyloguj wylogować wylogowanie anuluj anulować wypisz zablokuj dezaktywuj odinstaluj wyjdź
+        sil kaldır çıkar iptal iptalet çıkışyap oturumukapat engelle satınal
+        удалить удали стереть выйти отменить отписаться отказаться заблокировать деактивировать аннулировать расторгнуть уничтожить убрать udalit vyiti vyyti vyjti otmenit otpisatsya видалити вийти скасувати відписатися
+        smazat odstranit odhlásit odhlášení zrušit vymazat zmazat odhlásenie obriši izbriši odjava odjavi ukloni otkaži
+        radera avbryt avsluta avregistrera loggaut slet slett fjern afmeld avmeld annuller loggut logud poista peruuta kirjauduulos
+        törlés töröl kijelentkezés kilépés megszüntet leiratkozás șterge ștergere deconectare dezabonare anulează διαγραφή αποσύνδεση ακύρωση
+        hapus batalkan dangxuat xóa ลบ حذف مسح إلغاء מחק מחיקה התנתק התנתקות
+        """
+    private static let pairs: Set<String> = Set(["sitzung beenden", "session beenden", "log aus", "melde ab", "jetzt kaufen", "sofort kaufen", "zahlungspflichtig bestellen", "fermer session", "terminer session", "acheter maintenant", "cerrar sesión", "finalizar sesión", "de baja", "comprar ahora",
+        "terminar sessão", "encerrar sessão", "fechar sessão", "comprar agora", "chiudi sessione", "termina sessione", "acquista ora", "log uit", "meld af", "nu kopen", "kup teraz", "çıkış yap", "oturumu kapat", "oturum kapat", "hesabı kapat", "satın al", "hemen al",
+        "завершить сеанс", "купить сейчас", "logga ut", "ta bort", "log ud", "logg ut", "kirjaudu ulos", "đăng xuất", "log keluar", "تسجيل الخروج"].map { plain($0).lowercased() })
+    /// Also as a part of a longer word: "kontoloeschen", "deletemessage".
+    private static let stems = ["delete", "remove", "logout", "signout", "unsubscribe", "loeschen", "loschen", "entfernen", "abmelden", "kuendigen", "supprimer", "deconnexion", "eliminar", "borrar", "excluir", "verwijder", "uitloggen", "wyloguj"]
+    /// Here, words aren't told apart by spaces. Anything longer than a few characters is the title of something.
+    private static let unspaced = ["删除", "刪除", "删掉", "移除", "清除", "清空", "退出", "登出", "注销", "註銷", "取消", "退订", "退訂", "拉黑", "屏蔽", "封鎖", "卸载", "解除", "立即购买", "立即購買", "一键购买", "削除", "消去", "抹消", "取り消", "取消", "ログアウト", "ログオフ", "サインアウト", "退会", "解約",
+        "配信停止", "キャンセル", "アンインストール", "今すぐ購入", "로그아웃", "삭제", "탈퇴", "취소", "해지", "차단", "제거", "지우기", "바로구매", "즉시구매", "ออกจากระบบ", "ยกเลิก"].map { plain($0) }
+    /// Only if that is all there is to it. An exit can also be a door, and there are websites about buying a house.
+    private static let alone = list("exit quit salir sair quitter beenden çıkış выход вихід vyhod vykhod vihod wyjście ieșire keluar έξοδος خروج יציאה kaufen bestellen acheter comprar acquista kopen kup купить kupit")
+    /// What an order is called in an address, and what a search is.
+    private static let orders = list("action act do op operation cmd command task method func function mode aktion befehl accion acción ação azione actie akcja işlem действие"), searches = list("q s k query search keyword keywords term terms text find word wd suche recherche buscar busca cerca zoek szukaj ara")
     /// Changes something.
-    private static let mild = list("trash erase wipe purge terminate revoke ban kick restart reboot shutdown purchase like dislike vote upvote downvote follow star unstar pin unpin favorite favourite unfavorite bookmark flag mark clear empty reset restore rename move update edit set confirm accept approve reject decline deny send resend submit publish pay subscribe join leave enable disable activate redeem claim invite merge lock unlock grant extend renew refresh toggle hide unhide mute unmute snooze dismiss finish heartbeat ping poll")
+    private static let mild = list("trash erase wipe purge terminate revoke ban kick restart reboot shutdown purchase like dislike vote upvote downvote follow star unstar pin unpin favorite favourite unfavorite bookmark flag mark clear empty reset restore rename move update edit set confirm accept approve reject decline deny send resend submit publish pay subscribe join leave enable disable activate redeem claim invite merge lock unlock grant extend renew refresh toggle hide unhide mute unmute snooze dismiss finish heartbeat ping poll"
+        + " löschung loeschung kündigung kuendigung storno stornierung sperren leeren zurücksetzen zuruecksetzen bestätigen bestaetigen kaufen bestellen bezahlen suppression annulation résiliation désinscription vider confirmer acheter payer eliminación cancelación baja vaciar confirmar comprar pagar"
+        + " remover exclusão cancelamento esvaziar eliminazione cancellazione svuota conferma acquista compra verwijdering bevestigen kopen betalen usuwanie usunięcie potwierdź kup opłać silme onayla boşalt удаление отмена отписка подтвердить очистить купить оплатить udalenie otmena otpiska kupit koupit")
     /// As the name of a program, these do something. Otherwise they are as likely to be a place: "/share/12", "/order/12".
     private static let ambiguous = list("order share save post report comment reply rate register run start stop copy new create add insert book reserve")
 
     // MARK: - Sizes
 
     /// Asks for the sizes, a few at a time, once all pages have been read.
-    private func measure() async {
+    private func measure(except spared: Set<URL>) async {
         // One with "delete" in its address is listed, but not asked about.
-        let list = lock.withLock { found.filter { $0.size == nil && !Self.isRisky($0.url, asPage: GrabPlan.guess($0.url) == .either) }.prefix(2000) }
+        let list = lock.withLock { found.filter { $0.size == nil && !spared.contains($0.url) && !Self.isRisky($0.url, asPage: GrabPlan.guess($0.url) == .either) }.prefix(2000) }
         await withTaskGroup(of: Void.self) { group in
             for (n, f) in list.enumerated() {
                 if n >= 8 { await group.next() }

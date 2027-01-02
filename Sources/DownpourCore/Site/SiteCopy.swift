@@ -174,6 +174,8 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
             // Nothing can be below a file. Older versions of the app didn't see to that, so this is fetched once more, and gets another place.
             let files = Set(items.compactMap { $0.path?.lowercased() })
             for i in items.indices { if let path = items[i].path, Self.folders(of: path).contains(where: files.contains) { (items[i].path, items[i].size, items[i].isDone) = (nil, 0, false) } }
+            // Nor did they know how people sign out or delete something in other languages.
+            for i in items.indices.dropFirst() where !items[i].isDone && [.page, .unsure].contains(items[i].kind) && SiteGrabber.isRisky(items[i].url) { (items[i].isDone, items[i].tries) = (true, nil) }
             places = Dictionary(items.enumerated().map { ($1.url, $0) }, uniquingKeysWith: { a, _ in a })
             taken = Set(items.compactMap { $0.path?.lowercased() })
             folders = Set(taken.flatMap(Self.folders))
@@ -500,10 +502,11 @@ final class SiteCopy: DownloadJob, @unchecked Sendable {
     private static let readable: Set<String> = Set(Category.defaults.filter { ["pictures", "documents"].contains($0.id) }.flatMap(\.extensions))
 
     private func discover(_ references: [PageScan.Reference], from page: URL, depth: Int) {
+        let touchy = SiteGrabber.risky(references)
         lock.withLock {
             var known = Dictionary(items.map { ($0.kind, 1) }, uniquingKeysWith: +)
             for r in references where r.instead == nil && places[r.url] == nil && items.count < Self.mostItems {
-                if [.link, .frame].contains(r.kind), SiteGrabber.isRisky(r.url) { continue }
+                if [.link, .frame].contains(r.kind), touchy.contains(r.url) { continue }
                 let ext = r.url.pathExtension.lowercased()
                 var item = Item(url: r.url, kind: .other, depth: depth, from: page)
                 switch r.kind {
