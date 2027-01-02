@@ -202,16 +202,19 @@ final class FinderModel {
             return download([id], .atOnce)
         }
         guard count < 2 else { return }
-        if shift, let last = current, let a = shown.firstIndex(of: last), let b = shown.firstIndex(of: id) { list.tick(shown[min(a, b)...max(a, b)], list.ticked.contains(last)) }
-        else { list.tick([id], !list.ticked.contains(id)) }
+        if shift, let last = current, let a = shown.firstIndex(of: last), let b = shown.firstIndex(of: id) {
+            let between = Array(shown[min(a, b)...max(a, b)])
+            if list.ticked.contains(last) { tickAll(between) } else { list.tick(between, false) }
+        } else { list.tick([id], !list.ticked.contains(id)) }
         current = id
     }
 
     func setTicked(_ id: Int, _ on: Bool) { list.tick([id], on); current = id }
-    func tickAll() {
-        // What the user has removed from the list of downloads isn't theirs any more.
+    func tickAll() { tickAll(shown) }
+    /// Leaves out what the user has already. But what they have removed from the list of downloads isn't theirs any more.
+    private func tickAll(_ ids: [Int]) {
         list.setTaken(downloads.keys.filter { download(of: $0) == nil }, false)
-        list.tick(list.selectable(of: shown), true)
+        list.tick(list.selectable(of: ids), true)
     }
     func tickNone() { list.tick(shown, false) }
     var allAreTicked: Bool { !shown.isEmpty && list.ticked.isSuperset(of: list.selectable(of: shown)) }

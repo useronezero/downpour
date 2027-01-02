@@ -534,13 +534,16 @@ enum Snapshots {
         await check("and every file still has its own picture", pictures() == before, pictures().filter { before[$0.key] != $0.value }.map(\.key.absoluteString))
 
         // Many people click twice on everything. By the second time, the arrow is gone.
-        let line = table.convert(table.rect(ofRow: model.lines.firstIndex { $0.holds(1) }!), to: nil), arrow = NSPoint(x: line.maxX - 24, y: line.midY)
-        for n in 1...2 {
-            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] { NSApp.postEvent(NSEvent.mouseEvent(with: type, location: arrow, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: n, pressure: 1)!, atStart: false) }
+        func line(_ id: Int) -> NSRect { table.convert(table.rect(ofRow: model.lines.firstIndex { $0.holds(id) }!), to: nil) }
+        func click(_ p: NSPoint, _ count: Int = 1, _ flags: NSEvent.ModifierFlags = []) async {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] { NSApp.postEvent(NSEvent.mouseEvent(with: type, location: p, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: count, pressure: 1)!, atStart: false) }
             await wait(0.15)
         }
+        for n in 1...2 { await click(NSPoint(x: line(1).maxX - 24, y: line(1).midY), n) }
         await check("the second click on an arrow shows how far it is", app.windows.open.keys.contains { $0.hasPrefix("card-") }, Array(app.windows.open.keys))
         await check("together they are one download, and nothing is ticked for another", model.downloads.count == 1 && model.list.taken == [1] && model.list.ticked.isEmpty, (model.downloads.count, model.list.ticked))
+        await wait(0.6); await click(NSPoint(x: line(0).minX + 200, y: line(0).midY)); await click(NSPoint(x: line(2).minX + 200, y: line(2).midY), 1, .shift)
+        await check("Shift-click leaves out what is on its way between the two", model.list.ticked == [0, 2], model.list.ticked)
         app.center.remove(Array(model.downloads.values), deleteFiles: true)
         app.windows.open.filter { $0.key.hasPrefix("card-") }.values.forEach { $0.close() }
         window.close()
