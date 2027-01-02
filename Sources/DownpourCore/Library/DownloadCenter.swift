@@ -1152,9 +1152,11 @@ public final class DownloadCenter {
 
     /// Reorders the list, which is also the order the queue works in.
     public func move(_ ids: Set<UUID>, by offset: Int) {
-        let order = offset < 0 ? Array(downloads.indices) : downloads.indices.reversed()
+        let order = offset < 0 ? Array(downloads.indices) : downloads.indices.reversed(), step = offset < 0 ? -1 : 1
         for i in order where ids.contains(downloads[i].id) {
-            let j = i + offset
+            // Between those that wait in the same queue, there can be many others.
+            var j = i + step
+            while downloads.indices.contains(j), downloads[j].status != .queued || downloads[j].record.queue != downloads[i].record.queue { j += step }
             guard downloads.indices.contains(j), !ids.contains(downloads[j].id) else { continue }
             downloads.swapAt(i, j)
         }
