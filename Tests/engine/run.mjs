@@ -41,7 +41,7 @@ function run(name, args, { killAfterBytes, env } = {}) {
 }
 const sha = f => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
 const check = (ok, why) => { if (!ok) throw new Error(why); };
-const same = (r, want) => { check(r.result === 'finished', r.result + ' ' + (r.err ?? '')); check(sha(r.out) === want, 'CONTENT DIFFERS'); };
+const same = (r, want) => { check(r.result === 'finished', r.result + ' ' + (r.err ?? '')); check(sha(r.out) === want, r.note ? `not all of it, and it says so: “${r.note}”` : 'CONTENT DIFFERS, AND NOTHING WAS SAID'); };
 const until = async what => { for (const end = Date.now() + 30000 * slack; !what();) { check(Date.now() < end, `it never came to ${what}`); await new Promise(r => setTimeout(r, 10)); } };
 
 const tests = {

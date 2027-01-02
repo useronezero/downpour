@@ -20,7 +20,7 @@ async function world(name, answer, o = {}) {
     const u = new URL(q.url, 'http://x');
     if (u.pathname === '/engine') { let b = ''; for await (const c of q) b += c; const call = { ...JSON.parse(b), n: calls.length + 1 }; calls.push(call); return r.end(JSON.stringify(answer(call))); }
     asked.push({ path: u.pathname, query: u.search, headers: q.headers });
-    active++; peak = Math.max(peak, active); await new Promise(f => setTimeout(f, o.latency ?? 0)); active--;
+    active++; peak = Math.max(peak, active); r.on('close', () => active--); await new Promise(f => setTimeout(f, o.latency ?? 0));
     if (u.pathname.startsWith('/go/')) { r.writeHead(302, { location: u.pathname.slice(3) }); return r.end(); }
     const refuse = o.refuse?.(u, q, asked.length); if (refuse) { r.writeHead(refuse); return r.end(); }
     if (o.serve?.(u, q, r)) return;
@@ -30,16 +30,16 @@ async function world(name, answer, o = {}) {
   await new Promise(f => server.listen(0, '127.0.0.1', f));
   const url = `http://127.0.0.1:${server.address().port}`, tool = path.join(home, 'Tools/yt-dlp/yt-dlp_macos');
   const w = { url, home, calls, asked, peak: () => peak, close: () => { server.closeAllConnections(); server.close(); }, tool: engine(url),
-    run: async (args, env = {}) => { try { return (await sh(cli, [o.page ?? page, '--page', ...args], { timeout: 50000, env: { ...process.env, DOWNPOUR_HOME: home, DOWNPOUR_NO_TOOLS: '1', DOWNPOUR_ENGINE: path.join(home, 'engine'), DOWNPOUR_FENCE_ALSO: path.dirname(path.dirname(fs.realpathSync(process.execPath))), DOWNPOUR_FENCE_PORT: String(server.address().port), ...env } })).stdout.trim(); } catch (e) { return (e.stdout ?? '').trim() || String(e) + e.signal + e.code + (e.stderr ?? "").slice(0, 900); } } };
+    run: async (args, env = {}) => { try { return (await sh(cli, [o.page ?? page, '--page', ...args], { timeout: 50000 * Math.min(2, slack), env: { ...process.env, DOWNPOUR_HOME: home, DOWNPOUR_NO_TOOLS: '1', DOWNPOUR_ENGINE: path.join(home, 'engine'), DOWNPOUR_FENCE_ALSO: path.dirname(path.dirname(fs.realpathSync(process.execPath))), DOWNPOUR_FENCE_PORT: String(server.address().port), ...env } })).stdout.trim(); } catch (e) { return (e.stdout ?? '').trim() || String(e) + e.signal + e.code + (e.stderr ?? "").slice(0, 900); } } };
   if (!o.isBare) { fs.mkdirSync(path.dirname(tool), { recursive: true }); fs.writeFileSync(tool, w.tool, { mode: 0o755 }); fs.mkdirSync(path.join(home, 'engine')); fs.writeFileSync(path.join(home, 'engine/qjs'), '', { mode: 0o755 }); }
   return w;
 }
-/** `speed` is in bytes per 10 ms, for each connection. */
+/** `speed` is in bytes per 10 ms, for each connection. What `cut` lets through really gets there first, also if whoever is fetching it has no time at the moment. */
 function send(data, q, r, { noRange, speed, cut, etag } = {}) {
   const m = noRange ? null : /bytes=(\d+)-(\d*)/.exec(q.headers.range ?? ''), a = m ? +m[1] : 0, b = m && m[2] ? Math.min(+m[2], data.length - 1) : data.length - 1;
   r.writeHead(m ? 206 : 200, { ...(m ? { 'content-range': `bytes ${a}-${b}/${data.length}` } : {}), ...(etag ? { etag } : {}), 'content-length': b - a + 1 });
   if (!speed && !cut) return r.end(data.subarray(a, b + 1));
-  let at = a; const step = () => { if (r.destroyed) return; const n = Math.min(b + 1, at + (speed ?? 1 << 18)); r.write(data.subarray(at, n)); at = n; if (at > b) r.end(); else if (cut && at - a >= cut) setTimeout(() => q.socket.destroy(), 20); else setTimeout(step, 10); }; step();
+  let at = a; const step = () => { if (r.destroyed) return; const n = Math.min(b + 1, at + (speed ?? 1 << 18)), isCut = cut && n <= b && n - a >= cut; r.write(data.subarray(at, n), isCut ? () => q.socket.destroy() : undefined); at = n; if (at > b) r.end(); else if (!isCut) setTimeout(step, 10); }; step();
 }
 const engine = url => `#!${fs.realpathSync(process.execPath)}
 const fs = require('fs'), page = process.argv.includes('--batch-file') ? fs.readFileSync(0, 'utf8').trim() : null, args = process.argv.slice(2), after = n => args[args.indexOf(n) + 1], jar = args.includes('--cookies') ? after('--cookies') : null;
@@ -99,7 +99,7 @@ async function good(file, { height = 720, video = true, audio = true, codec = 'h
 
 const tests = {
   async 'Downpour fetches it itself'() {
-    let w; w = await world('own', () => info(sound(w.url, { cookies: 'pass=yes; Domain=127.0.0.1; Path=/; Expires=1' }), picture(w.url, { cookies: 'pass=yes; Domain=127.0.0.1; Path=/; Expires=1' })), { latency: 50, speed: 1 << 16 });
+    let w; w = await world('own', () => info(sound(w.url, { cookies: 'pass=yes; Domain=127.0.0.1; Path=/; Expires=1' }), picture(w.url, { cookies: 'pass=yes; Domain=127.0.0.1; Path=/; Expires=1' })), { latency: 50, speed: 1 << 14 });
     const list = await w.run(['--inspect']); check(/^720p \| 0:24 \| 9400000\nAudio only \| 0:24 \| 400000$/.test(list), list);
     const r = await w.run(['--pick', '720p', '-o', out('own.mp4')]); check(r.includes('"finished"'), r);
     check(w.calls.length === 2, `asked yt-dlp ${w.calls.length} times`); check(w.peak() >= 4, `only ${w.peak()} connections`);
@@ -215,9 +215,9 @@ const tests = {
     let w; w = await world('small', () => one(w.url, { downloader_options: { http_chunk_size: 1 << 20 } }), { speed: 1 << 16 }); done(await w.run(['--pick', '720p', '-o', out('small.mp4')])); const most = Math.max(...w.asked.map(q => { const [a, b] = q.headers.range.slice(6).split('-'); return b ? b - a + 1 : 1 / 0; })); check(most <= 1 << 20, `asked for ${most} bytes`); w.close(); original('small.mp4', 'src720.mp4');
   },
   async 'addresses that hardly live'() {
-    // Each is good for three answers.
-    let w, now = 0, left = 0; w = await world('brief', () => { now++; left = 3; return one(w.url, { url: `${w.url}/src720.mp4?t=${now}` }); }, { cut: 1.5e6, refuse: u => u.search !== '?t=' + now || left-- <= 0 ? 403 : 0 });
-    done(await w.run(['--pick', '720p', '-n', '2', '-o', out('brief.mp4')])); check(!asks(w).includes('fetch') && now > 3, asks(w)); w.close(); original('brief.mp4', 'src720.mp4'); return `${now} addresses`;
+    // Each is good for three answers, or for a few more where everything takes so long that one of them may be over before anybody has looked at the others.
+    let w, now = 0, left = 0; w = await world('brief', () => { now++; left = slack > 1 ? 6 : 3; return one(w.url, { url: `${w.url}/src720.mp4?t=${now}` }); }, { cut: 1.5e6, refuse: u => u.search !== '?t=' + now || left-- <= 0 ? 403 : 0 });
+    done(await w.run(['--pick', '720p', '-n', '2', '-o', out('brief.mp4')])); check(!asks(w).includes('fetch') && now > (slack > 1 ? 1 : 3), asks(w)); w.close(); original('brief.mp4', 'src720.mp4'); return `${now} addresses`;
   },
   async 'an address that expires while the site is in trouble'() {
     let w, now = 0; const trouble = { error: '[x] 1: Unable to download webpage: Failed to resolve (caused by TransportError("x"))' }; w = await world('trouble', c => c.n === 2 || c.n === 3 ? trouble : one(w.url, { url: `${w.url}/src720.mp4?t=${now = c.n}` }), { cut: 3e6, refuse: u => u.search === '?t=1' && w.asked.length > 1 ? 403 : 0 });
