@@ -242,12 +242,12 @@ final class ZipTests: XCTestCase {
 
     /// Serves an archive, picks some of it as the window does, and waits for the end.
     @MainActor
-    private func pick(from site: PageServer, with c: DownloadCenter, _ isWanted: (ZipIndex.Entry) -> Bool) async throws -> Download {
+    private func pick(from site: PageServer, with c: DownloadCenter, as name: String? = nil, _ isWanted: (ZipIndex.Entry) -> Bool) async throws -> Download {
         c.settings.folder = folder.appendingPathComponent("Downloads").path
         c.settings.sortByCategory = false
         let spec = RequestSpec(url: site.base.appendingPathComponent("all.zip")), index = try await ZipIndex.read(spec), d = c.add(.init(request: spec), provisional: true)
         c.begin(d)
-        c.confirm(d, picking: index.entries.filter(isWanted), folder: URL(fileURLWithPath: c.settings.folder), later: false)
+        c.confirm(d, picking: index.entries.filter(isWanted), name: name, folder: URL(fileURLWithPath: c.settings.folder), later: false)
         try await end(of: d)
         return d
     }
@@ -255,6 +255,21 @@ final class ZipTests: XCTestCase {
     private func end(of d: Download) async throws {
         let late = Date().addingTimeInterval(40)
         while d.status != .failed, d.status != .finished || d.record.ready != nil { guard Date() < late else { return XCTFail("timed out, \(d.status)") }; try await Task.sleep(for: .milliseconds(20)) }
+    }
+
+    /// The window has a field for the name, and it is there as well while somebody picks files.
+    @MainActor
+    func testAPickHasTheNameThatWasTyped() async throws {
+        _ = try archive()
+        let site = try PageServer(["/all.zip": .init(type: "application/zip", body: try Data(contentsOf: folder.appendingPathComponent("all.zip")))]), c = DownloadCenter(home: folder.appendingPathComponent("support"))
+        // The field begins with the name of the archive, and typing leaves its ending alone.
+        for (count, typed, name) in [(2, "all.zip", "all"), (2, "Lisbon with Eva.zip", "Lisbon with Eva"), (2, "Lisbon 12.2025", "Lisbon 12.2025"), (2, "Lisbon/Porto.ZIP", "Lisbon-Porto"), (2, " .zip", "all"),
+                                     (1, "all.zip", "readme.txt"), (1, "Lisbon with Eva.zip", "Lisbon with Eva.txt"), (1, "Lisbon 12.2025", "Lisbon 12.2025.txt"), (1, "Lisbon.md", "Lisbon.md"), (1, "", "readme.txt")] {
+            let d = try await pick(from: site, with: c, as: typed) { $0.path == "readme.txt" || count == 2 && $0.path == "empty" }
+            XCTAssertEqual(d.record.file.lastPathComponent, name, "\(count) as “\(typed)”")
+            XCTAssertEqual(try String(contentsOf: count == 2 ? d.record.file.appendingPathComponent("readme.txt") : d.record.file, encoding: .utf8), "hello")
+            try? FileManager.default.removeItem(at: d.record.file)
+        }
     }
 
     /// An app that nobody can start, with small text files where its links were, isn't what was in the archive.

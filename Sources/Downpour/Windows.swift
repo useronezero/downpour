@@ -221,7 +221,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
     func accept(_ d: Download, name: String, folder: URL, later: Bool, queue: String = Queue.main, picking: [ZipIndex.Entry]? = nil, files: [String]? = nil) {
         let isHere = d.status == .finished && picking == nil
         if isHere { saved.insert(d.id) }
-        if let picking { center.confirm(d, picking: picking, folder: folder, later: later, queue: queue) }
+        if let picking { center.confirm(d, picking: picking, name: name, folder: folder, later: later, queue: queue) }
         else { center.confirm(d, name: name, folder: folder, later: later, queue: queue, files: files) }
         guard !later, !isHere, center.settings.showProgressWindow, let w = open["card-\(d.id)"] as? FloatingPanel else { return closeCard(d) }
         w.title = d.record.name

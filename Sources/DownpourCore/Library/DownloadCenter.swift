@@ -336,18 +336,18 @@ public final class DownloadCenter {
     }
 
     /// The user only wants some of the files in a ZIP. What has arrived of the archive is of no use for that.
-    public func confirm(_ d: Download, picking entries: [ZipIndex.Entry], folder: URL, later: Bool, queue: String = Queue.main) {
+    /// - Parameter name: what the window says. Unless somebody has typed another there, that is the name of the archive.
+    public func confirm(_ d: Download, picking entries: [ZipIndex.Entry], name: String? = nil, folder: URL, later: Bool, queue: String = Queue.main) {
         guard !entries.isEmpty else { return }
         d.isProvisional = false
-        let old = d.record.part
+        let old = d.record.part, typed = name == d.record.name ? nil : name
         halt(d) { [self] in
             try? FileManager.default.removeItem(at: old)
             try? FileManager.default.removeItem(at: state(d))
             if let whole = d.record.ready { try? FileManager.default.removeItem(at: whole) }
             d.record.ready = nil
             d.record.replaces = nil
-            // One file goes by its own name, several into a folder named after the archive.
-            d.record.name = entries.count == 1 ? FileNaming.sanitize(entries[0].name) : (d.record.name as NSString).deletingPathExtension
+            d.record.name = self.name(of: entries, in: d.record.name, typed: typed)
             d.record.category = settings.category(for: d.record.name).id
             d.record.source = .zip(entries: entries)
             d.record.part = home.appendingPathComponent("Streams/\(d.id.uuidString)", isDirectory: true)
@@ -360,6 +360,16 @@ public final class DownloadCenter {
             if later { enqueue([d], to: queue) } else { begin(d) }
         }
         dirty = true
+    }
+
+    /// One file goes by its own name, several into a folder named after the archive. Or by what somebody has typed, but the “.zip” behind that is only what was there before.
+    private func name(of entries: [ZipIndex.Entry], in archive: String, typed: String?) -> String {
+        var new = (typed ?? "").trimmingCharacters(in: .whitespacesAndNewlines), folder = (archive as NSString).deletingPathExtension
+        if new.lowercased().hasSuffix(".zip") { new.removeLast(4) }
+        if entries.count == 1 { return FileNaming.sanitize(FileNaming.renaming(entries[0].name, to: new, types: settings.categories)) }
+        // “Tool.app.zip” has an app in it. A folder called “Tool.app” would be taken for that, and couldn’t be opened.
+        if folder.lowercased().hasSuffix(".app"), !entries.contains(where: { $0.path.hasPrefix("Contents/") }) { folder.removeLast(4) }
+        return new.allSatisfy { ". ".contains($0) } ? folder : FileNaming.sanitize(new.replacingOccurrences(of: "/", with: "-"))
     }
 
     /// Which disk something is on, or will be on once it exists.
