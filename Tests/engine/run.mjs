@@ -94,6 +94,34 @@ const tests = {
     const s = await serve({ size: 4 * MB, lazyRange: true, pause: { at: 2 * MB, for: 1e6, times: 1 } }), r = await run('pause3', [s.url + '/f.bin', '--stall', '1', '-n', '1']);
     same(r, s.sha()); check(s.stats.sent < 5 * MB && r.seconds < 20, `${s.stats.sent} bytes, ${r.seconds} s`); return `${all.join(', ')}, ${r.seconds.toFixed(1)}s`;
   },
+  /// It says neither how much it will be nor, in the end, that this was all. Whether that is missing only shows in what becomes of the connection.
+  async 'a stream that breaks off is fetched again'() {
+    const all = await Promise.all([['http', {}], ['https', { tls: true }], ['twice', { breaksOff: [2 * MB, 1 * MB] }], ['as it is about to end', { breaksOff: [4 * MB - 1] }], ['hardly begun', { breaksOff: [70000] }], ['and the next answer takes its time', { latency: [0, 3000] }]].map(async ([name, more], i) => {
+      const s = await serve({ size: 4 * MB, chunked: true, noRange: true, breaksOff: [2 * MB], ...more }), r = await run(`broken${i}`, [s.url + '/f.bin']);
+      same(r, s.sha()); check(r.note === '' && s.stats.log.length === (more.breaksOff?.length ?? 1) + 1, `${name}: “${r.note}” after ${s.stats.log.length} tries`); return `${name} ${r.seconds.toFixed(1)}s`;
+    }));
+    return all.join(', ');
+  },
+  async 'a stream that is whole stays as it is'() {
+    // What the server does, whether anybody can know that this was all (or whether that depends on who is quicker), and how often it is asked for the file at most.
+    const ways = [['chunked', {}, true], ['chunked, https', { tls: true }, true], ['HTTP/2', { h2: true }, true], ['tiny', { size: 10 }, true], ['under a limit', { size: 2 * MB }, true, 1, '-l', String(4 * MB)], ['one that never answers such questions', { heads: 'hang' }, true], ['says that it will hang up', { closes: true }, false],
+      ['hanging up is all it says', { chunked: 'not even' }, false], ['always hangs up', { sloppy: 'always' }, null], ['https, always hangs up', { sloppy: 'always', tls: true }, null], ['hangs up although all is well', { sloppy: true }, null, 2], ['the same, and has enough of questions', { sloppy: true, heads: 'refused' }, null, 2], ['a part without an end', { secretSize: true, noRange: false, chunked: false }, true], ['packed', { gzip: true }, true]];
+    const all = await Promise.all(ways.map(async ([name, more, isSure, tries = 1, ...args], i) => {
+      const s = await serve({ size: 3 * MB, chunked: true, noRange: true, ...more }), r = await run(`whole${i}`, [s.url + '/f.bin', ...args]);
+      same(r, s.sha()); check(isSure === null || isSure === (r.note === ''), `${name}: “${r.note}”`); if (!more.gzip) check(s.stats.log.length <= tries, `${name}: asked ${s.stats.log.length} times`); check(r.seconds < 8 * slack, `${name}: took ${r.seconds}`); return `${name} ${r.seconds.toFixed(1)}s`;
+    }));
+    return all.join(', ');
+  },
+  async 'a stream that breaks off, and never comes whole'() {
+    const begins = (r, s, count) => { check(r.result === 'finished', r.result); check(r.received === count && sha(r.out) === crypto.createHash('sha256').update(new Content(s.size ?? 4 * MB).slice(0, count)).digest('hex'), `${r.received} bytes, or others`); check(r.note, 'not a word about it'); };
+    // Always in the same place, then the link is dead, then there is a page in place of the file, and then nobody answers any more.
+    const a = await serve({ size: 4 * MB, chunked: true, noRange: true, breaksOff: [2 * MB, 2 * MB, 2 * MB] }), b = await serve({ size: 4 * MB, chunked: true, noRange: true, breaksOff: [2 * MB], once: 403 }), c = await serve({ size: 4 * MB, chunked: true, noRange: true, breaksOff: [2 * MB], once: 'page' });
+    const [x, y, z] = await Promise.all([a, b, c].map((s, i) => run(`never${i}`, [s.url + '/f.bin'])));
+    begins(x, {}, 2 * MB); check(a.stats.log.length === 2, `asked ${a.stats.log.length} times`); begins(y, {}, 2 * MB); begins(z, {}, 2 * MB); check(x.note !== y.note, 'after the same place twice, nobody can say more than that');
+    // The longest counts, whichever that was.
+    const d = await Promise.all([[3, 1], [1, 3]].map(n => serve({ size: 4 * MB, chunked: true, noRange: true, breaksOff: n.map(m => m * MB), once: 403, times: 2 }))), both = await Promise.all(d.map((s, i) => run(`longest${i}`, [s.url + '/f.bin'])));
+    both.forEach(r => begins(r, {}, 3 * MB)); return `${x.note} / ${y.note}`;
+  },
   async 'a link that only works once'() {
     const all = await Promise.all([['page', 10 * MB], [403, 10 * MB], ['hang', 10 * MB], ['page']].map(async ([once, perConn], i) => {
       const s = await serve({ size: 20 * MB, once, perConn }), r = await run(`once${i}`, [s.url + '/f.bin']);

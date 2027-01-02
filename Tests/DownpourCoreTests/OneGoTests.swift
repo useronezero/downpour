@@ -80,6 +80,33 @@ final class OneGoTests: XCTestCase {
         XCTAssertEqual(end, "finished"); XCTAssertEqual(try Data(contentsOf: part).count, body.count); XCTAssertTrue(try Data(contentsOf: part) == body)
     }
 
+    // MARK: - Was that all?
+
+    /// Everything has come, and the server is only being asked whether that was all. Whoever stops it in that moment keeps the file.
+    func testStoppedWhileTheEndIsInDoubt() async throws {
+        let server = try RawServer(size: 500_000), body = server.body, asked = expectation(description: "asked")
+        asked.assertForOverFulfill = false // macOS may ask again by itself
+        server.answer = { r in if r.head.hasPrefix("HEAD") { asked.fulfill(); return [] }; return [.say(Self.head(nil) + Self.chunk(body) + Data("0\r\n\r\n".utf8))] }
+        let run = Run(server.url, part, state)
+        await fulfillment(of: [asked], timeout: 20)
+        await run.stop()
+        XCTAssertEqual(run.job.snapshot().phase, .finished); XCTAssertNotNil(run.job.snapshot().note); XCTAssertTrue(got == body)
+    }
+
+    /// Whoever looks at the list later still sees that nobody could say whether it is whole. About files that are, there is nothing to say.
+    @MainActor func testTheRemarkStaysWithTheDownload() async throws {
+        let server = try RawServer(size: 300_000), body = server.body, c = DownloadCenter(home: folder.appendingPathComponent("support"))
+        c.settings.folder = folder.appendingPathComponent("Downloads").path
+        for isSure in [true, false] {
+            server.answer = { r in r.head.hasPrefix("HEAD") ? [Self.nothing] : [.say(Self.head(nil, isSure ? "" : "Connection: close\r\n") + Self.chunk(body) + Data("0\r\n\r\n".utf8))] + (isSure ? [] : [.hangUp]) }
+            let d = c.add(.init(request: RequestSpec(url: server.url)))
+            c.begin(d)
+            for _ in 0..<4000 where d.status != .finished || d.record.ready != nil { try await Task.sleep(for: .milliseconds(5)) }
+            XCTAssertEqual(d.status, .finished); XCTAssertTrue(try Data(contentsOf: d.record.file) == body); XCTAssertEqual(d.record.total, 300_000)
+            XCTAssertEqual(d.record.note == nil, isSure, d.record.note ?? "nothing")
+        }
+    }
+
     // MARK: - What is noted down
 
     /// Only its second answer shows that this server can't go on in the middle. Until then, something has been noted down that is of no use.
