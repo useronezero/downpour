@@ -384,8 +384,8 @@ final class SiteTests: XCTestCase {
 
     /// Nothing more comes, and nobody says so. That is noticed, but not when it is only the speed limit that holds something back.
     func testSilenceOnAPage() async throws {
-        // So large that most of it has to wait on the other side.
-        let site = try PageServer(["/": html("<img src=/stuck.png><video src=/film.mp4></video>"), "/stuck.png": file(500, "image/png"), "/film.mp4": file(20_000_000, "video/mp4")])
+        // What there is of the film comes at once, and then nothing. So as long as the limit holds it back, it looks just like silence.
+        let site = try PageServer(["/": html("<img src=/stuck.png><video src=/film.mp4></video>"), "/stuck.png": file(500, "image/png"), "/film.mp4": .init(type: "video/mp4", body: Data(count: 500_000), length: 20_000_000)])
         func count(_ path: String) -> Int { site.requests.filter { $0 == path }.count }
         nonisolated(unsafe) var isStuck = true
         site.instead = { path, _ in if path == "/stuck.png", isStuck { isStuck = false; return .init(type: "image/png", body: Data(count: 100), length: 500) }; return nil }
