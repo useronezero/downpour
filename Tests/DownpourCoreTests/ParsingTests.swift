@@ -22,12 +22,37 @@ final class ParsingTests: XCTestCase {
         for (header, expected) in cases { XCTAssertEqual(FileNaming.dispositionName(header), expected, header) }
     }
 
+    /// Programs that were written long ago, or with a little too much care.
+    func testNamesAsServersSendThem() {
+        /// The way a header arrives that isn't written in UTF-8.
+        func raw(_ s: String, _ set: CFStringEncodings) -> String { String(data: s.data(using: .init(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(set.rawValue))))!, encoding: .isoLatin1)! }
+        let cases: [(String, String?)] = [
+            // Quotes that nobody meant to be in the name.
+            ("attachment; filename='rain.zip'", "rain.zip"), (#"attachment; filename=\"rain.zip\""#, "rain.zip"), (#"attachment; filename="\"rain.zip\"""#, "rain.zip"), ("attachment; filename=“rain.zip”", "rain.zip"), ("attachment; filename=\"Rock 'n' Roll.mp3\"", "Rock 'n' Roll.mp3"),
+            // Nothing where the better name should be.
+            ("attachment; filename*=UTF-8''; filename=\"rain.zip\"", "rain.zip"),
+            // Other character sets, as long as they are named.
+            ("attachment; filename*=GBK''%D3%EA.zip", "雨.zip"), ("attachment; filename*=Shift_JIS''%89J.zip", "雨.zip"), ("attachment; filename*=windows-1251''%D4%E0%E9%EB.zip", "Файл.zip"), ("attachment; filename*=ISO-8859-1''caf%E9.zip", "café.zip"), ("attachment; filename*=ISO-8859-1''Don%92t.zip", "Don’t.zip"), ("attachment; filename*=GB2312''%87%E5.zip", "囧.zip"), ("attachment; filename*=Shift_JIS''%87%8A.zip", "㈱.zip"),
+            // As in mails, where a long name comes in several pieces.
+            ("attachment; filename=\"=?UTF-8?B?6Zuo?= =?UTF-8?B?LnppcA==?=\"", "雨.zip"), ("attachment; filename=\"=?GB2312?B?0+o=?=.zip\"", "雨.zip"), ("attachment; filename=\"=?utf-8?Q?Rain=20songs_2.zip?=\"", "Rain songs 2.zip"), ("attachment; filename=\"=?broken\"", "=?broken"),
+            (#"attachment; filename="100%+1.zip""#, "100%+1.zip"), (#"attachment; filename="caf%E9.zip""#, "caf%E9.zip"),
+        ]
+        for (header, expected) in cases { XCTAssertEqual(FileNaming.dispositionName(header), expected, header) }
+        XCTAssertNotNil(FileNaming.dispositionName(String(data: "attachment; filename=\"caf\u{E9}.zip\"".data(using: .windowsCP1252)!, encoding: .isoLatin1)!)?.range(of: #"^caf.\.zip$"#, options: .regularExpression))
+        // A slash can be punctuation, or a folder on the server.
+        for (said, name) in [("Invoice 12/2025", "Invoice 12-2025.pdf"), ("INV/2024-25/0012.pdf", "2024-25-0012.pdf"), ("2026/05/rain.pdf", "rain.pdf"), ("../../etc/12.pdf", "12.pdf")] { XCTAssertEqual(FileNaming.name(disposition: said, url: URL(string: "https://x.com/get")!, mime: "application/pdf"), name) }
+        // Which language it is can only be guessed, and with a few letters that goes wrong now and then. But the rest of the name is as it was.
+        for (name, set) in [("中文资料.rar", CFStringEncodings.GB_18030_2000), ("機能表ソ.rar", .dosJapanese), ("사용설명서.rar", .dosKorean), ("Инструкция.rar", .windowsCyrillic)] {
+            let made = FileNaming.dispositionName(raw("attachment; filename=\"\(name)\"", set)) ?? ""; XCTAssertTrue(made.hasSuffix(".rar") && made.count > 4, made)
+        }
+    }
+
     func testDangerousNames() {
         XCTAssertEqual(FileNaming.sanitize("../../etc/passwd"), "passwd")
         XCTAssertEqual(FileNaming.sanitize(#"C:\Users\me\file.txt"#), "file.txt")
         XCTAssertEqual(FileNaming.sanitize(".bashrc"), "bashrc")
         XCTAssertEqual(FileNaming.sanitize(".."), "download")
-        XCTAssertEqual(FileNaming.sanitize("a:b\n.txt"), "a_b_.txt")
+        XCTAssertEqual(FileNaming.sanitize("a:b\n.txt"), "a_b_.txt"); XCTAssertEqual(FileNaming.sanitize("a\u{92}b\u{7F}.txt\n"), "a_b_.txt")
         XCTAssertFalse(FileNaming.sanitize("exe.\u{202E}gpj").unicodeScalars.contains("\u{202E}"))
         let long = FileNaming.sanitize(String(repeating: "é", count: 400) + ".mp4")
         XCTAssertLessThanOrEqual(long.utf8.count, 220)
@@ -71,6 +96,17 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(name("%E9%2F..%2F..%2Fetc%2Fpasswd"), "passwd")
     }
 
+    func testEndingsThatDontSayWhatTheFileIs() {
+        func name(_ s: String, _ mime: String?) -> String { FileNaming.name(disposition: nil, url: URL(string: "https://x.com/" + s)!, mime: mime) }
+        // It only opens with an ending that somebody knows.
+        for (s, mime, full) in [("Rain.2026.1080p", "video/mp4", "Rain.2026.1080p.mp4"), ("Meeting.Notes", "application/pdf", "Meeting.Notes.pdf"), ("rain-12.html", "application/pdf", "rain-12.pdf"), ("get.cfm?id=3", "application/pdf", "get.pdf"), ("Vol.%202.", "application/zip", "Vol. 2.zip"),
+                                // These are fine, and so is what nobody here has heard of.
+                                ("film.MKV", "video/mp4", "film.MKV"), ("song.mpga", "audio/mpeg", "song.mpga"), ("rain.htm", "text/html", "rain.htm"), ("rain.html", "text/plain", "rain.html"), ("rain.html", "application/octet-stream", "rain.html"), ("model.gguf", "application/zip", "model.gguf"), ("theme.skin", "application/zip", "theme.skin"), ("README", nil, "README"),
+                                // What a server has for itself behind a name, and a line that ends in the middle of the address.
+                                ("rain.zip;jsessionid=0A1B", "application/zip", "rain.zip"), ("photo.jpg;width=640;height=480", "image/jpeg", "photo.jpg"), ("Rain;songs=1", nil, "Rain;songs=1"), ("rain.zip%0A", "application/zip", "rain.zip")] as [(String, String?, String)] { XCTAssertEqual(name(s, mime), full) }
+        XCTAssertEqual(ContentFinder.kind(of: URL(string: "https://x.com/rain.zip;jsessionid=0A1B")!), .archive); XCTAssertEqual(copied("https://x.com/rain.zip;jsessionid=0A1B"), 1)
+        for (mime, ending) in [("application/x-rar", "rar"), ("application/x-gtar", "tar"), ("video/matroska", "mkv"), ("audio/x-flac", "flac"), ("application/x-debian-package", "deb")] { XCTAssertEqual(name("get/12", mime), "12." + ending) }
+    }
     private func copied(_ text: String) -> Int { Links.copied(text: text, html: nil, settings: Settings(), desk: ServiceDesk()).count }
 
     /// Nobody has to know that the end of a name says what kind of file it is.
