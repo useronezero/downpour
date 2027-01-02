@@ -43,6 +43,78 @@ final class QueueTests: XCTestCase {
     /// Long enough for everything that looks around every second.
     private func moment() async throws { try await Task.sleep(for: .milliseconds(1300)) }
 
+    // MARK: What can't go on later
+
+    /// Some servers only send a file from the beginning. To stop it in the middle would mean to fetch all of it again, every night anew.
+    func testWhatWouldHaveToBeginAgainRunsToItsEnd() async throws {
+        let whole = try serving(1_600_000, sendsAll: true), steady = try serving(4_000_000, speed: 50_000)
+        now = at(2, 6, 50)
+        var c = center { $0.queues[0].schedule.isOn = true; $0.queues[0].maxActive = 2 } // until seven
+        for isByHand in [true, false] {
+            let one = add(c, whole)[0], others = add(c, steady, 2)
+            whole.speed = 200_000
+            c.enqueue([one] + others); c.startQueue()
+            try await wait("both") { one.isAllOrNothing && one.received > 50_000 && others[0].resumable == true }
+            if isByHand { c.stopQueue() } else { now = at(2, 7, 1); try await wait("the stop time") { !c.isRunning(queue: Queue.main) } }
+            XCTAssertTrue([.running, .finished].contains(one.status), "\(one.status)")
+            XCTAssertEqual(others.map(\.status), [.queued, .queued])
+            whole.speed = 0
+            try await wait("the end of it") { one.status == .finished && one.record.ready == nil }
+            XCTAssertEqual(try Data(contentsOf: one.record.file), whole.body)
+            XCTAssertTrue(c.active.isEmpty && !c.isRunning(queue: Queue.main), "something new has begun")
+            c.remove(others, deleteFiles: false)
+        }
+        // If Downpour is closed before that, all of it is lost anyway. So it begins again when its queue does.
+        let one = add(c, whole)[0]
+        whole.speed = 200_000
+        c.enqueue([one]); c.startQueue()
+        try await wait("the last one") { one.isAllOrNothing && one.received > 50_000 }
+        c.stopQueue()
+        XCTAssertTrue(one.isRunning)
+        c = await reopened(c)
+        XCTAssertTrue(c[one.id]?.status == .queued && c.runningQueues.isEmpty)
+    }
+
+    /// The data limit stops everything, because more may cost money. But what would never get through under it doesn't use it up again and again.
+    func testWhatIsLargerThanTheDataLimit() async throws {
+        let whole = try serving(6_000_000, speed: 1_000_000, sendsAll: true), small = try serving(900_000, speed: 40_000, sendsAll: true), steady = try serving(3_000_000, speed: 40_000)
+        let c = center { $0.quota.isOn = true; $0.quota.bytes = 1_000_000; $0.queues[0].after = .shutDown }
+        var failed: [UUID] = [], goodbye: WhenDone?
+        c.onFailed = { d, _ in failed.append(d.id) }
+        c.onAllDone = { goodbye = $0 }
+        let large = add(c, whole)[0], little = add(c, small)[0], other = add(c, steady)[0]
+        [little, other].forEach(c.begin)
+        try await wait("the small ones") { little.isAllOrNothing && other.resumable == true }
+        c.enqueue([large]); c.startQueue()
+        try await wait("the limit") { c.dataLimitUntil != nil && c.active.isEmpty && large.status == .failed }
+        XCTAssertTrue(large.record.error?.message.contains("larger than your data limit") == true, "\(String(describing: large.record.error))")
+        XCTAssertEqual(failed, [large.id])
+        XCTAssertTrue([little, other].allSatisfy { $0.status == .paused && $0.record.waitsForData }, "these go on by themselves")
+        // There is nothing left to do in this queue, and no reason to wait for the end of the limit to say so.
+        try await wait("the end of the queue") { !c.isRunning(queue: Queue.main) }
+        c.liftDataLimit()
+        XCTAssertEqual([large, little, other].map(\.status), [.failed, .running, .running])
+        XCTAssertNil(goodbye, "others were only held back")
+        c.settings.quota.bytes = 100_000_000
+        (small.speed, steady.speed) = (0, 0)
+        try await wait("the others") { goodbye == .shutDown }
+        XCTAssertTrue([little, other].allSatisfy { $0.status == .finished })
+        // With a higher limit, it can get through.
+        whole.speed = 0
+        c.resumeAll()
+        try await wait("the large one") { large.status == .finished && large.record.ready == nil }
+        XCTAssertEqual(try Data(contentsOf: large.record.file), whole.body)
+
+        // Not every server says how much there is to come.
+        let silent = try RawServer(size: 8_000_000), d = c.add(.init(request: RequestSpec(url: silent.url)))
+        silent.speed = 1_000_000
+        silent.answer = { r in [.say(Data("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".utf8))] + r.chunks }
+        c.liftDataLimit(); c.settings.quota.bytes = 300_000
+        c.begin(d)
+        try await wait("the limit") { d.status == .failed }
+        XCTAssertTrue(d.record.error?.message.contains("larger than your data limit") == true, "\(String(describing: d.record.error))")
+    }
+
     // MARK: The order
 
     func testMovingWithinAQueue() throws {

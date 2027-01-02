@@ -1023,20 +1023,25 @@ public final class DownloadCenter {
         advance(id)
     }
 
+    /// Nothing new begins. What would have to begin again runs to its end, or a file that takes longer than the queue has time would never arrive.
     public func stopQueue(_ id: String = Queue.main) {
         if runningQueues.remove(id) != nil { hasEnded = false }
         batches.removeAll { $0.queue == id }
-        for d in downloads where d.isRunning && d.record.inQueue && d.record.queue == id { halt(d, leaving: .queued) {} }
+        for d in downloads where d.isRunning && d.record.inQueue && d.record.queue == id {
+            // Before anything has come, nothing is lost.
+            if d.isAllOrNothing, d.live.received > 0 { continue }
+            halt(d, leaving: .queued) {}
+        }
     }
 
     private func advance(_ id: String) {
-        guard runningQueues.contains(id), dataLimitUntil == nil else { return }
+        guard runningQueues.contains(id) else { return }
         let queue = settings.queue(id), now = Date()
         // The others don't have to wait for one that gets nowhere.
         var running = downloads.filter { $0.isRunning && !$0.isStuck && $0.record.inQueue && $0.record.queue == id }.count
         var isWaiting = checking[id, default: 0] > 0
         for d in waiting(in: id) where d.job == nil && d.status == .queued {
-            if let time = d.record.notBefore, time > now { isWaiting = true; continue }
+            if dataLimitUntil != nil || d.record.notBefore ?? .distantPast > now { isWaiting = true; continue }
             guard running < queue.maxActive else { return }
             busyQueues.insert(id)
             leaveBatch([d])
@@ -1152,10 +1157,18 @@ public final class DownloadCenter {
             // One that has everything only needs a moment to finish.
             if case .processing = d.live.phase { continue }
             if let total = d.live.total, d.live.totalIsExact, d.live.received >= total { continue }
+            let status = d.record.inQueue ? Record.Status.queued : .paused
+            if d.isAllOrNothing, isTooLarge(d) { halt(d, leaving: status) { [self] in failed(d, Self.tooLarge) }; continue }
             d.record.waitsForData = true
-            halt(d, leaving: d.record.inQueue ? .queued : .paused) {}
+            halt(d, leaving: status) {}
         }
     }
+
+    /// The server only sends it from the beginning, and the data limit ends before it does. So it would use all of that up again and again.
+    private func isTooLarge(_ d: Download) -> Bool {
+        settings.quota.isOn && d.resumable == false && (d.total.map { $0 > settings.quota.bytes } ?? (d.received >= settings.quota.bytes))
+    }
+    private static let tooLarge = DownloadError.unsupported("This file is larger than your data limit, and the server only sends it from the beginning. Raise the limit in Settings > Speed, then try again.")
 
     /// The period is over, or the user doesn't want to wait.
     public func liftDataLimit(startingAgain: Bool = true) {
