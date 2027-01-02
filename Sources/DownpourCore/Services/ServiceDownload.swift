@@ -130,6 +130,7 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
         var note = note
         // Addresses don't last, and are nobody else's business.
         for i in note.files.indices { note.files[i].address = nil }
+        for i in (note.all ?? []).indices { note.all![i].address = nil }
         try? JSONEncoder().encode(note).write(to: noteFile, options: .atomic)
         // The password of a link can be in there.
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: noteFile.path)

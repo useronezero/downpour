@@ -638,6 +638,18 @@ final class ServiceTroubleTests: XCTestCase {
         XCTAssertEqual(service.calls.last { $0.hasPrefix("open") }, "open \(link.absoluteString) sesame")
     }
 
+    /// Whoever has the address of a file at a service can fetch it, so none of them is written down.
+    func testAddressesAreNotWrittenDown() async throws {
+        let body = Self.noise(400_000, 1), server = try FlexServer { FlexServer.file(body, $0, speed: 50_000) }, c = try await center()
+        let all = (1...3).map { RemoteFile(id: "\($0)", path: "Rain/\($0).bin", size: 400_000, address: DirectAddress(url: server.url("/secret/\($0)"))) }
+        service.toTorrent = { _ in .ready(ticket: "t1", Array(all.prefix(2)), of: all) }
+        let d = c.add(.init(request: RequestSpec(url: magnet))); c.begin(d)
+        try await until { d.live.received > 0 }
+        let note = try String(contentsOf: d.record.part.appendingPathComponent("service.json"), encoding: .utf8)
+        XCTAssertTrue(note.contains("3.bin"), note); XCTAssertFalse(note.contains("secret"), note)
+        await withCheckedContinuation { done in c.shutDown { done.resume() } }
+    }
+
     /// The service calls a torrent finished, but has fewer links than files. What there is arrives, and the user hears about the rest.
     func testFilesThatAServiceDoesNotHave() async throws {
         let body = Self.noise(50_000, 1), server = try FlexServer { FlexServer.file(body, $0) }, before = Int(Date().timeIntervalSince1970) - 100
