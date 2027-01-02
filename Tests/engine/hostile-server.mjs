@@ -60,6 +60,8 @@ export function serve(o) {
   let served = 0;
 
   const handle = async (req, res) => {
+    // Somebody wants to know whether the connection is still there.
+    if (req.method === 'HEAD') { stats.heads = (stats.heads ?? 0) + 1; if (o.heads === 'hang') return; if (o.heads === 'refused') return req.socket.destroy(); res.writeHead(404, { 'content-length': 0 }); return res.end(() => { if (o.sloppy === 'always') req.socket.end(); }); }
     const number = ++stats.requests;
     stats.headers.push(req.headers); stats.times.push(Date.now() - born);
     if (o.closes) res.shouldKeepAlive = false;
@@ -78,7 +80,8 @@ export function serve(o) {
     }
     // As if the router were starting again: nobody gets through to it.
     if (o.away && Date.now() - born > o.away.after && Date.now() - born < o.away.until) { stats.refused++; return req.socket.destroy(); }
-    if (o.latency) await new Promise(r => setTimeout(r, o.latency));
+    const latency = Array.isArray(o.latency) ? o.latency[number - 1] : o.latency; // for everybody, or one after the other
+    if (latency) await new Promise(r => setTimeout(r, latency));
     if (!o.h2 && isOwn(req)) {
       stats.own++;
       if (o.own === 'reset') return req.socket.destroy();
@@ -116,7 +119,7 @@ export function serve(o) {
     if (o.status) { res.writeHead(o.status); return res.end('nope'); }
 
     if (o.sleepy && number % o.sleepy === 0) { stats.slept = (stats.slept ?? 0) + 1; return; } // no answer, ever
-    if (o.once && served) {
+    if (o.once && served >= (o.times ?? 1)) {
       stats.refused++;
       if (o.once === 'hang') return;
       res.writeHead(o.once === 'page' ? 200 : o.once, { 'content-type': 'text/html' });
@@ -145,6 +148,14 @@ export function serve(o) {
       return res.end(body);
     }
 
+    // The same, but it also gives out parts, which are those of the packed file.
+    if (o.packed) {
+      const a = range ? +range[1] : 0, b = range?.[2] ? Math.min(o.packed.length, +range[2] + 1) : o.packed.length;
+      stats.log.push([a, b]);
+      res.writeHead(range ? 206 : 200, { ...headers, 'content-encoding': o.encoding ?? 'gzip', 'accept-ranges': 'bytes', 'content-length': b - a, ...(range ? { 'content-range': `bytes ${a}-${b - 1}/${o.packed.length}` } : {}) });
+      return res.end(o.packed.subarray(a, b));
+    }
+
     let start = 0, end = file.size, status = 200;
     const ignore = o.noRange || (o.lazyRange && range && range[1] === '0' && !range[2]);
     if (range && !ignore) {
@@ -157,6 +168,7 @@ export function serve(o) {
     }
     if (!o.noRange) headers['accept-ranges'] = 'bytes';
     if (!o.chunked) headers['content-length'] = end - start;
+    if (o.chunked === 'not even') res.removeHeader('transfer-encoding'); // it is over when the connection is
     res.writeHead(status, headers);
 
     stats.active++;
@@ -183,17 +195,23 @@ export function serve(o) {
       return more(rest);
     }
     const slice = speed ? Math.max(1024, Math.round(speed / 50)) : 1 << 18;
+    let hasPaused = false;
     const pump = () => {
       while (!done && pos < end) {
+        // Nothing comes for a while, and then it goes on.
+        if (o.pause && !hasPaused && pos - start >= o.pause.at && (stats.pauses ?? 0) < (o.pause.times ?? Infinity)) { hasPaused = true; stats.pauses = (stats.pauses ?? 0) + 1; return setTimeout(pump, o.pause.for); }
         if (pos - start >= budget) { stats.dropped++; finish(); return req.socket.destroy(); }
+        // It hangs up as if it were done, and only leaves out the word that says so.
+        if (o.breaksOff && pos - start >= o.breaksOff[mine] && pos < end) { stats.dropped++; finish(); return req.socket.end(); }
         if (o.cut && pos >= o.cut[0]) { o.cut = o.cut.slice(1); stats.dropped++; finish(); return req.socket.destroy(); }
-        const n = Math.min(slice, end - pos);
+        const n = Math.min(slice, end - pos, o.breaksOff?.[mine] > pos - start ? o.breaksOff[mine] - (pos - start) : Infinity);
         const ok = res.write(file.slice(pos, pos + n));
         pos += n; stats.sent += n;
         if (pos >= end) break; // with the last byte, it is over, and somebody else can have the place
         if (speed) return setTimeout(pump, 1000 * n / speed);
         if (!ok) return res.once('drain', pump);
       }
+      if (!done && o.sloppy) return res.end(() => req.socket.end()); // all of it, and then it hangs up without having said that it would
       if (!done) res.end();
     };
     pump();

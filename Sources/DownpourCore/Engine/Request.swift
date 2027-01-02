@@ -145,6 +145,16 @@ public struct RequestSpec: Codable, Equatable, Sendable {
         return URLCredential(user: login.user, password: password, persistence: .forSession)
     }
 
+    /// What to tell macOS when somebody wants to know who is asking.
+    func reply(to challenge: URLAuthenticationChallenge) -> (URLSession.AuthChallengeDisposition, URLCredential?) {
+        if let login = answer(to: challenge) { return (.useCredential, login) }
+        // Windows servers offer Kerberos first, and a name and a password after that. Unless it is turned down, macOS never gets that far. Whoever hasn't given a name may
+        // well be known there by other means.
+        let space = challenge.protectionSpace
+        if space.authenticationMethod == NSURLAuthenticationMethodNegotiate, !space.isProxy(), logins.contains(where: { $0.site == Site(space) && $0.password != nil }) { return (.rejectProtectionSpace, nil) }
+        return (.performDefaultHandling, nil)
+    }
+
     /// The same visitor asking for something else. What was meant for one server is of no concern to another.
     /// Cookies and logins can stay, because each knows where it belongs.
     public func aimed(at other: URL, from page: URL? = nil) -> RequestSpec {

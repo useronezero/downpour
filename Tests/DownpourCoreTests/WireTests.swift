@@ -968,7 +968,7 @@ final class RawServer: @unchecked Sendable {
             var a = 0, b = body.count - 1
             if let r = head.range(of: #"bytes=\d+-\d*"#, options: .regularExpression) {
                 let p = head[r].dropFirst(6).split(separator: "-", omittingEmptySubsequences: false)
-                a = Int(p[0])!; b = Int(p[1]) ?? b
+                a = Int(p[0])!; b = min(b, Int(p[1]) ?? b)
             }
             let r = lock.withLock { () -> Request in let r = Request(number: self.log.count + 1, guest: guest, head: head, range: a..<b + 1, size: self.body.count, body: self.body[a...b]); self.log.append(r); return r }
             follow(answer(r)[...], c, guest)

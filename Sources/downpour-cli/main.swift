@@ -20,6 +20,7 @@ func flag(_ name: String) -> Bool {
 var options = EngineOptions()
 if let n = option("-n").flatMap(Int.init) { options.connections = n }
 if let n = option("--stall").flatMap(Double.init) { options.stallTimeout = n }
+if let n = option("--pause").flatMap(Double.init) { options.longestPause = n }
 if let n = option("--attempts").flatMap(Int.init) { options.maxAttempts = n }
 if let n = option("--patience").flatMap(Double.init) { options.patience = n }
 let limit = option("-l").flatMap(Int64.init) ?? 0
