@@ -41,7 +41,7 @@ final class MissingDiskTests: XCTestCase {
         c.startWorking()
         return c
     }
-    private func add(_ c: DownloadCenter, _ server: MiniServer, _ count: Int) -> [Download] { c.add((1...count).map { .init(request: RequestSpec(url: server.url), name: "\($0).zip") }) }
+    private func add(_ c: DownloadCenter, _ server: MiniServer, _ count: Int) -> [Download] { c.add((0..<count).map { .init(request: RequestSpec(url: server.url), name: "\($0 + 1).zip") }) }
     private func isDone(_ d: Download) -> Bool { d.status == .finished && d.record.ready == nil }
     private func wait(_ what: String, _ seconds: Double = 60, until done: () -> Bool) async throws {
         let end = Date().addingTimeInterval(seconds)
@@ -62,9 +62,6 @@ final class MissingDiskTests: XCTestCase {
         XCTAssertEqual(list.map(\.status), Array(repeating: .queued, count: 5))
         XCTAssertEqual(problems, [])
         XCTAssertEqual(goodbyes, 0)
-        // Nobody has to stay awake for that all night.
-        c.longestCut = 0.5
-        XCTAssertFalse(c.isBusy)
         XCTAssertTrue(connect())
         server.speed = 0
         try await wait("all of them") { list.allSatisfy { isDone($0) || $0.status == .failed } }
@@ -72,6 +69,55 @@ final class MissingDiskTests: XCTestCase {
         for d in list where isDone(d) { XCTAssertEqual(try Data(contentsOf: d.record.file), server.body) }
         XCTAssertEqual(problems, [])
         try await wait("the goodbye", 10) { goodbyes == 1 }
+    }
+
+    /// Nobody connects that disk. The others have arrived, so after a while the queue is through, and what was to follow does.
+    func testAQueueDoesNotWaitForADiskForEver() async throws {
+        let server = try MiniServer(size: 1000), away = "/Volumes/\(UUID().uuidString)/Downloads"
+        /// How many are for this Mac, and how many for that disk.
+        for (here, there) in [(4, 1), (0, 3)] {
+            let c = center { $0.settings.queues[0].after = .shutDown; $0.longestCut = 1 }, list = add(c, server, here) + c.add((0..<there).map { .init(request: RequestSpec(url: server.url), name: "far \($0).zip", folder: URL(fileURLWithPath: away)) })
+            var goodbyes = 0, messages: [(arrived: Int, failed: Int)] = []
+            c.onAllDone = { _ in goodbyes += 1 }
+            c.onBatchDone = { arrived, failed, _ in messages.append((arrived.count, failed.count)) }
+            c.onFailed = { [unowned c] d, _ in XCTAssertTrue(c.isInBatch(d), "one message is enough") }
+            c.enqueue(list); c.startQueue()
+            try await wait("the goodbye", 30) { goodbyes == 1 }
+            XCTAssertFalse(c.isRunning(queue: Queue.main))
+            XCTAssertEqual(messages.map(\.arrived), [here]); XCTAssertEqual(messages.map(\.failed), [there])
+            XCTAssertTrue(list.suffix(there).allSatisfy { $0.status == .failed && $0.missingDisk != nil && $0.record.error?.message.contains("isn’t connected") == true })
+            await withCheckedContinuation { done in c.shutDown { done.resume() } }
+            try FileManager.default.removeItem(at: home.appendingPathComponent("support"))
+        }
+    }
+
+    /// The same, but then it is there after all. Many take their turns again.
+    func testADiskThatIsConnectedAfterTheEnd() async throws {
+        var now = Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: 2, hour: 3))!, goodbyes = 0
+        let server = try MiniServer(size: 1000), c = center { c in
+            (c.settings.queues[0].maxActive, c.settings.queues[0].after, c.longestCut) = (2, .shutDown, 0.5)
+            c.settings.queues.append(Queue(id: "night", name: "Night"))
+            (c.settings.queues[1].schedule.isOn, c.settings.queues[1].schedule.start, c.settings.queues[1].schedule.stop) = (true, 2 * 60, 7 * 60)
+            c.clock = { now }
+        }
+        let list = add(c, server, 5), night = add(c, server, 2)
+        c.onAllDone = { _ in goodbyes += 1 }
+        XCTAssertTrue(disconnect())
+        c.enqueue(list); c.startQueue(); c.enqueue(night, to: "night"); c.startQueue("night")
+        try await wait("the end of both queues") { (list + night).allSatisfy { $0.status == .failed } && c.runningQueues.isEmpty }
+        try await wait("the goodbye") { goodbyes == 1 }
+        now = Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: 2, hour: 9))!
+        server.speed = 500
+        XCTAssertTrue(connect())
+        try await wait("them to go on") { c.active.count == 2 || c.active.count > 2 || list.allSatisfy(isDone) }
+        XCTAssertEqual(list.filter(\.isRunning).count, 2, "not all at once")
+        server.speed = 0
+        try await wait("all of them") { list.allSatisfy(isDone) }
+        try await Task.sleep(for: .milliseconds(1300))
+        XCTAssertEqual(goodbyes, 1, "somebody has only connected a disk")
+        XCTAssertTrue(night.allSatisfy { $0.status == .queued && $0.record.error == nil } && c.runningQueues.isEmpty, "that queue has hours")
+        now = Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: 3, hour: 2, minute: 1))!
+        try await wait("its hours") { night.allSatisfy(isDone) }
     }
 
     /// Somebody starts the Mac, and Downpour is there before the disk. After a while it says what is missing, and goes on all the same once it is there.
