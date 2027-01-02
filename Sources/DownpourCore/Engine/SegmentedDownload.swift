@@ -42,7 +42,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
 
     // Confined to `queue`.
     private enum RangeSupport { case unknown, yes, no }
-    private var ranges = RangeSupport.unknown
+    /// Where nobody can go on in the middle, what may have been noted down by then is of no use, and would only be believed the next time.
+    private var ranges = RangeSupport.unknown { didSet { if ranges == .no { removeSavedState() } } }
     /// The server says that it gives out parts, but nobody has asked for one yet.
     private var promisesRanges = false
     /// Whether somebody else could go on where one has stopped.
@@ -126,6 +127,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         var etag: String?
         var lastModified: String?
         var finalURL: URL
+        /// Whether the server has ever given out a part of the file. Versions up to 1.4.0 didn't note that down.
+        var isProven: Bool?
 
         /// Forgets what was noted down, but isn't there. A disk that was unplugged, or had no power any more, can have lost what came last, although
         /// macOS had said that it was written.
@@ -712,7 +715,14 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         let encoding = http.value(forHTTPHeaderField: "Content-Encoding")?.lowercased() ?? "identity"
         let compressed = encoding != "identity" && encoding != ""
         candidate.total = compressed ? nil : http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init)
+        let isPage = Self.isPage(candidate.mime) && !Self.isPage(info?.mime) && !spec.url.isPageItself
 
+        // It was never more than a hope that this could go on, or hardly anything is lost. So it begins again, and this is already the beginning.
+        if !validated, let old = saved, old.isProven.map({ !$0 }) ?? (old.map.received < 4 << 20), !isPage, candidate.total == old.map.total, !ResourceInfo(old).differs(from: candidate, lenient: options.ignoresDates) {
+            removeSavedState()
+            saved = nil
+            lock.withLock { map = nil }
+        }
         if lock.withLock({ map == nil }) {
             c.failure = establish(candidate, size: candidate.total, on: c)
             guard c.failure == nil else { return false }
@@ -723,7 +733,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             begin(on: c)
             return true
         }
-        if Self.isPage(candidate.mime), !Self.isPage(info?.mime), !spec.url.isPageItself, validated ? ranges == .yes : saved != nil {
+        if isPage, validated ? ranges == .yes : saved != nil {
             // A page in place of the rest. A busy server may say so politely, but if it keeps doing that, the link has been used up.
             let now = monotonicNow()
             politeSince = politeSince ?? now
@@ -1364,7 +1374,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             return
         }
         lastSavedBytes = current.received
-        let state = SavedState(map: current, etag: info.etag, lastModified: info.lastModified, finalURL: options.isSecret ? info.finalURL.withoutQuery : info.finalURL)
+        let state = SavedState(map: current, etag: info.etag, lastModified: info.lastModified, finalURL: options.isSecret ? info.finalURL.withoutQuery : info.finalURL, isProven: ranges == .yes)
         let work = { [stateURL] in
             // The bytes must reach the disk before the note that says they did.
             guard target?.barrier() != false, let data = try? JSONEncoder().encode(state) else { return }
@@ -1524,8 +1534,11 @@ private final class Connection: NSObject, URLSessionDataDelegate, WireUser, @unc
         next.resume()
     }
 
-    /// Asked for a piece, but the server is sending everything.
-    func becameWhole() { own.withLock { requestEnd = nil } }
+    /// Asked for a piece, but the server is sending everything, from the beginning.
+    func becameWhole() {
+        from = 0
+        own.withLock { start = 0; requestEnd = nil }
+    }
 
     func cancel(_ why: StopReason) {
         if isSleeping { isSleeping = false }

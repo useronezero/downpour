@@ -80,6 +80,58 @@ final class OneGoTests: XCTestCase {
         XCTAssertEqual(end, "finished"); XCTAssertEqual(try Data(contentsOf: part).count, body.count); XCTAssertTrue(try Data(contentsOf: part) == body)
     }
 
+    // MARK: - What is noted down
+
+    /// Only its second answer shows that this server can't go on in the middle. Until then, something has been noted down that is of no use.
+    func testNoNoteWhereNobodyCanGoOn() async throws {
+        let server = try RawServer(size: 4_000_000), body = server.body
+        server.speed = 2_000_000
+        server.answer = { r in (r.number == 2 ? [.wait(0.8)] : []) + [.say(Self.head(body.count) + body)] }
+        let run = Run(server.url, part, state)
+        try await run.reach(100_000)
+        for _ in 0..<600 where run.job.snapshot().resumable != false { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(run.job.snapshot().resumable, false)
+        await run.stop()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: state.path), "it would be believed")
+        server.speed = 0
+        let end = try await Run(server.url, part, state).end
+        XCTAssertEqual(end, "finished"); XCTAssertTrue(got == body)
+    }
+
+    /// With one connection, nobody ever finds out. So it goes on if that works, and begins again if it doesn't. The answer that shows this is the whole file already.
+    func testNobodyKnewWhetherItCanGoOn() async throws {
+        for canGoOn in [true, false] {
+            let server = try RawServer(size: 8_000_000), body = server.body
+            server.speed = 6_000_000
+            server.answer = { r in [.say(canGoOn && r.range.lowerBound > 0 ? r.part : Self.head(body.count) + body)] }
+            let run = Run(server.url, part, state) { $0.connections = 1 }
+            try await run.reach(4_500_000); await run.stop()
+            XCTAssertTrue(FileManager.default.fileExists(atPath: state.path))
+            server.speed = 0
+            let n = server.requests.count, second = Run(server.url, part, state) { $0.connections = 1 }, end = try await second.end
+            XCTAssertEqual(end, "finished"); XCTAssertTrue(got == body); XCTAssertEqual(server.requests.count, n + 1)
+            XCTAssertEqual(server.requests.last!.range.lowerBound > 0, true, "it should have tried to go on")
+        }
+    }
+
+    /// Versions up to 1.4.0 didn't note down whether a server can go on in the middle. Nobody minds if hardly anything comes again. With more than that, it is for the user to say.
+    func testOlderNotes() async throws {
+        let server = try RawServer(size: 8_000_000), body = server.body
+        server.answer = { r in [.say(Self.head(body.count) + body)] }
+        for (isProven, size, wanted) in [(nil, 300_000, "finished"), (nil, 6_000_000, "cannotResume"), (true, 300_000, "cannotResume"), (false, 6_000_000, "finished")] as [(Bool?, Int, String)] {
+            try body.prefix(size).write(to: part)
+            try Data(#"{"map": {"total": 8000000, "segments": [[0, 8000000, \#(size)]]}, "finalURL": "\#(server.url)"\#(isProven.map { ", \"isProven\": \($0)" } ?? "")}"#.utf8).write(to: state)
+            let end = try await Run(server.url, part, state).end, name = "\(isProven.map(String.init) ?? "nobody knows"), \(size)"
+            XCTAssertEqual(end, wanted, name)
+            if wanted == "finished" { XCTAssertTrue(got == body, name); XCTAssertFalse(FileManager.default.fileExists(atPath: state.path), name) } else { XCTAssertEqual(got?.count, size, name); XCTAssertTrue(FileManager.default.fileExists(atPath: state.path), name) }
+        }
+        // Another file with the same link is never mixed in, and what is there stays.
+        try body.prefix(300_000).write(to: part)
+        try Data(#"{"map": {"total": 9000000, "segments": [[0, 9000000, 300000]]}, "finalURL": "\#(server.url)"}"#.utf8).write(to: state)
+        let end = try await Run(server.url, part, state).end
+        XCTAssertEqual(end, "cannotResume"); XCTAssertEqual(got?.count, 300_000)
+    }
+
     // MARK: - Damage
 
     /// A filter on the way that damages something now and then does so for as long as it takes. With thousands of requests, that adds up, but it is no reason to throw everything away.
