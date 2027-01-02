@@ -143,6 +143,12 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(FileNaming.sanitize("C:\\Users\\me\\rain.zip"), "rain.zip")
     }
 
+    /// macOS takes a folder called “docs.example.app” for an app, and says that it is damaged.
+    func testFoldersForWebsites() {
+        for (host, folder) in [("docs.example.app", "docs.example.app website"), ("example.com", "example.com"), ("docs.example.dev", "docs.example.dev"), ("example.zip", "example.zip"), ("localhost", "localhost")] { XCTAssertEqual(FileNaming.folder(for: host), folder) }
+        XCTAssertEqual(FileNaming.folder(for: nil), "Website")
+    }
+
     func testUniqueNames() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

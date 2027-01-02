@@ -243,7 +243,7 @@ struct GrabView: View {
         guard var plan else { return }
         plan.types = []
         let request = (spec ?? RequestSpec(url: plan.start)).aimed(at: plan.start)
-        let d = center.add(.init(request: request, name: plan.start.host ?? "Website", source: .site(plan: plan), page: plan.start))
+        let d = center.add(.init(request: request, name: FileNaming.folder(for: plan.start.host), source: .site(plan: plan), page: plan.start))
         close()
         center.begin(d)
         windows.showProgress(d)

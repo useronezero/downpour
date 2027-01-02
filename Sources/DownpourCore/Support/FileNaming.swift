@@ -222,6 +222,12 @@ public enum FileNaming {
     /// A title, or what somebody has typed. Slashes of both kinds are punctuation there. In what a server sends, they stand between folders.
     public static func flat(_ title: String) -> String { String(title.map { $0 == "/" || $0 == "\\" ? "-" : $0 }) }
 
+    /// What the folder for a website is called. macOS takes "docs.example.app" for an app, and says that it is damaged.
+    public static func folder(for host: String?) -> String {
+        let name = sanitize(host ?? "Website"), type = UTType(filenameExtension: (name as NSString).pathExtension, conformingTo: .directory)
+        return type?.isDeclared == true && type?.conforms(to: .package) == true ? name + " website" : name
+    }
+
     /// Makes a name safe to use as a single path component.
     public static func sanitize(_ raw: String) -> String {
         var name = (raw as NSString).lastPathComponent

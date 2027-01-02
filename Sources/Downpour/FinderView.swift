@@ -478,15 +478,13 @@ enum SaveIn: Hashable {
         switch self {
         case .types: nil
         case .other(let u): u
-        case .site: center.settings.folder(for: .other).appendingPathComponent(Self.name(host), isDirectory: true)
+        case .site: center.settings.folder(for: .other).appendingPathComponent(FileNaming.folder(for: host), isDirectory: true)
         }
     }
 
     func title(for host: String?) -> String {
-        switch self { case .site: "Save in “\(Self.name(host))”"; case .types: "Save by type"; case .other(let u): "Save in “\(u.lastPathComponent)”" }
+        switch self { case .site: "Save in “\(FileNaming.folder(for: host))”"; case .types: "Save by type"; case .other(let u): "Save in “\(u.lastPathComponent)”" }
     }
-
-    private static func name(_ host: String?) -> String { FileNaming.sanitize(host ?? "Website") }
 }
 
 struct SaveInMenu<More: View>: View {
