@@ -26,7 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if Installer.offerToMove() { return }
         guard browser.start() else {
             // Already running somewhere: bring that one forward instead.
-            if let fd = SocketServer.connect(to: SocketServer.defaultPath) { _ = "{\"type\":\"show\"}\n".withCString { write(fd, $0, strlen($0)) }; close(fd) }
+            if let fd = SocketServer.connect() { _ = "{\"type\":\"show\"}\n".withCString { write(fd, $0, strlen($0)) }; close(fd) }
             exit(0)
         }
         windows.browser = browser

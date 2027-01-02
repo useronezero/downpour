@@ -35,6 +35,16 @@ public final class SocketServer: @unchecked Sendable {
     }
 
     public static var defaultPath: String { DownloadCenter.defaultHome.appendingPathComponent("bridge.sock").path }
+    /// Not every home folder can have a socket: macOS only takes paths of up to 103 bytes for that, and some disks don't know such files. Then it is in a folder that
+    /// macOS keeps for this user alone, under a name that is made from the home folder. The helper works it out in the same way. It isn't the folder for temporary
+    /// files, where macOS clears away after three days what nobody has used.
+    private static var places: [String] {
+        var folder = [CChar](repeating: 0, count: Int(PATH_MAX))
+        guard confstr(_CS_DARWIN_USER_CACHE_DIR, &folder, folder.count) > 0, let home = realpath(DownloadCenter.defaultHome.path, nil) else { return [defaultPath] }
+        defer { free(home) }
+        let name = String(cString: home).utf8.reduce(0xcbf2_9ce4_8422_2325 as UInt64) { ($0 ^ UInt64($1)) &* 0x100_0000_01b3 }
+        return [defaultPath, String(cString: folder) + "downpour-\(String(name, radix: 16)).sock"]
+    }
 
     private let queue = DispatchQueue(label: "downpour.socket")
     private let listener: Int32
@@ -45,23 +55,34 @@ public final class SocketServer: @unchecked Sendable {
     private let onClose: (Client) -> Void
     private static let longest = 32 << 20
 
-    /// Returns nil if another copy of the app is already listening.
-    public init?(path: String = SocketServer.defaultPath, onMessage: @escaping (Client, [String: Any]) -> Void, onClose: @escaping (Client) -> Void) {
-        self.path = path
+    /// Returns nil if another copy of the app is already listening. If there is no place for a socket at all, browsers can't reach this one, but everything else works.
+    /// - Parameter path: for the tests. The app finds a place by itself.
+    public init?(path: String? = nil, onMessage: @escaping (Client, [String: Any]) -> Void, onClose: @escaping (Client) -> Void) {
         self.onMessage = onMessage
         self.onClose = onClose
-        if let fd = Self.connect(to: path) { Darwin.close(fd); return nil }
-        unlink(path)
-        listener = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard listener >= 0, var address = Self.address(path) else { return nil }
-        let old = umask(0o177) // create it readable and writable by this user only
-        let bound = withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(listener, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
-        umask(old)
-        guard bound == 0, listen(listener, 16) == 0 else { Darwin.close(listener); return nil }
+        let places = path.map { [$0] } ?? Self.places
+        for place in places { if let fd = Self.connect(to: place) { Darwin.close(fd); return nil } }
+        var found = (path: "", listener: Int32(-1))
+        for place in places where found.listener < 0 { if let fd = Self.listen(at: place) { found = (place, fd) } }
+        (self.path, listener) = found
+        guard listener >= 0 else { return }
+        // Helpers that wait for the app only watch its own folder. So something has to happen there.
+        if self.path != places[0] { Darwin.close(open(places[0] + ".new", O_WRONLY | O_CREAT, 0o600)); unlink(places[0] + ".new") }
         let s = DispatchSource.makeReadSource(fileDescriptor: listener, queue: queue)
         s.setEventHandler { [weak self] in self?.accept() }
         s.resume()
         source = s
+    }
+
+    private static func listen(at path: String) -> Int32? {
+        unlink(path)
+        guard var address = address(path) else { return nil }
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0), old = umask(0o177) // create it readable and writable by this user only
+        let bound = withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
+        umask(old)
+        if bound == 0, Darwin.listen(fd, 16) == 0 { return fd }
+        Darwin.close(fd)
+        return nil
     }
 
     deinit {
@@ -122,6 +143,11 @@ public final class SocketServer: @unchecked Sendable {
         return a
     }
 
+    /// To the copy of the app that is running, wherever its socket is.
+    public static func connect() -> Int32? {
+        for place in places { if let fd = connect(to: place) { return fd } }
+        return nil
+    }
     /// Used to find out whether the app is already running.
     public static func connect(to path: String) -> Int32? {
         guard var a = address(path) else { return nil }
