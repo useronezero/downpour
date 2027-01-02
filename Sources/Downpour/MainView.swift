@@ -62,7 +62,12 @@ final class MainState {
     func pause(_ list: [Download]) { center.pause(list.filter(\.canPause)) }
     func resume(_ list: [Download]) { center.resume(list.filter(\.canResume)) }
     /// What that is called for each of them, or if they differ, what fits all.
-    func resumeTitle(for list: [Download]) -> String { let titles = Set(list.filter(\.canResume).map(\.resumeTitle)); return titles.count == 1 ? titles.first! : "Resume" }
+    func resumeTitle(for list: [Download]) -> String {
+        let some = list.filter(\.canResume), titles = Set(some.map(\.resumeTitle))
+        // More of them than run at a time have their turns, before all others.
+        if titles == ["Start now"], some.count > center.settings.queue(Queue.main).maxActive { return "Start next" }
+        return titles.count == 1 ? titles.first! : "Resume"
+    }
     func copyLinks(of list: [Download]) { Clipboard.put(list.map(\.record.request.url.absoluteString).joined(separator: "\n")) }
 
     /// What the Space bar does, as in Finder. Returns whether there was anything to show, or to put away again.
