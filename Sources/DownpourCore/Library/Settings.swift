@@ -207,12 +207,36 @@ public struct Settings: Codable, Equatable, Sendable {
         script = try? c.decodeIfPresent(String.self, forKey: .script)
         proxy = try? c.decodeIfPresent(ProxySettings.self, forKey: .proxy)
         services = ServiceChoice.complete(services)
+        // What had been written there as "https://example.com/" or ".zip" was kept like that, and had no effect.
+        for i in sites.indices { sites[i].host = Self.host(in: sites[i].host) }
+        skipHosts = skipHosts.map(Self.host).filter { !$0.isEmpty }; skipExtensions = Self.types(in: skipExtensions.joined(separator: " "))
         if categories.isEmpty { categories = Category.defaults }
         // The one from before had a dot on it that looked like a message waiting.
         for i in categories.indices where categories[i].id == "programs" && categories[i].symbol == "app.badge" { categories[i].symbol = "macwindow" }
         if !categories.contains(where: { $0.id == Category.other.id }) { categories.append(.other) }
         if !queues.contains(where: { $0.id == Queue.main }) { queues.insert(Queue(id: Queue.main, name: "Main queue"), at: 0) }
     }
+
+    // MARK: What somebody has written
+
+    /// The websites in it. Some copy the address of a page, and others write "*.example.com" for everything that belongs to a site. Each name stands for all of
+    /// that anyway, and so that "www.example.com" does as well, it goes without the "www.".
+    public static func websites(in text: String) -> [String] {
+        unique(text.split { $0.isWhitespace || $0 == "," || $0 == ";" }.map { let name = host(in: String($0)); return name.hasPrefix("www.") ? String(name.dropFirst(4)) : name })
+    }
+
+    /// The types of files: "zip", ".zip" and "*.zip" are all the same.
+    public static func types(in text: String) -> [String] { unique(text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init)) }
+
+    /// The name of a website the way browsers say it, with nothing around it. Empty if there is none that any site could have.
+    private static func host(in word: String) -> String {
+        var name = (URLComponents(string: word.contains("://") ? word : "https://" + word)?.encodedHost ?? word).lowercased()
+        while name.hasPrefix(".") || name.hasPrefix("*.") { name.removeFirst() }
+        while name.hasSuffix(".") { name.removeLast() }
+        return name.contains("*") ? "" : name
+    }
+
+    private static func unique(_ words: [String]) -> [String] { var seen = Set([""]); return words.filter { seen.insert($0).inserted } }
 
     // MARK: Queues
 

@@ -157,9 +157,13 @@ extension Snapshots {
         await write("400", in: limit); w.showSettings(.browser); await wait(0.6)
         await check("so does another page of the settings", c.settings.quota.bytes == 400_000_000_000, c.settings.quota.bytes)
 
-        let size = 0, sites = 2
+        let size = 0, types = 1, sites = 2
         await write("99999999999999999999", in: size); await hands.press("\r", 36)
         await check("the smallest size can't be too large either", c.settings.captureMinimum == 1_000_000_000_000, c.settings.captureMinimum)
+        await write(".zip *.ISO, rar", in: types); await hands.press("\r", 36)
+        await check("file types are understood however they are written", c.settings.skipExtensions == ["zip", "iso", "rar"] && shown(types) == "zip iso rar", (c.settings.skipExtensions, shown(types)))
+        await write("https://www.Bank.com/login, *.shop.example intranet", in: sites); await hands.press("\r", 36)
+        await check("and so are websites", c.settings.skipHosts == ["bank.com", "shop.example", "intranet"] && shown(sites) == "bank.com shop.example intranet", (c.settings.skipHosts, shown(sites)))
         await write("rain.example", in: sites); w.close("settings"); await wait(0.6)
         await check("closing the window makes it count as well", c.settings.skipHosts == ["rain.example"], c.settings.skipHosts)
     }

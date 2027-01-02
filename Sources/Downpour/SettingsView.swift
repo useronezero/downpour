@@ -97,7 +97,11 @@ struct SettingsPane: View {
             Section {
                 ForEach($center.settings.sites) { $site in
                     HStack {
-                        TextField("Website", text: $site.host, prompt: Text(verbatim: "example.com")).labelsHidden()
+                        // By the time that somebody is done with it, it may have been removed.
+                        PatientField(title: "Website", current: site.host, prompt: "example.com") { [id = site.id] text in
+                            if let i = center.settings.sites.firstIndex(where: { $0.id == id }) { center.settings.sites[i].host = Settings.websites(in: text).first ?? "" }
+                        }
+                        .labelsHidden()
                         Picker("Connections", selection: $site.connections) { ForEach([1, 2, 4, 8, 12, 16, 24, 32], id: \.self) { Text("\($0)").tag($0) } }.labelsHidden().fixedSize()
                         Button { center.settings.sites.removeAll { $0.id == site.id } } label: { Image(systemName: "minus.circle") }.buttonStyle(.plain).foregroundStyle(.secondary).accessibilityLabel("Remove")
                     }
@@ -176,8 +180,8 @@ struct SettingsPane: View {
                         Text("kB")
                     }
                 }
-                TextField("File types", text: list($center.settings.skipExtensions), prompt: Text("None"))
-                TextField("Websites", text: list($center.settings.skipHosts), prompt: Text("None"))
+                PatientField(title: "File types", current: center.settings.skipExtensions.joined(separator: " "), prompt: "None") { center.settings.skipExtensions = Settings.types(in: $0) }
+                PatientField(title: "Websites", current: center.settings.skipHosts.joined(separator: " "), prompt: "None") { center.settings.skipHosts = Settings.websites(in: $0) }
             }
             Section {
                 Toggle(isOn: $center.settings.updatesEngine) {
@@ -189,10 +193,6 @@ struct SettingsPane: View {
                 }
             } header: { Text("Videos from YouTube and similar sites") }
         }
-    }
-
-    private func list(_ values: Binding<[String]>) -> Binding<String> {
-        Binding { values.wrappedValue.joined(separator: " ") } set: { values.wrappedValue = $0.lowercased().split { $0 == " " || $0 == "," }.map(String.init) }
     }
 
     private func number(_ title: String, _ current: Double, digits: Int, in range: ClosedRange<Double>, save: @escaping (Double) -> Void) -> PatientField {
