@@ -86,14 +86,18 @@ extension Snapshots {
     }
 
     /// What VoiceOver finds in a window: "AXButton Open rain.zip". SwiftUI only has an answer once somebody has asked for it like this.
-    private static func voices(in view: NSView?) async -> [String] {
+    /// - Parameters:
+    ///   - button: one to press, by its name.
+    ///   - time: how long the answer may take at most. The first is the slowest.
+    static func voices(in view: NSView?, pressing button: String? = nil, within time: Double = 0.6) async -> [String] {
         NSApp.perform(NSSelectorFromString("accessibilitySetValue:forAttribute:"), with: true as NSNumber, with: "AXEnhancedUserInterface")
-        await wait(0.6)
+        await wait(time)
         var all: [String] = []
         func look(at thing: Any, _ depth: Int) {
             guard depth < 20, let thing = thing as? NSObject else { return }
             func ask(_ what: String) -> Any? { let s = NSSelectorFromString("accessibility" + what); return thing.responds(to: s) ? thing.perform(s)?.takeUnretainedValue() : nil }
             all.append([ask("Role"), ask("Label"), ask("Value")].compactMap { $0.map { "\($0)" } }.joined(separator: " "))
+            if let button, ask("Role") as? String == "AXButton", [ask("Label"), ask("Title")].contains(where: { $0 as? String == button }) { thing.perform(NSSelectorFromString("accessibilityPerformPress")) }
             (ask("Children") as? [Any] ?? []).forEach { look(at: $0, depth + 1) }
         }
         if let view { look(at: view, 0) }

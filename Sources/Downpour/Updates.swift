@@ -13,17 +13,17 @@ final class Updater {
     private(set) var state = State.idle
     private(set) var release: GitHubRelease?
     @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var installing: Task<Void, Never>?
     @ObservationIgnored private weak var center: DownloadCenter?
-    @ObservationIgnored @AppStorage("skippedVersion", store: .own) private var skipped = ""
+    private var skipped = UserDefaults.own.string(forKey: "skippedVersion") ?? "" { didSet { UserDefaults.own.set(skipped, forKey: "skippedVersion") } }
     @ObservationIgnored @AppStorage("lastUpdateCheck", store: .own) private var lastCheck = 0.0
 
     let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0"
 
+    /// What there is to install. Nil if this is the newest version, or if nobody knows.
+    var newer: GitHubRelease? { release.flatMap { GitHubRelease.isNewer($0.version, than: version) ? $0 : nil } }
     /// A version worth mentioning without being asked.
-    var offered: String? {
-        guard let release, state != .looking, GitHubRelease.isNewer(release.version, than: version), release.version != skipped else { return nil }
-        return release.version
-    }
+    var offered: String? { newer.flatMap { state == .looking || $0.version == skipped ? nil : $0.version } }
 
     /// Looks once a day, unless the user would rather not.
     func start(_ center: DownloadCenter) {
@@ -37,32 +37,54 @@ final class Updater {
         DispatchQueue.main.asyncAfter(deadline: .now() + 5) { MainActor.assumeIsolated { look() } }
     }
 
+    /// - Parameter quietly: nobody has asked for it. Then it only says something if it finds something, and what is known already stays as it is.
     func check(quietly: Bool = false) {
-        switch state { case .looking, .fetching, .ready: return; default: break }
-        state = .looking
+        guard state != .looking, !isBusy else { return }
+        if !quietly { state = .looking }
         Task {
             do {
                 let found = try await GitHubRelease.latest(Self.repository)
-                release = found
                 lastCheck = Date().timeIntervalSince1970
-                state = GitHubRelease.isNewer(found.version, than: version) ? .available : .current
-            } catch { state = quietly ? .idle : .failed(DownloadError(error).message) }
+                // Somebody may be installing the one from before by now.
+                guard !isBusy else { return }
+                release = found
+                state = newer == nil ? .current : .available
+            } catch {
+                guard !quietly, state == .looking else { return }
+                // What was found before can still be installed.
+                guard newer == nil else { state = .available; return }
+                // GitHub only answers so many questions an hour, and everybody in an office or a school counts as one.
+                if case .http(let code) = DownloadError(error) { state = .failed("GitHub answered with an error (\(code)). Try again in an hour or so.") } else { state = .failed(DownloadError(error).message) }
+            }
         }
     }
 
-    func skip() { skipped = release?.version ?? "" }
+    /// The new version is on its way, or in place already.
+    var isBusy: Bool { if case .fetching = state { true } else { state == .ready } }
+
+    /// Not now. Nothing has been replaced yet, and somebody can begin with it again at any time.
+    func stop() {
+        guard case .fetching = state else { return }
+        installing?.cancel()
+        state = .available
+    }
+
+    func skip() { skipped = release?.version ?? ""; stop() }
 
     /// Fetches the new version, checks it, swaps it in, and starts it.
     func install() {
-        guard let release, state == .available || isFailed else { return }
+        guard let release = newer, state == .available || isFailed else { return }
         guard let asset = release.assets.first(where: { $0.name == "Downpour.zip" }), Installer.canReplaceItself else {
             NSWorkspace.shared.open(release.page)
             return
         }
         // Now, and not when the script already waits for the end of the app: it would open it again whenever that is.
-        guard Main.delegate.windows.mayQuit() else { return }
+        let windows = Main.delegate.windows, agreed = windows.atStake
+        guard windows.mayQuit() else { return }
         state = .fetching(0)
-        Task {
+        let last = installing
+        installing = Task {
+            await last?.value // one that was called off may still be putting its things away
             do {
                 let work = DownloadCenter.defaultHome.appendingPathComponent("Update", isDirectory: true)
                 try? FileManager.default.removeItem(at: work)
@@ -73,11 +95,19 @@ final class Updater {
                 let near = try FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: Bundle.main.bundleURL, create: true)
                 defer { try? FileManager.default.removeItem(at: near) }
                 let app = try await Installer.unpack(zip, in: near)
-                try Installer.check(app, version: release.version)
+                try await Installer.check(app, version: release.version)
+                try Task.checkCancellation()
+                // That can have taken a while, and more may have come meanwhile that would be lost. Nobody can be asked from within a task: until they
+                // have answered, nothing else would be done in the whole app.
+                let isFine = await withCheckedContinuation { c in
+                    RunLoop.main.perform { MainActor.assumeIsolated { c.resume(returning: windows.mayQuit(losing: agreed, because: "Downpour \(release.version) is ready and needs a restart.")) } }
+                }
+                try Task.checkCancellation()
+                guard isFine else { state = .available; return }
                 _ = try FileManager.default.replaceItemAt(Bundle.main.bundleURL, withItemAt: app)
                 state = .ready
                 Installer.restart()
-            } catch { state = .failed(DownloadError(error).message) }
+            } catch { if !Task.isCancelled { state = .failed(DownloadError(error).message) } }
         }
     }
 
@@ -97,6 +127,11 @@ struct UpdateView: View {
                 Text("You have the newest version").font(.title3.weight(.semibold))
                 Text("Downpour \(updater.version)").foregroundStyle(.secondary)
                 HStack { Spacer(); Button("OK", action: close).primary() }
+            case .failed(let why) where updater.newer == nil:
+                Text("Couldn’t look for a new version").font(.title3.weight(.semibold))
+                Text("You have \(updater.version).").foregroundStyle(.secondary)
+                trouble(why)
+                HStack { Spacer(); Button("Close", action: close).keyboardShortcut(.cancelAction); Button("Try again") { updater.check() }.primary() }
             case .available, .fetching, .ready, .failed:
                 Text("Downpour \(updater.release?.version ?? "") is available").font(.title3.weight(.semibold))
                 Text("You have \(updater.version).").foregroundStyle(.secondary)
@@ -104,13 +139,13 @@ struct UpdateView: View {
                     ScrollView { Text(Self.plain(notes)).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }
                         .frame(height: 150).padding(12).background(Palette.sky.opacity(0.7), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
-                if case .failed(let why) = updater.state { Label(why, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Palette.clay).fixedSize(horizontal: false, vertical: true) }
+                if case .failed(let why) = updater.state { trouble(why) }
                 if case .fetching(let share) = updater.state { ProgressView(value: share) }
                 HStack {
                     Button("Skip this version") { updater.skip(); close() }
                     Spacer()
-                    Button("Later", action: close).keyboardShortcut(.cancelAction)
-                    Button(updater.state == .ready ? "Restarting" : "Install and restart") { updater.install() }.primary().disabled(isBusy)
+                    Button("Later") { updater.stop(); close() }.keyboardShortcut(.cancelAction)
+                    Button(updater.state == .ready ? "Restarting" : "Install and restart") { updater.install() }.primary().disabled(updater.isBusy)
                 }
             }
         }
@@ -119,7 +154,7 @@ struct UpdateView: View {
         .tint(Palette.water)
     }
 
-    private var isBusy: Bool { if case .fetching = updater.state { true } else { updater.state == .ready } }
+    private func trouble(_ why: String) -> some View { Label(why, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Palette.clay).fixedSize(horizontal: false, vertical: true) }
 
     /// Release notes are written for the web. A few symbols are all that has to go.
     static func plain(_ notes: String) -> AttributedString {
@@ -214,13 +249,13 @@ enum Installer {
 
     /// The right app, the right version, and not a byte changed since it was signed. If this copy was signed
     /// by a known developer, the new one has to be as well.
-    static func check(_ app: URL, version: String) throws {
+    nonisolated static func check(_ app: URL, version: String) async throws {
         let wrong = DownloadError.unsupported("The new version isn’t what it should be, so it wasn’t installed.")
         guard let bundle = Bundle(url: app), bundle.bundleIdentifier == Bundle.main.bundleIdentifier, bundle.infoDictionary?["CFBundleShortVersionString"] as? String == version else { throw wrong }
         var code: SecStaticCode?
         guard SecStaticCodeCreateWithPath(app as CFURL, [], &code) == errSecSuccess, let code else { throw wrong }
         var rule: SecRequirement?
-        if let team = team(of: here) { SecRequirementCreateWithString("anchor apple generic and certificate leaf[subject.OU] = \"\(team)\"" as CFString, [], &rule) }
+        if let team = team(of: Bundle.main.bundleURL) { SecRequirementCreateWithString("anchor apple generic and certificate leaf[subject.OU] = \"\(team)\"" as CFString, [], &rule) }
         guard SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate), rule) == errSecSuccess else { throw wrong }
 
         // It may be meant for newer Macs than this one.
@@ -235,14 +270,14 @@ enum Installer {
         trial.standardOutput = FileHandle.nullDevice
         trial.standardError = FileHandle.nullDevice
         try trial.run()
-        for _ in 0..<200 where trial.isRunning { usleep(50_000) }
+        for _ in 0..<200 where trial.isRunning { try? await Task.sleep(for: .milliseconds(50)) }
         guard !trial.isRunning, trial.terminationStatus == 0 else {
             trial.terminate()
             throw DownloadError.unsupported("Downpour \(version) doesn’t run on this Mac. You can keep using this version.")
         }
     }
 
-    private static func team(of app: URL) -> String? {
+    nonisolated private static func team(of app: URL) -> String? {
         var code: SecStaticCode?, info: CFDictionary?
         guard SecStaticCodeCreateWithPath(app as CFURL, [], &code) == errSecSuccess, let code,
               SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess else { return nil }
