@@ -115,6 +115,10 @@ const tests = {
   async 'so does the window of a download'() { await withKeys('cardkeys', process.env.DOWNPOUR_TEST_VOLUME ? 'once they are gone, it is' : 'no small disk'); },
   async 'so do those for links, and the menu bar'() { await withKeys('hands', 'there is a button'); },
   async 'so does the one with what a page has'() { await withKeys('keys', 'closing it lets go of everything'); },
+  async 'what somebody writes in the settings counts once they are done'() {
+    const isOn = true, quota = { isOn, bytes: 10e9, hours: 24 }, sinceThen = Date.now() / 1000 - 978307200; // Swift counts from 2001
+    await withKeys('fields', 'closing the window makes it count', { 'settings.json': { limitOn: isOn, quota }, 'data-use.json': { began: sinceThen - 3600, used: quota.bytes / 2 } });
+  },
   async 'a page can’t bury anybody in questions'() {
     releases['some/page'] = { files: { 'a.zip': Buffer.alloc(300000, 1) } };
     const a = await fresh(), line = net.connect(a.socket), answers = []; let rest = '';
@@ -137,9 +141,9 @@ const tests = {
   },
 };
 /** Has the app press the keys itself, in windows that nobody can see and with a clipboard of its own. It says what came of it. */
-async function withKeys(part, last) {
+async function withKeys(part, last, files = {}) {
   const port = await new Promise(ok => { const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => ok(port)); }); }), d = path.join(dir, part), home = path.join(d, 'home'), disk = process.env.DOWNPOUR_TEST_VOLUME;
-  fs.mkdirSync(home, { recursive: true }); fs.writeFileSync(path.join(home, 'settings.json'), JSON.stringify({ folder: d, showMenuBarIcon: false, updatesEngine: false }));
+  fs.mkdirSync(home, { recursive: true }); files['settings.json'] = { folder: d, showMenuBarIcon: false, updatesEngine: false, ...files['settings.json'] }; for (const f in files) fs.writeFileSync(path.join(home, f), JSON.stringify(files[f]));
   const server = spawn(process.execPath, [path.join(import.meta.dirname, '../../scripts/demo-server.mjs'), `${port}`], { stdio: 'ignore' }); let p, said = '';
   try {
     await until('the server', () => new Promise(ok => { const s = net.connect(port, '127.0.0.1', () => { s.destroy(); ok(true); }); s.on('error', () => ok(false)); }));

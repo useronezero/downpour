@@ -111,6 +111,59 @@ extension Snapshots {
         await drags(app, base)
     }
 
+    /// Writes into the fields of the settings. Half of the data limit has been used up already, and a download is under way that can't go on again once it was stopped.
+    static func fields(_ app: AppDelegate, _ base: String) async {
+        let c = app.center, w = app.windows, used = c.dataUsed
+        w.close("main"); w.close("browser")
+        let d = c.add(.init(request: RequestSpec(url: URL(string: base + "/whole?size=90000000&pace=0.1")!), name: "source.zip")); c.begin(d)
+        for _ in 0..<100 where !d.isAllOrNothing || d.received < 200_000 { await wait(0.1) }
+        await check("half of the data limit is used up", used == 5_000_000_000 && c.settings.quota.bytes == 2 * used && d.isAllOrNothing, (used, c.settings.quota, d.status))
+        w.showSettings(.speed); await wait()
+        guard let window = w.open["settings"] else { return print("FAIL no settings") }
+        let hands = Hands(window)
+        func fields(in view: NSView?) -> [NSTextField] { view.map { v in ((v as? NSTextField).map { $0.isEditable ? [$0] : [] } ?? []) + v.subviews.flatMap { fields(in: $0) } } ?? [] }
+        func field(_ n: Int) -> NSTextField? { let tabs = window.contentViewController as? NSTabViewController, all = fields(in: tabs?.tabViewItems[tabs!.selectedTabViewItemIndex].view); return all.indices.contains(n) ? all[n] : nil }
+        /// Everything in a field is marked when the keyboard comes to it, so this takes its place.
+        func write(_ text: String, in n: Int) async { window.makeFirstResponder(field(n)); await wait(0.1); (window.firstResponder as? NSTextView)?.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0)); await wait(0.1) }
+        func shown(_ n: Int) -> String { field(n)?.stringValue ?? "no field" }
+
+        let limit = 1, hours = 2, had = d.received
+        await write("1", in: limit); await wait(0.6)
+        await check("nothing is stopped while somebody writes 100", c.dataLimitUntil == nil && d.isRunning && c.settings.quota.bytes == 10_000_000_000, (c.settings.quota.bytes, d.status))
+        await hands.write("00"); await hands.press("\r", 36)
+        await check("Return makes it count", c.settings.quota.bytes == 100_000_000_000 && shown(limit) == "100", (c.settings.quota.bytes, shown(limit)))
+        await check("and the download has never been stopped", d.isRunning && d.received > had, (d.status, had, d.received))
+        await write("4", in: hours)
+        await check("so it is with the hours", c.settings.quota.hours == 24, c.settings.quota.hours)
+        await hands.write("8"); window.makeFirstResponder(field(limit)); await wait(0.2)
+        await check("and going to the next field is enough", c.settings.quota.hours == 48, c.settings.quota.hours)
+        await write("50000000000", in: limit); await hands.press("\r", 36)
+        await check("a number that nobody means is the largest that makes sense", c.settings.quota.bytes == 1_000_000_000_000_000 && (try? Double(shown(limit), format: .number)) == 1_000_000, (c.settings.quota.bytes, shown(limit)))
+        await write("99999999999999", in: 0); await hands.press("\r", 36)
+        await check("also for the speed", c.settings.limit == 1_000_000_000_000, c.settings.limit)
+        await write("0" + (Locale.current.decimalSeparator ?? ".") + "5", in: 0); await hands.press("\r", 36)
+        await check("small ones are fine", c.settings.limit == 500_000, c.settings.limit)
+        await write("0", in: 0); await hands.press("\r", 36)
+        await check("but not nothing at all", c.settings.limit == 10_000, c.settings.limit)
+        await write("rain", in: limit); await hands.press("\r", 36)
+        await check("what is no number changes nothing", c.settings.quota.bytes == 1_000_000_000_000_000 && (try? Double(shown(limit), format: .number)) == 1_000_000, (c.settings.quota.bytes, shown(limit)))
+
+        // Nobody has to press Return.
+        await write("200", in: limit); window.resignKey(); await wait(0.2)
+        await check("a click on another window makes it count", c.settings.quota.bytes == 200_000_000_000, c.settings.quota.bytes)
+        // After that, the app doesn't wait for anything any more.
+        await write("300", in: limit); NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: NSApp); let then = c.settings.quota.bytes
+        await check("so does quitting", then == 300_000_000_000, then)
+        await write("400", in: limit); w.showSettings(.browser); await wait(0.6)
+        await check("so does another page of the settings", c.settings.quota.bytes == 400_000_000_000, c.settings.quota.bytes)
+
+        let size = 0, sites = 2
+        await write("99999999999999999999", in: size); await hands.press("\r", 36)
+        await check("the smallest size can't be too large either", c.settings.captureMinimum == 1_000_000_000_000, c.settings.captureMinimum)
+        await write("rain.example", in: sites); w.close("settings"); await wait(0.6)
+        await check("closing the window makes it count as well", c.settings.skipHosts == ["rain.example"], c.settings.skipHosts)
+    }
+
     private static func adds(_ app: AppDelegate, _ base: String) async {
         let w = app.windows, one = "https://downloads.example.org/rain.zip", other = "https://downloads.example.org/fog.zip"
         NSPasteboard.pretend(one)

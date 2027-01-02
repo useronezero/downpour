@@ -108,7 +108,7 @@ struct SettingsPane: View {
                 Toggle("Limit total speed", isOn: $center.settings.limitOn)
                 LabeledContent("Limit") {
                     HStack {
-                        TextField("Limit in megabytes per second", value: Binding { Double(center.settings.limit) / 1_000_000 } set: { center.settings.limit = max(10_000, Int64($0 * 1_000_000)) }, format: .number.precision(.fractionLength(0...2)))
+                        number("Limit in megabytes per second", Double(center.settings.limit) / 1_000_000, digits: 2, in: 0.01...1_000_000) { center.settings.limit = Int64($0 * 1_000_000) }
                             .labelsHidden().frame(width: 70).multilineTextAlignment(.trailing)
                         Text("MB/s")
                     }
@@ -119,10 +119,10 @@ struct SettingsPane: View {
                 Toggle("Limit how much is downloaded", isOn: $center.settings.quota.isOn)
                 LabeledContent("At most") {
                     HStack {
-                        TextField("Data limit in gigabytes", value: Binding { Double(center.settings.quota.bytes) / 1_000_000_000 } set: { center.settings.quota.bytes = max(1_000_000, Int64($0 * 1_000_000_000)) }, format: .number.precision(.fractionLength(0...3)))
+                        number("Data limit in gigabytes", Double(center.settings.quota.bytes) / 1_000_000_000, digits: 3, in: 0.001...1_000_000) { center.settings.quota.bytes = Int64($0 * 1_000_000_000) }
                             .labelsHidden().frame(width: 60).multilineTextAlignment(.trailing)
                         Text("GB every")
-                        TextField("Hours", value: Binding { center.settings.quota.hours } set: { center.settings.quota.hours = max(1, $0) }, format: .number).labelsHidden().frame(width: 40).multilineTextAlignment(.trailing)
+                        number("Hours", Double(center.settings.quota.hours), digits: 0, in: 1...8760) { center.settings.quota.hours = Int($0) }.labelsHidden().frame(width: 40).multilineTextAlignment(.trailing)
                         Text("hours")
                     }
                 }
@@ -172,7 +172,7 @@ struct SettingsPane: View {
             Section("Leave to the browser") {
                 LabeledContent("Files smaller than") {
                     HStack {
-                        TextField("Smallest size in kilobytes", value: Binding { center.settings.captureMinimum / 1000 } set: { center.settings.captureMinimum = max(0, $0) * 1000 }, format: .number).labelsHidden().frame(width: 70).multilineTextAlignment(.trailing)
+                        number("Smallest size in kilobytes", Double(center.settings.captureMinimum / 1000), digits: 0, in: 0...1_000_000_000) { center.settings.captureMinimum = Int64($0) * 1000 }.labelsHidden().frame(width: 70).multilineTextAlignment(.trailing)
                         Text("kB")
                     }
                 }
@@ -195,6 +195,12 @@ struct SettingsPane: View {
         Binding { values.wrappedValue.joined(separator: " ") } set: { values.wrappedValue = $0.lowercased().split { $0 == " " || $0 == "," }.map(String.init) }
     }
 
+    private func number(_ title: String, _ current: Double, digits: Int, in range: ClosedRange<Double>, save: @escaping (Double) -> Void) -> PatientField {
+        PatientField(title: title, current: current.formatted(.number.precision(.fractionLength(0...digits)))) { text in
+            if let number = try? Double(text, format: .number), !number.isNaN { save(min(max(number, range.lowerBound), range.upperBound)) }
+        }
+    }
+
     private var network: some View {
         Form {
             Section("Proxy") {
@@ -212,6 +218,35 @@ struct SettingsPane: View {
             }
             LoginsSection()
         }
+    }
+}
+
+/// A field that counts once somebody is done with it: after Return, or when they go on with something else. On the way from 10 to 100 there is a 1, and at a
+/// limit of that, downloads would be stopped that can only begin again.
+private struct PatientField: View {
+    let title: String
+    /// What is in the settings, the way it is written here.
+    let current: String
+    var prompt: String?
+    let save: (String) -> Void
+    @State private var draft: String?
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        TextField(title, text: Binding { draft ?? current } set: { draft = $0 }, prompt: prompt.map { Text($0) })
+            .focused($isFocused)
+            .onSubmit(finish)
+            .onChange(of: isFocused) { if !isFocused { finish() } }
+            .onDisappear(perform: finish)
+            // Another window is in use now, or the app is about to quit. Nobody would think of coming back for a Return.
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in finish() }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in finish() }
+    }
+
+    private func finish() {
+        guard let new = draft else { return }
+        draft = nil
+        if new != current { save(new) }
     }
 }
 

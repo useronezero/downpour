@@ -40,6 +40,7 @@ enum Snapshots {
             if part == "cardkeys" { await answers(app, base); exit(0) }
             if part == "add" { await adding(app, base, folder, end, shoot); exit(0) }
             if part == "hands" { await hands(app, base); exit(0) }
+            if part == "fields" { await fields(app, base); exit(0) }
             if !isDark { shoot("main", "main-empty") }
 
             let finished = ["annual-report-2026.pdf": "/quick?size=4200000", "Field recordings.zip": "/quick?size=88000000", "Keynote handout.pages": "/quick?size=1900000"].map { c.add(offer($0.value, $0.key)) }

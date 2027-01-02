@@ -2,7 +2,8 @@
 # Saves pictures of every window, filled with made-up downloads. Nothing shows on the screen.
 # Usage: snapshots.sh <output folder> [only a part: "main" or "finder" for only that window, "links" for link services and copied links, "browser" for
 # connecting one, "card" for the window of a single download, "add" for adding and choosing links and the panel in the menu bar. Or what is used with
-# real keys and clicks: "list" for the main window, "keys" for that with results, "cardkeys" for that of a single download, "hands" for adding links]
+# real keys and clicks: "list" for the main window, "keys" for that with results, "cardkeys" for that of a single download, "hands" for adding links,
+# "fields" for the settings]
 set -euo pipefail
 cd "$(dirname "$0")/.."; mkdir -p "$1"; OUT="$(cd "$1" && pwd)"; T="$(mktemp -d)"
 trap 'set +e; kill $(jobs -p) 2>/dev/null; rm -rf "$T"' EXIT
@@ -16,6 +17,6 @@ take() { # light or dark, and a port of its own
   kill $SERVER; wait $SERVER 2>/dev/null || true; rm -rf "${T:?}/$A"
 }
 PART="${2:-}"; take light 8799 & LIGHT=$!
-if [[ "$PART" != *keys && "$PART" != list && "$PART" != hands ]]; then take dark 8798; fi
+if [[ "$PART" != *keys && ! "$PART" =~ ^(list|hands|fields)$ ]]; then take dark 8798; fi
 wait $LIGHT
 ls "$OUT"
