@@ -437,6 +437,12 @@ const tests = {
     const r = await job; same(r, s.sha()); check(s.stats.peak >= 6, `only ${s.stats.peak} came back, ${r.seconds} s`);
     return `${r.seconds.toFixed(1)}s, ${s.stats.peak} came back`;
   },
+  async 'FTP: the Mac wakes up'() {
+    // All connections are replaced. But what comes in one go would have to begin again, and its connection may well have survived.
+    const s = await serveFTP({ size: 16 * MB, perConn: 1 * MB }), t = await serveFTP({ size: 6 * MB, perConn: 3 * MB, noSize: true });
+    const [a, b] = await Promise.all([run('ftpwake', [s.url + '/f.bin', '--wake-after', String(4 * MB)]), run('ftpwake2', [t.url + '/f.bin', '--wake-after', String(2 * MB)])]);
+    same(a, s.sha()); check(s.stats.logins > 10, `${s.stats.logins} logins`); same(b, t.sha()); check(t.stats.ranges.length === 1, `asked ${t.stats.ranges.length} times`);
+  },
   async 'FTP: going on before anybody can be reached'() {
     const s = await serveFTP({ size: 8 * MB, perConn: 1 * MB }), a = await run('ftpaway', [s.url + '/f.bin', '--stop-after', String(3 * MB)]); check(a.result === 'stopped', a.result);
     const n = s.stats.ranges.length; s.options.isAway = true; setTimeout(() => { s.options.isAway = false; }, 4500);

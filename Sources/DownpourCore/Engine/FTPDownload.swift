@@ -72,7 +72,10 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
 
     public func setConnections(_ count: Int) { lock.withLock { most = max(1, min(Self.limit, count)); wanted = most } }
     public func limitChanged() {}
-    public func reconnect() { lock.withLock { workers.forEach { $0.isCancelled = true } } }
+    public func reconnect() {
+        // What can only come in one go would have to begin again. If that connection is dead, it won't be long until somebody notices.
+        lock.withLock { if map != nil, canResume { workers.forEach { $0.isCancelled = true } } }
+    }
 
     public func snapshot() -> JobSnapshot {
         lock.withLock {
