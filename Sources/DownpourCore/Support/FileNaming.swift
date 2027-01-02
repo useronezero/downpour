@@ -109,10 +109,22 @@ public enum FileNaming {
     /// Adds an extension when there isn't one, or when a script name like "download.php" hides the real type.
     static func withExtension(_ name: String, mime: String?) -> String {
         let ext = (name as NSString).pathExtension
-        if looksReal(ext) { return name }
+        if looksReal(fileType(of: name)) { return name }
         guard let mime = mime?.split(separator: ";").first.map({ $0.trimmingCharacters(in: .whitespaces).lowercased() }),
               let wanted = preferredExtension(mime) else { return name }
         return (scripts.contains(ext.lowercased()) ? (name as NSString).deletingPathExtension : name) + "." + wanted
+    }
+
+    private static func isKnown(_ ext: String) -> Bool { ContentFinder.kinds[ext] != nil || UTType(filenameExtension: ext)?.isDeclared == true }
+
+    /// The ending that says what a file is, in small letters. That of a piece is in front of its number: "7z" in "film.7z.001". After any other word, a number says
+    /// nothing: "Show.Title.101". Older archives have pieces called "film.r00" and "film.z01".
+    static func fileType(of name: String) -> String {
+        let name = name as NSString, ext = name.pathExtension.lowercased()
+        guard ext.count == 3, ext.dropFirst().allSatisfy(\.isNumber) else { return ext }
+        if let whole = ["r": "rar", "z": "zip"][ext.prefix(1)] { return whole }
+        let inner = (name.deletingPathExtension as NSString).pathExtension.lowercased()
+        return ext.first?.isNumber == true && isKnown(inner) ? inner : ext
     }
 
     private static let scripts: Set<String> = ["php", "asp", "aspx", "jsp", "cgi", "ashx", "do", "action"]
@@ -141,7 +153,7 @@ public enum FileNaming {
     private static func ending(of name: String) -> String? {
         let last = (name as NSString).pathExtension, before = ((name as NSString).deletingPathExtension as NSString).pathExtension
         // A large archive that comes in pieces.
-        if last.count == 3, last.allSatisfy(\.isNumber), looksReal(before) { return "\(before).\(last)" }
+        if !last.isEmpty, last.allSatisfy(\.isNumber), fileType(of: name) != last { return "\(before).\(last)" }
         return !looksReal(last) ? nil : before.lowercased() == "tar" ? "\(before).\(last)" : last
     }
 
@@ -156,7 +168,7 @@ public enum FileNaming {
         let new = typed.replacingOccurrences(of: "/", with: "-").trimmingCharacters(in: .whitespacesAndNewlines), ending = ending(of: name)
         // They have taken everything away but the ending.
         if new.allSatisfy({ ". ".contains($0) }) || new == "." + (ending ?? "") { return name }
-        let own = (new as NSString).pathExtension.lowercased(), isType = !own.isEmpty && (UTType(filenameExtension: own)?.isDeclared == true || types.contains { $0.extensions.contains(own) })
+        let own = fileType(of: new), isType = !own.isEmpty && (UTType(filenameExtension: own)?.isDeclared == true || types.contains { $0.extensions.contains(own) })
         guard let ending, !isType, !new.lowercased().hasSuffix("." + ending.lowercased()) else { return new }
         return new + (new.hasSuffix(".") ? "" : ".") + ending
     }
@@ -213,7 +225,9 @@ public enum FileNaming {
         if free(first) { return first }
         var stem = isFolder ? name : (name as NSString).deletingPathExtension
         var ext = isFolder ? "" : (name as NSString).pathExtension
-        if !isFolder, (stem as NSString).pathExtension.lowercased() == "tar" { ext = "tar." + ext; stem = (stem as NSString).deletingPathExtension }
+        let inner = (stem as NSString).pathExtension
+        // Two that belong together: "photos.tar.gz", "film.7z.001".
+        if !isFolder, inner.lowercased() == "tar" || !inner.isEmpty && ext.allSatisfy(\.isNumber) && fileType(of: name) == inner.lowercased() { ext = inner + "." + ext; stem = (stem as NSString).deletingPathExtension }
         for n in 1... {
             let candidate = directory.appendingPathComponent(ext.isEmpty ? "\(stem) (\(n))" : "\(stem) (\(n)).\(ext)")
             if free(candidate) { return candidate }

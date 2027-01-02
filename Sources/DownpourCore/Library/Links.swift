@@ -255,7 +255,7 @@ public enum Links {
             if u.isMagnet { return desk.isOpen }
             if !desk.services(for: u).isEmpty { return isAsked || !ServiceDesk.isForReading(u) }
             if ContentFinder.video(at: u) != nil || isAsked && (isPost(u) || ContentFinder.file(behind: u) != nil) { return true }
-            let ending = (fileName(at: u) as NSString).pathExtension.lowercased()
+            let ending = FileNaming.fileType(of: fileName(at: u))
             return files.contains(ending) && (isLoose || !shown.contains(ending)) && !isAboutFile(u)
         }
         var seen = Set<URL>(), found: [Copied] = [], prose = 0

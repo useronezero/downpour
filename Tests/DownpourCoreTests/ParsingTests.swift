@@ -43,6 +43,21 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(name("https://x.com/app-1.2.3", "application/octet-stream"), "app-1.2.3")
     }
 
+    /// Whatever unpacks a large archive looks for "big.7z.001", "big.7z.002" and so on. Many servers say what the whole of it is.
+    func testPiecesOfAnArchiveKeepTheirNames() {
+        func names(_ s: String, _ mime: String) -> [String] { [FileNaming.name(disposition: nil, url: URL(string: "https://x.com/" + s)!, mime: mime), FileNaming.name(disposition: s, url: URL(string: "https://x.com/get")!, mime: mime)] }
+        for (name, mime) in [("big.7z.001", "application/x-7z-compressed"), ("big.7z.002", "text/plain"), ("big.zip.010", "application/zip"), ("film.mp4.001", "video/mp4"), ("disk.ISO.003", "application/x-iso9660-image"), ("big.part1.rar", "application/zip"), ("big.r00", "application/zip")] { XCTAssertEqual(names(name, mime), [name, name]) }
+        // Three digits at the end can also be something else, and then the type is worth having.
+        for (name, mime, full) in [("Show.Title.101", "video/mp4", "Show.Title.101.mp4"), ("report 12.2025", "application/pdf", "report 12.2025.pdf"), ("app-1.2.300", "application/zip", "app-1.2.300.zip"), ("download.php.001", "application/zip", "download.php.001.zip")] { XCTAssertEqual(names(name, mime), [full, full]) }
+        // Somebody has typed another name for it, or this one for the whole of it.
+        XCTAssertEqual(FileNaming.renaming(names("big.7z.001", "application/x-7z-compressed")[0], to: "other"), "other.7z.001"); XCTAssertEqual(FileNaming.renaming("big.zip", to: "big.zip.001"), "big.zip.001")
+        // They belong where archives go, and are worth downloading like those.
+        for (name, category) in [("big.7z.001", "compressed"), ("film.mp4.001", "video"), ("film.r00", "compressed"), ("film.z01", "compressed"), ("Show.Title.101", "other"), ("a.123", "other")] { XCTAssertEqual(Settings().category(for: name).id, category, name) }
+        XCTAssertEqual(copied("https://x.com/big.7z.001\nhttps://x.com/big.7z.002\nhttps://x.com/film.r00\nhttps://x.com/v1.2.300"), 3)
+    }
+
+    private func copied(_ text: String) -> Int { Links.copied(text: text, html: nil, settings: Settings(), desk: ServiceDesk()).count }
+
     /// Nobody has to know that the end of a name says what kind of file it is.
     func testNamesThatPeopleType() {
         func name(_ typed: String, for old: String = "export_2025-11(3).zip") -> String { FileNaming.renaming(old, to: typed) }
@@ -68,10 +83,10 @@ final class ParsingTests: XCTestCase {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
-        for n in ["a.tar.gz", "b.txt", "b (1).txt"] { FileManager.default.createFile(atPath: dir.appendingPathComponent(n).path, contents: nil) }
+        for n in ["a.tar.gz", "b.txt", "b (1).txt", "c.7z.001"] { FileManager.default.createFile(atPath: dir.appendingPathComponent(n).path, contents: nil) }
         XCTAssertEqual(FileNaming.unique("a.tar.gz", in: dir).lastPathComponent, "a (1).tar.gz")
         XCTAssertEqual(FileNaming.unique("b.txt", in: dir).lastPathComponent, "b (2).txt")
-        XCTAssertEqual(FileNaming.unique("c.txt", in: dir).lastPathComponent, "c.txt")
+        XCTAssertEqual(FileNaming.unique("c.txt", in: dir).lastPathComponent, "c.txt"); XCTAssertEqual(FileNaming.unique("c.7z.001", in: dir).lastPathComponent, "c (1).7z.001")
         try FileManager.default.createDirectory(at: dir.appendingPathComponent("example.com"), withIntermediateDirectories: true)
         XCTAssertEqual(FileNaming.unique("example.com", in: dir, isFolder: true).lastPathComponent, "example.com (1)")
     }
