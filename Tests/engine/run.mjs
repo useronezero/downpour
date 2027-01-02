@@ -407,6 +407,28 @@ const tests = {
     const s = await serveFTP({ size: 8 * MB }); const r = await run('ftplimit', [s.url + '/f.bin', '-l', String(2 * MB)]);
     same(r, s.sha()); check(r.seconds > 2.8 && r.seconds < 6 * slack, `took ${r.seconds}`); return `${(8 / r.seconds).toFixed(2)} MB/s`;
   },
+  async 'FTP: another version comes while it downloads'() {
+    // Everybody has to ask again, and is given the new one. Both together would be neither.
+    const one = async (name, size, o) => {
+      const s = await serveFTP({ size: 12 * MB, perConn: 1 * MB, ...o }), old = s.sha(), job = run(name, [s.url + '/f.bin']);
+      await until(() => s.stats.sent > 3 * MB); if (size) s.replace(size); s.cut();
+      return { ...await job, old };
+    };
+    const all = await Promise.all([['as large', 12 * MB], ['larger', 14 * MB], ['smaller', 1 * MB], ['without a date', 14 * MB, { noDate: true }]].map(async ([name, ...o]) => [name, await one('ftp ' + name, ...o)]));
+    for (const [name, r] of all) check(r.result.includes('fileChanged'), `${name}: ${r.result}`);
+    const r = await one('ftp the same', 0, { noDate: true }); same(r, r.old);
+  },
+  async 'FTP: whoever has begun gets the rest of the old version'() {
+    // One is done sooner, and would like to help the other. All it gets is the new version, so the other one goes on alone, and not only up to where the help has begun.
+    const s = await serveFTP({ size: 14 * MB, perConn: [5 * MB, 1.8 * MB] }), old = s.sha(), job = run('ftpold', [s.url + '/f.bin', '-n', '2']);
+    await until(() => s.stats.served >= 2); s.replace(); s.options.holds = isOld => isOld && s.stats.ended === 1; // or it might be there before that
+    const r = await job; same(r, old); check(s.stats.ranges.length > 2, 'nobody wanted to help'); return `${r.seconds.toFixed(1)}s, asked ${s.stats.ranges.length} times`;
+  },
+  async 'FTP: another version comes before anything has arrived'() {
+    const s = await serveFTP({ size: 6 * MB }); let n = 0;
+    s.options.asked = () => { if (!n++) s.replace(7 * MB); };
+    same(await run('ftpnew', [s.url + '/f.bin']), s.sha());
+  },
   async 'FTP: everybody is cut off at once'() {
     const s = await serveFTP({ size: 24 * MB, perConn: 1 * MB }), job = run('ftpcut', [s.url + '/f.bin']);
     await until(() => s.stats.sent > 6 * MB); s.cut(); s.stats.peak = 0;
