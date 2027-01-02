@@ -317,7 +317,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     private var watched: PartFile? { options.isListed ? lock.withLock { file } : nil }
 
     /// Asks where the file is by now. A slow disk takes a while to answer, and nobody else has to wait for that.
-    private func look() {
+    private func lookForFile() {
         guard let file = watched else { return }
         saver.async { [self, partURL] in
             let place = file.place(after: partURL)
@@ -1482,7 +1482,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         meter.sample(received, at: now)
 
         climb()
-        if now - lastSave > 2 { save(wait: false); look() }
+        if now - lastSave > 2 { save(wait: false); lookForFile() }
         if lock.withLock({ map?.isComplete ?? false }) {
             // Don't let one slow connection hold up the end just for the few bytes used for checking, or one that waits for the speed limit.
             for c in connections where c.isBusy && !c.isTail && (c.isSleeping || now - lock.withLock({ c.lastActivity }) > 1.5) { stop(c, .rangeDone) }
