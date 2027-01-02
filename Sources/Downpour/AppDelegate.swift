@@ -70,6 +70,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let quiet = CommandLine.arguments.contains("--background") || launchedAtLogin
         if !quiet {
             windows.showMain()
+            if center.settings.queues.contains(where: { $0.after == .shutDown }) || center.downloads.contains(where: { $0.status != .finished && $0.record.after == .shutDown }) { Power.askToShutDown() }
             // Whoever hasn't done it after three times doesn't want to, or can't. The main window still says how.
             let times = UserDefaults.own.integer(forKey: "browserReminders")
             if !browser.everConnected, times < 3 {

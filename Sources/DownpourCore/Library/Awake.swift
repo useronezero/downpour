@@ -1,5 +1,6 @@
 import Foundation
 import IOKit.ps
+import IOKit.pwr_mgt
 
 /// How far the Mac is being kept from falling asleep.
 public enum Wakefulness: Sendable {
@@ -9,6 +10,22 @@ public enum Wakefulness: Sendable {
     case untilDone
     /// Not even a closed lid does.
     case evenClosed
+
+    /// Whether anybody wants the Mac to stay awake.
+    /// - Parameters:
+    ///   - apps: what each process has told macOS about that.
+    ///   - me: the one that doesn't count.
+    public static func isWanted(by apps: [Int: [[String: Any]]], but me: Int) -> Bool {
+        let kinds: Set = [kIOPMAssertPreventUserIdleSystemSleep, kIOPMAssertPreventUserIdleDisplaySleep, kIOPMAssertNetworkClientActive, kIOPMAssertionTypePreventSystemSleep, kIOPMAssertionTypeNoIdleSleep, kIOPMAssertionTypeNoDisplaySleep]
+        return apps.contains { pid, wishes in
+            pid != me && wishes.contains { wish in
+                // bluetoothd is a part of macOS, and wants it for as long as a mouse is connected. Whoever listens to something has coreaudiod on their side.
+                wish["Process Name"] as? String != "bluetoothd" &&
+                // One is always there while the screen is on, and says nothing about anybody using it.
+                kinds.contains(wish[kIOPMAssertionTypeKey] as? String ?? "") && wish[kIOPMAssertionLevelKey] as? Int != kIOPMAssertionLevelOff && (wish[kIOPMAssertionNameKey] as? String)?.contains("while display is on") != true
+            }
+        }
+    }
 }
 
 extension Settings {

@@ -430,7 +430,8 @@ final class WindowManager: NSObject, NSWindowDelegate {
             answered(go)
         }
         countdown = new
-        panel("power", title: "Downloads finished") { CountdownView(action: action, countdown: new) }
+        // Somebody may be typing in another app. With VoiceOver, they would not hear of it otherwise.
+        panel("power", title: "Downloads finished", takesKeyboard: NSWorkspace.shared.isVoiceOverEnabled) { CountdownView(action: action, countdown: new) }
         // Closing the window means no.
         onClose["power"] = { new.answer(false) }
     }

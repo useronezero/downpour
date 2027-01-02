@@ -1,4 +1,5 @@
 import AppKit
+import DownpourCore
 import IOKit.pwr_mgt
 
 enum Power {
@@ -21,16 +22,23 @@ enum Power {
         _ = try? event.sendEvent(options: [.noReply, .canInteract], timeout: 30)
     }
 
-    /// macOS asks once whether an app may do this. Better to have that question now than in the middle of
-    /// the night, when nobody is there to answer it.
-    static func askToShutDown(_ answer: @escaping @MainActor (Bool) -> Void) {
+    /// macOS asks once whether an app may do this, and once more after each update, because each version is another app to it. Better to have that question
+    /// now than in the middle of the night, when nobody is there to answer it.
+    static func askToShutDown(_ answer: @escaping @MainActor (Bool) -> Void = { _ in }) {
+        Trace.note("ask whether the Mac may be shut down")
         DispatchQueue.global().async {
-            let status = AEDeterminePermissionToAutomateTarget(loginWindow.aeDesc, AEEventClass(kCoreEventClass), AEEventID(kAEShutDown), true)
-            DispatchQueue.main.async { MainActor.assumeIsolated { answer(status == noErr) } }
+            let isAllowed = mayShutDown(asking: true)
+            DispatchQueue.main.async { MainActor.assumeIsolated { answer(isAllowed) } }
         }
     }
 
     // MARK: Is anybody there?
+    /// - Parameter asking: whether macOS may ask somebody if it doesn't know. That can take as long as they like.
+    static func mayShutDown(asking: Bool = false) -> Bool {
+        if UserDefaults.isTest { return ProcessInfo.processInfo.environment["DOWNPOUR_MAY_SHUT_DOWN"] != "no" }
+        return AEDeterminePermissionToAutomateTarget(loginWindow.aeDesc, AEEventClass(kCoreEventClass), AEEventID(kAEShutDown), asking) == noErr
+    }
+
 
     /// Whether nobody has touched this Mac for five minutes, and no other app wants it to stay awake.
     static var isUnused: Bool {
@@ -46,13 +54,7 @@ enum Power {
     private static var isNeeded: Bool {
         var list: Unmanaged<CFDictionary>?
         guard IOPMCopyAssertionsByProcess(&list) == kIOReturnSuccess, let apps = list?.takeRetainedValue() as? [Int: [[String: Any]]] else { return false }
-        let kinds: Set = [kIOPMAssertPreventUserIdleSystemSleep, kIOPMAssertPreventUserIdleDisplaySleep, kIOPMAssertNetworkClientActive, kIOPMAssertionTypePreventSystemSleep, kIOPMAssertionTypeNoIdleSleep, kIOPMAssertionTypeNoDisplaySleep]
-        return apps.contains { pid, wishes in
-            pid != ProcessInfo.processInfo.processIdentifier && wishes.contains { wish in
-                // One is always there while the screen is on, and says nothing about anybody using it.
-                kinds.contains(wish[kIOPMAssertionTypeKey] as? String ?? "") && wish[kIOPMAssertionLevelKey] as? Int != kIOPMAssertionLevelOff && (wish[kIOPMAssertionNameKey] as? String)?.contains("while display is on") != true
-            }
-        }
+        return Wakefulness.isWanted(by: apps, but: Int(ProcessInfo.processInfo.processIdentifier))
     }
 
     private static var loginWindow: NSAppleEventDescriptor { NSAppleEventDescriptor(bundleIdentifier: "com.apple.loginwindow") }

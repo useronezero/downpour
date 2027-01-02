@@ -246,7 +246,7 @@ Object.assign(tests, {
       const a = await fresh(settings, { DOWNPOUR_UNUSED: 'yes', DOWNPOUR_COUNTDOWN: '4' }), b = await fresh(settings, { DOWNPOUR_UNUSED: 'no', DOWNPOUR_COUNTDOWN: '1' }), c = await fresh(() => quietly, { DOWNPOUR_UNUSED: 'yes', DOWNPOUR_COUNTDOWN: '1' });
       await sleep(1500); check(!a.lines().length, 'without a download: ' + a.lines());
       for (const x of [a, b, c]) await x.tell({ type: 'download', id: '1', url: s.url('quick.zip') });
-      await a.said(asks);
+      await a.said(asks); const t = talk(a), { keyboard } = await t.card('quick.zip'); t.end(); check(keyboard === '', 'takes the keyboard from somebody who types elsewhere: ' + keyboard);
       // Something new during the countdown: the Mac has to wait for that as well.
       s.shut(); await a.tell({ type: 'download', id: '2', url: s.url('another.zip') }); await sleep(5000); check(!count(a, 'sleep'), 'fell asleep under a download');
       s.open(); await until('it to go to sleep', () => count(a, 'sleep') === 1, 15); check(count(a, asks) === 2, a.lines().join());
@@ -645,6 +645,11 @@ Object.assign(tests, {
     await until('both', () => fs.existsSync(trace) && lines() === 'lid ignored,lid ignored'); await end(a); check(lines() === 'lid ignored,lid ignored', 'taken away from the other: ' + lines());
     await end(b); check(lines().endsWith(',lid as usual'), lines());
   },
+  async 'the lid works again, even if Downpour has been moved meanwhile'() {
+    const d = path.join(dir, 'moved'), trace = path.join(d, 'trace'), at = path.join(d, 'downpour-host'), lines = () => fs.existsSync(trace) ? fs.readFileSync(trace, 'utf8').trim().split('\n').join() : ''; fs.mkdirSync(d); fs.copyFileSync(path.join(process.argv[2], 'Contents/MacOS/downpour-host'), at);
+    const p = spawn(at, ['--ignore-lid'], { env: { ...process.env, DOWNPOUR_HOME: d, DOWNPOUR_TRACE: trace, DOWNPOUR_OTHER_SCREENS: '0' }, stdio: ['pipe', 'ignore', 'ignore'] });
+    try { await until('the lid to be ignored', () => lines() === 'lid ignored'); fs.renameSync(at, path.join(d, 'elsewhere')); p.stdin.end(); await until('the lid to work again', () => lines() === 'lid ignored,lid as usual', 15); } finally { p.kill('SIGKILL'); }
+  },
   async 'a link that was copied is there when somebody adds one'() {
     const s = await files(), board = 'downpour-add-' + process.pid, zip = s.url('rain.zip'), secret = 'org.nspasteboard.ConcealedType', magnet = 'magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Rain+songs';
     const a = await fresh(() => ({ ...quietly, askBeforeDownload: true }), { DOWNPOUR_PASTEBOARD: board }), { ask, end } = adder(a), open = async () => { await ask({ do: 'close' }); return ask({ do: 'open' }); };
@@ -733,12 +738,12 @@ Object.assign(tests, {
   async 'shuts the Mac down with its lid closed'() { await shutDown('closed'); },
   async 'shuts the Mac down with its lid open'() { await shutDown('open'); },
 });
-async function shutDown(lid) {
+async function shutDown(lid, isAllowed = true) {
     const s = await patient(), id = crypto.randomUUID().toUpperCase(); s.open();
     const a = await fresh((home, d) => {
       fs.writeFileSync(path.join(home, 'downloads.json'), JSON.stringify([{ id, status: 'running', inQueue: true, queue: 'main', name: 'last.zip', folder: `file://${d}/`, part: `file://${d}/last.zip.downpour`, request: { url: s.url('last.zip') } }]));
       return { ...quietly, staysAwake: true, staysAwakeClosed: true, queues: [{ id: 'main', name: 'Main queue', after: 'shutDown' }] };
-    }, { DOWNPOUR_PLUGGED_IN: 'yes', DOWNPOUR_COUNTDOWN: '3', DOWNPOUR_LID: lid });
+    }, { DOWNPOUR_PLUGGED_IN: 'yes', DOWNPOUR_COUNTDOWN: '3', DOWNPOUR_LID: lid, DOWNPOUR_MAY_SHUT_DOWN: isAllowed ? 'yes' : 'no' });
     const helper = path.join(...a.app.split('/').slice(-3), 'Contents/MacOS/downpour-host') + ' --ignore-lid', runs = () => { try { return !!sh('pgrep', '-f', helper).trim(); } catch { return false; } };
     try {
       await until('the end', () => a.lines().includes('shut down'), 25); check(a.lines().sort().join() === 'lid ignored,panel Downloads finished,shut down', a.lines().join());
@@ -746,6 +751,15 @@ async function shutDown(lid) {
       // Shutting down quits the app first. Were the lid to work again now, the Mac would go to sleep in the middle of it.
       a.kill(); await sleep(3500); check(runs() && !a.lines().includes('lid as usual'), a.lines().join());
       // macOS ends it just before the Mac is off. If the lid is open, it can't do any harm to leave everything in order.
+  async 'macOS is asked whether it may shut the Mac down while somebody is there'() {
+    const wish = () => ({ ...quietly, queues: [{ id: 'main', name: 'Main queue', after: 'shutDown' }] }), asks = 'ask whether the Mac may be shut down';
+    const list = status => (home, d) => { fs.writeFileSync(path.join(home, 'downloads.json'), JSON.stringify([{ id: crypto.randomUUID().toUpperCase(), status, after: 'shutDown', name: 'last.zip', folder: `file://${d}/`, part: `file://${d}/last.zip.downpour`, request: { url: 'https://rain.example/last.zip' } }])); return quietly; };
+    // To macOS, each version is another app. So this is how the first start after an update goes. At login, or when a browser opens it, nobody may be there.
+    for (const [what, fill, args, times] of [['a queue wants that', wish, [], 1], ['a download wants that', list('paused'), [], 1], ['that download is finished', list('finished'), [], 0], ['nobody wants that', () => quietly, [], 0], ['it starts in the background', wish, ['--background'], 0]]) {
+      const a = await fresh(fill, {}, args); if (!args.length) await a.said('window Downpour'); if (times) await a.said(asks); await sleep(1000); const n = a.lines().filter(l => l === asks).length; a.kill(); check(n === times, `${what}: asked ${n} times`);
+    }
+  },
+  async 'where macOS doesn’t let it shut the Mac down, that goes to sleep'() { await shutDown('closed', false); },
       sh('pkill', '-TERM', '-f', helper); await until('the helper to end', () => !runs(), 5); check(a.lines().includes('lid as usual') === (lid === 'open'), a.lines().join());
     } finally { a.kill(); try { sh('pkill', '-KILL', '-f', helper); } catch {} s.close(); }
 }
@@ -753,3 +767,8 @@ let failed = 0; const only = (process.argv[3] ?? '').toLowerCase(), part = /^(\d
 for (const [name, f] of Object.entries(tests).filter(([n], i) => part ? i % +part[2] === part[1] - 1 : n.toLowerCase().includes(only))) { try { await f(); console.log(`  ok   ${name}`); } catch (e) { failed++; console.log(`  FAIL ${name}: ${e.message}`); } }
 github.closeAllConnections(); github.close(); fs.rmSync(dir, { recursive: true, force: true });
 console.log(failed ? `${failed} failed` : 'all passed'); process.exit(failed ? 1 : 0);
+      if (!isAllowed) {
+        // Nobody is there to change that. Asleep, the Mac at least doesn't stay on all night. And that happens once.
+        await until('the end', () => a.lines().some(l => l === 'sleep' || l === 'shut down'), 25); await until('the lid to work as usual', () => a.lines().includes('lid as usual') && !runs(), 8); await sleep(4500);
+        return check(a.lines().sort().join() === 'lid as usual,lid ignored,panel Downloads finished,sleep' && !heldAwake(a.pid), a.lines().join());
+      }
