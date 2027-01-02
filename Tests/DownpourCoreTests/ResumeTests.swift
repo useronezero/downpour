@@ -65,6 +65,29 @@ final class ResumeTests: XCTestCase {
         }
     }
 
+    /// The Mac has started again, and the router hasn't yet. Whoever has got something from this link before waits for it, even if nothing of that is left. With one that has never
+    /// worked, somebody is waiting to hear that.
+    @MainActor func testNobodyIsThereYet() async throws {
+        let server = try RawServer(size: 2_000_000), c = DownloadCenter(home: folder.appendingPathComponent("support"))
+        server.speed = 500_000
+        server.answer = { r in Self.say("200 OK", "Accept-Ranges: none\r\n", server.body) }
+        c.settings.folder = folder.appendingPathComponent("Downloads").path
+        let d = c.add(.init(request: RequestSpec(url: server.url)))
+        c.begin(d)
+        for _ in 0..<2000 where d.received < 100_000 { try await Task.sleep(for: .milliseconds(5)) }
+        c.pause(d)
+        for _ in 0..<2000 where d.status != .paused { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("support/State/\(d.id.uuidString).json").path), "there is something to go on with, so this shows nothing")
+        server.isAway = true
+        c.begin(d)
+        let end = try await Run(URL(string: "http://127.0.0.1:9/file.zip")!, part, state).end
+        XCTAssertTrue(end.hasPrefix("network"), end)
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(d.status, .running, "it has given up")
+        c.pause(d)
+        for _ in 0..<2000 where d.status != .paused { try await Task.sleep(for: .milliseconds(5)) }
+    }
+
     /// That happens in the middle of a download. Nobody gets the old one any more, so somebody has to ask the user, and not the server for an hour.
     func testAnotherDateHalfWay() async throws {
         let server = try RawServer(size: 6_000_000), begun = Date()

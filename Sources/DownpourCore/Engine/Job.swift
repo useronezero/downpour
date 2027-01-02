@@ -167,6 +167,8 @@ public struct EngineOptions: Sendable {
     /// Seconds to wait for the first answer. Some servers build the file on demand.
     public var firstAnswerTimeout: Double = 60
     public var proxy: ProxySettings?
+    /// The link has led to the file before. So if nobody can be reached, it isn't because there is nobody.
+    public var hasWorked = false
     /// Continue even if the server now gives the file another date.
     public var ignoresDates = false
     /// The most to ask for at a time. Some servers are slow for those who want more.

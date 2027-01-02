@@ -400,6 +400,8 @@ public final class DownloadCenter {
         options.connections = d.record.connections ?? settings.connections(for: d.record.request.url.host)
         options.proxy = settings.proxy
         options.ignoresDates = d.record.ignoresDates
+        // Videos and link services have other addresses to try, and a new link may be a wrong one.
+        options.hasWorked = d.record.source == nil && d.record.previousRequest == nil && (d.record.version != nil || d.record.received > 0)
         // In a queue, the others would have to wait for it, and it gets another turn anyway.
         options.patience = d.record.inQueue ? 180 : 3600
         let limiters = [limiter, d.limiter]
