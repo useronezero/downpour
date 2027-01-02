@@ -433,7 +433,7 @@ final class BrowserLink {
     /// The browser won't wait for ever before asking its own questions. If it hasn't started yet, there is more time.
     private static func patience(_ isFirst: Bool) -> TimeInterval {
         #if DEBUG
-        if let test = ProcessInfo.processInfo.environment["DOWNPOUR_PATIENCE"].flatMap(TimeInterval.init) { return test }
+        if isFirst, let test = ProcessInfo.processInfo.environment["DOWNPOUR_PATIENCE"].flatMap(TimeInterval.init) { return test }
         #endif
         return isFirst ? 15 : 11
     }

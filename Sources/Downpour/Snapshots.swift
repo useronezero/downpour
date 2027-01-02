@@ -356,7 +356,7 @@ enum Snapshots {
 
         // Some of this one is there when the disk gets full. That there is room in the folder where it will go in the end is of no use to the rest.
         c.remove([large], deleteFiles: false); try? FileManager.default.removeItem(at: disk.appendingPathComponent("Compressed/Season archive.7z")); w.closeCard(large)
-        let moved = c.add(.init(request: RequestSpec(url: URL(string: base + "/slow?size=30000000&pace=0.5&n=3")!), name: "Season 3.7z")); c.begin(moved); w.showProgress(moved)
+        let moved = c.add(.init(request: RequestSpec(url: URL(string: base + "/slow?size=30000000&pace=0.05&n=3")!), name: "Season 3.7z")); c.begin(moved); w.showProgress(moved)
         for _ in 0..<100 where moved.received < 1_500_000 { await wait(0.1) }
         c.pause(moved); await wait(0.5)
         // On such a disk, the file keeps the room that it has been given for the rest. A copy of it has none.
