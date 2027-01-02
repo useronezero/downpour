@@ -438,8 +438,12 @@ const tests = {
   },
   async 'FTP: cannot start in the middle'() {
     // That shows as soon as the second one comes. The first one goes on, and from then on everybody knows that a pause would cost all of it.
-    const s = await serveFTP({ size: 5 * MB, perConn: 3 * MB, noRest: true }), r = await run('ftprest', [s.url + '/f.bin']);
-    same(r, s.sha()); check(r.resumable === false && s.stats.ranges.length === 1, `${r.resumable}, asked ${s.stats.ranges.length} times`);
+    // Far away, all of them are on their way by then, and the first one can be done with its share already. Then a single one begins again.
+    const all = await Promise.all([[5, 3], [16, 20, 80], [8, 50, 80], [30, 15, 150]].map(async ([size, speed, trip], i) => {
+      const s = await serveFTP({ size: size * MB, perConn: speed * MB, noRest: true, trip }), r = await run(`ftprest${i}`, [s.url + '/f.bin']);
+      same(r, s.sha()); check(r.resumable === false && s.stats.ranges.length <= (trip ? 2 : 1), `${trip} ms away: ${r.resumable}, begun ${s.stats.ranges.length} times`); return `${r.seconds.toFixed(1)}s, begun ${s.stats.ranges.length} times`;
+    }));
+    return all.join(', ');
   },
   async 'FTP: does not know the size'() { const s = await serveFTP({ size: 5 * MB, noSize: true }); same(await run('ftpsize', [s.url + '/f.bin']), s.sha()); },
   async 'FTP: connections keep dropping'() { const s = await serveFTP({ size: 12 * MB, drop: 0.5 }); same(await run('ftpdrop', [s.url + '/f.bin']), s.sha()); return `${s.stats.logins} logins`; },
