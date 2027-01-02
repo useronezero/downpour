@@ -819,6 +819,18 @@ final class ParsingTests: XCTestCase {
         XCTAssertNil(ContentRange("bytes 0-5/-5")?.total)
     }
 
+    /// The same rule for files that a queue keeps up to date.
+    func testNewVersionsAreNoticed() {
+        func version(_ date: String?, _ etag: String?, _ size: Int64? = 5) -> FileVersion { FileVersion(etag: etag, lastModified: date, size: size) }
+        XCTAssertFalse(version("Mon", "1").differs(from: version("Tue", "1")), "a server that always says “just now”")
+        XCTAssertFalse(version("Mon", "1").differs(from: version("Mon", "2")), "mirrors")
+        XCTAssertTrue(version("Mon", "1").differs(from: version("Tue", "2")))
+        XCTAssertTrue(version("Mon", "1").differs(from: version("Mon", "1", 6)))
+        XCTAssertTrue(version("Mon", nil).differs(from: version("Tue", nil))); XCTAssertTrue(version("Mon", "1").differs(from: version("Tue", nil)))
+        XCTAssertTrue(version(nil, "1").differs(from: version("Tue", "2"))); XCTAssertFalse(version(nil, "1").differs(from: version(nil, "1")))
+        XCTAssertFalse(version("Mon", "1").differs(from: version(nil, nil, nil)))
+    }
+
     func testOddLinksInLists() {
         XCTAssertEqual(Links.find(in: "(see https://a.com/x.zip), and https://a.com/Don't%20Stop.mp3. Or https://en.example/Foo_(bar)!").map(\.absoluteString), ["https://a.com/x.zip", "https://a.com/Don't%20Stop.mp3", "https://en.example/Foo_(bar)"])
         XCTAssertEqual(Links.offers(in: Data("https://a.com/Don't%20Stop.mp3\n".utf8)).count, 1)

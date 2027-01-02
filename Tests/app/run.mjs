@@ -285,6 +285,20 @@ Object.assign(tests, {
     const s = await site(), a = await fresh(() => ({ ...noSound, askBeforeDownload: false }), { DOWNPOUR_ANSWER: 'yes' }), t = talk(a), file = path.join(a.app, '../Compressed/a.zip');
     try { t.ask({ type: 'download', url: s.url('quick/a.zip') }); await until('the file', () => fs.existsSync(file)); await sleep(300); fs.rmSync(file); await t.card('a.zip', 'open'); await until('it to be back', () => fs.existsSync(file)); check(!a.lines().some(l => l.startsWith('open')), a.lines().join()); } finally { t.end(); a.kill(); s.close(); }
   },
+  async 'what is removed takes its window along, and what stays all the same is said'() {
+    const s = await site(), a = await fresh(() => ({ ...noSound, askBeforeDownload: false })), t = talk(a), folder = path.join(a.app, '../Compressed'), locked = path.join(a.app, '../Locked'); fs.mkdirSync(locked, { mode: 0o555 });
+    const list = (what, name, to) => t.ask({ type: 'test-list', do: what, names: [name], in: to }), saved = () => JSON.parse(fs.readFileSync(path.join(a.home, 'downloads.json'))), is = async (name, status) => (await t.card(name)).status === status;
+    try {
+      t.ask({ type: 'download', url: s.url('slow/film.zip') }); const film = await until('the film to be in the list', () => saved().find(d => d.name === 'film.zip')), window = () => a.ask({ type: 'test-window', window: 'card-' + film.id });
+      check((await window()).isOpen, 'no window'); await list('remove', 'film.zip'); check(await is('film.zip', 'none') && !(await window()).isOpen, 'its window is still there');
+      for (const n of ['a.zip', 'b.zip']) { t.ask({ type: 'download', url: s.url('quick/' + n) }); await until(n, () => is(n, 'finished')); } await until('both to be in place', () => ['a.zip', 'b.zip'].every(n => fs.existsSync(path.join(folder, n))));
+      // Somebody has gone on working with this one. None of these may end up in the Trash of whoever runs the tests.
+      fs.appendFileSync(path.join(folder, 'a.zip'), 'mine'); await list('throw away', 'a.zip'); await a.said('asks “a.zip” wasn’t moved to the Trash.'); check(await is('a.zip', 'none') && fs.existsSync(path.join(folder, 'a.zip')), 'gone');
+      fs.chmodSync(folder, 0o555); await list('throw away', 'b.zip'); await a.said('asks “b.zip” is still in '); check(await is('b.zip', 'finished') && fs.existsSync(path.join(folder, 'b.zip')), 'nothing leads to it any more'); fs.chmodSync(folder, 0o755);
+      await list('move', 'b.zip', locked); await until('a word about it', () => a.lines().filter(l => l.startsWith('asks “b.zip” is still in ')).length === 2); check(await is('b.zip', 'finished') && fs.existsSync(path.join(folder, 'b.zip')), 'lost on the way');
+      fs.rmSync(path.join(folder, 'b.zip')); await list('move', 'b.zip', path.dirname(folder)); check(/^asks “b.zip” isn’t in .+ any more\.$/.test(await until('the last word', () => a.lines().filter(l => l.startsWith('asks')).at(3))), a.lines().join());
+    } finally { t.end(); a.kill(); s.close(); for (const d of [folder, locked]) if (fs.existsSync(d)) fs.chmodSync(d, 0o755); }
+  },
   async 'the keyboard goes from one question to the next, and a failure leaves it alone'() {
     const s = await site(), a = await fresh(() => noSound), t = talk(a), holder = async () => (await t.card('a.zip')).keyboard;
     try {
@@ -294,6 +308,29 @@ Object.assign(tests, {
       await t.card('b.zip', 'accept'); check(await holder() === '' && (await t.card('b.zip')).isOpen, 'after the last one: ' + await holder());
       await t.card('b.zip', 'close'); s.vanish(); await until('it to fail', async () => (await t.card('b.zip')).status === 'failed', 20); check((await t.card('b.zip')).isOpen && await holder() === '', 'taken from somebody who types elsewhere');
     } finally { t.end(); a.kill(); s.close(); }
+  },
+  async 'what a window still asks about is there when the Mac has shut down by itself'() {
+    const s = await site(), p = await patient(), id = crypto.randomUUID().toUpperCase(), a = await fresh((home, d) => {
+      fs.writeFileSync(path.join(home, 'downloads.json'), JSON.stringify([{ id, status: 'running', inQueue: true, queue: 'main', name: 'last.zip', folder: `file://${d}/`, part: `file://${d}/last.zip.downpour`, request: { url: p.url('last.zip') } }]));
+      return { ...noSound, queues: [{ id: 'main', name: 'Main queue', after: 'shutDown' }] };
+    }, { DOWNPOUR_COUNTDOWN: '8' }), t = talk(a), at = path.join(a.app, '../Compressed'), asked = () => a.lines().filter(l => l.startsWith('asks')).length;
+    try {
+      t.ask({ type: 'download', url: s.url('quick/film.zip') }); await until('all of it', async () => { const c = await t.card('film.zip'); return c.status === 'finished' && c.asks; });
+      // In the last minute, somebody can still be there. If they quit, they are asked as always.
+      p.open(); await a.said('panel Downloads finished'); await a.tell({ type: 'test-quit' }); await until('the question', () => asked() === 1); check(alive(a.pid), 'has quit all the same');
+      // Then macOS quits every app.
+      await a.said('shut down'); await a.tell({ type: 'test-quit' }); await until('it to quit', () => !alive(a.pid)); check(asked() === 1, 'asks although nobody is there');
+      check(fs.readdirSync(at).sort().join() === 'film.zip,last.zip' && fs.readFileSync(path.join(at, 'film.zip')).equals(s.file), `in its folder: ${fs.readdirSync(at)}`);
+      const list = JSON.parse(fs.readFileSync(path.join(a.home, 'downloads.json'))).map(d => `${d.name} ${d.status}`); check(list.sort().join() === 'film.zip finished,last.zip finished', `in the list: ${list}`);
+    } finally { t.end(); a.kill(); s.close(); p.close(); }
+  },
+  async 'after a crash, what a window still asked about is in the list'() {
+    const s = await site(), a = await fresh(() => noSound), part = path.join(a.app, '../Compressed/film.zip.downpour'); let t = talk(a), b;
+    try {
+      t.ask({ type: 'download', url: s.url('slow/film.zip') }); await until('the question', async () => (await t.card('film.zip')).asks);
+      await until('it to be noted down', () => fs.existsSync(part) && fs.readFileSync(path.join(a.home, 'downloads.json'), 'utf8').includes('film.zip'));
+      process.kill(a.pid, 'SIGKILL'); t.end(); await sleep(300); b = await again(a); t = talk(b); const c = await t.card('film.zip'); check(c.status === 'paused' && !c.asks && c.count === 1 && fs.existsSync(part), JSON.stringify(c));
+    } finally { t.end(); a.kill(); b?.kill(); s.close(); }
   },
   async 'what is clicked on the page goes on with a download whose link is dead'() {
     const s = await site(), a = await fresh(() => ({ ...noSound, askBeforeDownload: false, showCompleteWindow: false })), t = talk(a), page = 'https://video.example/1';

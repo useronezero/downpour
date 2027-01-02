@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import UniformTypeIdentifiers
 
 /// Owns every download: starts, stops, queues and remembers them.
 @MainActor @Observable
@@ -28,6 +29,9 @@ public final class DownloadCenter {
     @ObservationIgnored public var onAllDone: ((WhenDone) -> Void)?
     /// Everything is done, and the user hasn't asked for anything in particular to happen next.
     @ObservationIgnored public var onNothingLeft: (() -> Void)?
+    /// What the user wanted in another folder isn't there, and why. All that were chosen together come together. Without a reason, it hasn't been where it
+    /// was saved for a while.
+    @ObservationIgnored public var onUnmoved: (([(download: Download, why: String?)]) -> Void)?
     @ObservationIgnored public var onOpen: ((URL) -> Void)?
     @ObservationIgnored public var onSettings: ((Settings) -> Void)?
     /// Looks up a saved login for a server.
@@ -112,6 +116,9 @@ public final class DownloadCenter {
                 // Never lose the list to a damaged file: set it aside.
                 try? data.write(to: self.home.appendingPathComponent("downloads-unreadable.json"))
             }
+        } else {
+            // Nor to one that is there, but closed to us. Usually, there is just none yet.
+            try? FileManager.default.moveItem(at: self.home.appendingPathComponent("downloads.json"), to: self.home.appendingPathComponent("downloads-unreadable.json"))
         }
         // If the settings couldn't be read, their queues are gone. What waits in one that doesn't exist would be shown nowhere.
         for d in downloads where !settings.queues.contains(where: { $0.id == d.record.queue }) { d.record.queue = Queue.main }
@@ -164,14 +171,14 @@ public final class DownloadCenter {
         var running, paused: Set<String>, parked: Set<UUID>
     }
 
-    /// Videos arrive in folders that nobody gets to see. After a crash, some of them belong to nothing in the list, such as a
-    /// video that the user was still being asked about.
+    /// Videos arrive in folders that nobody gets to see, and what has arrived of each file is noted down, with its address. Some of
+    /// that can belong to nothing in the list, such as a video that the user was still being asked about when the app crashed.
     private func clearStreams() {
-        let folder = home.appendingPathComponent("Streams"), known = Set(downloads.map(\.record.part.lastPathComponent))
+        let known = Set(downloads.flatMap { [$0.record.part.lastPathComponent, state($0).lastPathComponent] })
         // What was in a list that couldn't be read may still be wanted.
         guard !FileManager.default.fileExists(atPath: home.appendingPathComponent("downloads-unreadable.json").path) else { return }
-        let lost = ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { !known.contains($0) }
-        DispatchQueue.global(qos: .utility).async { lost.forEach { try? FileManager.default.removeItem(at: folder.appendingPathComponent($0)) } }
+        let lost = ["Streams", "State"].map(home.appendingPathComponent).flatMap { folder in ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { !known.contains($0) }.map(folder.appendingPathComponent) }
+        DispatchQueue.global(qos: .utility).async { lost.forEach { try? FileManager.default.removeItem(at: $0) } }
     }
 
     /// Every connection and every unfinished file counts as an open file, and macOS allows an app only 256 of
@@ -308,7 +315,7 @@ public final class DownloadCenter {
             d.record.source = .service(order: order)
             (d.job as? ServiceDownload)?.decide(files)
         }
-        let isElsewhere = isOnAnotherDisk(d, than: folder)
+        let isElsewhere = isOnAnotherDisk(d, than: folder) && !isWellUnderWay(d, stops: later)
         // Until the server has answered, there is only the link to go by, and that may not say what kind of file it is.
         if d.record.source == nil, d.record.version == nil, name != d.record.name, nameIsGuess(d) { d.typed = name }
         d.record.name = FileNaming.sanitize(self.name(of: d, typed: name))
@@ -338,6 +345,15 @@ public final class DownloadCenter {
         if d.record.source == nil, d.status == .failed, case .cannotWrite? = d.record.error, d.record.received == 0 { return folder != d.record.folder }
         // The disk that is full is the one with the unfinished file on it, whatever folder has been chosen since.
         return d.growsInItsFolder && Self.volume(folder) != Self.volume(d.record.source == nil && d.lacksRoom != nil ? d.record.part : d.record.folder)
+    }
+
+    /// Whether it is less trouble to copy the whole file at the end than to fetch again what has arrived, if the link works a second time at all. A server
+    /// that only sends it from the beginning may have to make it anew. What a link service gets isn't fetched again but taken along, and everything else
+    /// waits for that. Where nothing more can be saved, there is no choice.
+    private func isWellUnderWay(_ d: Download, stops: Bool) -> Bool {
+        if case .cannotWrite? = d.record.error { return false }
+        if d.lacksRoom != nil { return false }
+        return d.resumable == false ? d.isRunning && !stops : d.received > min(d.record.source == nil ? 500_000_000 : 50_000_000, (d.total ?? .max) / 10)
     }
 
     /// Finishing on another disk would mean copying the whole file at the end, so it goes there now.
@@ -408,11 +424,8 @@ public final class DownloadCenter {
     public func begin(_ d: Download) {
         // One that has been removed can still have something waiting to be done with it.
         guard d.job == nil, d.status != .finished, downloads.contains(where: { $0 === d }) else { return }
-        if let file = d.record.ready {
-            // Everything is there. Only moving it to its folder went wrong. Unless the disk has gone at that moment, and lost what came last.
-            if FileManager.default.fileExists(atPath: file.path), d.record.source != nil || PartFile.gaps(in: file).isEmpty { d.record.status = .finished; d.record.error = nil; return settle(d) }
-            d.record.ready = nil
-        }
+        // Everything is there. Only moving it to its folder went wrong. Unless the disk has gone at that moment, and lost what came last.
+        if let file = d.record.ready, FileManager.default.fileExists(atPath: file.path), d.record.source != nil || PartFile.gaps(in: file).isEmpty { d.record.status = .finished; d.record.error = nil; return settle(d) }
         if dataLimitUntil != nil, !d.isProvisional {
             d.record.waitsForData = true
             d.record.status = d.record.inQueue ? .queued : .paused
@@ -437,11 +450,13 @@ public final class DownloadCenter {
         // In a queue, the others would have to wait for it, and it gets another turn anyway.
         options.patience = d.record.inQueue ? 180 : 3600
         let limiters = [limiter, d.limiter]
+        if let lost = lostPart(of: d) { return failed(d, .partGone(file: lost.lastPathComponent, folder: FileManager.default.displayName(atPath: lost.deletingLastPathComponent().path))) }
         do {
             try FileManager.default.createDirectory(at: d.record.part.deletingLastPathComponent(), withIntermediateDirectories: true)
         } catch {
             return failed(d, .cannotWrite(error.localizedDescription))
         }
+        d.record.ready = nil
 
         let job: any DownloadJob
         switch d.record.source {
@@ -476,6 +491,20 @@ public final class DownloadCenter {
         updateActivity()
     }
 
+    /// What has arrived of a file, if it isn't where it was. To begin again without a word would throw all of it away, and the folder that is made for that
+    /// would be in the way of whoever wants to put it back. A disk that isn't there is another matter. What Downpour keeps in a place of its own, nobody
+    /// moves.
+    private func lostPart(of d: Download) -> URL? {
+        let file = d.record.ready ?? d.record.part
+        guard d.record.source == nil, !FileManager.default.fileExists(atPath: file.path), d.record.ready != nil || SegmentedDownload.received(state(d)) > 0 else { return nil }
+        return Self.isDiskThere(file) ? file : nil
+    }
+
+    private nonisolated static func isDiskThere(_ file: URL) -> Bool {
+        let path = file.standardizedFileURL.pathComponents
+        return path.count < 3 || path[1] != "Volumes" || FileManager.default.fileExists(atPath: "/Volumes/" + path[2])
+    }
+
     /// Fills in what the user has told us before: for the server in the link, and for others that they have signed
     /// in to for this very download. A server that a redirect leads to doesn't get to use a login by itself.
     private func useSavedLogin(_ d: Download) {
@@ -501,14 +530,16 @@ public final class DownloadCenter {
             if d.record.source == nil, info.askedAs != nil || d.record.request.hasOwnName { d.record.request.userAgent = info.askedAs }
             d.mime = info.mime
             if d.record.source == nil {
-                d.record.version = FileVersion(etag: info.etag, lastModified: info.lastModified, size: info.total)
+                // The window of a new download says so, and whoever goes on there wants the page.
+                d.isPageInstead = !d.isProvisional && isPageInstead(info, of: d)
+                d.record.version = FileVersion(etag: info.etag, lastModified: info.lastModified, size: info.total, type: d.isPageInstead ? nil : info.mime)
                 if let total = info.total { d.record.total = total }
                 // The browser's name wins. Otherwise use the server's, now that it is known.
                 var name = (d.isProvisional || d.record.received == 0) && nameIsGuess(d) ? info.suggestedName : nil
                 // Somebody has typed one before that. Then only the ending is missing, if the server has one.
                 if let typed = d.typed, FileNaming.stem(of: info.suggestedName) != info.suggestedName { name = FileNaming.sanitize(FileNaming.renaming(info.suggestedName, to: typed, types: settings.categories)) }
                 d.typed = nil
-                if let name {
+                if let name, !d.isPageInstead {
                     // The user agreed to replace a file with the old name, not one with this.
                     if name != d.record.name { d.record.replaces = nil }
                     d.record.name = name
@@ -531,6 +562,42 @@ public final class DownloadCenter {
 
     private func nameIsGuess(_ d: Download) -> Bool {
         d.record.name == FileNaming.name(disposition: nil, url: d.record.request.url, mime: nil) || d.record.request.url.isMagnet && d.record.name == (d.record.request.url.magnetName.map(FileNaming.sanitize) ?? "Torrent")
+    }
+
+    /// Whether a web page is coming in place of a file. Whoever asks for a page gets one, and what the server itself has a name for is a file, whatever it
+    /// says besides.
+    private func isPageInstead(_ info: ResourceInfo, of d: Download) -> Bool {
+        func isPage(_ type: String?) -> Bool { ContentFinder.isPage(ContentFinder.bare(type)) }
+        guard isPage(info.mime), info.dispositionName == nil, !d.record.request.url.isPageItself, !isPage(d.record.version?.type) else { return false }
+        // The version that is there knows best what it should be. Otherwise there is only the name: "rain.zip", "rain.7z.002". "Node.js" can just as well be
+        // a page about that.
+        if let old = d.status == .finished ? d.record.file : d.record.replaces, FileManager.default.fileExists(atPath: old.path) { return !Muxer.isWebPage(old) }
+        let files = Set(settings.categories.flatMap(\.extensions)).union(["torrent"]).subtracting(["htm", "html"])
+        return d.record.name.dropFirst(FileNaming.stem(of: d.record.name).count).lowercased().split(separator: ".").contains { files.contains(String($0)) }
+    }
+
+    /// The same for what has arrived, now that it can be looked at. In place of a newer version of an archive, a few words are of no more use than a page.
+    private func isSomethingElse(_ file: URL, than d: Download) -> Bool {
+        guard d.record.source == nil, Self.isWords(file) else { return false }
+        if d.record.savedAs != nil, let old = d.record.replaces, FileManager.default.fileExists(atPath: old.path), !Self.isWords(old) { return true }
+        return d.isPageInstead && (Muxer.isWebPage(file) || UTType(filenameExtension: (d.record.name as NSString).pathExtension)?.conforms(to: .text) != true)
+    }
+    /// Whether there is nothing in it but words, or nothing at all.
+    private nonisolated static func isWords(_ file: URL) -> Bool {
+        let kind = Muxer.kind(of: file)
+        return kind == "text/html" || kind == "text/plain" || kind == nil && SavedFile(file)?.size == 0
+    }
+
+    /// Everything that it takes to try again stays, and so does the version that was to be replaced.
+    private func turnDown(_ d: Download, _ file: URL) {
+        try? FileManager.default.removeItem(at: file)
+        d.job = nil
+        d.record.received = 0
+        d.record.total = nil
+        d.record.version = nil
+        d.record.note = nil
+        d.live = JobSnapshot()
+        failed(d, .sentPage)
     }
 
     /// A .torrent file is of no use by itself. If the user has a link service, it goes there, and this download becomes that of
@@ -568,6 +635,8 @@ public final class DownloadCenter {
         count(last, for: d)
         absorb(last, into: d)
         if isForService(d, file) { return }
+        if !d.isProvisional, isSomethingElse(file, than: d) { return turnDown(d, file) }
+        if d.isPageInstead { d.record.version?.type = d.mime }
         d.job = nil
         d.record.status = .finished
         d.record.finished = Date()
@@ -601,6 +670,8 @@ public final class DownloadCenter {
 
     /// Names promised to files that are still on their way to their folder.
     @ObservationIgnored private var destinations: [UUID: URL] = [:]
+    /// Those that were removed from the list while they were on their way, and whether the user wants the files to go as well.
+    @ObservationIgnored private var removed: [UUID: (download: Download, isUnwanted: Bool)] = [:]
 
     private func isFolder(_ url: URL) -> Bool { (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
 
@@ -613,6 +684,7 @@ public final class DownloadCenter {
         // Ignoring case, as Mac disks do.
         let free = FileNaming.unique(d.record.name, in: folder, isFolder: isFolder) { taken.contains($0.path.lowercased()) }
         destinations[d.id] = replaces ? wanted : free
+        d.isMoving = Self.volume(file) != Self.volume(folder)
         let source = d.record.request.url, page = d.record.page ?? d.record.request.referrer.flatMap(URL.init(string:)), old = d.record.savedAs, trash = trash
         let work = d.record.source == nil ? nil : d.record.part, id = d.id
         // Between two disks this is a copy, which can take a while.
@@ -620,10 +692,11 @@ public final class DownloadCenter {
             var target = replaces ? wanted : free, problem: String?
             do {
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                if replaces, FileManager.default.fileExists(atPath: target.path) {
-                    // An outdated copy that nobody has touched since isn't missed. Anything else can be fetched
-                    // back out of the Trash. Where there is no Trash, both stay.
-                    if staysCurrent, let old, SavedFile(target) == old { try FileManager.default.removeItem(at: target) }
+                // Without the new one, the old one stays.
+                if replaces, FileManager.default.fileExists(atPath: target.path), FileManager.default.fileExists(atPath: file.path) {
+                    // An outdated copy that nobody has touched since isn't missed, unless there was much more in it. Anything else can be
+                    // fetched back out of the Trash. Where there is no Trash, both stay.
+                    if staysCurrent, let old, SavedFile(target) == old, let new = SavedFile(file), new.size > old.size / 2 { try FileManager.default.removeItem(at: target) }
                     else { do { try trash(target) } catch { target = free } }
                 }
                 try Self.moveSafely(file, to: target, id: id)
@@ -637,6 +710,17 @@ public final class DownloadCenter {
             let saved = problem == nil ? SavedFile(target) : nil, size = problem == nil && isFolder ? Self.size(ofFolder: target) : nil
             DispatchQueue.main.async { [self] in MainActor.assumeIsolated {
                 destinations[d.id] = nil
+                d.isMoving = false
+                if let isUnwanted = removed.removeValue(forKey: d.id)?.isUnwanted {
+                    // If they want its files to go as well, they are thrown away from wherever they are by now.
+                    if isUnwanted ? (try? trash(problem == nil ? target : file)) != nil : problem == nil {
+                        if let work { try? FileManager.default.removeItem(at: work) }
+                        if !isUnwanted, let script = settings.script { Task.detached { await Tool.handOver(target, to: script) } }
+                        return
+                    }
+                    // It is still somewhere, and something has to lead to it.
+                    downloads.append(d)
+                }
                 if let problem { return failed(d, .cannotWrite(problem)) }
                 d.record.name = target.lastPathComponent
                 d.record.ready = nil
@@ -667,13 +751,24 @@ public final class DownloadCenter {
     nonisolated static func moveSafely(_ file: URL, to target: URL, id: UUID) throws {
         let fm = FileManager.default
         if volume(file) == volume(target.deletingLastPathComponent()) { return try fm.moveItem(at: file, to: target) }
-        let onTheWay = target.deletingLastPathComponent().appendingPathComponent(".\(id.uuidString).moving")
+        let onTheWay = onTheWay(to: target, id)
         try? fm.removeItem(at: onTheWay)
         do {
             try fm.copyItem(at: file, to: onTheWay)
+            guard isWrittenOut(onTheWay) else { throw CocoaError(.fileWriteUnknown) }
             try fm.moveItem(at: onTheWay, to: target)
         } catch { try? fm.removeItem(at: onTheWay); throw error }
         try? fm.removeItem(at: file)
+    }
+    private nonisolated static func onTheWay(to target: URL, _ id: UUID) -> URL { target.deletingLastPathComponent().appendingPathComponent(".\(id.uuidString).moving") }
+
+    /// Whether the disk has it, as far as macOS can say. A copy is done as soon as it is in the memory of this Mac, and if somebody unplugs the disk then,
+    /// there must still be the other one.
+    private nonisolated static func isWrittenOut(_ file: URL) -> Bool {
+        let fd = open(file.path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { return true } // if it isn't there, it can't be put in its place either
+        defer { close(fd) }
+        return fsync(fd) == 0 || ![EIO, ENXIO].contains(errno)
     }
 
     private nonisolated static func size(ofFolder folder: URL) -> Int64 {
@@ -896,24 +991,58 @@ public final class DownloadCenter {
         }
     }
 
-    public func remove(_ list: [Download], deleteFiles: Bool) {
+    /// - Parameter left: gets those whose files are still there although they should have gone to the Trash. With a reason, they couldn't, and are still in
+    ///   the list. Without one, they aren't what was downloaded any more.
+    public func remove(_ list: [Download], deleteFiles: Bool, left: ([(download: Download, why: String?)]) -> Void = { _ in }) {
+        let still = deleteFiles ? throwAway(list.filter { $0.status == .finished && $0.record.ready == nil && destinations[$0.id] == nil }) : []
+        let stuck = Set(still.filter { $0.why != nil }.map(\.download.id)), list = list.filter { !stuck.contains($0.id) }
+        defer { if !still.isEmpty { left(still) } }
         let wasToCome = list.contains { !$0.isProvisional && ($0.isRunning || $0.status == .queued || $0.record.waitsForData) }
         for d in list {
             let wasFinished = d.status == .finished && d.record.ready == nil
             awaitingLink[d.id] = nil
+            if destinations[d.id] != nil { removed[d.id] = (d, deleteFiles) }
+            // Whoever is taking it to its folder for the first time needs all of it until the end, and clears up after that.
+            if destinations[d.id] != nil, d.record.ready != nil { continue }
             if d.isProvisional { (d.job as? ServiceDownload)?.takeBack() }
             halt(d) { [self] in
                 if !wasFinished || d.record.source != nil { try? FileManager.default.removeItem(at: d.record.part) }
                 if let orphan = d.record.ready { try? FileManager.default.removeItem(at: orphan) }
                 try? FileManager.default.removeItem(at: state(d))
             }
-            if deleteFiles, wasFinished { try? trash(d.record.file) }
         }
         let ids = Set(list.map(\.id))
         downloads.removeAll { ids.contains($0.id) }
         dirty = true
         if wasToCome { callOff() }
         runningQueues.forEach(advance)
+    }
+
+    /// - Returns: what is still there, see `remove`.
+    private func throwAway(_ list: [Download]) -> [(download: Download, why: String?)] {
+        var still: [(download: Download, why: String?)] = []
+        let others = list.filter(isTaken)
+        for d in list where !others.contains(where: { $0 === d }) {
+            let file = d.record.file
+            guard let now = SavedFile(file) else {
+                if !Self.isDiskThere(file) { still.append((d, "The disk isn’t connected.")) }
+                continue
+            }
+            // Somebody has gone on working with it, or has put something else there.
+            if let old = d.record.savedAs, old.size != now.size, !isFolder(file) { still.append((d, nil)); continue }
+            do { try trash(file) } catch { still.append((d, error.localizedDescription)) }
+        }
+        return still + others.filter { FileManager.default.fileExists(atPath: $0.record.file.path) }.map { ($0, nil) }
+    }
+
+    /// Whether another download has the place of this one by now. Once the first file is somewhere else, or was replaced, its name is free for the next.
+    private func isTaken(_ d: Download) -> Bool {
+        let place = d.record.file.path.lowercased()
+        guard let now = SavedFile(d.record.file), now != d.record.savedAs else { return false }
+        return downloads.contains { other in
+            guard other !== d, other.record.savedAs == now || other.status == .finished && other.record.ready == nil && other.record.finished ?? .distantPast > d.record.finished ?? .distantPast else { return false }
+            return other.record.file.path.lowercased() == place
+        }
     }
 
     // MARK: - Adjusting
@@ -954,19 +1083,36 @@ public final class DownloadCenter {
         guard d.status == .finished, d.record.ready == nil else { d.record.folder = folder; dirty = true; return }
         let file = d.record.file, target = FileNaming.unique(d.record.name, in: folder, isFolder: isFolder(file)) { url in destinations.values.contains { $0.path.lowercased() == url.path.lowercased() } }
         destinations[d.id] = target
-        let id = d.id
+        d.isMoving = Self.volume(file) != Self.volume(folder)
+        moves += 1
+        let id = d.id, isThere = !isTaken(d) && FileManager.default.fileExists(atPath: file.path)
         DispatchQueue.global(qos: .userInitiated).async {
-            let worked = (try? Self.moveSafely(file, to: target, id: id)) != nil, saved = SavedFile(target)
+            var problem: String?
+            if isThere { do { try Self.moveSafely(file, to: target, id: id) } catch { problem = error.localizedDescription } } else if !Self.isDiskThere(file) { problem = "The disk isn’t connected." }
+            let why = problem, hasMoved = isThere && why == nil, saved = SavedFile(target)
             DispatchQueue.main.async { [self] in MainActor.assumeIsolated {
                 destinations[d.id] = nil
-                guard worked else { return }
-                d.record.name = target.lastPathComponent
-                d.record.folder = folder
-                d.record.savedAs = saved
-                dirty = true
+                d.isMoving = false
+                moves -= 1
+                if hasMoved {
+                    d.record.name = target.lastPathComponent
+                    d.record.folder = folder
+                    d.record.savedAs = saved
+                    dirty = true
+                }
+                // In the meantime, somebody may have removed it with its file.
+                let isUnwanted = removed.removeValue(forKey: d.id)?.isUnwanted == true
+                if isUnwanted, isThere, (try? trash(d.record.file)) == nil { downloads.append(d) }
+                if !isUnwanted, !hasMoved { unmoved.append((d, why)) }
+                guard moves == 0, !unmoved.isEmpty else { return }
+                defer { unmoved = [] }
+                onUnmoved?(unmoved)
             } }
         }
     }
+    /// How many are on their way because the user wants them in another folder, and which of them haven't got there.
+    @ObservationIgnored private var moves = 0
+    @ObservationIgnored private var unmoved: [(download: Download, why: String?)] = []
 
     public func setAfter(_ action: WhenDone, for d: Download) { d.record.after = action; dirty = true }
     /// Lets it take the place of this file. Only that one: if the download ends up with another name, both stay.
@@ -1214,18 +1360,25 @@ public final class DownloadCenter {
 
     private func compare(_ download: UUID, _ now: ResourceInfo?, in id: String) {
         checking[id, default: 1] -= 1
-        if let now, let d = self[download], d.status == .finished, let known = d.record.version, known.differs(from: FileVersion(etag: now.etag, lastModified: now.lastModified, size: now.total)) {
-            d.record.replaces = d.record.file
-            d.record.part = freePart(d.record.name, in: d.record.folder)
-            d.record.received = 0
-            d.record.total = now.total
-            d.record.activeSeconds = 0
-            d.record.status = .queued
-            dirty = true
+        if let now, let d = self[download], d.status == .finished, let known = d.record.version {
+            // The file stays as it is then. Whoever wonders why there is never a newer one finds that next to it.
+            let isPage = isPageInstead(now, of: d)
+            if isPage, d.record.note == nil { d.record.note = Self.noNews } else if !isPage, d.record.note == Self.noNews { d.record.note = nil }
+            if !isPage, known.differs(from: FileVersion(etag: now.etag, lastModified: now.lastModified, size: now.total)) {
+                d.record.replaces = d.record.file
+                d.record.part = freePart(d.record.name, in: d.record.folder)
+                d.record.received = 0
+                d.record.total = now.total
+                d.record.activeSeconds = 0
+                d.record.status = .queued
+                dirty = true
+            }
         }
         if checking[id] == 0 { checking[id] = nil }
         advance(id)
     }
+
+    private static let noNews = "Couldn’t check for a newer version. The server sent a web page, so you may have to sign in there and download it again."
 
     // MARK: - Afterwards
 
@@ -1425,9 +1578,25 @@ public final class DownloadCenter {
         isMoving = false
         downloads.forEach { $0.isUnsaved = false }
         lastSave = Date()
-        write(downloads.filter { !$0.isProvisional }.map(\.upToDate), to: "downloads.json")
+        write(written, to: "downloads.json")
         write(QueueNotes(checked: lastScheduleCheck, running: runningQueues, paused: pausedQueues, parked: parked), to: "queues.json")
         if settings.quota.isOn { write(data, to: "data-use.json") }
+    }
+
+    /// The list as it is saved. Nobody has agreed yet to those that a window still asks about. But if the app ends without a word now, they would be
+    /// nowhere: the browser has given up its own copy, and what has arrived would stay on the disk for ever. So the next start finds them as well, paused.
+    private var written: [Record] {
+        downloads.filter { !$0.isProvisional || isWorthKeeping($0) }.map { d in
+            var r = d.upToDate
+            if d.isProvisional, r.status == .running { r.status = .paused }
+            return r
+        }
+    }
+
+    /// Whether there is something that would be lost without an answer. A torrent whose files have still to be chosen is only at the link service.
+    private func isWorthKeeping(_ d: Download) -> Bool {
+        let isTorrent = if case .service(let order) = d.record.source { order.isTorrent } else { false }
+        return d.status == .finished || d.received > 0 || d.job != nil && !isTorrent
     }
 
     private func write(_ value: some Encodable, to name: String) {
@@ -1471,14 +1640,23 @@ public final class DownloadCenter {
     }
 
     /// Saves everything and stops cleanly. Calls back when it is safe to quit.
-    public func shutDown(_ done: @escaping () -> Void) {
+    /// - Parameter isAlone: the Mac shuts down by itself, so nobody is there to say where the downloads should go that a window still asks about.
+    public func shutDown(isAlone: Bool = false, _ done: @escaping () -> Void) {
         // One that never started working has nothing to save, and must not write down that everything is paused.
         guard let timer else { return done() }
         timer.invalidate()
+        let kept = downloads.filter { isAlone && $0.isProvisional && isWorthKeeping($0) }, unwanted = downloads.filter { d in d.isProvisional && !kept.contains { $0 === d } }
+        // What is here goes where it would by itself. The others are in the list the next time.
+        for d in kept where d.status == .finished {
+            d.isProvisional = false
+            d.record.replaces = nil
+            d.record.note = d.record.note ?? "Saved here because this Mac shut down before you chose a folder."
+            settle(d)
+        }
         let group = DispatchGroup()
         for d in downloads {
             guard let job = d.job else { continue }
-            if d.isProvisional {
+            if unwanted.contains(where: { $0 === d }) {
                 d.record.status = .paused
                 // Without an answer until now, it is a no.
                 if let job = job as? ServiceDownload { group.enter(); job.takeBack { group.leave() } }
@@ -1487,11 +1665,16 @@ public final class DownloadCenter {
             job.stop { DispatchQueue.main.async { MainActor.assumeIsolated { self.absorb(job.snapshot(), into: d); group.leave() } } }
         }
         group.notify(queue: .main) { MainActor.assumeIsolated {
-            for d in self.downloads where d.isProvisional { try? FileManager.default.removeItem(at: d.record.part) }
+            for d in unwanted { for file in [d.record.part, self.state(d)] { try? FileManager.default.removeItem(at: file) } }
+            self.downloads.removeAll { d in unwanted.contains { $0 === d } }
+            self.save()
             // Files that are being copied to another disk get a while to arrive. The next launch would do it
             // again, from the beginning.
             self.whenMoved(by: Date().addingTimeInterval(30)) {
-                // Still marked as running, so the next launch picks them up again.
+                // Still marked as running, so the next launch picks them up again. What is still on its way begins again then, also if it was removed from
+                // the list.
+                self.downloads += self.removed.values.filter { !$0.isUnwanted && $0.download.record.ready != nil }.map(\.download)
+                for (id, target) in self.destinations { try? FileManager.default.removeItem(at: Self.onTheWay(to: target, id)) } // half a copy, which nobody sees
                 self.save()
                 done()
             }

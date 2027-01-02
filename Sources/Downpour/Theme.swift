@@ -89,7 +89,7 @@ enum Words {
 
     @MainActor static func status(_ d: Download) -> String {
         switch d.status {
-        case .finished: return d.record.ready == nil ? "Finished" : "Moving it to its folder"
+        case .finished: return d.record.ready == nil && !d.isMoving ? "Finished" : "Moving it to its folder"
         case .queued:
             if let next = d.record.notBefore, d.record.tries > 0 { return "Didn’t work. Trying again in \(time(next.timeIntervalSinceNow) ?? "a moment")" }
             return d.record.waitsForData ? "Held back by your data limit" : "In queue"
@@ -111,7 +111,7 @@ enum Words {
     /// One sentence saying what is wrong, if anything is, and what helps.
     @MainActor static func problem(_ d: Download) -> String? {
         guard d.status == .failed, let error = d.record.error else { return nil }
-        if d.isRefused { return "The site doesn’t give this file to Downpour. You probably have to be signed in there." }
+        if d.isRefused { return "\(error == .sentPage ? "The site sent a web page instead of this file." : "The site doesn’t give this file to Downpour.") You probably have to be signed in there." }
         if let need = d.lacksRoom { return need == 0 ? "There is no room left for this file." : "This file needs \(size(need)), and there isn’t that much room for it." }
         guard case .linkExpired = error, d.received > 0 else { return error.message }
         return "This link has expired. Get a new one and it goes on" + (percent(d.progress).map { " at \($0)." } ?? " from here.")
@@ -135,6 +135,8 @@ enum Words {
 
     /// Asked about a removal, in the list as well as in the window of a single download.
     @MainActor static func removal(of list: [Download]) -> String { list.count == 1 ? "Remove “\(list[0].record.name)”?" : "Remove \(list.count) downloads?" }
+    /// Although they should have gone to the Trash, or to another folder.
+    @MainActor static func stillThere(_ list: [Download]) -> String { list.count == 1 ? "“\(list[0].record.name)” is still in \(folder(list[0].record.folder))." : "\(list.count) files are still where they were." }
     static let removalCosts = "What has been downloaded of unfinished files will be deleted."
     static let startingOver = "Start over from the beginning?"
     static func startingOverCosts(_ bytes: Int64) -> String { "The \(size(bytes)) you have will be deleted." }
@@ -145,7 +147,7 @@ extension Download {
     @MainActor var hasLink: Bool { switch record.source { case .tool, .site, .service: false; default: true } }
 
     /// The site has the file, but not for Downpour. A browser that is signed in there usually gets it.
-    @MainActor var isRefused: Bool { status == .failed && record.source == nil && record.error == .http(403) }
+    @MainActor var isRefused: Bool { status == .failed && record.source == nil && (record.error == .http(403) || record.error == .sentPage) }
 
     /// Somebody has to sign in first, or knows the password of the file. The window has fields for that.
     @MainActor var wantsPassword: Bool { switch record.error { case .authRequired?, .passwordRequired?: status == .failed; default: false } }

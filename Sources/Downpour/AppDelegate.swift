@@ -20,6 +20,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     lazy var browser = BrowserLink(center: center, windows: windows)
     private var statusItem: StatusItem?
     private var clipboard: Clipboard?
+    private var goodbye: Goodbye?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if Installer.offerToMove() { return }
@@ -43,9 +44,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if !center.settings.showCompleteWindow { windows.closeCard(d) }
         }
         center.onBatchDone = { [unowned self] arrived, failed, queue in sumUp(arrived, failed, queue) }
+        // Downloads go on behind an alert, but only if it opens by way of the run loop.
+        center.onUnmoved = { [unowned self] list in RunLoop.main.perform { MainActor.assumeIsolated { self.regret(list) } } }
         // Before the app is up: a click on a message can be what has opened it.
         if speaks { UNUserNotificationCenter.current().delegate = self }
-        let goodbye = Goodbye(center: center, windows: windows)
+        goodbye = Goodbye(center: center, windows: windows)
         center.onOpen = { WindowManager.launch($0) }
         center.onSettings = { [unowned self] _ in applySettings() }
         applySettings()
@@ -59,7 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { MainActor.assumeIsolated { self?.center.reconnectAll() } }
         }
         // Also while a menu or a dialog is open.
-        RunLoop.main.add(Timer(timeInterval: 1, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.updateDock(); goodbye.look() } }, forMode: .common)
+        RunLoop.main.add(Timer(timeInterval: 1, repeats: true) { [weak self] _ in MainActor.assumeIsolated { self?.updateDock(); self?.goodbye?.look() } }, forMode: .common)
 
         updater.start(center)
         browser.problems = Browsers.register()
@@ -113,6 +116,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         say("\(d.record.name) \(d.progress.flatMap { $0 >= 0.01 ? Words.percent($0) : nil }.map { "stopped at \($0)" } ?? "couldn’t be downloaded")", Words.problem(d) ?? "", about: d)
     }
 
+    /// Files that the user wanted in another folder are still where they were, or haven't been there for a while.
+    private func regret(_ unmoved: [(download: Download, why: String?)]) {
+        let stuck = unmoved.filter { $0.why != nil }, list = (stuck.isEmpty ? unmoved : stuck).map(\.download), isOne = list.count == 1
+        if let why = stuck.first?.why { if windows.asks(Words.stillThere(list), why, yes: "Show in Finder", no: "OK") { windows.showInFinder(list) } }
+        else if windows.asks(isOne ? "“\(list[0].record.name)” isn’t in \(Words.folder(list[0].record.folder)) any more." : "\(list.count) files aren’t where they were saved.", isOne ? "It was moved or deleted." : "They were moved or deleted.",
+                             yes: "Download again", no: "OK") { list.forEach(center.startOver) }
+    }
+
     /// What was started together ends with one sound and one message.
     private func sumUp(_ arrived: [Download], _ failed: [Download], _ queue: Queue?) {
         if center.settings.playSound, !arrived.isEmpty { NSSound(named: "Glass")?.play() }
@@ -164,9 +175,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         // Before anything is stopped. An update has asked already, and nobody is there to answer when the Mac shuts down by itself.
-        guard Installer.isRestarting || center.isLeaving || windows.mayQuit() else { return .terminateCancel }
+        let isAlone = goodbye?.isShuttingDown == true
+        guard Installer.isRestarting || isAlone || windows.mayQuit() else { return .terminateCancel }
         browser.stop()
-        center.shutDown { VideoEngine.stop(); NSApp.reply(toApplicationShouldTerminate: true) }
+        // Nor is there anybody to hear or see that something has been saved.
+        if isAlone { center.onFinished = nil }
+        center.shutDown(isAlone: isAlone) { VideoEngine.stop(); NSApp.reply(toApplicationShouldTerminate: true) }
         return .terminateLater
     }
 
