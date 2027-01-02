@@ -113,6 +113,8 @@ const tests = {
     const a = await fresh(), tools = path.join(a.home, 'Tools'), at = path.join(tools, 'yt-dlp/yt-dlp_macos');
     // It looks by itself when it starts, because it has none.
     await until('the first one', () => fs.existsSync(at)); check(sh(at).trim() === '2026.12.12', 'does not run');
+    // It may still be at it. Whoever asks now gets an answer about that one, and the next isn't looked for.
+    await a.tell({ type: 'test-engine' }); await a.said('engine');
     offer('2027.01.01'); await a.tell({ type: 'test-engine' }); await a.said('engine 2027.01.01 true'); check(sh(at).trim() === '2027.01.01', 'still the old one');
     await a.tell({ type: 'test-engine' }); await a.said('engine 2027.01.01 false');
     check(fs.existsSync(path.join(tools, 'yt-dlp-2026.12.12')), 'one that may be running was taken away'); a.kill();
