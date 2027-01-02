@@ -28,6 +28,27 @@ final class ResumeTests: XCTestCase {
         return there
     }
 
+    /// A link that has expired leads to a page where people can log in, which is a plain file as well. Asking for the middle of that is as wrong as if ours had become shorter. But it
+    /// takes a new link, and not a new beginning.
+    func testAnExpiredLinkThatLeadsToAPage() async throws {
+        let page = Data("<!doctype html><title>Log in</title>".utf8) + Data(repeating: 32, count: 3000)
+        // Another file can be shorter as well, and then it is another file. The page can also come in the way that a new version of ours would.
+        for (name, kind, now, isCutShort, wanted) in [("a page", "text/html", page, false, "linkExpired(403)"), ("a page that is long enough", "text/html; charset=utf-8", page + Data(repeating: 32, count: 5_000_000), false, "linkExpired(403)"), ("a shorter file", "application/zip", page, false, "fileChanged"), ("nothing any more", "text/html", page, true, "fileChanged")] {
+            let server = try RawServer(size: 3_000_000), there = try await { _ = server; return try await self.begin(server) }()
+            server.answer = { r in
+                if r.head.hasPrefix("GET /file.zip") { return Self.say("302 Found", "Location: /login\r\n") }
+                // As nginx does it: the message is a page of its own, whatever the file is.
+                guard r.range.lowerBound < now.count else { return Self.say("416 Range Not Satisfiable", "Content-Type: text/html\r\nContent-Range: bytes */\(now.count)\r\n", Data("<h1>416</h1>".utf8)) }
+                if isCutShort { return [.hangUp] }
+                let range = r.range.lowerBound..<min(now.count, r.head.contains("bytes=0-0") ? 1 : r.range.upperBound)
+                return Self.say("206 Partial Content", "Content-Type: \(kind)\r\nContent-Range: bytes \(range.lowerBound)-\(range.upperBound - 1)/\(now.count)\r\n", now.subdata(in: range))
+            }
+            let end = try await Run(server.url, part, state) { $0.connections = 4 }.end
+            XCTAssertEqual(end, wanted, name); XCTAssertEqual(SegmentedDownload.received(state), there, name); XCTAssertLessThan(server.requests.count, 60, name)
+            try FileManager.default.removeItem(at: part); try FileManager.default.removeItem(at: state)
+        }
+    }
+
     /// One of several servers behind a name, or a cache that has to fetch the file first, may send all of it once. Others call an error a success. The next answer is right again.
     func testAllOfItInPlaceOfTheRest() async throws {
         let whole = { (s: RawServer) in Self.say("200 OK", "ETag: \"1\"\r\n", s.body) }, error = { (_: RawServer) in Self.say("200 OK", "Content-Type: application/json\r\n", Data("{\"error\":\"busy\"}".utf8)) }

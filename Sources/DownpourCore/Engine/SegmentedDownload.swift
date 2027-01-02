@@ -95,6 +95,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     /// Whether the name that asks first has got the file before, and whether that one has only been hung up on this time.
     private var isNameGood = false, wasHungUpOn = false
     private var nextTry: Double?
+    /// The file seems to have changed, and somebody has looked what there is now.
+    private var hasLooked = false
     /// The last bytes of the file are fetched separately, to check the range that has no neighbour.
     private var askedForTail = false
     private var tailTries = 0
@@ -625,6 +627,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     }
 
     private static func isPage(_ mime: String?) -> Bool { mime?.lowercased().contains("html") == true }
+    /// Whether this is a page, and neither is ours nor does the link look as if it led to one.
+    private func isPageInstead(_ mime: String?) -> Bool { Self.isPage(mime) && !Self.isPage(info?.mime) && !spec.url.isPageItself }
 
     // MARK: - Answers from the server
 
@@ -727,7 +731,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             begin(on: c)
             return true
         }
-        if let total = r.total, total != expected { c.failure = .fileChanged; return false }
+        if let total = r.total, total != expected { c.failure = isPageInstead(candidate.mime) ? .http(403) : .fileChanged; return false }
         if isPacked {
             if validated { c.failure = .network("A mirror has a different version of the file."); return false }
             // What has been noted down came in the same way, and is no good.
@@ -782,7 +786,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         let encoding = http.value(forHTTPHeaderField: "Content-Encoding")?.lowercased() ?? "identity"
         let compressed = encoding != "identity" && encoding != ""
         candidate.total = compressed ? nil : http.value(forHTTPHeaderField: "Content-Length").flatMap(Int64.init)
-        let isPage = Self.isPage(candidate.mime) && !Self.isPage(info?.mime) && !spec.url.isPageItself
+        let isPage = isPageInstead(candidate.mime)
 
         // It was never more than a hope that this could go on, or hardly anything is lost. So it begins again, and this is already the beginning.
         if !validated, let old = saved, old.isProven.map({ !$0 }) ?? (old.map.received < 4 << 20), !isPage, candidate.total == old.map.total, !isOther(candidate, than: ResourceInfo(old)) {
@@ -1345,6 +1349,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             if case .http(let code) = error, [401, 403, 404, 410].contains(code), lock.withLock({ (map?.received ?? 0) > 0 }) {
                 return fatal(.linkExpired(code))
             }
+            if error == .fileChanged, !hasLooked { return look() }
             return fatal(error)
         }
 
@@ -1359,6 +1364,21 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
         phase = .retrying
         // Some only forgive when nobody has asked for minutes, and every question counts.
         nextTry = now + max(c.retryAfter ?? 0, min(isBusy ? max(30, options.patience / 12) : 30, 0.5 * pow(2, Double(min(attempts, 11) - 1))))
+    }
+
+    /// A link that has expired often leads to a page where people can log in. Where that is a file as well, asking for what comes after its end gets the same answer
+    /// as if ours had become shorter. But with a new link, ours goes on, and nothing of it is lost.
+    private func look() {
+        hasLooked = true
+        nextTry = .infinity
+        Task { [weak self, visitor, proxy = options.proxy] in
+            var mime: String?, code = 0
+            do { mime = try await Probe.look(visitor, proxy: proxy, timeout: 10).mime } catch DownloadError.http(let status) { code = status } catch {}
+            self?.queue.async { [weak self, mime, code] in
+                guard let self, running, nextTry == .infinity else { return }
+                fatal(isPageInstead(mime) ? .linkExpired(403) : [401, 403, 404, 410].contains(code) ? .linkExpired(code) : .fileChanged)
+            }
+        }
     }
 
     private func networkChanged(_ online: Bool) {
