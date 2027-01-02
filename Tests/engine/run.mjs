@@ -1,6 +1,6 @@
 // Runs the engine against hostile servers, several at a time. Usage: node run.mjs [name filter]
 // OWN=no does it without the engine's own connections, so that everything goes through URLSession.
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -34,7 +34,7 @@ function run(name, args, { killAfterBytes, env } = {}) {
       }, 50);
     }
     const guard = setTimeout(() => p.kill('SIGKILL'), 40000 * slack);
-    p.on('close', () => { clearTimeout(guard); running.delete(name); let r; try { r = JSON.parse(text); } catch { r = { result: 'killed', err }; } wires += r.wires ?? 0; resolve({ ...r, out }); });
+    p.on('close', () => { clearTimeout(guard); running.delete(name); let r; try { r = JSON.parse(text); } catch { r = { result: 'killed', err }; } wires += r.wires ?? 0; resolve({ err, ...r, out }); });
   });
 }
 const sha = f => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
@@ -404,6 +404,13 @@ const tests = {
   async 'FTP: speed limit'() {
     const s = await serveFTP({ size: 8 * MB }); const r = await run('ftplimit', [s.url + '/f.bin', '-l', String(2 * MB)]);
     same(r, s.sha()); check(r.seconds > 2.8 && r.seconds < 6 * slack, `took ${r.seconds}`); return `${(8 / r.seconds).toFixed(2)} MB/s`;
+  },
+  async 'FTP: a slow disk, and one that has gone'() {
+    // The app asks all the time how far it is. It mustn't have to wait until the disk has written down what came last, so this disk is only done once there is an answer.
+    const lib = path.join(dir, 'slow-disk.dylib'); execFileSync('clang', ['-dynamiclib', '-o', lib, path.join(import.meta.dirname, 'slow-disk.c')]);
+    const s = await serveFTP({ size: 4 * MB }), r = await run('ftpslow', [s.url + '/f.bin', '--timeline'], { env: { DYLD_INSERT_LIBRARIES: lib } });
+    same(r, s.sha()); check(/KB\/s/.test(r.err) && !r.err.includes('not a word'), r.err);
+    const gone = await run('ftpgonedisk', [s.url + '/f.bin'], { env: { DYLD_INSERT_LIBRARIES: lib, DISK_HAS_GONE: '1' } }); check(gone.result.includes('cannotWrite'), gone.result);
   },
   async 'https'() {
     const s = await serve({ size: 60 * MB, tls: true, perConn: 3 * MB }), r = await run('https', [s.url + '/f.bin']);

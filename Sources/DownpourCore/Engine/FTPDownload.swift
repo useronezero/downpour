@@ -129,18 +129,22 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
     }
 
     private func end(_ last: JobPhase) {
+        var last = last
+        // A slow disk needs seconds to write down what came last. Whoever asks how far it is mustn't have to wait for that.
+        if last == .finished {
+            let (target, size) = lock.withLock { (file, map?.total ?? streamed) }
+            target?.truncate(to: size)
+            if target?.barrier() == false { last = .failed(.cannotWrite(String(cString: strerror(EIO)))) }
+        }
         // A disk that takes nothing any more may not have what it got just before that either.
         if case .failed(.cannotWrite) = last {} else if last != .finished { save() }
-        let (waiting, size): ([() -> Void], Int64) = lock.withLock {
-            let size = map?.total ?? streamed
-            if last == .finished { file?.truncate(to: size); file?.barrier() }
+        let waiting: [() -> Void] = lock.withLock {
             file = nil
             phase = last
             isRunning = false
             defer { stopping = [] }
-            return (stopping, size)
+            return stopping
         }
-        _ = size
         if last == .finished { try? FileManager.default.removeItem(at: state) }
         waiting.forEach { $0() }
         if case .failed(let error) = last { onEvent?(.failed(error)) }
