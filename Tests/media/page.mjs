@@ -51,8 +51,8 @@ fetch('${url}/engine', { method: 'POST', body: JSON.stringify({ args, page, jar:
   if (a.error) { console.error('ERROR: ' + a.error); process.exitCode = 1; }
 });
 // A film in pieces, as the real one puts it together. With several connections, it notes down pieces that aren't in the film yet, and can have another one in the place of one that it couldn't get.
-// breaks: after so many pieces, nobody can be reached. cuts: the next one is cut off then, and never goes on. hangs: after so many, nothing happens any more. refuses: the answer to the request for a piece.
-function film({ pieces, breaks = 1e9, cuts, hangs = 1e9, refuses = {} }) {
+// breaks: after so many pieces, nobody can be reached. cuts: the next one is cut off then, and never goes on. hangs: after so many, nothing happens any more. refuses: the answer to the request for a piece. says: what comes in place of a piece, as if it were one. locks: the film is encrypted, and it can't go on with anything else.
+function film({ pieces, breaks = 1e9, cuts, hangs = 1e9, refuses = {}, says = {}, locks }) {
   const file = after('-o').replace('%(format_id)s', 'hls').replace('%(ext)s', 'mp4'), part = file + '.part', notes = file + '.ytdl', many = +after('-N'), keeps = args.includes('--keep-fragments'), from = fs.existsSync(notes) ? +fs.readFileSync(notes, 'utf8') : 0;
   const end = () => { const size = fs.statSync(file).size; say(['DP', 'finished', size, size, 'NA', 50].join('|')); say('FILE|hls|', file); };
   let size = 0; const say = (...words) => console.log(words.join('')), fail = (...lines) => { lines.forEach(l => console.error('ERROR: ' + l)); process.exit(1); };
@@ -69,7 +69,9 @@ function film({ pieces, breaks = 1e9, cuts, hangs = 1e9, refuses = {} }) {
       if (many > 1 && keeps) fs.appendFileSync(part, fs.readFileSync(part + '-Frag1')); else say('[download] fragment not found; Skipping fragment ', n, ' ...');
       continue;
     }
-    if (!isThere) { fs.copyFileSync(pieces[n - 1], piece + '.part'); fs.renameSync(piece + '.part', piece); size += fs.statSync(piece).size; }
+    if (!isThere) { if (says[n]) fs.writeFileSync(piece + '.part', says[n]); else fs.copyFileSync(pieces[n - 1], piece + '.part'); fs.renameSync(piece + '.part', piece); size += fs.statSync(piece).size; }
+    if (locks && fs.readFileSync(piece)[0] !== 0x47) fail('Data must be padded to 16 byte boundary in CBC mode');
+    if (!fs.statSync(piece).size) { if (args.includes('--abort-on-unavailable-fragments')) fail('fragment ' + n + ' not found, unable to continue'); say('[download] fragment not found; Skipping fragment ', n, ' ...'); continue; }
     fs.appendFileSync(part, fs.readFileSync(piece)); if (!keeps) fs.rmSync(piece);
     fs.writeFileSync(notes, String(Math.min(n + many - 1, pieces.length))); say(['DP', 'downloading', size, 'NA', size, 50, n, pieces.length, file].join('|'));
   }
@@ -146,6 +148,25 @@ const tests = {
   },
   async 'a film with a piece that is gone'() {
     const w = await shyFilm('lost', () => ({ refuses: { 7: 404 } })), r = await w.run(['--pick', '720p', '-n', '4', '-o', out('lost.mp4')]); done(r); check(r.includes('"note":"One of 12 pieces isn’t on the server any more, so there is a short gap."'), r); w.close(); return good(out('lost.mp4'), { frames: 660 });
+  },
+  async 'messages in place of pieces'() {
+    // The server has had enough for a moment, and calls that a success.
+    const says = { 6: '<!doctype html><title>Slow down</title><p>Too many requests', 7: '{"error":"slow down"}' };
+    for (const [name, locks] of [['words', false], ['locked', true]]) {
+      const w = await shyFilm(name, n => ({ locks, says: n === 1 ? says : {} })), r = await w.run(['--pick', '720p', '-o', out(name + '.mp4')]); w.close(); done(r); check(r.includes('"note":""'), r); await good(out(name + '.mp4'));
+    }
+  },
+  async 'a film with a message that never becomes a piece'() {
+    const w = await shyFilm('mute', () => ({ says: { 7: '{"error":"no such segment"}' } })), r = await w.run(['--pick', '720p', '-n', '4', '-o', out('mute.mp4')]); done(r); check(r.includes('"note":"One of 12 pieces isn’t on the server any more, so there is a short gap."'), r); w.close(); return good(out('mute.mp4'), { frames: 660 });
+  },
+  async 'a film with a piece that is gone, and a message that comes once'() {
+    const w = await shyFilm('both', n => ({ refuses: { 7: 404 }, says: n === 3 ? { 9: 'Slow down' } : {} })), r = await w.run(['--pick', '720p', '-n', '4', '-o', out('both.mp4')]); w.close(); done(r); check(r.includes('"note":"One of 12 pieces'), r); return good(out('both.mp4'), { frames: 660 });
+  },
+  async 'a film of messages'() {
+    const from = n => ({ says: Object.fromEntries(pieces.map((_, i) => [i + 1, '<html><body>Please log in']).slice(n)) });
+    for (const [name, o, why] of [['talk', from(0), 'web page'], ['halfway', from(4), 'http(403)'], ['riddle', { says: { 7: 'No such segment' }, locks: true }, 'http(403)']]) {
+      const w = await shyFilm(name, () => o), r = await w.run(['--pick', '720p', '-n', '1', '-o', out(name + '.mp4')]); w.close(); gaveUp(r, why);
+    }
   },
   async 'a film of which too much is gone'() {
     const w = await shyFilm('ruin', () => ({ refuses: { 7: 404, 8: 404, 9: 404 } })), r = await w.run(['--pick', '720p', '-n', '4', '-o', out('ruin.mp4')]); w.close(); gaveUp(r, 'http(404)');
