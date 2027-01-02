@@ -111,8 +111,7 @@ public enum MediaInspector {
                                        size: v.bandwidth > 0 ? Int64(checked: Double(v.bandwidth) / 8 * sample.duration) : nil, ext: "mp4",
                                        source: .hls(playlist: v.url, audio: list.audioTrack(for: v)), url: base))
         }
-        let sound = list.audio.first { $0.isDefault && $0.url != nil }?.url ?? list.audio.first { $0.url != nil }?.url ?? list.variants.first(where: \.isAudioOnly)?.url
-        if let sound {
+        if let sound = list.soundAlone {
             choices.append(MediaChoice(id: "audio", label: "Audio only", detail: clock(sample.duration), ext: "m4a", source: .hls(playlist: sound, audio: nil), url: base))
         }
         // Words and small pictures have playlists of their own.

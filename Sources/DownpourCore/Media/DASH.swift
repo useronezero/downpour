@@ -13,6 +13,9 @@ public struct DASHManifest {
         public var height: Int?
         public var frameRate: Double?
         public var language: String?
+        /// 2 if the manifest calls it the main one, 1 if it says nothing, and 0 for a dub, a commentary and the like.
+        var standing = 1
+        var channels = 2
         public var isProtected: Bool
         var parts: [StreamPlan.Part]
         /// The whole track is a single file, so it can be fetched in byte ranges.
@@ -88,7 +91,7 @@ public struct DASHManifest {
         var representations: [Representation] = []
         let periodBase = Self.base(period, root)
         for set in period.all("AdaptationSet") {
-            let setBase = Self.base(set, periodBase)
+            let setBase = Self.base(set, periodBase), roles = Set((set.all("Role") + set.all("Accessibility")).compactMap { $0.value("value")?.lowercased() })
             for r in set.all("Representation") where room > 0 {
                 func inherited(_ name: String) -> String? { r.value(name) ?? set.value(name) }
                 let mime = inherited("mimeType") ?? ""
@@ -100,7 +103,7 @@ public struct DASHManifest {
                     id: r.value("id") ?? "\(representations.count)", kind: kind, mime: mime, codecs: codecs,
                     bandwidth: (Int(r.value("bandwidth") ?? "") ?? 0).clamped(to: 0...10_000_000_000), width: inherited("width").flatMap(Int.init),
                     height: inherited("height").flatMap(Int.init), frameRate: inherited("frameRate").flatMap(Self.fraction),
-                    language: set.value("lang"),
+                    language: set.value("lang"), standing: !roles.isDisjoint(with: Self.extras) ? 0 : roles.contains("main") ? 2 : 1, channels: Self.channels((r.all("AudioChannelConfiguration") + set.all("AudioChannelConfiguration")).first?.value("value")),
                     isProtected: [period.parent as? XMLElement, period, set, r].contains { $0?.all("ContentProtection").isEmpty == false }, parts: [])
                 let baseURL = Self.base(r, setBase)
                 let levels = [period, set, r]
@@ -158,8 +161,19 @@ public struct DASHManifest {
     /// or ffmpeg.
     func bestAudio(for v: Representation?) -> Representation? {
         let all = representations.filter { $0.kind == .audio && !$0.isProtected }, fitting = all.filter { v == nil || $0.mime.contains("webm") == v!.mime.contains("webm") }
-        return (fitting.isEmpty && Tool.find("ffmpeg") != nil ? all : fitting).max { $0.bandwidth < $1.bandwidth }
+        let list = fitting.isEmpty && Tool.find("ffmpeg") != nil ? all : fitting
+        // The film's own language is that of the main sound, or else of the first. The highest bitrate can be that of a dub by chance, so it only decides in the
+        // end. Surround sound is three times the size, and some players can't play it at all.
+        let language = list.max { $0.standing < $1.standing }?.language
+        func rank(_ r: Representation) -> (Int, Int, Int, Int) { (min(r.standing, 1), r.language == language ? 1 : 0, r.channels <= 2 ? 1 : 0, r.bandwidth) }
+        return list.max { rank($0) < rank($1) }
     }
+
+    /// What isn't simply the sound of the film. The numbers stand for help for those who see or hear badly, and for commentaries.
+    private static let extras: Set<String> = ["dub", "commentary", "description", "alternate", "supplementary", "enhanced-audio-intelligibility", "emergency", "karaoke", "1", "2", "3", "4", "5"]
+
+    /// Dolby has four digits, with a bit for each loudspeaker. Everybody else has a small number.
+    private static func channels(_ s: String?) -> Int { s.flatMap { $0.count == 4 ? Int($0, radix: 16)?.nonzeroBitCount : Int($0) } ?? 2 }
 
     // MARK: Segments
 
