@@ -669,6 +669,8 @@ enum Snapshots {
         await check("nothing to do without a choice", [#selector(AppDelegate.openChosen), #selector(AppDelegate.showChosenInFinder), #selector(AppDelegate.pauseOrResumeChosen), #selector(AppDelegate.removeChosen), #selector(NSText.copy(_:))].allSatisfy { entry($0) == nil })
         await press(down, 125, arrows)
         await check("the arrow keys choose", state.chosen.map(\.record.name) == ["slow.iso"], state.chosen.map(\.record.name))
+        if let table = state.table { await clicks(on: table, in: window, state) { let all = (opened, shown); opened = []; shown = []; return all } }
+        state.selection = [slow.id]; await wait()
 
         await press("\r", 36)
         await check("Return shows how far one is", w.open["card-\(slow.id)"] != nil, cards()); closeAll()
@@ -758,6 +760,47 @@ enum Snapshots {
         for _ in 0..<80 where w.open["power"] == nil { await wait(0.1) }
         let isLeaving = w.open["power"] != nil; c.settings.queues[0].after = .nothing
         await check("and a queue that is told to do nothing calls off what it wanted", isLeaving && w.open["power"] == nil, isLeaving)
+    }
+
+    /// The mouse chooses like anywhere else on the Mac, also what has arrived and can be dragged out of the list.
+    private static func clicks(on table: NSTableView, in window: NSWindow, _ state: MainState, done: () -> (opened: [String], shown: [String])) async {
+        // As if the window were in use, or the first click would only bring it to the front.
+        for view in sequence(first: table as NSView, next: \.superview) { if let m = class_getInstanceMethod(type(of: view), #selector(NSView.acceptsFirstMouse(for:))) { method_setImplementation(m, imp_implementationWithBlock({ _, _ in true } as @convention(block) (AnyObject, AnyObject?) -> Bool)) } }
+        // Nothing is ever dragged for real. There is only one mouse on this Mac, and it is somebody else's.
+        var dragged: [[String]] = []
+        method_setImplementation(class_getInstanceMethod(NSView.self, #selector(NSView.beginDraggingSession(with:event:source:)))!, imp_implementationWithBlock({ _, items, _, _ in
+            let board = NSPasteboard(name: .init("downpour-dragged-\(ProcessInfo.processInfo.processIdentifier)")); defer { board.releaseGlobally() }
+            board.clearContents(); board.writeObjects(items.compactMap { ($0 as? NSDraggingItem)?.item as? NSPasteboardWriting })
+            dragged.append((board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []).map(\.path))
+            return NSDraggingSession()
+        } as @convention(block) (AnyObject, NSArray, AnyObject, AnyObject) -> NSDraggingSession))
+        func mouse(_ type: NSEvent.EventType, _ row: Int, _ flags: NSEvent.ModifierFlags = [], count: Int = 1, at x: CGFloat = 160, by d: CGFloat = 0) async {
+            let box = table.convert(table.rect(ofRow: row), to: nil)
+            NSApp.postEvent(NSEvent.mouseEvent(with: type, location: NSPoint(x: box.minX + x + d, y: box.midY - d / 2), modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: count, pressure: type == .leftMouseUp ? 0 : 1)!, atStart: false)
+            try? await Task.sleep(for: .milliseconds(40))
+        }
+        func click(_ row: Int, _ flags: NSEvent.ModifierFlags = [], count: Int = 1, at x: CGFloat = 160) async { for n in 1...count { await mouse(.leftMouseDown, row, flags, count: n, at: x); await mouse(.leftMouseUp, row, flags, count: n, at: x) }; await wait(0.5) }
+        var rows: [Int] = [], names: [String] = []
+        for r in 0..<table.numberOfRows where table.visibleRect.contains(NSPoint(x: 200, y: table.rect(ofRow: r).midY)) { state.selection = []; await wait(); await click(r); if let d = state.chosen.first { names.append(d.record.name); if d.status == .finished { rows.append(r) } } }
+        await check("a click chooses, also one that has arrived", names.contains("slow.iso") && rows.count > 1, names)
+        guard let one = rows.first, rows.count > 1 else { return }
+        let two = rows[1]
+        state.selection = []; await wait(); await click(one, .command); await click(two, .command)
+        await check("with Command, several", state.chosen.count == 2, state.chosen.map(\.record.name))
+        await click(two, .command); await check("and once more lets go of it", state.chosen.count == 1, state.chosen.map(\.record.name))
+        state.selection = []; await wait(); await click(2); await click(two, .shift)
+        await check("with Shift, all between", state.chosen.count == names.count - rows.count + 2, (names, state.chosen.map(\.record.name)))
+        func drag(_ row: Int) async { await mouse(.leftMouseDown, row); for i in 1...12 { await mouse(.leftMouseDragged, row, by: CGFloat(i * 6)) }; await mouse(.leftMouseUp, row, by: 72); await wait(0.5) }
+        state.selection = []; await wait(); _ = done(); window.makeFirstResponder(nil); await click(one, count: 2)
+        let what = done(), name = state.chosen.first?.record.name, file = state.chosen.first?.record.file.path
+        await check("a double click opens it", what.opened.count == 1 && what.opened.first == name && what.shown.isEmpty, what)
+        await check("and the keyboard is in the list after that", window.firstResponder === table, window.firstResponder as Any)
+        state.selection = []; await wait(); await click(one, at: table.rect(ofRow: one).width - 26)
+        let button = done(); await check("its button only does what it is there for", button.shown == [name] && button.opened.isEmpty && state.chosen.isEmpty, (button, state.chosen.map(\.record.name)))
+        state.selection = []; await wait(); await drag(one)
+        await check("it can be dragged to wherever it is needed", dragged.count == 1 && dragged[0].count == 1 && dragged[0].first == file && FileManager.default.fileExists(atPath: file ?? ""), dragged)
+        dragged = []; await drag(2)
+        await check("but not what is still coming", dragged.isEmpty, dragged)
     }
 
     /// The rows of the main window as macOS describes them to VoiceOver, if it does.

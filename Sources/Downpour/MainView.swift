@@ -54,6 +54,21 @@ final class MainState {
         list.filter { $0.status != .finished }.forEach { windows.showProgress($0) }
     }
     func showInFinder(_ list: [Download]) { showFiles(list.filter { $0.status == .finished }) }
+    /// A click that the list hasn't heard of. It gets it again, because nobody knows better what Command, Shift and a second click mean.
+    func click() {
+        guard let table, let window = table.window else { return }
+        let end = NSApp.currentEvent.flatMap { $0.type == .leftMouseUp && $0.window === window ? $0 : nil }, flags = end?.modifierFlags ?? NSEvent.modifierFlags
+        func mouse(_ type: NSEvent.EventType) -> NSEvent? {
+            NSEvent.mouseEvent(with: type, location: end?.locationInWindow ?? window.mouseLocationOutsideOfEventStream, modifierFlags: flags, timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                               eventNumber: end?.eventNumber ?? 0, clickCount: end?.clickCount ?? 1, pressure: type == .leftMouseDown ? 1 : 0)
+        }
+        // With Control it asks for the menu, which is there already.
+        guard !flags.contains(.control), let down = mouse(.leftMouseDown), let up = mouse(.leftMouseUp) else { return }
+        window.makeFirstResponder(table)
+        // The list waits for the end of the click, which is already over.
+        window.postEvent(up, atStart: true)
+        table.mouseDown(with: down)
+    }
 
     /// The menu at the top has one command for both: as long as something chosen is running, it pauses.
     var isPausing: Bool { let chosen = chosen; return chosen.isEmpty || chosen.contains(where: \.isRunning) }
@@ -509,7 +524,7 @@ struct DownloadRow: View {
         .padding(.horizontal, 6)
         .contentShape(Rectangle())
         .onHover { isHovered = $0 }
-        .modifier(DragOut(file: d.status == .finished ? d.record.file : nil))
+        .modifier(DragOut(file: d.status == .finished ? d.record.file : nil) { windows.main.click() })
         .modifier(Spoken(d: d))
         .accessibilityAction { windows.main.open([d]) }
         .accessibilityActions { actions }
@@ -571,7 +586,7 @@ struct DownloadRow: View {
         switch d.status {
         case .finished:
             if isHovered { icon("xmark", "Remove", remove) }
-            icon("folder", "Show in Finder") { windows.showInFinder([d]) }
+            icon("folder", "Show in Finder") { windows.main.showInFinder([d]) }
         case .failed where d.record.error?.needsFreshLink == true:
             icon("xmark", "Remove", remove).opacity(isHovered ? 1 : 0)
             Button("Get new link") { windows.updateLink(d) }.controlSize(.small).fixedSize()
@@ -627,9 +642,11 @@ struct StatusText: View {
 
 /// Lets a finished file be dragged to wherever it is needed.
 private struct DragOut: ViewModifier {
-    let file: URL?
+    let file: URL?, click: () -> Void
     func body(content: Content) -> some View {
-        if let file { content.onDrag { NSItemProvider(contentsOf: file) ?? NSItemProvider() } } else { content }
+        // Whatever can be dragged like this gets every click, and the list hears of none. Its own way of dragging rows ("itemProvider")
+        // would be simpler, but what that hands over has no address, so that Finder couldn't do anything with it.
+        if let file { content.onDrag { NSItemProvider(contentsOf: file) ?? NSItemProvider() }.onTapGesture(perform: click) } else { content }
     }
 }
 

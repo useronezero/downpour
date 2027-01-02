@@ -352,7 +352,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
 
     @discardableResult func showInFinder(_ list: [Download]) -> Bool {
         let files = files(of: list)
-        if !files.isEmpty { if Trace.isOn { Trace.note("show \(files.map(\.lastPathComponent).joined(separator: ", "))") } else { NSWorkspace.shared.activateFileViewerSelecting(files) } }
+        if !files.isEmpty { if Trace.isOn || Snapshots.isRunning { Trace.note("show \(files.map(\.lastPathComponent).joined(separator: ", "))") } else { NSWorkspace.shared.activateFileViewerSelecting(files) } }
         return !files.isEmpty
     }
 
