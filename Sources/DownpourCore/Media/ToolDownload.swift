@@ -151,8 +151,13 @@ final class ToolDownload: PartJob, @unchecked Sendable {
             "--retry-sleep", "http:exp=1:20", "--retry-sleep", "fragment:exp=1:20", "--retries", isNew ? "3" : "10", "--fragment-retries", leavesOut ? "2" : isNew ? "3" : "5",
         ]
         if !leavesOut { options.append("--abort-on-unavailable-fragments") }
-        if let limit = limiters.map(\.limit).filter({ $0 > 0 }).min() { options += ["-r", "\(limit)"] }
-        options += ["-N", "\(connections)"]
+        var many = connections
+        if let limit = limiters.map(\.limit).filter({ $0 > 0 }).min() {
+            // To yt-dlp, a limit is for each connection, and a file that comes as a whole only has one.
+            many = left.contains { tracks[$0].parts == nil } ? 1 : min(many, max(1, Int(limit / (256 << 10))))
+            options += ["-r", "\(max(1, limit / Int64(many)))"]
+        }
+        options += ["-N", "\(many)"]
 
         let there = names.filter(Self.isPiece).reduce(into: [String: (count: Int64, size: Int64)]()) { all, name in
             let film = Self.film(of: name)!, old = all[film] ?? (0, 0)

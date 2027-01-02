@@ -150,6 +150,11 @@ const tests = {
   async 'a film of which too much is gone'() {
     const w = await shyFilm('ruin', () => ({ refuses: { 7: 404, 8: 404, 9: 404 } })), r = await w.run(['--pick', '720p', '-n', '4', '-o', out('ruin.mp4')]); w.close(); gaveUp(r, 'http(404)');
   },
+  async 'a limit is for all connections together'() {
+    const a = ['--pick', '720p', '-n', '8', '-l', '2000000'], speed = w => ['-N', '-r'].map(o => +option(w.calls.at(-1), o)); let w = await shyFilm('slow', () => ({})); done(await w.run([...a, '-o', out('slow.mp4')])); const [n, rate] = speed(w); check(n > 1 && n * rate <= 2e6 && n * rate > 1.9e6, `${n} times ${rate}`); w.close();
+    // A file that comes as a whole has only one of them.
+    w = await world('slow2', c => c.args.includes('-J') ? both(w) : brought, { refuse: () => 403 }); done(await w.run([...a, '-o', out('slow2.mp4')])); check(speed(w).join() === '1,2000000', speed(w).join()); w.close();
+  },
   async 'one stray 404, and one 503 at the start'() {
     let w, n = 0, stray = false; w = await world('stray', () => one(w.url), { speed: 1 << 14, refuse: (u, q) => { if (++n === 1) return 503; if (!stray && !/=0-/.test(q.headers.range)) { stray = true; return 404; } } }); done(await w.run(['--pick', '720p', '-o', out('stray.mp4')])); check(stray && asks(w) === 'ask', `${n} ${asks(w)}`); w.close(); original('stray.mp4', 'src720.mp4');
   },
