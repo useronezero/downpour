@@ -115,6 +115,7 @@ const tests = {
   async 'so does the window of a download'() { await withKeys('cardkeys', process.env.DOWNPOUR_TEST_VOLUME ? 'once they are gone, it is' : 'no small disk'); },
   async 'so do those for links, and the menu bar'() { await withKeys('hands', 'there is a button'); },
   async 'so does the one with what a page has'() { await withKeys('keys', 'closing it lets go of everything'); },
+  async 'a question that is left open doesn’t keep it from quitting'() { await withKeys('leave', 'the key of a link service'); },
   async 'nobody waits for a disk that doesn’t answer'() { await withKeys('away', 'still without waiting for the disk'); },
   async 'what somebody writes in the settings counts once they are done'() {
     const isOn = true, quota = { isOn, bytes: 10e9, hours: 24 }, sinceThen = Date.now() / 1000 - 978307200; // Swift counts from 2001

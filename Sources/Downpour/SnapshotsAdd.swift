@@ -181,6 +181,39 @@ extension Snapshots {
         await check("closing the window makes it count as well", c.settings.skipHosts == ["rain.example"], c.settings.skipHosts)
     }
 
+    /// Somebody has left a question open and has gone to bed. An update, or a Mac that is to be shut down when everything is done, can't wait for the answer.
+    static func leaves(_ app: AppDelegate, _ offer: (String, String) -> DownloadCenter.Offer) async {
+        let c = app.center, w = app.windows, state = w.main, list = (1...6).map { c.add(offer("/quick?size=10000&n=\($0)", "\($0).pdf")) }; var asked = 0
+        w.close("browser")
+        // It isn't to quit yet. All there is to know at first is whether macOS lets it get that far.
+        guard let m = class_getInstanceMethod(AppDelegate.self, #selector(NSApplicationDelegate.applicationShouldTerminate(_:))) else { return print("FAIL nobody to ask") }
+        let real = method_setImplementation(m, imp_implementationWithBlock({ _, _ in asked += 1; return NSApplication.TerminateReply.terminateCancel.rawValue } as @convention(block) (AnyObject, AnyObject) -> UInt))
+        // A question is a window of its own, which nobody is to see either.
+        let hiding = NotificationCenter.default.addObserver(forName: NSWindow.willBeginSheetNotification, object: nil, queue: nil) { _ in MainActor.assumeIsolated { NSApp.windows.forEach(hide) } }
+        defer { NotificationCenter.default.removeObserver(hiding) }
+        func quits(_ what: String, _ window: NSWindow?, asks: Bool = true) async {
+            window?.setFrameOrigin(NSPoint(x: -9000, y: -9000))
+            for _ in 0..<100 where (window?.attachedSheet != nil) != asks { await wait(0.1) }
+            let before = asked, isOpen = window?.attachedSheet != nil
+            Power.quit()
+            for _ in 0..<50 where asked == before { await wait(0.1) }
+            await check(what, isOpen == asks && asked == before + 1, (isOpen, asked - before, window?.attachedSheet.map { "\($0.frame) \($0.alphaValue)" } as Any))
+        }
+        guard let main = w.open["main"] else { return print("FAIL no window") }
+        await quits("without a question, it quits", main, asks: false)
+        state.removing = [list[0]]; await quits("so it does while it asks whether to remove something", main); state.removing = []
+        await quits("and once that is answered", main, asks: false)
+        state.opening = list; await quits("while it asks whether to open so many at once", main); state.opening = []
+        w.showSettings(.links); await wait()
+        for _ in 0..<20 where w.open["settings"]?.attachedSheet == nil { _ = await voices(in: w.open["settings"]?.contentView, pressing: "Set up Real-Debrid") }
+        await quits("and while it waits for the key of a link service", w.open["settings"])
+        // Now it does, with that still open.
+        method_setImplementation(m, real)
+        Power.quit()
+        for _ in 0..<300 { await wait(0.1) }
+        print("FAIL it is still here")
+    }
+
     /// The files are on a disk that may not answer for minutes, such as one in the network when the Mac isn't there any more. Then nothing in the app may wait
     /// for it, and least of all what is drawn.
     static func away(_ app: AppDelegate, _ base: String) async {
