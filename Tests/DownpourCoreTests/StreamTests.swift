@@ -186,6 +186,17 @@ final class StreamTests: XCTestCase {
         XCTAssertEqual(looks, 3)
     }
 
+    /// When the power goes in the first seconds, there is nothing but the opening, and many pieces that are cut off somewhere. That isn't another video.
+    func testAfterACrashAtTheBeginning() async throws {
+        let film = Clip(seed: 13), server = try PageServer(film.replies(at: "film", until: 0).merging(film.replies(at: "later")) { a, _ in a }), work = home.appendingPathComponent("work")
+        func job(_ folder: String) -> StreamDownload { let list = server.base.appendingPathComponent(folder + "/list.m3u8"); return StreamDownload(spec: RequestSpec(url: list), source: .hls(playlist: list, audio: nil), work: work) }
+        do { _ = try await job("film").run(); XCTFail("most of it was refused") } catch {}
+        for n in 1...8 { try Data(count: 400_000).write(to: work.appendingPathComponent(String(format: "picture-.%06d.tmp", n))) }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: work.appendingPathComponent("picture-.part").path), "the files have other names now")
+        let file = try await job("later").run()
+        XCTAssertEqual(try Data(contentsOf: file), try joined(film))
+    }
+
     private func manifest(_ seconds: String, _ inside: String = "duration='4'/>") -> PageServer.Reply {
         .init(type: "application/dash+xml", body: Data("<MPD mediaPresentationDuration='PT\(seconds)S'><Period><AdaptationSet mimeType='video/mp4'><SegmentTemplate timescale='30' startNumber='0' initialization='head.mp4' media='$Number$.m4s' \(inside)<Representation id='v' bandwidth='9'/></AdaptationSet></Period></MPD>".utf8))
     }

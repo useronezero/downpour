@@ -183,7 +183,8 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     /// Throws away what belongs to something else. Unless it is so much that the user should decide.
     private func clear(_ t: Int) throws {
         let files = ((try? FileManager.default.contentsOfDirectory(at: work, includingPropertiesForKeys: nil)) ?? []).filter { $0.lastPathComponent.hasPrefix(tracks[t].name + ".") }
-        guard files.reduce(0, { $0 + (Self.size($1) ?? 0) }) < Self.little else { throw DownloadError.fileChanged }
+        // What was on its way when the power went is no loss.
+        guard files.reduce(0, { $0 + ($1.pathExtension == "tmp" ? 0 : Self.size($1) ?? 0) }) < Self.little else { throw DownloadError.fileChanged }
         files.forEach { try? FileManager.default.removeItem(at: $0) }
     }
 
