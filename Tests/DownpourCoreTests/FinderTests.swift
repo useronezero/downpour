@@ -512,6 +512,17 @@ final class FinderTests: XCTestCase {
         XCTAssertEqual(short.gone.map(\.name), ["Part 2.mp4"], "nobody can have that one")
     }
 
+    /// All videos of a post have its address. The best picture comes without its sound, and the site says nothing about what is in the other files.
+    func testAPostWithSeveralVideos() async throws {
+        let site = try PageServer(Dictionary(uniqueKeysWithValues: ["/post", "/1-both.mp4", "/1-picture.mp4", "/2-both.mp4", "/2-picture.mp4", "/3-low.m4a", "/3-high.m4a"].map { ($0, $0 == "/post" ? html("<title>Post</title>") : file($0.hasSuffix("m4a") ? "audio/mp4" : "video/mp4")) })), base = site.base.absoluteString
+        @Sendable func item(_ n: Int, _ formats: [(String, String?, String?)]) -> [String: Any] {
+            ["id": "s\(n)", "extractor_key": "Instagram", "title": "Item \(n)", "webpage_url": "https://insta.example/p/1", "formats": formats.map { id, v, a in ["format_id": id, "vcodec": v ?? NSNull(), "acodec": a ?? NSNull(), "ext": (id as NSString).pathExtension, "protocol": "https", "url": "\(base)/\(n)-\(id)"] as [String: Any] }]
+        }
+        let film: [(String, String?, String?)] = [("sound.m4a", "none", "mp4a"), ("both.mp4", nil, nil), ("picture.mp4", "vp9", "none")]
+        let (_, left, _) = try await finish(finder(site.base.appendingPathComponent("post")) { _, _, _ in ["webpage_url": "https://insta.example/p/1", "entries": [item(1, film), NSNull(), item(2, film), item(3, [("low.m4a", "none", "mp4a"), ("high.m4a", "none", "mp4a")])] as [Any]] })
+        XCTAssertEqual(left.map(\.url.lastPathComponent), ["1-both.mp4", "2-both.mp4", "3-high.m4a"])
+    }
+
     func testMusicHasNoPicture() async throws {
         let site = try PageServer(["/": html("x")])
         let (_, left, _) = try await finish(finder(site.base.appendingPathComponent("/")) { _, _, _ in ["_type": "playlist", "entries": (1...9).map { ["_type": "url", "ie_key": "Soundcloud", "id": "\($0)", "url": "https://sound.example/\($0)", "title": "Song \($0)"] }] })
