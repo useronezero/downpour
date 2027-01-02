@@ -150,6 +150,45 @@ final class EndTests: XCTestCase {
         await task.value
     }
 
+    private func video(_ server: URL, _ count: Int) -> [StreamPlan.Track] {
+        [.init(isVideo: true, request: RequestSpec(url: server), parts: (0..<count).map { .init(url: server.appendingPathComponent("\($0).ts"), duration: 1) }, container: "ts", id: "x")]
+    }
+    /// A whole piece to answer with.
+    private func whole(_ r: RawServer.Request) -> RawServer.Step { .say(Data("HTTP/1.1 200 OK\r\nContent-Length: \(r.size)\r\n\r\n".utf8) + r.body) }
+
+    /// A piece comes as fast as the line can bring it, and can have a few megabytes. Whoever asks for many of them at once makes use of the whole line, and the
+    /// others that share the limit have to pay for it.
+    func testAVideoKeepsToTheLimit() async throws {
+        let limiter = RateLimiter(bytesPerSecond: 1_000_000), piece = Data(repeating: 200, count: 500_000), server = try FlexServer { _ in .init(status: 200, body: piece) }, other = try MiniServer(size: 30_000_000)
+        let file = SegmentedDownload(spec: RequestSpec(url: other.url), part: folder.appendingPathComponent("a.part"), state: folder.appendingPathComponent("a.state"), limiters: [limiter])
+        file.start()
+        while file.snapshot().received < 1_000_000 { try await Task.sleep(for: .milliseconds(20)) }
+        let job = PieceDownload(video(server.url("/"), 60), work: folder, connections: 32, proxy: nil, limiters: [limiter]), task = Task { try await job.run {} }, before = file.snapshot().received
+        try await Task.sleep(for: .seconds(5))
+        XCTAssertLessThan(server.log.count, 12, "that is more than six seconds’ worth")
+        XCTAssertGreaterThan(file.snapshot().received - before, 500_000, "the other one stands still")
+        task.cancel()
+        _ = await task.result
+        await withCheckedContinuation { c in file.stop { c.resume() } }
+    }
+
+    /// Everything that wires bring is saved on one queue. If one of them has to wait there because of a new limit, the others aren't dead.
+    func testALimitInTheMiddleOfAVideo() async throws {
+        let server = try RawServer(size: 1_000_000), limiter = RateLimiter()
+        server.speed = 400_000
+        server.answer = { [self] in [whole($0)] }
+        let job = PieceDownload(video(server.url.deletingLastPathComponent(), 13), work: folder, connections: 16, proxy: nil, limiters: [limiter], stall: 1.5), task = Task { try await job.run {} }
+        for _ in 0..<500 where server.requests.count < 13 { try await Task.sleep(for: .milliseconds(20)) }
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertGreaterThan(server.requests.count(where: \.isOverWire), 8)
+        limiter.limit = 2_000_000
+        job.limitChanged()
+        try await Task.sleep(for: .seconds(6))
+        XCTAssertEqual(server.requests.count, 13, "somebody was hung up on")
+        task.cancel()
+        _ = await task.result
+    }
+
     /// Of a stream, there is always another piece to ask for. That is no reason to ask for one after the other as fast as the server can say no.
     func testAServerThatSaysNoIsLeftInPeace() async throws {
         for status in [503, 403] {
