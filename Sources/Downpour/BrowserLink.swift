@@ -528,7 +528,8 @@ final class BrowserLink {
 
     private func grab(_ m: [String: Any]) {
         guard let json = m["choice"], let data = try? JSONSerialization.data(withJSONObject: json), let choice = try? JSONDecoder().decode(MediaChoice.self, from: data),
-              let request = request(m, url: choice.url.absoluteString) else { return }
+              // As the browser has written it. In the other one, a "[" has made "%2520" of "%20".
+              let request = request(m, url: (json as? [String: Any])?["url"] as? String) else { return }
         let title = (m["title"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Video"
         // Slashes in a title are punctuation, not folders.
         let name = title.replacingOccurrences(of: "/", with: "-") + "." + choice.ext

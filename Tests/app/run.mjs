@@ -379,6 +379,11 @@ Object.assign(tests, {
         const { href } = new URL(s.url(name)), wanted = plain(href).slice(plain(href).indexOf('/', 8)); t.ask({ type, url: href });
         await until(`somebody to ask for ${href}`, () => { check(!s.asked.some(u => u.includes('%25')), `${href} became ${s.asked.at(-1)}`); return s.asked.some(u => plain(u) === wanted); });
       }
+      // A video that was picked in the browser has its address inside of what was picked.
+      for (const name of ['My%20Film%20[1080p].mp4', 'film?name=a%20b&ids[]=3']) {
+        const { href } = new URL(s.url(name)), wanted = plain(new URL(href).pathname + new URL(href).search); t.say({ type: 'grab', url: href, title: 'Film', choice: { id: href, label: 'MP4', ext: 'mp4', url: href } });
+        await until(`somebody to ask for ${href}`, () => { check(!s.asked.some(u => u.includes('%25')), `${href} became ${s.asked.at(-1)}`); return s.asked.some(u => plain(u) === wanted); });
+      }
     } finally { t.end(); a.kill(); s.close(); }
   },
   async 'also while its window still asks where to save it'() {
