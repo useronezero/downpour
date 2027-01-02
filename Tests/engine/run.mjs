@@ -104,11 +104,16 @@ const tests = {
   },
   async 'a stream that is whole stays as it is'() {
     // What the server does, whether anybody can know that this was all (or whether that depends on who is quicker), and how often it is asked for the file at most.
+    const text = Buffer.alloc(8 * MB, 'All work and no play makes Jack a dull boy.\n'), packed = zlib.gzipSync(text);
     const ways = [['chunked', {}, true], ['chunked, https', { tls: true }, true], ['HTTP/2', { h2: true }, true], ['tiny', { size: 10 }, true], ['under a limit', { size: 2 * MB }, true, 1, '-l', String(4 * MB)], ['one that never answers such questions', { heads: 'hang' }, true], ['says that it will hang up', { closes: true }, false],
-      ['hanging up is all it says', { chunked: 'not even' }, false], ['always hangs up', { sloppy: 'always' }, null], ['https, always hangs up', { sloppy: 'always', tls: true }, null], ['hangs up although all is well', { sloppy: true }, null, 2], ['the same, and has enough of questions', { sloppy: true, heads: 'refused' }, null, 2], ['a part without an end', { secretSize: true, noRange: false, chunked: false }, true], ['packed', { gzip: true }, true]];
+      ['hanging up is all it says', { chunked: 'not even' }, false], ['always hangs up', { sloppy: 'always' }, null, slack > 1 ? 2 : 1], ['https, always hangs up', { sloppy: 'always', tls: true }, null, slack > 1 ? 2 : 1], ['hangs up although all is well', { sloppy: true }, null, 2], ['the same, and has enough of questions', { sloppy: true, heads: 'refused' }, null, 2], ['a part without an end', { secretSize: true, noRange: false, chunked: false }, true], ['packed', { gzip: true }, true],
+      // By the time the end is here, the server has hung up long ago, because nobody has asked for anything more.
+      ['over a slow line', { size: 2 * MB, line: 0.5 * MB, hangsUpAfter: 1000 }, false], ['over one that is quick enough', { size: 2 * MB, line: 2 * MB, hangsUpAfter: 5000 }, true],
+      // And it isn't as quick as it looks if what comes out is a lot more than what went in.
+      ['packed, over a slow line', { packed, line: packed.length / 4, hangsUpAfter: 1000 }, false]];
     const all = await Promise.all(ways.map(async ([name, more, isSure, tries = 1, ...args], i) => {
       const s = await serve({ size: 3 * MB, chunked: true, noRange: true, ...more }), r = await run(`whole${i}`, [s.url + '/f.bin', ...args]);
-      same(r, s.sha()); check(isSure === null || isSure === (r.note === ''), `${name}: “${r.note}”`); if (!more.gzip) check(s.stats.log.length <= tries, `${name}: asked ${s.stats.log.length} times`); check(r.seconds < 8 * slack, `${name}: took ${r.seconds}`); return `${name} ${r.seconds.toFixed(1)}s`;
+      same(r, more.packed ? crypto.createHash('sha256').update(text).digest('hex') : s.sha()); check(isSure === null || isSure === (r.note === ''), `${name}: “${r.note}”`); if (!more.gzip) check(s.stats.log.length <= tries, `${name}: asked ${s.stats.log.length} times`); check(r.seconds < 8 * slack, `${name}: took ${r.seconds}`); return `${name} ${r.seconds.toFixed(1)}s`;
     }));
     return all.join(', ');
   },

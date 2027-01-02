@@ -2,6 +2,7 @@
 import http from 'node:http';
 import http2 from 'node:http2';
 import https from 'node:https';
+import net from 'node:net';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 
@@ -150,6 +151,7 @@ export function serve(o) {
 
     // The same, but it also gives out parts, which are those of the packed file.
     if (o.packed) {
+      if (o.chunked) { stats.log.push([0, o.packed.length]); res.writeHead(200, { ...headers, 'content-encoding': 'gzip' }); return res.end(o.packed); }
       const a = range ? +range[1] : 0, b = range?.[2] ? Math.min(o.packed.length, +range[2] + 1) : o.packed.length;
       stats.log.push([a, b]);
       res.writeHead(range ? 206 : 200, { ...headers, 'content-encoding': o.encoding ?? 'gzip', 'accept-ranges': 'bytes', 'content-length': b - a, ...(range ? { 'content-range': `bytes ${a}-${b - 1}/${o.packed.length}` } : {}) });
@@ -219,10 +221,28 @@ export function serve(o) {
   const server = o.h2 ? http2.createSecureServer({ key, cert }, handle) : o.tls ? https.createServer({ key, cert, ...o.tls }, handle) : http.createServer(handle);
   server.on('connection', () => stats.sockets++);
   server.on('tlsClientError', () => stats.strangers = (stats.strangers ?? 0) + 1);
-  server.keepAliveTimeout = 30000;
+  // Like Apache, and like Node itself, it can be set to hang up on those who have nothing more to ask.
+  [server.keepAliveTimeout, server.keepAliveTimeoutBuffer] = [o.hangsUpAfter ?? 30000, 0];
   if (o.away) setTimeout(() => server.closeAllConnections(), o.away.after).unref();
   return new Promise(resolve => server.listen(o.port ?? 0, '127.0.0.1', () => {
-    const port = server.address().port;
-    resolve({ port, url: o.tls || o.h2 ? `https://localhost:${port}` : `http://127.0.0.1:${port}`, stats, sha: () => new Content(o.size ?? 0, o.seed ?? 1).sha(), close: () => { server.closeAllConnections?.(); server.close(); } });
+    const done = port => resolve({ port, url: o.tls || o.h2 ? `https://localhost:${port}` : `http://127.0.0.1:${port}`, stats, sha: () => new Content(o.size ?? 0, o.seed ?? 1).sha(), close: () => { server.closeAllConnections?.(); server.close(); line?.close(); } });
+    const line = o.line && slowLine(server.address().port, o.line).listen(0, '127.0.0.1', () => done(line.address().port));
+    if (!line) done(server.address().port);
   }));
+}
+
+/** Everything that a server has sent is still on its way for a while, and so is the news that it has hung up. The server knows nothing of that. */
+function slowLine(port, speed) {
+  return net.createServer(near => {
+    const far = net.connect(port, '127.0.0.1'), coming = []; let isOver = false, isBusy = false;
+    const go = () => {
+      if (isBusy) return;
+      const next = coming.shift(); if (!next) { if (isOver) near.end(); return; }
+      const n = Math.min(next.length, Math.ceil(speed / 50)); if (n < next.length) coming.unshift(next.subarray(n));
+      if (isOver && !coming.length) return near.end(next); // that comes right behind the last byte
+      isBusy = true; near.write(next.subarray(0, n)); setTimeout(() => { isBusy = false; go(); }, 1000 * n / speed);
+    };
+    far.on('data', d => { coming.push(d); go(); }); far.on('end', () => { isOver = true; go(); });
+    near.pipe(far); near.on('error', () => far.destroy()); far.on('error', () => near.destroy()); near.on('close', () => far.destroy());
+  });
 }

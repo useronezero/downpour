@@ -1609,8 +1609,8 @@ private final class Connection: NSObject, URLSessionDataDelegate, WireUser, @unc
     private var requestEnd: Int64?
     private var collected: Data?
     private var throttle = 0.0
-    /// Which version of HTTP the last answer came in, and when its last byte did.
-    private var version: String?, endedAt: Date?
+    /// Which version of HTTP the last answer came in, when its last byte did, and how many there were on the way, where they may have been packed.
+    private var version: String?, endedAt: Date?, carried: Int64 = 0
     private let interrupt = DispatchSemaphore(value: 0)
 
     init(index: Int, job: SegmentedDownload, cookies: Cookies, proxy: ProxySettings?, pump: Pump) {
@@ -1718,6 +1718,7 @@ private final class Connection: NSObject, URLSessionDataDelegate, WireUser, @unc
     func close() {
         isSleeping = false
         session?.invalidateAndCancel()
+        session = nil // whoever still wants to ask something over it would crash
         wire?.close()
         interrupt.signal()
     }
@@ -1765,13 +1766,15 @@ private final class Connection: NSObject, URLSessionDataDelegate, WireUser, @unc
     /// Asks the server for next to nothing, and looks whether that goes over the connection that the last answer came over.
     /// - Parameter then: called on the job's queue. Nil if that says nothing.
     func isStillThere(_ then: @escaping (Bool?) -> Void) {
-        // With a low speed limit, the end has been waiting here for a while, and no server keeps a connection for ever that nobody uses.
-        let isLate = own.withLock { endedAt }.map { Date().timeIntervalSince($0) > 3 } ?? true
+        // No server keeps a connection for ever that nobody uses, and with many of them, it is for five seconds. Over a slow line, it is done long before the last
+        // megabytes have got here, and with a low speed limit, they have been waiting here as well.
+        let (ended, size) = own.withLock { (endedAt, carried) }, took = monotonicNow() - firstAnsweredAt
+        let isLate = took * min(1, 4e6 / Double(max(1, size))) > 3 || ended.map { Date().timeIntervalSince($0) > 3 } ?? true
         askForNothing { [self] isThere, answer in
             guard isThere == false, !isLate, Reachability.shared.isOnline else { return then(isThere == true ? true : nil) }
             guard let answer, !Self.saysGoodbye(answer) else { return then(false) }
-            // Some servers hang up after everything, without a word. Then it says nothing either.
-            askForNothing { isThere, _ in then(isThere == false ? nil : false) }
+            // Some servers hang up after everything, without a word. Then it says nothing either. That takes a moment to arrive.
+            jobQueue.asyncAfter(deadline: .now() + 0.3) { [self] in askForNothing { isThere, _ in then(isThere == false ? nil : false) } }
         }
     }
 
@@ -1831,7 +1834,7 @@ private final class Connection: NSObject, URLSessionDataDelegate, WireUser, @unc
     func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
         let last = metrics.transactionMetrics.last
         Wire.Habits.current.learn(from: last?.request, of: task.originalRequest)
-        own.withLock { (version, endedAt) = (last?.networkProtocolName, last?.responseEndDate) }
+        own.withLock { (version, endedAt, carried) = (last?.networkProtocolName, last?.responseEndDate, last?.countOfResponseBodyBytesReceived ?? 0) }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {

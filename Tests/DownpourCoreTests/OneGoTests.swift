@@ -84,13 +84,18 @@ final class OneGoTests: XCTestCase {
 
     /// Everything has come, and the server is only being asked whether that was all. Whoever stops it in that moment keeps the file.
     func testStoppedWhileTheEndIsInDoubt() async throws {
-        let server = try RawServer(size: 500_000), body = server.body, asked = expectation(description: "asked")
-        asked.assertForOverFulfill = false // macOS may ask again by itself
-        server.answer = { r in if r.head.hasPrefix("HEAD") { asked.fulfill(); return [] }; return [.say(Self.head(nil) + Self.chunk(body) + Data("0\r\n\r\n".utf8))] }
-        let run = Run(server.url, part, state)
-        await fulfillment(of: [asked], timeout: 20)
-        await run.stop()
-        XCTAssertEqual(run.job.snapshot().phase, .finished); XCTAssertNotNil(run.job.snapshot().note); XCTAssertTrue(got == body)
+        // One of them never answers, and the other one always hangs up. That one is asked a second time after a moment.
+        for hangsUp in [false, true] {
+            let server = try RawServer(size: 500_000), body = server.body, asked = expectation(description: "asked")
+            asked.assertForOverFulfill = false // macOS may ask again by itself
+            server.answer = { r in if r.head.hasPrefix("HEAD") { asked.fulfill(); return hangsUp ? [Self.nothing, .hangUp] : [] }; return [.say(Self.head(nil) + Self.chunk(body) + Data("0\r\n\r\n".utf8))] + (hangsUp ? [.hangUp] : []) }
+            let run = Run(server.url, part, state)
+            await fulfillment(of: [asked], timeout: 20)
+            if hangsUp { try await Task.sleep(for: .milliseconds(100)) }
+            await run.stop()
+            if hangsUp { try await Task.sleep(for: .milliseconds(500)) }
+            XCTAssertEqual(run.job.snapshot().phase, .finished); XCTAssertNotNil(run.job.snapshot().note); XCTAssertTrue(got == body)
+        }
     }
 
     /// Whoever looks at the list later still sees that nobody could say whether it is whole. About files that are, there is nothing to say.
