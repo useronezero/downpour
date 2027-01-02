@@ -158,6 +158,16 @@ test('a click on a file is asked for as the browser would, and only once', async
   assert.equal(await click({ url: url + '?late' }), false); assert.equal(asked().length, 7, 'waits for a dead server with every click');
 });
 
+test('a frame that a page has written into belongs to the page', async () => {
+  // Chrome calls it about:blank, and only says where it is from.
+  const b = await start({ cookies: [cookie('strict', 'strict')] }), inside = origin => ({ url: 'about:blank', origin, frameId: 7, tab: { id: 1, url: page, title: 'A film', windowId: 1 } });
+  for (const [from, by, sent] of [['https://site.test', page, 'strict'], ['https://player.test', 'https://player.test', ''], ['null', 'about:blank', '']]) {
+    b.told.length = 0; await b.ask({ type: 'catch', url: 'https://site.test/a.zip', isClick: true, isFar: true }, inside(from)); const m = b.told.find(m => m.type === 'download'); assert.deepEqual([m.page, names(m)], [by, sent], from);
+  }
+  // For a video in there, the page is read, but not the front page of the site, which has others.
+  b.told.length = 0; for (const from of ['https://site.test', 'https://player.test']) await b.connect({ isChosen: true, on: 'video' }, inside(from)); assert.deepEqual([...new Set(pages(b).map(m => m.url))], [page]);
+});
+
 test('a page gets one download without a click, until the user does something', async () => {
   const b = await start({ app: m => m.type === 'download' ? { taken: true } : {} }), url = 'https://files.test/a.zip', go = more => b.ask({ type: 'catch', url, ...more }), load = sent => b.load({ url: page + '/2', type: 'main_frame' }, sent);
   assert.deepEqual([await go(), await go()], [true, false]); await load({}); assert.equal(await go(), false, 'the page has gone on by itself');
@@ -254,6 +264,17 @@ test('an address that somebody pastes has nothing to do with the page that was t
 test('what another extension downloads is left to that', async () => {
   const b = await start(); let named = 0; await b.fire('naming', { id: 5, url: 'https://files.test/api/media', filename: 'media', byExtensionId: 'another', totalBytes: 5e6 }, () => { named++; }); await sleep(20);
   assert.deepEqual([b.told.filter(m => m.type === 'download').length, b.calls, named], [0, [], 1]);
+});
+
+test('while nothing is taken over here, other extensions can say what their files are called', async () => {
+  // Chrome forgets that as long as anybody listens for the names.
+  let done; const b = await start({ app: m => m.type === 'download' ? new Promise(r => { done = r; }) : {} }), listens = () => !!b.heard.naming?.length, turn = async captureOn => { await b.ask({ type: 'set', values: { captureOn } }, popup); return listens(); };
+  assert.deepEqual([listens(), await turn(false), await turn(true)], [true, false, true]);
+  // If nobody listens any more while the app is still thinking, Chrome gives the file its name at once, and then both of them save it.
+  let named = 0; await b.name({ id: 1, url: 'https://files.test/a.zip', filename: 'a.zip' }, () => { named++; }); assert.deepEqual([await turn(false), named], [true, 0]);
+  done({ taken: false }); await sleep(20); assert.deepEqual([listens(), named], [false, 1]);
+  // When it is woken, this only hears a moment later that it is switched off, and then from the app that it isn't any more.
+  const c = await start({ saved: { settings: { captureOn: false } }, welcome: { captureOn: false } }); assert.ok(!c.heard.naming?.length); const d = await start({ saved: { settings: { captureOn: false } } }); assert.equal(d.heard.naming.length, 1);
 });
 
 test('a private window changes nothing in what is remembered', async () => {
@@ -472,10 +493,11 @@ test('what is switched while the app is closed holds when it is back', async () 
 
 test('a frame that isn’t there yet doesn’t keep the links of the others', async () => {
   const link = name => ({ url: `https://files.test/${name}.zip`, text: name }), never = new Promise(() => {}), real = globalThis.setTimeout;
-  const found = async hangs => {
+  const found = async (hangs, busy = 0) => {
     // The browser waits until every frame has loaded, unless it is told not to. One that hangs says nothing even then.
     const b = await start({ runs: async ({ target, injectImmediately, func }) => {
       const id = target.frameIds?.[0] ?? +target.documentIds?.[0]; if (!injectImmediately || hangs && id !== 0) return never;
+      if (id === 0 && func.name === 'collect') await sleep(busy * 50);
       return (target.allFrames ? [0, 7] : [id]).map(frameId => ({ frameId, documentId: `${frameId}`, result: func.name === 'collect' ? [link(frameId ? 'inner' : 'own')] : [page, 5] }));
     } });
     await b.load({ url: 'https://player.test/embed', type: 'sub_frame', frameId: 7 });
@@ -483,7 +505,16 @@ test('a frame that isn’t there yet doesn’t keep the links of the others', as
     await b.fire('menu', { menuItemId: 'page' }, { id: 1, url: page, title: 'A film' });
     for (let n = 0; n < 200 && !b.told.some(m => m.type === 'links'); n++) await sleep(10); globalThis.setTimeout = real; return b.told.find(m => m.type === 'links')?.links.map(l => l.text);
   };
-  try { assert.deepEqual(await found(false), ['own', 'inner']); assert.deepEqual(await found(true), ['own']); } finally { globalThis.setTimeout = real; }
+  // The page itself is what the user has asked about, and gets more time than any frame.
+  try { assert.deepEqual(await found(false), ['own', 'inner']); assert.deepEqual(await found(true), ['own']); assert.deepEqual(await found(false, 8), ['own', 'inner']); } finally { globalThis.setTimeout = real; }
+});
+
+test('only the links of a page have to wait for the rest of it, not those that are selected', async () => {
+  let come; Object.assign(globalThis, { document: { readyState: 'loading', addEventListener(_, f) { come = f; }, querySelectorAll: q => /^a\[/.test(q) ? [{ href: 'https://files.test/a.zip', textContent: 'a' }] : [] }, getSelection: () => ({ containsNode: () => true }) });
+  try {
+    const b = await start({ runs: async ({ func, args }) => [{ frameId: 0, documentId: 'a', result: func.name === 'collect' ? await func(...args) : [page, 5] }] }), isTold = async item => { b.told.length = 0; await b.fire('menu', { menuItemId: item }, { id: 1, url: page, title: 'A film' }); await sleep(50); return b.told.some(m => m.type === 'links'); };
+    assert.deepEqual([await isTold('selection'), await isTold('page')], [true, false]); come(); await sleep(20); assert.ok(b.told.some(m => m.type === 'links'));
+  } finally { delete globalThis.document; delete globalThis.getSelection; }
 });
 
 test('a page isn’t one of its own links, wherever in it the user is', async () => {

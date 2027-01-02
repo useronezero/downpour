@@ -59,7 +59,7 @@ const MB = 1e6, sha = b => crypto.createHash('sha256').update(b).digest('hex');
 const files = {}; // name → content
 const file = (name, size, seed) => (files[name] ??= new Content(size, seed ?? name.length * 7919 + size));
 const words = Buffer.alloc(0.3 * MB, 'It rained all day.\n');
-const seen = []; const used = new Set(), hosted = { tokens: 0, given: 0 };
+const seen = []; const used = new Set(), hosted = { tokens: 0, given: 0 }, slowly = {}; slowly.rest = new Promise(r => { slowly.goOn = r; });
 
 function sendFile(req, res, content, name, extra = {}) {
   let a = 0, b = content.size - 1; const m = /bytes=(\d+)-(\d*)/.exec(req.headers.range ?? '');
@@ -122,9 +122,9 @@ const site = http.createServer(async (req, res) => {
     case '/locked/': case '/locked/plans.zip':
       if (req.headers.authorization !== 'Basic ' + Buffer.from('bob:secret').toString('base64')) { res.writeHead(401, { 'www-authenticate': 'Basic realm="vault"', 'content-type': 'text/html' }); return res.end('no'); }
       return u.pathname === '/locked/' ? html(page('<a id=plans href=plans.zip>plans</a>')) : sendFile(req, res, file('plans.zip', 1 * MB), 'plans.zip');
-    case '/private/report.pkg':
+    case '/private/report.pkg': case '/private/written.pkg':
       if (!cookies.includes('session=s3cret') || !req.headers.referer?.startsWith(`http://127.0.0.1:${port}/`)) { res.writeHead(403, { 'content-type': 'text/html' }); return res.end('<h1>Log in</h1>'); }
-      return sendFile(req, res, file('report.pkg', 4 * MB), 'report.pkg');
+      { const n = path.basename(u.pathname); return sendFile(req, res, file(n, 4 * MB), n); }
     case '/once/ticket.zip':
       if (used.has('ticket')) return html('<h1>This link has already been used</h1>');
       used.add('ticket'); return sendFile(req, res, file('ticket.zip', 2 * MB), 'ticket.zip');
@@ -194,7 +194,7 @@ const site = http.createServer(async (req, res) => {
       '?dialog': page(`<dialog id=d><my-player></my-player></dialog><script>customElements.define('my-player', class extends HTMLElement { constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = '${film}'; } }); d.showModal()</script>`),
       '?cover': page(`<div id=box style="position:relative;width:600px;height:340px">${film}<div id=cover style="position:absolute;inset:0"><div style="height:100%;background:#000"></div></div></div>`),
       '?zoom': page(`<style>html{zoom:1.5}</style>${film}`), '?box': page(`<style>#box{position:fixed;inset:0;background:#eee;transition:opacity .3s,visibility .3s}.closed{opacity:0;visibility:hidden}</style>Words<div id=box>${film}</div>`) }[u.search]); }
-    case '/written': return html(page(`<iframe id=f width=640 height=400 frameborder=0></iframe><script>{ const d = f.contentDocument; d.open(); d.write('<body style="margin:0"><video width=600 height=338 autoplay muted controls src="/video/src360.mp4?written"></video>'); d.close(); }</script>`));
+    case '/written': return html(page(`<iframe id=f width=640 height=400 frameborder=0></iframe><script>{ const d = f.contentDocument; d.open(); d.write('<body style="margin:0"><video width=600 height=338 autoplay muted controls src="/video/src360.mp4?written"></video><a href=/private/written.pkg target=_blank style="position:absolute;left:20px;top:360px">the whole film</a>'); d.close(); }</script>`));
     case '/closed': return html(page(`<div id=corner></div><script>corner.attachShadow({ mode: 'closed' }).innerHTML = '<video width=640 height=360 autoplay muted controls src=/video/src720.mp4?closed></video>'</script>`));
     case '/radio': return html(page(`<h2>Radio</h2><script>const a = new Audio('/video/sound.m4a?radio'); a.play()</script>`, 'Radio'));
     case '/podcast': return html(page(`<audio id=a controls src=/video/sound.m4a></audio>`, 'Podcast'));
@@ -246,6 +246,8 @@ const site = http.createServer(async (req, res) => {
     case '/unfinished': return html(page(`<a href=/files/near.zip>near</a><iframe src="http://localhost:${port}/inner" width=300 height=100></iframe><div style="height:4000px"></div><iframe loading=lazy src="http://localhost:${port}/lazy" width=300 height=100></iframe>
       <script>onload = () => document.body.append(Object.assign(document.createElement('iframe'), { src: '/never' }))</script>`, 'Unfinished'));
     case '/never': return;
+    // A long list from a server that needs a while for it.
+    case '/slowly': { const part = (...l) => l.map(n => `<p><a href=/files/part-${n}.zip>part ${n}</a></p>`).join(''); res.writeHead(200, { 'content-type': 'text/html' }); res.write('<!doctype html><title>Slowly</title>' + part(1, 2, 3)); await slowly.rest; return res.end(part(4, 5, 6)); }
     case '/embeds': return html(page(`<a href=/files/fine.zip>fine</a><a href="http://youtube.localhost:${port}/watch?v=1">theirs</a><iframe src="http://youtube.localhost:${port}/closed" width=700 height=420></iframe><script>fetch('/video/ts/master.m3u8')</script>`, 'Embeds'));
     // A playlist that comes with a pass, without which there are no pieces. And one that is dressed up as a style sheet.
     case '/guard': return html(page(`<video id=v width=640 height=360 autoplay muted controls src=/video/src360.mp4?guard${u.search.slice(1)}></video><script>fetch('${u.search ? '/dressed/style.css' : '/guarded/720.m3u8'}')</script>`, 'Guarded'));
@@ -564,7 +566,10 @@ const tests = {
     for (const [i, n] of names.entries()) { await p.click('#link' + i); await goesToDownpour(n, file(n, 3 * MB)); check(!byBrowser('/files/' + n), 'the browser was first'); } await p.close();
     // Old embeds are written into a frame that was empty.
     const q = await front(base + '/written'), f = await boxOf(q, 'f'), isThere = (x, y) => q.evaluate(`f.contentDocument.elementFromPoint(${x}, ${y})?.localName === 'downpour-button'`);
-    await until('the button in the frame', () => isThere(572, 28)); await sleep(300); await press(q, f.left + 572, f.top + 28); await until('its menu', () => isThere(450, 100), 4); await q.close();
+    await until('the button in the frame', () => isThere(572, 28)); await sleep(300); await press(q, f.left + 572, f.top + 28); await until('its menu', () => isThere(450, 100), 4); await press(q, f.left + 5, f.top + 390);
+    // That server only gives the file to those who come from the page, and are signed in.
+    await (await browser.page(base + '/')).close(); await press(q, f.left + 40, f.top + 369); await goesToDownpour('written.pkg', file('written.pkg', 4 * MB)); check(!byBrowser('/private/written.pkg'), 'the browser was first');
+    const from = told('download').filter(m => m.url.endsWith('/written.pkg')).map(m => m.page); check(from.join() === base + '/written', 'from ' + from); await q.close();
   },
   async 'a player in a closed corner gets the button too'() {
     const p = await front(base + '/closed'), s = await see(p, 'the button', s => s.kind === 'button'); check(isOn(s.at, await boxOf(p, 'corner')), JSON.stringify(s.at)); await p.close();
@@ -798,6 +803,10 @@ const tests = {
       await until('the window', () => fs.readFileSync(trace, 'utf8').includes(`window Downloads on “${title}”`));
     }
     const { links } = told('links').find(m => m.title === 'Unfinished'); check(links.map(l => l.url).join() === `${base}/files/near.zip,http://localhost:${port}/files/inner.zip`, JSON.stringify(links));
+    // Only the beginning of a list is of no use, so a page that is still coming in gets some time.
+    const tab = await worker.evaluate(`chrome.tabs.create({ url: '${base}/slowly' }).then(t => t.id)`); await until('its beginning', () => worker.evaluate(`chrome.tabs.get(${tab}).then(t => t.title === 'Slowly')`));
+    const popup = await browser.page(`chrome-extension://${id}/popup.html?tab=${tab}`); await sleep(700); await popup.evaluate(`document.getElementById('links').click()`); await sleep(3500); slowly.goOn();
+    const list = await until('its links', () => told('links').find(m => m.title === 'Slowly')?.links); check(list.length === 6, `only ${list.length} of 6`);
   },
   async 'a whole website, from the popup'() {
     const p = await browser.page(base + '/');
@@ -811,8 +820,12 @@ const tests = {
     const saved = () => JSON.parse(fs.readFileSync(path.join(home, 'settings.json')));
     const popup = await browser.page(`chrome-extension://${id}/popup.html`); await until('the switches to be ready', () => popup.evaluate(`document.getElementById('status').textContent !== 'Connecting'`));
     await popup.evaluate(`document.getElementById('capture').click()`); await until('the app to know', () => saved().captureOn === false);
+    // Now that nothing is taken over, another extension gets the names and folders that it wants.
+    const other = path.join(dir, 'clipper'); fs.mkdirSync(other); fs.writeFileSync(path.join(other, 'worker.js'), ''); fs.writeFileSync(path.join(other, 'manifest.json'), JSON.stringify({ manifest_version: 3, name: 'Clipper', version: '1', permissions: ['downloads'], background: { service_worker: 'worker.js' } }));
+    const clipper = await browser.worker((await browser.call('Extensions.loadUnpacked', { path: other })).id); await clipper.evaluate(`chrome.downloads.download({ url: 'data:text/html,It%20rained', filename: 'Pages/A saved page.html' })`); await landed(theirs, 'Pages/A saved page.html');
+    const p = await browser.page(base + '/two?switched'), go = n => p.evaluate(`void (mine.onclick = () => { location.href = '/say?${n}'; })`).then(() => p.click('#mine')); await go('off.bin'); await staysInBrowser('off.bin', file('off.bin', 1 * MB));
     await popup.evaluate(`document.getElementById('capture').click()`); await until('the app to know', () => saved().captureOn === true);
-    await popup.close();
+    await go('on.bin'); await goesToDownpour('on.bin', file('on.bin', 1 * MB)); await p.close(); await popup.close();
   },
   async 'with the question switched on, it asks first'() {
     await tellApp({ type: 'settings' });

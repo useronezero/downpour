@@ -77,10 +77,10 @@ export async function launch({ binary, profile, env, host, downloads, headless =
         close: () => call('Target.closeTarget', { targetId }),
       });
     },
-    async worker() {
+    async worker(id = extensionId) {
       for (let n = 0; n < 60; n++) {
         const { targetInfos } = await call('Target.getTargets');
-        const w = targetInfos.find(t => t.type === 'service_worker' && t.url.includes(extensionId));
+        const w = targetInfos.find(t => t.type === 'service_worker' && t.url.includes(id));
         if (w) {
           const t = await attach(w.targetId), evaluate = t.evaluate;
           listeners.add(m => { if (m.sessionId === t.sessionId && m.method === 'Runtime.executionContextCreated') starts.push((Date.now() - born) / 1000); });
