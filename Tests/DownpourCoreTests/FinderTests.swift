@@ -984,6 +984,10 @@ final class FinderTests: XCTestCase {
             XCTAssertTrue(ContentFinder.isLocal(s), s)
         }
         for s in ["example.com", "localhost.example.com", "local.example.com", "8.8.8.8", "172.32.0.1", "192.169.0.1", "100.128.0.1", "2606:4700::1111", "::ffff:8.8.8.8", "10.example.com", "xn--bcher-kva.example"] { XCTAssertFalse(ContentFinder.isLocal(s), s) }
+        // This Mac has numbers of its own in that network.
+        let own = SocketAddress.ofThisMac.filter { $0.address.family == AF_INET }.map { $0.address.bytes[4..<8].map(String.init).joined(separator: ".") }
+        for s in ["localhost", "LOCALHOST.", "app.localhost", "127.0.0.1", "127.1", "2130706433", "127.8.9.10", "0.0.0.0", "0", "::1", "::", "::ffff:7f00:1", "::ffff:0:0"] + own { XCTAssertTrue(ContentFinder.isThisMac(s), s) }
+        for s in ["router", "nas.local", "10.255.255.254", "192.0.2.1", "::2", "fd12::1", "localhost.example.com", "127.0.0.1.example.com", "example.com", ""] { XCTAssertFalse(ContentFinder.isThisMac(s), s) }
         let localhost = await ContentFinder.leadsHome("localhost")
         XCTAssertTrue(localhost, "by asking for its address")
         for (host, isNowhere) in [("0.0.0.0", true), ("::", true), ("localhost", false), ("127.0.0.1", false), ("192.168.1.1", false)] { let answer = await ContentFinder.leadsNowhere(host); XCTAssertEqual(answer, isNowhere, host) }
