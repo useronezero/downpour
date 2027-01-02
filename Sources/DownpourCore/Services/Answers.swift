@@ -94,13 +94,8 @@ extension ServiceLine {
 
     /// A direct address. It has to lead to the web, and one with the key in it isn't one that may be kept or shown.
     func address(_ raw: String?) -> URL? {
-        guard let raw, let url = Self.url(raw), ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host?.isEmpty == false, key.isEmpty || !raw.contains(key) else { return nil }
+        guard let raw, let url = Links.url(raw), ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host?.isEmpty == false, key.isEmpty || !raw.contains(key) else { return nil }
         return url
-    }
-    /// If there is a single space or umlaut left in an address, `URL` encodes all of it, also what is encoded already.
-    private static func url(_ raw: String) -> URL? {
-        let fine = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~:/?#@!$&'()*+,;=%")
-        return URL(string: raw, encodingInvalidCharacters: false) ?? raw.addingPercentEncoding(withAllowedCharacters: fine).flatMap { URL(string: $0, encodingInvalidCharacters: false) } ?? URL(string: raw)
     }
 
     /// - Parameters:

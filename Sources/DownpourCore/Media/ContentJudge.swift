@@ -18,7 +18,7 @@ extension ContentFinder {
         return Dictionary(list.flatMap { kind, words in words.split(separator: " ").map { (String($0), kind) } }) { first, _ in first }
     }()
 
-    static func kind(of url: URL) -> Kind? { kind(named: url.lastPathComponent) }
+    static func kind(of url: URL) -> Kind? { kind(named: FileNaming.last(of: url)) }
 
     /// Also knows the parts of a large archive: "film.7z.001", "film.r00", "film.z01".
     static func kind(named name: String) -> Kind? {
@@ -51,7 +51,7 @@ extension ContentFinder {
         if kind(named: plain) == .archive, kinds[(plain as NSString).pathExtension.lowercased()] == nil { return isPage(mime) || isMessage(mime) ? nil : Verdict(kind: .archive, name: plain) }
         var name = isVague(mime) ? plain : FileNaming.name(disposition: given, url: url, mime: mime)
         // The end of a site's name isn't a type: "https://something.ai/".
-        let isNamed = given != nil || !isVague(mime) || !["", "/"].contains(url.lastPathComponent)
+        let isNamed = given != nil || !isVague(mime) || !["", "/"].contains(FileNaming.last(of: url))
         let ext = isNamed ? (name as NSString).pathExtension.lowercased() : "", said = kinds[ext], told = kind(ofType: mime)
 
         /// "data.json" is one, while an answer in that format to "/download/7" says what went wrong.

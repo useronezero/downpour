@@ -176,7 +176,7 @@ struct TorBox: LinkService {
     private func secret(_ raw: String?) -> URL? {
         guard let raw, var parts = URLComponents(string: raw), parts.scheme?.lowercased() == line.base.scheme, !parts.path.hasSuffix("/requestdl"), let all = parts.queryItems, all.contains(where: { $0.name == "token" }) else { return nil }
         parts.queryItems = all.filter { $0.name != "token" }
-        return line.address(parts.string) == nil ? nil : URL(string: raw)
+        return line.address(parts.string) == nil ? nil : Links.url(raw)
     }
 
     // MARK: Its language

@@ -334,7 +334,7 @@ final class BrowserLink {
                 take(offer, continuing: center.claimFreshLink(offer))
             }
         case "magnet":
-            guard let text = m["url"] as? String, text.utf8.count < 32_768, let url = URL(string: text), url.isMagnet, center.desk.isOpen else { return client.send(["type": "answer", "id": m["id"] ?? NSNull(), "taken": false]) }
+            guard let text = m["url"] as? String, text.utf8.count < 32_768, let url = Links.url(text), url.isMagnet, center.desk.isOpen else { return client.send(["type": "answer", "id": m["id"] ?? NSNull(), "taken": false]) }
             take(DownloadCenter.Offer(request: RequestSpec(url: url), page: page(m)), continuing: nil)
         case "inspect": return inspect(m, client)
         #if DEBUG
@@ -382,14 +382,14 @@ final class BrowserLink {
     }
 
     private func request(_ m: [String: Any], url: String? = nil) -> RequestSpec? {
-        guard let text = url ?? m["url"] as? String, let url = URL(string: text), Links.schemes.contains(url.scheme?.lowercased() ?? ""), url.host != nil else { return nil }
+        guard let text = url ?? m["url"] as? String, let url = Links.url(text), Links.schemes.contains(url.scheme?.lowercased() ?? ""), url.host != nil else { return nil }
         let cookies = (m["cookies"] as? [[String: Any]] ?? []).compactMap { c -> BrowserCookie? in
             guard let name = c["name"] as? String, let value = c["value"] as? String, let domain = c["domain"] as? String else { return nil }
             return BrowserCookie(name: name, value: value, domain: domain, path: c["path"] as? String ?? "/", secure: c["secure"] as? Bool ?? false, hostOnly: c["hostOnly"] as? Bool ?? true)
         }
         // What the browser has sent itself is right as it is. The page something was chosen from is not meant for
         // every server in full.
-        let from = m["referrer"] as? String, referrer = m["exact"] as? Bool == true ? from : from.flatMap(URL.init(string:)).flatMap { RequestSpec.referrer(from: $0, to: url) }
+        let from = m["referrer"] as? String, referrer = m["exact"] as? Bool == true ? from : from.flatMap { Links.url($0) }.flatMap { RequestSpec.referrer(from: $0, to: url) }
         var r = RequestSpec(url: url, referrer: referrer, userAgent: m["userAgent"] as? String, headers: m["headers"] as? [String: String] ?? [:], cookies: cookies)
         r.others = (m["keys"] as? [[String: Any]] ?? []).prefix(20).compactMap { k in web(k["url"]).map { .init(url: $0, headers: k["headers"] as? [String: String] ?? [:]) } }
         return r
@@ -397,7 +397,7 @@ final class BrowserLink {
 
     private func page(_ m: [String: Any]) -> URL? { web(m["page"]) }
     private func web(_ v: Any?) -> URL? {
-        guard let text = v as? String, text.utf8.count <= 16_384, let url = URL(string: text), ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else { return nil }
+        guard let text = v as? String, text.utf8.count <= 16_384, let url = Links.url(text), ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else { return nil }
         return url
     }
     private func number(_ v: Any?) -> Int64? { (v as? NSNumber).map(\.int64Value).flatMap { $0 > 0 ? $0 : nil } }

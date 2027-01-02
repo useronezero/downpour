@@ -271,7 +271,7 @@ public struct Settings: Codable, Equatable, Sendable {
     // MARK: Types
 
     public func category(for name: String) -> Category {
-        let ext = (name as NSString).pathExtension.lowercased()
+        let ext = FileNaming.fileType(of: name)
         return categories.first { $0.extensions.contains(ext) } ?? categories.first { $0.id == Category.other.id } ?? .other
     }
 

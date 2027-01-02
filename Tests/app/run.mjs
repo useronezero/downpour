@@ -305,6 +305,16 @@ Object.assign(tests, {
       await until('the file', async () => { const c = await t.card('film.mp4'); check(c.count === 1, `${c.count} downloads`); return c.status === 'finished'; }, 20); await until('it to be in place', () => fs.readFileSync(path.join(a.app, '../Video/film.mp4')).equals(s.file));
     } finally { t.end(); a.kill(); s.close(); }
   },
+  async 'asks for the same file as the browser, whatever there is in its address'() {
+    const s = await files(), a = await fresh(() => quietly), t = talk(a), plain = decodeURIComponent;
+    try {
+      // What the browser tells is what its `URL` makes of a link: it encodes spaces, and leaves brackets and the like as they are.
+      for (const [type, name] of [['download', 'Rain [1].zip'], ['download', 'get?name=My%20File&ids[]=3|4'], ['add', 'café [2].zip?a=%2F|']]) {
+        const { href } = new URL(s.url(name)), wanted = plain(href).slice(plain(href).indexOf('/', 8)); t.ask({ type, url: href });
+        await until(`somebody to ask for ${href}`, () => { check(!s.asked.some(u => u.includes('%25')), `${href} became ${s.asked.at(-1)}`); return s.asked.some(u => plain(u) === wanted); });
+      }
+    } finally { t.end(); a.kill(); s.close(); }
+  },
   async 'also while its window still asks where to save it'() {
     const s = await site(), a = await fresh(() => noSound), t = talk(a), page = 'https://video.example/1', name = 'film.zip';
     try {
