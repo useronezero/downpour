@@ -285,7 +285,7 @@ public enum Links {
 
     /// "rain.zip", also if the address goes on with "/download", as it does at SourceForge.
     fileprivate static func fileName(at url: URL) -> String {
-        let last = url.lastPathComponent, before = url.deletingLastPathComponent().lastPathComponent
+        let last = FileNaming.last(of: url), before = url.deletingLastPathComponent().lastPathComponent
         return last.lowercased() == "download" && !(before as NSString).pathExtension.isEmpty ? before : last
     }
 

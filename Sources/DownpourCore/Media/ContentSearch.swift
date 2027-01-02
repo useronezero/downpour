@@ -512,7 +512,7 @@ final class ContentSearch: @unchecked Sendable {
         var tips: [Tip] = []
         if start.contains("<rss") || start.contains("<feed") || start.contains("<rdf:rdf") {
             for e in PageScan.feed(text, at: address) {
-                let ext = ContentFinder.kind(of: e.url) != nil ? e.url.pathExtension.lowercased() : FileNaming.preferredExtension(ContentFinder.bare(e.type)) ?? ""
+                let ext = ContentFinder.kind(of: e.url) != nil ? (FileNaming.last(of: e.url) as NSString).pathExtension.lowercased() : FileNaming.preferredExtension(ContentFinder.bare(e.type)) ?? ""
                 tips.append(Tip(url: e.url, way: .link, text: e.title, page: from.page, picture: e.picture, name: e.title.map { ContentFinder.file($0, ext) }, type: e.type, size: e.size.flatMap { $0 > 10_000 ? $0 : nil }, seconds: e.seconds, isForeign: isForeign || !isInside(address)))
             }
             // News come with a picture for every entry, and those are on other pages.

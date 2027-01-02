@@ -56,6 +56,21 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(copied("https://x.com/big.7z.001\nhttps://x.com/big.7z.002\nhttps://x.com/film.r00\nhttps://x.com/v1.2.300"), 3)
     }
 
+    /// Older sites write their addresses in the character set of their country, which `URL` can't read.
+    func testNamesThatAreNotInUTF8() {
+        func name(_ s: String, _ mime: String? = nil) -> String { FileNaming.name(disposition: nil, url: URL(string: "https://x.com/" + s)!, mime: mime) }
+        // Which letters those are is for macOS to guess, and it goes by the language of the user. The rest of the name is certain.
+        for (s, mime, like) in [("d/caf%E9.zip", nil, #"caf.\.zip"#), ("caf%E9.zip?a=1#b", "application/octet-stream", #"caf.\.zip"#), ("caf%E9", "application/zip", #"caf.\.zip"#), ("d%E9p/", nil, "d.p"), ("%D6%D0%CE%C4.rar", nil, #".+\.rar"#), ("%89J.rar", nil, #".+\.rar"#), ("%C4%EE%E6%E4%FC.rar", nil, #".+\.rar"#), ("%E9%00%0A.zip", nil, #".__\.zip"#)] as [(String, String?, String)] {
+            XCTAssertNotNil(name(s, mime).range(of: "^\(like)$", options: .regularExpression), "\(s) is called \(name(s, mime))")
+        }
+        XCTAssertNotEqual(name("caf%E9.zip"), name("caf%E8.zip"), "two files that nobody can tell apart")
+        XCTAssertEqual(copied("https://x.com/caf%E9.zip"), 1); XCTAssertEqual(ContentFinder.kind(of: URL(string: "https://x.com/caf%E9.zip")!), .archive, "on a page")
+        // What was fine before, and what really has no name.
+        XCTAssertEqual(name("caf%C3%A9.zip"), "café.zip"); XCTAssertEqual(name("d%E9p/file.zip"), "file.zip"); XCTAssertEqual(name(""), "x.com"); XCTAssertEqual(name("?a=%E9", "application/zip"), "x.com.zip"); XCTAssertEqual(name("//"), "x.com")
+        // Nothing in it may lead to another folder.
+        XCTAssertEqual(name("%E9%2F..%2F..%2Fetc%2Fpasswd"), "passwd")
+    }
+
     private func copied(_ text: String) -> Int { Links.copied(text: text, html: nil, settings: Settings(), desk: ServiceDesk()).count }
 
     /// Nobody has to know that the end of a name says what kind of file it is.
@@ -414,8 +429,8 @@ final class ParsingTests: XCTestCase {
 
     /// If a page comes in place of a file, the link has been used up. Shops have links that lead to nothing but a question.
     func testLinksToPages() {
-        for page in ["https://x.com", "https://x.com/", "https://x.com/?", "https://x.com/about.html?a=1", "https://x.com/a/b.XHTML"] { XCTAssertTrue(URL(string: page)!.isPageItself, page) }
-        for file in ["https://x.com/?download_file=12&key=a", "https://x.com?wpdmdl=7", "https://x.com/get", "https://x.com/a.zip", "https://x.com/html/a"] { XCTAssertFalse(URL(string: file)!.isPageItself, file) }
+        for page in ["https://x.com", "https://x.com/", "https://x.com/?", "https://x.com/about.html?a=1", "https://x.com/a/b.XHTML", "https://x.com/caf%E9.html"] { XCTAssertTrue(URL(string: page)!.isPageItself, page) }
+        for file in ["https://x.com/?download_file=12&key=a", "https://x.com?wpdmdl=7", "https://x.com/get", "https://x.com/a.zip", "https://x.com/html/a", "https://x.com/caf%E9.zip"] { XCTAssertFalse(URL(string: file)!.isPageItself, file) }
     }
 
     func testPiecesThatLookWrong() {

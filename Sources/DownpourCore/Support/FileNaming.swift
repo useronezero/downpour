@@ -70,16 +70,35 @@ public enum FileNaming {
     }
 
     private static func percentDecode(_ s: String, charset: String) -> String? {
-        var bytes: [UInt8] = []
-        var it = Array(s.utf8)[...]
-        while let b = it.popFirst() {
-            if b == UInt8(ascii: "%"), it.count >= 2, let v = UInt8(String(decoding: it.prefix(2), as: UTF8.self), radix: 16) {
-                bytes.append(v); it = it.dropFirst(2)
-            } else { bytes.append(b) }
-        }
         let latin = charset.lowercased().hasPrefix("iso-8859-1")
-        return String(data: Data(bytes), encoding: latin ? .isoLatin1 : .utf8) ?? String(data: Data(bytes), encoding: .isoLatin1)
+        return latin ? String(data: bytes(of: s), encoding: .isoLatin1) : text(of: bytes(of: s))
     }
+
+    /// What "%E9" and the like stand for.
+    private static func bytes(of s: String) -> Data {
+        var bytes = Data(), rest = Array(s.utf8)[...]
+        while let b = rest.popFirst() {
+            let hex = rest.prefix(2).compactMap { Character(UnicodeScalar($0)).hexDigitValue }
+            if b == UInt8(ascii: "%"), hex.count == 2 { bytes.append(UInt8(hex[0] * 16 + hex[1])); rest = rest.dropFirst(2) } else { bytes.append(b) }
+        }
+        return bytes
+    }
+
+    /// If it isn't UTF-8, macOS can mostly tell by the letters what it is.
+    /// - Parameter language: which one it probably is.
+    static func text(of data: Data, language: String = language) -> String {
+        if let s = String(data: data, encoding: .utf8) { return s }
+        var guess: NSString?
+        _ = NSString.stringEncoding(for: data, encodingOptions: [.allowLossyKey: false, .likelyLanguageKey: language], convertedString: &guess, usedLossyConversion: nil)
+        return guess as String? ?? data.map { String(UnicodeScalar($0)) }.joined()
+    }
+
+    /// Of the languages that the user reads, the first that used to have a character set of its own. Sites that still use one are mostly in that language, and then
+    /// macOS can tell a few letters of it from a few in Greek.
+    private static let language: String = {
+        let old: Set = ["ar", "be", "bg", "cs", "el", "he", "hr", "hu", "ja", "ko", "pl", "ro", "ru", "sk", "sl", "th", "tr", "uk", "zh"]
+        return Locale.preferredLanguages.map { String($0.prefix(2)) }.first(where: old.contains) ?? "en"
+    }()
 
     /// `=?UTF-8?B?...?=`, as sent by some mail-derived servers.
     private static func mimeWord(_ s: String) -> String? {
@@ -97,13 +116,21 @@ public enum FileNaming {
 
     public static func name(disposition: String?, url: URL, mime: String?) -> String {
         if let disposition { return withExtension(sanitize(disposition), mime: mime) }
-        let last = url.lastPathComponent
+        let last = last(of: url)
         if last == "/" || last.isEmpty {
             // Named after the site. ".com" is not a file type, so don't mistake it for one.
             let type = mime?.split(separator: ";").first.flatMap { preferredExtension($0.trimmingCharacters(in: .whitespaces).lowercased()) }
             return sanitize(url.host ?? "download") + (type.map { "." + $0 } ?? "")
         }
         return withExtension(sanitize(last), mime: mime)
+    }
+
+    /// The last part of an address, as people read it.
+    static func last(of url: URL) -> String {
+        var name = url.lastPathComponent
+        // Older sites write theirs in the character set of their country, and `URL` then acts as if there were nothing.
+        if name.isEmpty || name.contains("%"), let raw = url.path(percentEncoded: true).split(separator: "/").last, raw.removingPercentEncoding == nil { name = text(of: bytes(of: String(raw))) }
+        return name
     }
 
     /// Adds an extension when there isn't one, or when a script name like "download.php" hides the real type.
