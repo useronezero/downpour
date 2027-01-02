@@ -615,7 +615,7 @@ struct UpdateLinkFields: View {
     let windows: WindowManager
     let done: () -> Void
     @State private var text = ""
-    private var link: URL? { Links.find(in: text).first }
+    private var link: URL? { Links.entered(text).first }
 
     var body: some View {
         // A link that somebody has pasted comes from no page, but the browser can open it if the site lets it.
