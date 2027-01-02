@@ -13,7 +13,7 @@ enum WebMJoiner {
         static let tracks: UInt32 = 0x1654AE6B, track: UInt32 = 0xAE, number: UInt32 = 0xD7, uid: UInt32 = 0x73C5, kind: UInt32 = 0x83, codec: UInt32 = 0x86, pace: UInt32 = 0x23E383
         static let encodings: UInt32 = 0x6D80, encoding: UInt32 = 0x6240, encryption: UInt32 = 0x5035
         static let cluster: UInt32 = 0x1F43B675, time: UInt32 = 0xE7, simpleBlock: UInt32 = 0xA3, group: UInt32 = 0xA0, block: UInt32 = 0xA1, length: UInt32 = 0x9B, reference: UInt32 = 0xFB
-        static let cues: UInt32 = 0x1C53BB6B, cue: UInt32 = 0xBB, cueTime: UInt32 = 0xB3, cuePlace: UInt32 = 0xB7, cueTrack: UInt32 = 0xF7, cueCluster: UInt32 = 0xF1
+        static let tags: UInt32 = 0x1254C367, cues: UInt32 = 0x1C53BB6B, cue: UInt32 = 0xBB, cueTime: UInt32 = 0xB3, cuePlace: UInt32 = 0xB7, cueTrack: UInt32 = 0xF7, cueCluster: UInt32 = 0xF1
     }
 
     /// - Parameters:
@@ -213,7 +213,8 @@ enum WebMJoiner {
                 isFirst = true
             case ID.time where cluster != nil:
                 let (time, isTooLong) = Int64(clamping: try file.value(b.contents)).multipliedReportingOverflow(by: tick)
-                guard !isTooLong, time < 1 << 61 else { throw DownloadError.damaged }
+                // It is only there once, in front of everything else.
+                guard !isTooLong, time < 1 << 61, isFirst else { throw DownloadError.damaged }
                 clusterTime = time
             case ID.simpleBlock where cluster != nil: return try block(b.contents, with: nil)
             case ID.group where cluster != nil:
@@ -232,6 +233,8 @@ enum WebMJoiner {
             guard let owner = try file.length(&at, r.upperBound), r.upperBound - at >= 3 else { throw DownloadError.damaged }
             guard owner == number else { return nil }
             let time = clusterTime + Int64(Int16(bitPattern: UInt16(try file.number(at, 2)))) * tick, flags = try file.byte(at + 2)
+            // What is left of a damaged one can look like this, too, but with any time. Then there is hardly anything behind it that makes sense.
+            if extras == nil, let last, time - last > 1_000_000_000, try !isFollowed(r.upperBound) { throw DownloadError.damaged }
             // What jumps back a few seconds has been there before.
             if isFirst || !isShuffled, let last, time < last, last - time < 30_000_000_000 { seen = last }
             isFirst = false
@@ -242,6 +245,12 @@ enum WebMJoiner {
             let length = told.map { Int64(clamping: $0).clamped(to: 0...60_000_000_000 / tick) * tick } ?? (pace > 0 ? pace * shared : (time - (last ?? time)).clamped(to: 0...60_000_000_000))
             (last, counted) = (time, max(counted, time + length))
             return Block(time: time, isKey: extras.map { !$0.contains { $0.id == ID.reference } } ?? (flags & 0x80 != 0), rest: (at + 2)..<r.upperBound, extras: extras)
+        }
+
+        /// Whether another block begins there, or something else that can come after one. The file can also end.
+        private func isFollowed(_ at: Int) throws -> Bool {
+            if at == cluster { return true }
+            do { return try file.box(at, cluster ?? file.count).map { [ID.simpleBlock, ID.group, ID.void, ID.cluster, ID.cues, ID.tags].contains($0.id) } ?? true } catch DownloadError.damaged { return false }
         }
 
         /// Lengths and references are counted in ticks too. Nil if this can stay as it is.

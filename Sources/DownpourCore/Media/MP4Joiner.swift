@@ -36,9 +36,9 @@ enum MP4Joiner {
         // a black one, even if the sound is a blink ahead. That is where encoders get going.
         let first = tracks.map(\.begin).min()!, zero = tracks[0].begin - first < second / 8 ? tracks[0].begin : first, chunks = plan(tracks)
 
-        // A table that names the same bytes again and again could fill the disk.
-        let size = chunks.reduce(0) { $0 + $1.size }
-        guard size <= PartFile.size(of: inputs) else { throw DownloadError.damaged }
+        // A table that names the same bytes again and again could fill the disk. The silence that fills gaps doesn't come from there.
+        let size = chunks.reduce(0) { $0 + $1.size }, taken = tracks.reduce(0) { $0 + $1.samples.reduce(0) { $0 + ($1.at < 0 ? 0 : Int($1.size)) } }
+        guard taken <= PartFile.size(of: inputs) else { throw DownloadError.damaged }
         let isLarge = size > 4_000_000_000, isAV1 = tracks[0].kinds[0].dropFirst(4).starts(with: Data("av01".utf8))
         let type = box("ftyp", Data("isom".utf8), be(UInt32(512)), Data(("isomiso2mp41mp42" + (isAV1 ? "av01" : "")).utf8))
         let data = isLarge ? be(UInt32(1)) + Data("mdat".utf8) + be(UInt64(size + 16)) : be(UInt32(size + 8)) + Data("mdat".utf8)
