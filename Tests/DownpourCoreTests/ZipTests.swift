@@ -148,6 +148,32 @@ final class ZipTests: XCTestCase {
         XCTAssertThrowsError(try Unzip.unpack([big], from: bad, base: 0, into: out, taken: &taken))
     }
 
+    /// Something on the way can change a byte. Whoever tries again then wants it anew, and not the same damage once more.
+    func testWhatArrivedDamagedIsFetchedAgain() async throws {
+        let names = ["a.bin", "b.bin", "c.bin"], contents = names.indices.map { content(3_000_000, UInt64($0)) }
+        for (name, data) in Swift.zip(names, contents) { try data.write(to: folder.appendingPathComponent(name)) }
+        try run("/usr/bin/zip", ["-q", "-0", "all.zip"] + names)
+        let site = try PageServer(["/all.zip": .init(type: "application/zip", body: try Data(contentsOf: folder.appendingPathComponent("all.zip")))]), spec = RequestSpec(url: site.base.appendingPathComponent("all.zip"))
+        let entries = try await ZipIndex.read(spec).entries.sorted { $0.offset < $1.offset }, work = folder.appendingPathComponent("work")
+        /// - Returns: how many requests it took.
+        func fetch() async throws -> Int {
+            let before = site.requests.count, place = try await StreamDownload(spec: spec, source: .zip(entries: entries), work: work).run()
+            for (name, data) in Swift.zip(names, contents) { XCTAssertEqual(try Data(contentsOf: place.appendingPathComponent(name)), data, name) }
+            return site.requests.count - before
+        }
+        let all = try await fetch()
+        for bad in [1, 0, 2] {
+            let stretch = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: work, includingPropertiesForKeys: nil).first { $0.pathExtension == "zip" })
+            var damaged = try Data(contentsOf: stretch)
+            damaged[Int(entries[bad].offset - entries[0].offset) + 50_000] ^= 1
+            try damaged.write(to: stretch)
+            do { _ = try await fetch(); XCTFail("took what was damaged") } catch { XCTAssertEqual(error as? DownloadError, .unsupported("“\(names[bad])” arrived damaged. Try again to fetch it once more. If that doesn’t help, the ZIP file itself is damaged.")) }
+            // Whatever came before it was good, and nobody has to wait for that again.
+            let again = try await fetch()
+            XCTAssertTrue(bad == 0 ? again >= all : (1..<all).contains(again), "\(names[bad]): \(again) of \(all) requests")
+        }
+    }
+
     func testFilesCannotEscapeTheirFolder() {
         let base = URL(fileURLWithPath: "/tmp/base")
         for (path, expected) in [("../../etc/passwd", "etc/passwd"), ("/etc/passwd", "etc/passwd"), ("a/../../b", "a/b"), ("./x/./y", "x/y"), ("a\u{202E}b", "ab")] {

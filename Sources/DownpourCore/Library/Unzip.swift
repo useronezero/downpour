@@ -3,6 +3,9 @@ import Foundation
 
 /// Takes files out of a stretch of a ZIP archive.
 enum Unzip {
+    /// What is there isn't what the archive says, at least from this file on.
+    struct Damaged: Error { let entry: ZipIndex.Entry }
+
     /// - Parameters:
     ///   - stretch: a piece of the archive that starts at position `base` in it.
     ///   - folder: the files go below here, in their own folders.
@@ -14,7 +17,7 @@ enum Unzip {
         let data = try Data(contentsOf: stretch, options: .mappedIfSafe)
         for e in entries {
             try Task.checkCancellation()
-            let damaged = DownloadError.unsupported("“\(e.name)” is damaged in this ZIP file.")
+            let damaged = Damaged(entry: e)
             let at = Int(e.offset - base)
             guard at >= 0, at + 30 <= data.count else { throw damaged }
             let header = Reader(data.subdata(in: at..<at + 30))
@@ -73,7 +76,7 @@ enum Unzip {
         return !goal.isEmpty && goal.utf8.first != UInt8(ascii: "/") && !goal.utf8.contains(0) && up < link.pathComponents.count - folder.pathComponents.count && !steps.dropFirst(up).contains("..")
     }
 
-    private static func inflate(_ packed: Data, _ damaged: DownloadError, _ write: (Data) throws -> Void) throws {
+    private static func inflate(_ packed: Data, _ damaged: Damaged, _ write: (Data) throws -> Void) throws {
         if packed.isEmpty { return }
         var left = packed[...], failure: Error?
         do {
