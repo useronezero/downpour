@@ -248,6 +248,55 @@ final class FinderTests: XCTestCase {
         XCTAssertEqual(news.last?.isGone, false)
     }
 
+    /// Written somewhere in a page, an address can be anything. That the browser has played it or shows it is another matter.
+    func testWhatWasOnlyMentionedBefore() async throws {
+        let photo = file("image/jpeg"), ways: [Lead.Way] = [.file, .stream, .picture, .media, .frame, .request]
+        let cdn = try PageServer(["/asset/0": file("video/mp4"), "/asset/1": text(Self.inner, "application/vnd.apple.mpegurl"), "/asset/2": photo, "/asset/3": file("video/mp4", 40_000), "/asset/4": html("<video src=/inside.mp4></video>"), "/inside.mp4": file("video/mp4"),
+                                  "/asset/5": text(Self.inner.replacingOccurrences(of: ".ts", with: "b.ts"), "text/plain")])
+        func leads(_ ways: [Lead.Way]) -> [Lead] { ways.enumerated().map { Lead(url: cdn.base.appendingPathComponent("asset/\($0)"), way: $1) } }
+        let site = try PageServer(["/": html("<title>Shop</title><script>x=[\(leads(ways).map { "'\($0.url)'" }.joined(separator: ","))]</script>")])
+        let f = finder(site.base.appendingPathComponent("/")), before = try await finish(f)
+        XCTAssertEqual(before.left, [])
+        XCTAssertEqual(cdn.requests, [], "nothing says what they are")
+        f.add(leads(ways))
+        let after = try await finish(f)
+        XCTAssertEqual(Set(after.left.map(\.url.path)), ["/asset/0", "/asset/1", "/asset/2", "/asset/3", "/asset/5", "/inside.mp4"])
+        XCTAssertEqual(cdn.requests.sorted(), ["/asset/0", "/asset/1", "/asset/2", "/asset/3", "/asset/4", "/asset/5", "/inside.mp4"])
+        f.add(leads(ways) + leads(ways.map { _ in .request }) + leads(ways.map { _ in .link }))
+        _ = try await finish(f)
+        XCTAssertEqual(cdn.requests.count, 7, "asked twice")
+
+        // The same on a page that is read here: a link, and further down what it leads to.
+        let page = try PageServer(["/": html("<title>Page</title><a href=/view/1>Large</a><a href=/view/2>Alone</a><img src=/view/1><img src=/view/2>"), "/view/1": photo, "/view/2": photo])
+        let (_, shown, _) = try await finish(finder(page.base.appendingPathComponent("/")))
+        XCTAssertEqual(shown.map(\.url.path).sorted(), ["/view/1", "/view/2"])
+        // Its script has fetched some data, and there is a link to that as well.
+        let data = try PageServer(["/": html("<title>Numbers</title><a href=/data.json>Download</a>"), "/data.json": text("{\"a\":1}", "application/json")])
+        let (_, files, _) = try await finish(finder(data.base.appendingPathComponent("/"), [Lead(url: data.base.appendingPathComponent("data.json"), way: .request)]))
+        XCTAssertEqual(files.map(\.name), ["data.json"])
+    }
+
+    /// What is left out on purpose stays out, however it comes back.
+    func testWhatStaysOut() async throws {
+        let photo = file("image/jpeg"), site = try PageServer(["/": html("<title>P</title><img src=/p/a81f0c.jpg srcset='/p/a81f0c.jpg 300w, /p/5d90cb.jpg 1200w'>"), "/p/a81f0c.jpg": photo, "/p/5d90cb.jpg": photo, "/asset/1": file("video/mp4")]), page = site.base.appendingPathComponent("/")
+        let f = finder(page, visitor: RequestSpec(url: page, cookies: [.init(name: "login", value: "x", domain: "127.0.0.1")])), first = try await finish(f)
+        XCTAssertEqual(first.left.map(\.url.path), ["/p/5d90cb.jpg"])
+        // A smaller size of a picture, and the page itself.
+        f.add([Lead(url: site.base.appendingPathComponent("p/a81f0c.jpg"), way: .picture)] + [Lead.Way.frame, .media, .file, .stream].map { Lead(url: page, way: $0) })
+        let more = try await finish(f)
+        XCTAssertEqual(more.left, [])
+        XCTAssertEqual(site.requests.sorted(), ["/", "/p/5d90cb.jpg"])
+        // What an advert says about the page's own website is asked for without the user's login, also the second time.
+        let advert = URL(string: "https://ads.example.net/frame")!, mine = site.base.appendingPathComponent("asset/1")
+        f.add([Lead(url: mine, way: .mention, page: advert)])
+        let none = try await finish(f)
+        XCTAssertEqual(none.left, [])
+        f.add([Lead(url: mine, way: .file, page: advert)])
+        let played = try await finish(f)
+        XCTAssertEqual(played.left.map(\.url), [mine])
+        XCTAssertEqual(site.cookies["/asset/1"], [""])
+    }
+
     func testGoesOnWithMoreLeads() async throws {
         let site = try PageServer(["/": html("<a href=/one.zip>1</a>"), "/one.zip": file("application/zip"), "/two.zip": file("application/zip", 40_000)])
         let f = finder(site.base.appendingPathComponent("/"))

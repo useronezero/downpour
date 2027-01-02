@@ -105,9 +105,10 @@ final class ContentSearch: @unchecked Sendable {
     private var lines = Lane.allCases.map { _ in Line() }
     private var running: [Int: (lane: Lane, chore: Chore, task: Task<Void, Never>)] = [:]
     private var lastNumber = 0
-    /// Every address that has turned up, and those on the page's website that only others have named so far.
-    private var seen = Set<String>()
-    private var hearsay = Set<String>()
+    /// Every address that has turned up, and those on the page's website that only others have named so far. Each with the weight
+    /// of the most telling way in which it has come.
+    private var seen: [String: Int] = [:]
+    private var hearsay: [String: Int] = [:]
     /// Playlists of a single quality. They wait here until it is clear that there is no overview with them in it.
     private var singles: [(Found, Finds.Note)] = []
     /// How often something was done, and how often it will have been in the end.
@@ -160,7 +161,7 @@ final class ContentSearch: @unchecked Sendable {
             // Loading an address like "/order/cancel" once more could do harm, and the browser says what is on it.
             let isSafe = !isInBrowser || !SiteGrabber.isRisky(page)
             put(.sort(firstLeads.prefix(Most.addresses).map(tip)), .sorting)
-            seen.insert(ContentFinder.key(page))
+            seen[ContentFinder.key(page)] = .max
             if isSafe {
                 put(.read(Tip(url: page, way: .link, page: page), .page), .reading)
                 if isAtVideoSite { askAboutPage(isRead: false) } else { isPageDue = true }
@@ -526,7 +527,7 @@ final class ContentSearch: @unchecked Sendable {
             // The lesser sizes of a picture. The text scan would bring them back.
             var better = Set<String>(), lesser = Set<String>()
             for r in page.references where r.kind == .picture { if r.instead != nil || r.isAlternative { lesser.insert(ContentFinder.key(r.url)) } else { better.insert(ContentFinder.key(r.url)) } }
-            lock.withLock { seen.formUnion(lesser.subtracting(better)) }
+            lock.withLock { for key in lesser.subtracting(better) { seen[key] = .max } }
             for r in page.references + page.extras where !r.isMinor && r.instead == nil && !r.isAlternative && r.kind != .style {
                 let way: ContentFinder.Lead.Way = switch r.kind { case .link: .link; case .frame: .frame; case .picture: .picture; case .media: .media; default: .mention }
                 tips.append(Tip(url: r.url, way: way, text: r.text, page: place, base: page.base, picture: r.picture, name: r.name, type: r.type, width: r.width, height: r.height, full: r.full, depth: from.depth, isForeign: isForeign))
@@ -574,6 +575,12 @@ final class ContentSearch: @unchecked Sendable {
 
     // MARK: - Deciding
 
+    /// How much it says about an address that it has come this way. What a script names can be anything, and what the browser has
+    /// played as a stream is one.
+    private static func weight(_ way: ContentFinder.Lead.Way) -> Int {
+        switch way { case .mention: 0; case .request: 1; case .link: 2; case .picture: 3; case .media, .frame: 4; case .file: 5; case .stream: 6 }
+    }
+
     /// Decides what to do about an address that has turned up.
     func consider(_ tip: Tip) {
         var tip = tip, address = RequestSpec(url: tip.url)
@@ -584,11 +591,15 @@ final class ContentSearch: @unchecked Sendable {
         if let file = ContentFinder.file(behind: tip.url) { tip.url = file; tip.isDoubtful = true; tip.way = .link }
         guard border.isOpen(tip.url, tip.way == .link ? Links.schemes : Border.web), tip.url.absoluteString.utf8.count < 4096 else { return }
         tip.isForeign = tip.isForeign || !isInside(tip.page)
-        let key = ContentFinder.key(tip.url), isHearsay = tip.isForeign && isAtHome(tip.url), isNew = lock.withLock { () -> Bool in
+        let key = ContentFinder.key(tip.url), isHearsay = tip.isForeign && isAtHome(tip.url), weight = Self.weight(tip.way), isNew = lock.withLock { () -> Bool in
             if let id = finds.place(of: key) { learn(tip, about: id); return false }
-            guard seen.count + hearsay.count < Most.addresses, !finds.isInner(key), !seen.contains(key) else { return false }
+            // What hasn't come to anything gets another chance when it comes in a more telling way.
+            guard seen.count + hearsay.count < Most.addresses, !finds.isInner(key), weight > seen[key] ?? -1 else { return false }
             // Without the user's login, it may not have been there. So if the page names it as well, that counts once more.
-            return isHearsay ? hearsay.insert(key).inserted : seen.insert(key).inserted
+            guard isHearsay else { seen[key] = weight; return true }
+            guard weight > hearsay[key] ?? -1 else { return false }
+            hearsay[key] = weight
+            return true
         }
         guard isNew else { return }
 
@@ -906,6 +917,8 @@ final class ContentSearch: @unchecked Sendable {
 
     /// Finds out whether something is a file at all, and lists it if it is.
     private func tryOut(_ tip: Tip) async {
+        // While it was waiting, it can have come into the list another way.
+        guard lock.withLock({ if let id = finds.place(of: ContentFinder.key(tip.url)), !finds.list[id].isGone { learn(tip, about: id); return false } else { return true } }) else { return }
         var tip = tip
         let pattern = Self.pattern(tip.url), isUnknown = ContentFinder.kind(of: tip.url) == nil
         for address in [tip.url, tip.spare].compactMap({ $0 }) {

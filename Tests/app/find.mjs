@@ -63,6 +63,12 @@ const tests = {
     await shows('l', 2); await press('l', 'select all'); await press('l', 'download'); await until('late.zip', () => fs.existsSync(path.join(ours, 'Compressed/late.zip')), 20);
     const late = seen.filter(r => r.path === '/files/late.zip'), early = seen.filter(r => r.path === '/files/early.zip'); check(late.length && late.every(r => r.cookie === 'late=1') && early.every(r => r.cookie === 'session=s3cret'), JSON.stringify([late, early].map(l => l.map(r => r.cookie))));
   },
+  async 'what the browser plays counts, even if the page has only mentioned it before'() {
+    if (process.env.FINDER !== 'real') return; // only the real search cares how something was found
+    const film = link('film', { way: 'mention' });
+    await find('p1', 'p', [film], { done: false }); await until('the end of the first round', async () => (await press('p')).doing === 'Looking through the page in your browser'); same((await press('p')).names, [], 'before');
+    await find('p1', 'p', [{ ...film, way: 'file' }]); same((await shows('p', 1)).names, ['film.mp4'], 'names');
+  },
   async 'downloads what is ticked, as the browser would have'() {
     await find('b1', 'b', [link('mine.zip', { way: 'file', headers: { 'X-Key': 'k' } }), { ...link('song.mp3'), url: `${elsewhere}/files/song.mp3` }]);
     await shows('b', 2); await press('b', 'select all'); same((await press('b')).ticked, 2, 'ticked'); await press('b', 'download');
