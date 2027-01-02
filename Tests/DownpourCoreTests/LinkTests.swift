@@ -85,6 +85,10 @@ final class LinkTests: XCTestCase {
             XCTAssertNil(SocketServer.connect(), name)
             XCTAssertEqual(try fm.contentsOfDirectory(atPath: home.path), [], name)
         }
+        // Nowhere at all. Browsers can't reach it then, but everything else works.
+        let alone = try XCTUnwrap(SocketServer(path: top.appendingPathComponent(String(repeating: "s", count: 200)).path, onMessage: { _, _ in }, onClose: { _ in }))
+        alone.broadcast(["type": "settings"])
+        alone.stop()
     }
 
     func testLongMessagesArriveQuickly() throws {
