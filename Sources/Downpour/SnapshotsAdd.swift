@@ -426,6 +426,9 @@ extension Snapshots {
         for _ in 0..<60 where other.received == 0 { await wait(0.1) }
         let both = await voices(in: window.contentView)
         await check("but next to another one there is", both.contains("AXButton Pause everything") && both.contains { $0.hasPrefix("AXButton fog.iso, ") && !$0.contains("parts") }, both)
+        c.pauseAll(); c.remove([whole], deleteFiles: false); await wait(0.3)
+        let none = await voices(in: window.contentView)
+        await check("once everything is paused, it can go on from there", none.contains("AXButton Resume everything") && !none.contains("AXButton Pause everything"), none)
         c.remove([whole, other], deleteFiles: false)
         window.close()
     }

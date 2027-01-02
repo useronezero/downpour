@@ -126,6 +126,7 @@ struct MenuBarPanel: View {
                 IconButton(symbol: "plus", title: "Add link") { close(); windows.showAdd() }
                 // What would be lost by that goes on, so there may be nothing for this button to do.
                 if center.active.contains(where: \.canPause) { IconButton(symbol: "pause.fill", title: "Pause everything") { center.pauseAll() } }
+                else if center.canResumeAll { IconButton(symbol: "play.fill", title: "Resume everything") { center.resumeAll() } }
                 IconButton(symbol: "gearshape.fill", title: "Settings") { close(); windows.showSettings() }
                 IconButton(symbol: "power", title: "Quit Downpour") { Power.quit() }
             }
