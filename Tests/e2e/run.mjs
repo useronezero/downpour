@@ -95,6 +95,9 @@ const site = http.createServer(async (req, res) => {
       <a id=read href=/leaflet.pdf>Leaflet</a><a id=keep href=/leaflet.pdf?keep>Download the leaflet</a><a id=page href=/pages/setup.exe>about</a><a id=tab target=_blank href=/pages/tab.exe>about, in a tab</a><a id=once href=/ticket?id=1>ticket</a>
       <a id=handled href=/files/handled.zip onclick="event.preventDefault(); window.handled = true">handled</a><iframe id=inner src="http://localhost:${port}/inner" width=300 height=120></iframe>`, 'Buttons'));
     case '/countdown': return html(page(`<p>Your download will start soon.</p><script>onload = () => setTimeout(() => { location.href = '/files/countdown.zip'; }, 500)</script>`));
+    // Two pages that Chrome loads before anybody goes there. One begins its download at once, the other as soon as somebody sees it.
+    case '/hub': return html(page(`<h2>Hub</h2><script type=speculationrules>{"prerender":[{"source":"list","urls":["/ahead?now","/ahead?later"],"eagerness":"immediate"}]}</script>`, 'Hub'));
+    case '/ahead': return html(page(`<p>Your download will start in a moment.</p><script>{ const go = () => { location.href = '/files/ahead-${u.search.slice(1)}.zip'; }; ${u.search === '?now' ? 'go()' : `document.prerendering ? document.addEventListener('prerenderingchange', () => setTimeout(go, 300)) : setTimeout(go, 300)`}; }</script>`, 'Ahead'));
     case '/leave': return html(page(`<a id=file href=/slow/left.zip>file</a><a id=second href=/slow/second.zip>second</a><a id=on href=/two?left>on</a><p contenteditable>Here is <a id=text target=_blank href=/files/text.zip>a file</a>, and that is all.</p><a id=spa href=/picky/spa.zip onclick="setTimeout(() => history.pushState({}, '', '/leave/thanks'), 100)">spa</a>`, 'Leave'));
     case '/slow/left.zip': case '/slow/second.zip': await sleep(1500); return sendFile(req, res, file(path.basename(u.pathname), 1 * MB), path.basename(u.pathname));
     case '/picky/spa.zip': await sleep(500); if (req.headers['sec-fetch-mode']) return sendFile(req, res, file('spa.zip', 1 * MB), 'spa.zip'); res.writeHead(403); return res.end();
@@ -204,6 +207,9 @@ const site = http.createServer(async (req, res) => {
         window.find?.('Download', false, false, true); let root = inner(getSelection().anchorNode); const button = [...document.documentElement.children].find(e => e.localName === 'div');
         for (let y = 0; !root && y < innerHeight; y += 6) for (let x = 0; !root && x < innerWidth; x += 6) if (document.elementFromPoint(x, y) === button) root = inner(document.caretPositionFromPoint?.(x, y)?.offsetNode);
         press(root?.querySelector('.main')); await wait(1500); const hasMenu = !!root?.querySelector('.menu'); press(root?.querySelector('.row')); await wait(800); return hasMenu; }</script><video id=v width=640 height=360 autoplay muted controls src=/video/src720.mp4?trap></video>`, 'Trap'));
+    // A film that nobody can have, and a page with nothing but words.
+    case '/locked-film': return html(page(`<h2>Not for you</h2><script>fetch('/video/fmp4/drm.m3u8')</script>`, 'Not for you'));
+    case '/words': return html(page(`<h2>Only words</h2>`, 'Only words'));
     // An encrypted film, whose key is only for those who ask like the page.
     case '/keyed': return html(page(`<h2>Behind a door</h2><script>fetch('/keyed/index.m3u8').then(() => fetch('/keyed/key.bin', { headers: { 'X-Token': '7' } }))</script>`, 'Behind a door'));
     case '/more': case '/same': return html(page(`<video id=v width=640 height=360 autoplay muted controls src=/video/src720.mp4?key=1></video><script>fetch('/video/ts/master.m3u8')</script>`));
@@ -219,6 +225,12 @@ const site = http.createServer(async (req, res) => {
     case '/hasty/late.m3u8': case '/hasty/inner.m3u8': await sleep(700); res.writeHead(200, { 'content-type': 'application/vnd.apple.mpegurl' }); return res.end(`#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4200000,RESOLUTION=1280x720\n/video/ts/720.m3u8?${u.pathname.slice(7, 11)}\n`);
     case '/worker/': return html(page(`<h2>Worker</h2><script>navigator.serviceWorker.register('/worker/sw.js'); navigator.serviceWorker.oncontrollerchange = () => fetch('/video/ts/master.m3u8')</script>`));
     case '/worker/sw.js': res.writeHead(200, { 'content-type': 'text/javascript' }); return res.end(`addEventListener('install', () => skipWaiting()); addEventListener('activate', e => e.waitUntil(clients.claim())); addEventListener('fetch', e => e.respondWith(fetch(e.request.url)))`);
+    // A shop with a service worker as so many have it, which only steps in when there is no network. It gives out one file for a form, and another without.
+    case '/shop/': return html(page(`<form method=post action=/shop/export><input name=month value=12><button id=export>export</button></form><script>navigator.serviceWorker.register('/shop/sw.js')</script>`, 'Shop'));
+    case '/shop/sw.js': res.writeHead(200, { 'content-type': 'text/javascript' }); return res.end(`addEventListener('install', () => skipWaiting()); addEventListener('activate', e => e.waitUntil(clients.claim())); addEventListener('fetch', e => { if (e.request.mode === 'navigate') e.respondWith(fetch(e.request).catch(() => new Response('offline'))); })`);
+    case '/shop/export': { const c = file(req.method === 'POST' ? 'december.zip' : 'everything.zip', 1 * MB); res.writeHead(200, { 'content-type': 'application/zip', 'content-disposition': 'attachment; filename="orders.zip"' }); return res.end(c.slice(0, c.size)); }
+    // A file under an address that doesn't say so.
+    case '/say': { const name = u.search.slice(1); return sendFile(req, res, file(name, 1 * MB), name); }
     // A page that makes a file by itself, in a service worker, under an address that no server knows.
     case '/maker/': return html(page(`<button id=make onclick="document.body.append(Object.assign(document.createElement('iframe'), { hidden: true, src: '/maker/4711/made.zip' }))">make</button><script>navigator.serviceWorker.register('/maker/sw.js')</script>`, 'Maker'));
     case '/maker/sw.js': res.writeHead(200, { 'content-type': 'text/javascript' }); return res.end(`addEventListener('install', () => skipWaiting()); addEventListener('activate', e => e.waitUntil(clients.claim()));
@@ -326,6 +338,11 @@ const within = async (p, tag, f, ...args) => {
   const r = await p.run('Runtime.callFunctionOn', { objectId: object.objectId, functionDeclaration: `function(...args) { return (${f})(this, ...args); }`, arguments: args.map(value => ({ value })), returnByValue: true });
   if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description); return r.result.value;
 };
+/** Evaluates something on the extension's own side of a page, of which the page knows nothing. Only in Chrome. */
+async function ourSide(p, expression) {
+  let contextId; browser.onEvent(m => { if (m.sessionId === p.sessionId && m.method === 'Runtime.executionContextCreated' && m.params.context.auxData.type === 'isolated') contextId = m.params.context.id; });
+  await p.run('Runtime.disable'); await p.run('Runtime.enable'); await until('the extension’s side of the page', () => contextId); return p.run('Runtime.evaluate', { expression, contextId });
+}
 /** What the user sees of it: { kind: 'button' | 'bar', small, says, rows, menu, at }, or null. */
 const look = p => inside(p, `root => {
   const wrap = root.querySelector('.wrap'), b = root.querySelector('.pill').getBoundingClientRect(); if (!wrap.classList.contains('on')) return null;
@@ -379,6 +396,18 @@ const tests = {
   async 'a page that starts one download after another has to ask the browser'() {
     if (isFirefox) return 'only Chrome asks'; await browser.page(base + '/greedy'); await until('the second', () => byBrowser('/files/greedy2.zip')); check(!byBrowser('/files/greedy1.zip'), 'the browser was first');
   },
+  async 'a page that Chrome loads ahead downloads nothing before somebody goes there'() {
+    if (isFirefox) return 'only Chrome does that';
+    const first = n => seen.find(s => s.path === `/files/ahead-${n}.zip`)?.headers['sec-fetch-mode'] ? 'browser' : 'app', p = await browser.page(base + '/two?ahead'), leave = n => p.evaluate(`void (location.href = '/files/ahead-${n}.zip')`);
+    await ourSide(p, `Object.defineProperty(document, 'prerendering', { value: true, configurable: true })`); await leave('unseen'); await until('the browser to be asked', () => seen.some(s => s.path === '/files/ahead-unseen.zip')); check(first('unseen') === 'browser', 'downloads for somebody who isn’t there');
+    // Now somebody goes there, and it is a page like any other.
+    await ourSide(p, `delete document.prerendering`); await leave('seen'); await goesToDownpour('ahead-seen.zip', file('ahead-seen.zip', 3 * MB)); check(first('seen') === 'app', 'the browser was first'); await p.close();
+    // Chrome itself doesn't always do it: not on a slow network, and not in tabs that are being watched. So nobody looks at this one.
+    const tab = await worker.evaluate(`chrome.tabs.create({ url: '${base}/hub' }).then(t => t.id)`), isAhead = n => seen.some(s => s.url === '/ahead?' + n && /prerender/.test(s.headers['sec-purpose']));
+    for (let n = 0; n < 50 && !(isAhead('now') && isAhead('later')); n++) await sleep(100); if (!isAhead('now') || !isAhead('later')) return 'though Chrome itself has loaded nothing this time';
+    await sleep(2000); check(!['now', 'later'].some(n => seen.some(s => s.path === `/files/ahead-${n}.zip` && !s.headers['sec-fetch-mode'])), 'downloads what nobody has asked for');
+    for (const n of ['later', 'now']) { await worker.evaluate(`void chrome.tabs.update(${tab}, { url: '${base}/ahead?${n}' })`); await goesToDownpour(`ahead-${n}.zip`, file(`ahead-${n}.zip`, 3 * MB)); } await worker.evaluate(`chrome.tabs.remove(${tab})`); return 'and so it was with two that Chrome has loaded';
+  },
   async 'a link works again when the user comes back, and with others beside it'() {
     const p = await browser.page(base + '/leave'), notes = () => p.evaluate(`document.querySelectorAll('downpour-note').length`), asked = () => seen.filter(s => s.path === '/slow/left.zip').length; await p.click('#file'); await sleep(700); await p.click('#on'); await until('the other page', () => p.evaluate(`location.pathname === '/two'`)); await landed(ours, 'left.zip');
     await p.evaluate('history.back()'); await until('the first page', () => p.evaluate(`location.pathname === '/leave' && document.readyState === 'complete'`)); await sleep(400); check(!await notes(), 'still says that it waits'); const n = asked();
@@ -408,7 +437,16 @@ const tests = {
   async 'a file that the page makes by itself isn’t blamed on a server'() {
     const p = await browser.page(base + '/maker/'); await until('the service worker', () => p.evaluate('!!navigator.serviceWorker.controller')); await p.click('#make'); await staysInBrowser('made.zip'); await sleep(700);
     check(!await p.evaluate(`document.querySelectorAll('downpour-note').length`), 'the page has something to say about it'); if (isFirefox) return;
-    check(!/maker/.test(await worker.evaluate(`chrome.storage.local.get('firsts').then(s => JSON.stringify(s))`)), 'wants to be the first next time');
+    check(!seen.some(s => s.path === '/maker/4711/made.zip'), 'the server has heard of it'); check(!/maker/.test(await worker.evaluate(`chrome.storage.local.get('firsts').then(s => JSON.stringify(s))`)), 'wants to be the first next time');
+  },
+  async 'a form that a service worker passes on stays in the browser'() {
+    const p = await browser.page(base + '/shop/'); await until('the service worker', () => p.evaluate('!!navigator.serviceWorker.controller')); await p.click('#export'); await staysInBrowser('orders.zip', file('december.zip', 1 * MB)); await sleep(700);
+    check(seen.filter(s => s.path === '/shop/export').map(s => s.method).join() === 'POST', 'asked for it once more, without the form'); check(!await p.evaluate(`document.querySelectorAll('downpour-note').length`), 'the page has something to say about it');
+  },
+  async 'an address that somebody types has nothing to do with the page that is there'() {
+    const p = await browser.page(base + '/two?private=4711'), typed = isFirefox ? browser.call('browsingContext.navigate', { context: p.context, url: base + '/say?typed.bin', wait: 'none' }) : p.run('Page.navigate', { url: base + '/say?typed.bin' });
+    await typed.catch(() => {}); await goesToDownpour('typed.bin', file('typed.bin', 1 * MB)); await p.evaluate(`void (mine.onclick = () => { location.href = '/say?clicked.bin'; })`); await p.click('#mine'); await goesToDownpour('clicked.bin', file('clicked.bin', 1 * MB));
+    const from = n => JSON.parse(fs.readFileSync(path.join(home, 'downloads.json'))).find(d => d.name === n)?.page; await until('both to be on the list', () => from('clicked.bin')); check(from('clicked.bin').endsWith('/two?private=4711') && !from('typed.bin'), `from ${from('typed.bin')} and ${from('clicked.bin')}`);
   },
   async 'a file that doesn’t fit on the disk is not left to the browser'() {
     const p = await browser.page(base + '/host?large'); await p.click('#get');
@@ -589,8 +627,7 @@ const tests = {
     const heard = await p.evaluate('window.heard'); check(!heard.length, 'heard ' + heard.join());
     // Nor does the page have to put up with every little movement of the mouse, which browsers only send if somebody listens for that.
     if (!isFirefox) {
-      let ours; browser.onEvent(m => { if (m.sessionId === p.sessionId && m.method === 'Runtime.executionContextCreated' && m.params.context.auxData.type === 'isolated') ours = m.params.context.id; }); await p.run('Runtime.enable'); await until('the extension’s side of the page', () => ours);
-      const { result } = await p.run('Runtime.evaluate', { expression: 'window', contextId: ours }), { listeners } = await p.run('DOMDebugger.getEventListeners', { objectId: result.objectId }), types = new Set(listeners.map(l => l.type)); check(types.has('pointermove') && !types.has('pointerrawupdate'), 'listens for ' + [...types].join());
+      const { result } = await ourSide(p, 'window'), { listeners } = await p.run('DOMDebugger.getEventListeners', { objectId: result.objectId }), types = new Set(listeners.map(l => l.type)); check(types.has('pointermove') && !types.has('pointerrawupdate'), 'listens for ' + [...types].join());
     }
     await p.close();
   },
@@ -706,6 +743,13 @@ const tests = {
     await until('the same from the right-click menu', async () => { if (keys() === 1) await worker.evaluate(`chrome.tabs.get(${tab}).then(t => chrome.contextMenus.onClicked.dispatch({ menuItemId: 'find' }, t))`); return finds().length === 4 && keys() === 2; });
     await p.close();
   },
+  async 'the popup says why there is nothing, once it has looked'() {
+    for (const [name, first, then] of [['locked-film', /1 video found/, /protected by DRM/], ['words', /Nothing found yet/, /Start playing it, then try again/]]) {
+      const p = await front(`${base}/${name}`); await sleep(900); const popup = await browser.page(`chrome-extension://${id}/popup.html?tab=${await worker.evaluate(`chrome.tabs.query({}).then(l => l.find(t => t.url === '${base}/${name}').id)`)}`), says = () => popup.evaluate(`document.getElementById('found').innerText`);
+      await until('what is known already', async () => first.test(await says())); await sleep(500); // a list that has just changed doesn't take clicks
+      await popup.evaluate(`document.querySelector('.further').click()`); await until('the reason', async () => then.test(await says())).catch(async e => { throw new Error(`${e.message} ${await says()}`); }); check(!first.test(await says()), 'says both: ' + await says()); await popup.close(); await p.close();
+    }
+  },
   async 'the popup says which video is which, and the page shows it'() {
     const p = await front(base + '/wall'); await until('the videos', () => p.evaluate('window.isReady && c.readyState > 2 && b.readyState > 2')); await sleep(1200);
     const tab = await worker.evaluate(`chrome.tabs.query({}).then(l => l.find(t => t.url?.endsWith('/wall')).id)`), popup = await browser.page(`chrome-extension://${id}/popup.html?tab=${tab}`);
@@ -796,7 +840,7 @@ const tests = {
 };
 
 // These look inside the extension, which only works in Chrome.
-if (isFirefox) for (const n of ['popup lists what a page has', 'the popup says which video is which, and the page shows it', 'links on a page open the chooser', 'a whole website, from the popup', 'switching off in the popup reaches the app and back']) delete tests[n];
+if (isFirefox) for (const n of ['popup lists what a page has', 'the popup says why there is nothing, once it has looked', 'the popup says which video is which, and the page shows it', 'links on a page open the chooser', 'a whole website, from the popup', 'switching off in the popup reaches the app and back']) delete tests[n];
 
 // A browser that has closed itself never answers any more.
 setTimeout(() => { console.log('  FAIL the browser is gone, or everything takes far too long'); process.exit(1); }, 150e3 * slack).unref();

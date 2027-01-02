@@ -10,13 +10,13 @@ let copies = 0;
 const page = 'https://site.test/watch', popup = { url: 'chrome-extension://downpour/popup.html' };
 /**
  * @param {object} o what is special: { isFirefox, manifest, saved, session, slow: how long the disk takes, app: what it
- *   answers, or null if it isn't there, welcome: its settings, cookies, tabs, hears: what the page says to a message,
+ *   answers, or null if it isn't there, isGone: and never comes back, welcome: its settings, cookies, tabs, hears: what the page says to a message,
  *   runs: what a script finds in it }
- * @returns {object} { told: what the app has heard, calls: what the browser was asked to do, saved, filters, fire, ask, connect }
+ * @returns {object} { told: what the app has heard, calls: what the browser was asked to do, saved, filters, fire, ask, connect, hangUp: the helper ends }
  */
-async function start({ isFirefox, manifest, saved = {}, session = {}, slow = 0, app = () => ({ taken: true }), welcome, cookies = [], hears = () => {}, runs = () => [], tabs = [{ id: 1, url: page, title: 'A film', windowId: 1 }] } = {}) {
-  const told = [], calls = [], filters = [], heard = {}, browser = { app };
-  const event = name => ({ addListener(f, filter) { (heard[name] ??= []).push(f); if (filter) filters.push([name, filter]); } });
+async function start({ isFirefox, manifest, saved = {}, session = {}, slow = 0, app = () => ({ taken: true }), isGone, welcome, cookies = [], hears = () => {}, runs = () => [], tabs = [{ id: 1, url: page, title: 'A film', windowId: 1 }] } = {}) {
+  const told = [], calls = [], filters = [], heard = {}, browser = { app, isGone, hangUp() {} };
+  const event = name => ({ addListener(f, filter) { (heard[name] ??= []).push(f); if (filter) filters.push([name, filter]); }, hasListener: f => !!heard[name]?.includes(f), removeListener(f) { heard[name] = heard[name]?.filter(g => g !== f); } });
   const call = (name, answer) => (...args) => { calls.push([name, ...args]); return Promise.resolve(answer); };
   const store = (values, ms) => ({ async get(key) { await sleep(ms); return structuredClone(key in values ? { [key]: values[key] } : {}); }, async set(o) { Object.assign(values, structuredClone(o)); } });
   const fake = {
@@ -25,7 +25,7 @@ async function start({ isFirefox, manifest, saved = {}, session = {}, slow = 0, 
       onStartup: event('startup'), onInstalled: event('installed'), onMessage: event('message'), onConnect: event('connect'),
       connectNative() {
         let hear; const say = m => queueMicrotask(() => hear(m));
-        return { onMessage: { addListener(f) { hear = f; } }, onDisconnect: { addListener() {} }, postMessage(m) {
+        return { onMessage: { addListener(f) { hear = f; } }, onDisconnect: { addListener(f) { browser.hangUp = f; } }, postMessage(m) {
           told.push(m);
           if (!browser.app) return say({ type: 'offline', id: m.id ?? null, isGone: browser.isGone });
           if (m.type === 'hello') say({ type: 'welcome', captureOn: true, captureVideo: true, captureMinimum: 0, skipHosts: [], skipExtensions: [], extensionVersion: '1.0.0', ...welcome });
@@ -49,6 +49,8 @@ async function start({ isFirefox, manifest, saved = {}, session = {}, slow = 0, 
   return Object.assign(browser, {
     told, calls, saved, filters, fire, heard,
     ask: (message, sender = { url: page, frameId: 0, tab: tabs[0] }) => new Promise(r => heard.message[0](message, sender, r)),
+    /** The browser is about to save something that it has asked for. */
+    async name(item, suggest = () => {}) { await fire('onSendHeaders', { requestId: `n${item.id}`, url: item.url, method: 'GET', tabId: 1, type: 'main_frame', initiator: 'https://site.test', requestHeaders: [] }); await fire('naming', item, suggest); await sleep(20); },
     /** Opens the menu, or the popup. Returns what that gets to show, one after another. */
     async connect(message, sender) {
       const shown = []; let hear;
@@ -94,7 +96,7 @@ test('a site comes off the list under the name that it has there', async () => {
 test('hears of nothing that can’t be a download or a video', async () => {
   const { filters } = await start();
   assert.ok(filters.length >= 4);
-  for (const [name, { types }] of filters) assert.ok(types?.length && !types.some(t => /image|script$|stylesheet|font|ping/.test(t)) && types.includes('media'), `${name}: ${types}`);
+  for (const [name, { types }] of filters) assert.ok(types?.length && !types.some(t => /image|script$|stylesheet|font|ping/.test(t)) && (types.includes('media') || name === 'onBeforeRequest'), `${name}: ${types}`);
 });
 
 test('without a click, the app only hears of what the browser has fetched', async () => {
@@ -150,7 +152,7 @@ test('a click on a file is asked for as the browser would, and only once', async
   assert.deepEqual(asked().map(m => [names(m), m.referrer, m.name]), [['lax no_restriction', page, undefined], ['lax no_restriction', '', 'b.zip'], ['no_restriction', advert.url, undefined], ['lax no_restriction', advert.url, undefined]]);
   // Now the browser is on its way to them. The app has waited for one in vain, and needn't do that again. The other was refused, which may change when it asks just like the browser.
   const go = []; for (const [u, kind] of [['?late', 'late'], ['?refused', 'other']]) {
-    answer = { taken: false, kind }; assert.equal(await click({ url: url + u }), false); await b.fire('naming', { id: 7, url: url + u, finalUrl: url + u, filename: 'a.zip' }, () => go.push(u));
+    answer = { taken: false, kind }; assert.equal(await click({ url: url + u }), false); await b.name({ id: 7, url: url + u, finalUrl: url + u, filename: 'a.zip' }, () => go.push(u));
   }
   assert.deepEqual([go, asked().slice(4).map(m => m.url.split('?')[1]), b.calls], [['?late', '?refused'], ['late', 'refused', 'refused'], []]);
   assert.equal(await click({ url: url + '?late' }), false); assert.equal(asked().length, 7, 'waits for a dead server with every click');
@@ -220,9 +222,38 @@ test('the page only says that a file is given out once as long as nothing speaks
 test('a file that the page has made by itself is no server’s doing', async () => {
   const says = [], url = 'https://site.test/made/4711/a.zip', b = await start({ app: () => ({ taken: false, kind: 'refused' }), hears: m => { if (m.type === 'stays') says.push(m.isForFirst); } });
   const save = async id => { await b.fire('naming', { id, url, filename: 'a.zip', totalBytes: 0 }, () => {}); await sleep(20); };
-  await save(1); assert.deepEqual([says, b.saved.firsts], [[], undefined]);
+  await save(1); assert.deepEqual([says, b.saved.firsts], [[], undefined]); assert.equal(b.told.some(m => m.type === 'download'), false, 'tells the server of it');
   // Here, a service worker has only passed the question on.
   await b.fire('onSendHeaders', { requestId: '2', url, method: 'GET', tabId: -1, type: 'xmlhttprequest', requestHeaders: [] }); await save(2); assert.deepEqual([says, b.saved.firsts], [[true], { 'site.test/made/*/a.zip': 0 }]);
+});
+
+test('a form stays with the browser, also if a service worker has passed it on', async () => {
+  const url = 'https://site.test/export', says = [], b = await start({ app: () => ({ taken: false, kind: 'refused' }), hears: m => { if (m.type === 'stays') says.push(m); } }); let n = 0;
+  const save = async (method, who) => { b.told.length = 0; if (method) await b.fire('onSendHeaders', { requestId: `${++n}`, url, method, requestHeaders: [], ...who }); await b.fire('naming', { id: ++n, url, filename: 'export.csv', totalBytes: 0 }, () => {}); await sleep(20); return b.told.some(m => m.type === 'download'); };
+  // Chrome only tells of what the worker asks for, and that has no tab.
+  const page = { tabId: 1, type: 'main_frame' }, worker = { tabId: -1, type: 'xmlhttprequest' };
+  assert.deepEqual([await save('GET', page), await save('GET', worker), await save('POST', page), await save('GET', page), await save('POST', worker)], [true, true, false, true, false]);
+  assert.deepEqual([says.length, b.saved.firsts], [3, { 'site.test/export': 0 }]);
+});
+
+test('what the browser still has from earlier goes to the app as well', async () => {
+  // Nobody sends anything then. Only the answer says that it was asked for, and how.
+  const url = 'https://files.test/get?id=1', b = await start(), save = async (n, method) => { b.told.length = 0; await b.fire('onResponseStarted', { requestId: `${n}`, url: url + n, method, tabId: 1, type: 'main_frame', initiator: 'https://site.test', statusCode: 200, fromCache: true, responseHeaders: [] }); await b.fire('naming', { id: n, url: url + n, filename: 'a.zip', totalBytes: 5e6 }, () => {}); await sleep(20); return b.told.filter(m => m.type === 'download').map(m => m.page); };
+  assert.deepEqual([await save(1, 'GET'), await save(2, 'POST')], [[page], []]);
+});
+
+test('an address that somebody pastes has nothing to do with the page that was there', async () => {
+  const url = 'https://files.test/a.zip', says = [], b = await start({ cookies: [cookie('strict', 'strict', 'files.test')], app: () => ({ taken: false, kind: 'other' }), hears: (m, id) => { if (m.type === 'stays') says.push(id); } });
+  const save = async (n, who) => { await b.fire('onSendHeaders', { requestId: `${n}`, url, method: 'GET', tabId: 1, type: 'main_frame', requestHeaders: [{ name: 'Accept', value: '*/*' }, { name: 'Cookie', value: 'strict=strict' }], ...who }); await b.fire('naming', { id: n, url, filename: 'a.zip', totalBytes: 5e6 }, () => {}); await sleep(20); const m = b.told.findLast(m => m.type === 'download'); return [m.page, m.title, m.referrer, names(m)]; };
+  await b.load({ url: page, type: 'main_frame' }); assert.deepEqual(await save(1, {}), ['', '', '', 'strict']); assert.deepEqual(await save(2, { initiator: 'https://site.test' }), [page, 'A film', '', 'strict']);
+  assert.deepEqual(says, [1, 1], 'the page that is there says what has become of it, either way');
+  const f = await start({ isFirefox: true }), got = async more => { await f.heard.onHeadersReceived[0]({ requestId: '1', url, method: 'GET', type: 'main_frame', tabId: 1, statusCode: 200, responseHeaders: [{ name: 'Content-Type', value: 'application/zip' }], ...more }); const m = f.told.findLast(m => m.type === 'download'); return [m.page, m.title]; };
+  assert.deepEqual([await got({}), await got({ originUrl: page })], [['', ''], [page, 'A film']]);
+});
+
+test('what another extension downloads is left to that', async () => {
+  const b = await start(); let named = 0; await b.fire('naming', { id: 5, url: 'https://files.test/api/media', filename: 'media', byExtensionId: 'another', totalBytes: 5e6 }, () => { named++; }); await sleep(20);
+  assert.deepEqual([b.told.filter(m => m.type === 'download').length, b.calls, named], [0, [], 1]);
 });
 
 test('a private window changes nothing in what is remembered', async () => {
@@ -373,13 +404,13 @@ test('what a service worker fetches in a private window stays out of the others'
 });
 
 test('a text that was cut inside an emoji doesn’t spoil a message', async () => {
-  const b = await start({ tabs: [{ id: 1, url: page, title: 'It rained \ud83d' }] }); await b.fire('naming', { id: 5, url: 'https://site.test/a.zip', filename: 'a.zip', totalBytes: 5e6 }, () => {}); await sleep(20);
+  const b = await start({ tabs: [{ id: 1, url: page, title: 'It rained \ud83d' }] }); await b.name({ id: 5, url: 'https://site.test/a.zip', filename: 'a.zip', totalBytes: 5e6 });
   assert.equal(b.told.find(m => m.type === 'download').title, 'It rained \ufffd');
 });
 
 test('Chrome is only asked to go on with a download that is still there', async () => {
   // To name one that has just been taken off its list is an error, and Chrome shows those to the user.
-  const save = async taken => { const b = await start({ app: () => ({ taken }) }); let named = 0; await b.fire('naming', { id: 5, url: 'https://site.test/a.zip', filename: 'a.zip', totalBytes: 5e6 }, () => { named++; }); await sleep(20); return [named, b.calls.filter(([n]) => n === 'erase').length]; };
+  const save = async taken => { const b = await start({ app: () => ({ taken }) }); let named = 0; await b.name({ id: 5, url: 'https://site.test/a.zip', filename: 'a.zip', totalBytes: 5e6 }, () => { named++; }); return [named, b.calls.filter(([n]) => n === 'erase').length]; };
   assert.deepEqual(await save(true), [0, 1]); assert.deepEqual(await save(false), [1, 0]);
 });
 
@@ -551,7 +582,7 @@ test('a list that is open for long outlives many others', async () => {
 });
 
 test('a page of a file host isn’t saved once the user has gone on', async () => {
-  const b = await start({ app: async () => { await sleep(60); return { taken: false, kind: 'late' }; }, welcome: { serviceHosts: ['hoster.test'] } }); await b.load({ url: page, type: 'main_frame' });
+  const b = await start({ app: async () => { await sleep(200); return { taken: false, kind: 'late' }; }, welcome: { serviceHosts: ['hoster.test'] } }); await b.load({ url: page, type: 'main_frame' });
   const done = b.ask({ type: 'catch', url: 'https://hoster.test/file/abc123', isClick: true, isHosted: true }); await sleep(10); await b.load({ url: 'https://site.test/thanks', type: 'main_frame' });
   await done; assert.equal(b.calls.some(([n]) => n === 'download'), false);
   const film = b.ask({ type: 'catch', url: 'https://s7.hoster.test/d/abc123/film.mp4', name: null, isClick: true, isHosted: true }); await sleep(10); await b.load({ url: 'https://site.test/thanks/2', type: 'main_frame' }); await film; assert.deepEqual(b.calls.find(([n]) => n === 'download')?.[1], { url: 'https://s7.hoster.test/d/abc123/film.mp4' }, 'a file is');

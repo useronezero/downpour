@@ -281,6 +281,11 @@ test('tells the app what was found, once', () => {
   assert.deepEqual(JSON.parse(JSON.stringify(first)), [
     { url: 'https://x/a.mp4', way: 'file', text: 'A film', headers: { accept: '*/*' }, picture: 'https://x/a.jpg' }, { url: 'https://x/b.zip', way: 'link', page: 'https://y/' }, { url: 'https://x/d', way: 'mention' }]);
   assert.deepEqual(leadsFrom([{ url: 'https://x/a.mp4', way: 'media' }, { url: 'https://x/d', way: 'stream' }, { url: 'https://x/e', way: 'request' }], known).map(l => `${l.way} ${l.url}`), ['stream https://x/d', 'request https://x/e'], 'only news');
+  // What only stands in a script can be anything, and may turn out to be something later. Then it gets another chance, but only once.
+  for (const way of ['picture', 'link', 'request', 'frame', 'media', 'file', 'stream']) {
+    const one = { url: 'https://x/f' }, seen = new Map(), ways = (...all) => leadsFrom(all.map(way => ({ ...one, way })), seen).map(l => l.way).join();
+    assert.deepEqual([ways('mention'), ways('mention'), ways('mention', way), ways(way), ways('mention')], ['mention', '', way, '', ''], way); seen.clear(); assert.equal(ways(way, 'mention'), way);
+  }
   assert.equal(leadsFrom(Array.from({ length: 6000 }, (_, n) => ({ url: `https://x/${n}`, way: 'link' })), new Map()).length, 5000);
   assert(JSON.stringify(leadsFrom(Array.from({ length: 5000 }, (_, n) => ({ url: `https://x/${n}/${'a'.repeat(4000)}`, way: 'link', picture: `https://x/${'a'.repeat(4000)}` })), new Map())).length < 13e6);
 });

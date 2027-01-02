@@ -72,6 +72,7 @@ var downpourList = (() => {
     const parts = known.get(list), wanted = [];
     let isNew = false;
     const want = (name, create) => { if (!parts.has(name)) parts.set(name, create()); wanted.push(parts.get(name)); return parts.get(name); };
+    const say = (name, text) => { const note = want(name, () => make('p', { className: 'note' })); if (note.textContent !== text) note.textContent = text; }; // it can know more by now
     const row = r => {
       const words = [r.label, r.detail, r.size ? size(r.size) : ''], b = make('button', { type: 'button', className: 'row', title: words.filter(Boolean).join(', ') }, make('b', { dir: 'auto' }, r.label), make('span', { className: 'detail' }, r.detail ?? ''), make('span', {}, words[2]));
       b.addEventListener('click', () => pick(r.ref, b));
@@ -80,7 +81,7 @@ var downpourList = (() => {
     const looking = (text = found.groups.length && !found.isMissing ? 'Looking for more' : 'Looking for video') => want(text, () => rain(text)), isFirst = found.pageFirst || found.isMissing;
 
     if (found.isLooking && isFirst) looking();
-    if (found.missing) want('missing', () => make('p', { className: 'note' }, found.missing));
+    if (found.missing) say('missing', found.missing);
     found.groups.forEach((group, i) => {
       const { rows, heading, isElsewhere } = group, name = rows[0].ref;
       if (i || wanted.length) want(`line ${name}`, () => make('hr'));
@@ -93,7 +94,7 @@ var downpourList = (() => {
       wanted.push(card.box);
     });
     if (found.isLooking && !isFirst) looking();
-    if (found.problem) want('problem', () => make('p', { className: 'note' }, found.problem));
+    if (found.problem) say('problem', found.problem);
     if (found.more) want('more', () => { const b = make('button', { type: 'button', className: 'row further' }, make('b', {}, found.more)); b.addEventListener('click', lookFurther); return b; });
 
     if (arrange(list, wanted) || isNew) changedAt.set(list, performance.now());

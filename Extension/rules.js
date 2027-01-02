@@ -444,7 +444,7 @@ export function cleanTitle(title, url) {
 // ---------------------------------------------------------------- The deep search
 
 /** How a lead was come by, the most telling first. */
-const WAYS = ['stream', 'file', 'media', 'frame', 'request', 'link', 'mention', 'picture'];
+const WAYS = ['stream', 'file', 'media', 'frame', 'request', 'link', 'picture', 'mention'];
 
 /**
  * Turns everything that was found into what the app is told: one lead for each address, with the most telling way,
@@ -461,8 +461,8 @@ export function leadsFrom(found, known) {
     if (!old) leads.set(url, lead);
     else for (const k in lead) if (old[k] === undefined || k === 'way' && rank < WAYS.indexOf(old.way)) old[k] = lead[k];
   }
-  // That the browser has fetched something as video is news, even if it had been seen before.
-  const isNews = l => !known.has(l.url) || WAYS.indexOf(l.way) < 2 && WAYS.indexOf(known.get(l.url)) >= 2;
+  // That the browser has fetched something as video is news, even if it had been seen before. So is anything about what had only been mentioned.
+  const isNews = l => !known.has(l.url) || l.way !== known.get(l.url) && (known.get(l.url) === 'mention' || WAYS.indexOf(l.way) < 2 && WAYS.indexOf(known.get(l.url)) >= 2);
   let room = 12e6; // the app doesn't take messages of any length
   const fresh = [...leads.values()].filter(isNews).sort((a, b) => WAYS.indexOf(a.way) - WAYS.indexOf(b.way)).slice(0, 5000)
     .filter(l => (room -= JSON.stringify(l).length) > 0);
