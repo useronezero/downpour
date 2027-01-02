@@ -42,7 +42,7 @@ struct StreamPlan: Equatable {
         var isVideo: Bool
         /// How to ask for it, with cookies and headers of its own. If it is an ordinary file, this is where it is.
         var request: RequestSpec
-        /// What it is made of. Nil for an ordinary file.
+        /// What it is made of. Nil for an ordinary file. Empty if only yt-dlp knows.
         var parts: [Part]?
         /// Container of the whole: ts, mp4, webm or aac.
         var container: String
@@ -66,6 +66,8 @@ struct StreamPlan: Equatable {
     var isOurs = true
     /// For a page: what was chosen, for the next time.
     var format = "", quality = ""
+    /// Which of the videos on the page this is.
+    var item = 1
     /// What the site calls the video.
     var title: String?
     /// What the user should know, because they had chosen something else.

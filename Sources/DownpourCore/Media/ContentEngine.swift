@@ -215,7 +215,8 @@ extension ContentSearch {
             return how.contains("m3u8") || how.contains("dash") ? address(f["manifest_url"]) ?? (how.contains("m3u8") ? address(f["url"]) : nil) : nil
         })
         for url in streams { consider(Tip(url: url, way: .stream, text: e.title, page: q.page, picture: e.picture, seconds: e.seconds, isForeign: q.isForeign)) }
-        // The last is the best.
-        if streams.isEmpty, let url = e.formats.last.flatMap({ address($0["url"]) }) { consider(Tip(url: url, way: .media, text: e.title, page: q.page, picture: e.picture, seconds: e.seconds, isForeign: q.isForeign)) }
+        // The last is the best. But it may be a picture that has its sound somewhere else, and here, nobody would put the two together.
+        let best = e.formats.last { $0["vcodec"] as? String != "none" && $0["acodec"] as? String != "none" } ?? e.formats.last
+        if streams.isEmpty, let url = best.flatMap({ address($0["url"]) }) { consider(Tip(url: url, way: .media, text: e.title, page: q.page, picture: e.picture, seconds: e.seconds, isForeign: q.isForeign)) }
     }
 }

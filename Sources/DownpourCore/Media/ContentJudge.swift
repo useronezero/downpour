@@ -334,8 +334,12 @@ extension ContentFinder {
     /// Advertisers, statistics and small helpers that half the web loads. There is never anything of the page's own there.
     static func isNoise(_ url: URL) -> Bool {
         guard let host = url.host?.lowercased() else { return true }
-        let parts = host.split(separator: ".")
-        return (2...4).contains { noise.contains(parts.suffix($0).joined(separator: ".")) } || ["pixel", "analytics", "stats", "metrics", "telemetry", "ads", "adserver"].contains(parts.first.map(String.init) ?? "")
+        return isKnownNoise(host) || ["pixel", "analytics", "stats", "metrics", "telemetry", "ads", "adserver"].contains(host.split(separator: ".").first.map(String.init) ?? "")
+    }
+    /// Only those that are on the list. Anybody can call a server of their own "ads".
+    static func isKnownNoise(_ host: String) -> Bool {
+        let parts = host.lowercased().split(separator: ".")
+        return (2...4).contains { noise.contains(parts.suffix($0).joined(separator: ".")) }
     }
     private static let noise = words("""
     googletagmanager.com google-analytics.com googlesyndication.com googleadservices.com doubleclick.net googletagservices.com adservice.google.com connect.facebook.net platform.twitter.com syndication.twitter.com platform.linkedin.com ads.linkedin.com \
@@ -599,11 +603,24 @@ extension ContentFinder {
 
     /// Whether a name leads into the user's own network after all. Anybody can point a name on the internet there.
     static func leadsHome(_ host: String) async -> Bool {
+        let all = await addresses(of: host)
+        // Some VPN apps give every name a made-up number, from here and from fc00::/18, and sort it out themselves.
+        let isMadeUp = all.contains { $0.count == 4 && $0[0] == 198 && $0[1] & 0xFE == 18 }
+        return all.contains { isLocal($0) && !(isMadeUp && $0.count == 16 && $0[0] == 0xFC && $0[1] == 0 && $0[2] < 0x40) }
+    }
+
+    /// Whether a name leads to 0.0.0.0 and nowhere else. That is what ad blockers for a whole network say about the names on their lists.
+    static func leadsNowhere(_ host: String) async -> Bool {
+        let all = await addresses(of: host)
+        return !all.isEmpty && all.allSatisfy { $0.allSatisfy { $0 == 0 } }
+    }
+
+    private static func addresses(of host: String) async -> [[UInt8]] {
         await withCheckedContinuation { done in
             DispatchQueue.global(qos: .utility).async {
                 var list: UnsafeMutablePointer<addrinfo>?, hints = addrinfo()
                 hints.ai_socktype = SOCK_STREAM
-                guard getaddrinfo(host, nil, &hints, &list) == 0 else { return done.resume(returning: false) }
+                guard getaddrinfo(host, nil, &hints, &list) == 0 else { return done.resume(returning: []) }
                 defer { freeaddrinfo(list) }
                 var all: [[UInt8]] = [], next = list
                 while let entry = next?.pointee {
@@ -611,9 +628,7 @@ extension ContentFinder {
                     if entry.ai_family == AF_INET6 { entry.ai_addr?.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { p in all.append(withUnsafeBytes(of: p.pointee.sin6_addr) { Array($0) }) } }
                     next = entry.ai_next
                 }
-                // Some VPN apps give every name a made-up number, from here and from fc00::/18, and sort it out themselves.
-                let isMadeUp = all.contains { $0.count == 4 && $0[0] == 198 && $0[1] & 0xFE == 18 }
-                done.resume(returning: all.contains { isLocal($0) && !(isMadeUp && $0.count == 16 && $0[0] == 0xFC && $0[1] == 0 && $0[2] < 0x40) })
+                done.resume(returning: all)
             }
         }
     }

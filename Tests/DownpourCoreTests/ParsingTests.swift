@@ -426,6 +426,16 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(EngineRoom.explain("ERROR: Unsupported URL: https://x").text, "No downloadable video was found on this page.")
         XCTAssertTrue(EngineRoom.explain("ERROR: Unsupported URL: https://x").isUnknownPage)
         XCTAssertEqual(EngineRoom.explain("ERROR: [youtube] a-b_c1: Sign in to confirm your age. Use --cookies-from-browser or --cookies. See  https://x").text, "The site says: Sign in to confirm your age")
+        // The reason, and not what follows from it. In the middle of these lines, it goes back to the beginning.
+        func trouble(_ why: String, _ rest: String) -> EngineRoom.Problem { EngineRoom.explain("ERROR: \r[download] Got error: \(why). Giving up after 10 retries\nERROR: \(rest)\n") }
+        let gone = trouble("HTTP Error 404: Not Found", "fragment 11 not found, unable to continue")
+        XCTAssertEqual(gone.text, "The site says: HTTP Error 404: Not Found")
+        XCTAssertEqual(gone.code, 404)
+        XCTAssertFalse(gone.isTemporary)
+        for why in ["('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))", "50000 bytes read, 100000 more expected", "HTTPConnection(host='x', port=80): Failed to establish a new connection: [Errno 65] No route to host", "HTTP Error 503: Service Unavailable", "HTTP Error 429: Too Many Requests"] {
+            XCTAssertTrue(trouble(why, "Unable to download video: [Errno 2] No such file or directory: '/x/video.0.mp4.part-Frag9'").isTemporary, why)
+        }
+        XCTAssertFalse(EngineRoom.explain("ERROR: unable to download video data: HTTP Error 403: Forbidden").isTemporary)
     }
 
     func testReadingWhatYtDlpFound() throws {
