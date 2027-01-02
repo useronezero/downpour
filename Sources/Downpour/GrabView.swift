@@ -222,9 +222,9 @@ struct GrabView: View {
 
     private var status: String {
         guard goal == .files, let p = model.progress else { return "" }
-        if model.isLooking, p.pagesRead < p.pagesKnown { return "Read \(p.pagesRead) of \(p.pagesKnown) pages" }
+        if model.isLooking, p.pagesRead + p.pagesMissing < p.pagesKnown { return "Read \(p.pagesRead) of \(p.pagesKnown) pages" + (p.isWaiting ? ", waiting for the website" : "") }
         if model.isLooking { return "Checking sizes" }
-        return p.hitLimit ? "Stopped after \(p.pagesRead) pages" : p.pagesRead == 1 ? "Read 1 page" : "Read \(p.pagesRead) pages"
+        return (p.hitLimit ? "Stopped after \(p.pagesRead) pages" : p.pagesRead == 1 ? "Read 1 page" : "Read \(p.pagesRead) pages") + (p.pagesMissing > 0 ? ", \(p.pagesMissing) didn’t answer" : "")
     }
 
     private func take(startNow: Bool) {

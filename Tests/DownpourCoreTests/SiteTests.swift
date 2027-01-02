@@ -18,6 +18,9 @@ final class PageServer: @unchecked Sendable {
     /// What to answer instead, going by the address and by how many have asked before.
     var instead: ((_ path: String, _ before: Int) -> Reply?)? { get { lock.withLock { other } } set { lock.withLock { other = newValue } } }
     private var other: ((String, Int) -> Reply?)?
+    /// Whether nobody answers, going by how many have asked. Then the connection ends without a word.
+    var isAway: ((_ asked: Int) -> Bool)? { get { lock.withLock { away } } set { lock.withLock { away = newValue } } }
+    private var away: ((Int) -> Bool)?
     private var log: [String] = [], keys: [String] = [], pages: [String: String] = [:]
     var requests: [String] { lock.withLock { log } }
     /// The user names and passwords that were sent here.
@@ -52,6 +55,7 @@ final class PageServer: @unchecked Sendable {
             func header(_ name: String) -> String? { head.split(separator: "\r\n").first { $0.lowercased().hasPrefix(name + ":") }.map { $0.dropFirst(name.count + 1).trimmingCharacters(in: .whitespaces) } }
             let key = header("authorization").flatMap { Data(base64Encoded: String($0.dropFirst(6))) }.map { String(decoding: $0, as: UTF8.self) }
             self.lock.withLock { self.log.append(path); if let key { self.keys.append(key) }; self.pages[path] = header("referer") ?? ""; self.jars[path, default: []].append(header("cookie") ?? "") }
+            if self.isAway?(self.requests.count) == true { return c.cancel() }
             var r = self.replies[path] ?? Reply(body: Data("gone".utf8), status: 404)
             if let need = self.needs[path], header("cookie")?.contains(need) != true { r = Reply(body: Data("no".utf8), status: 403) }
             if let other = self.instead?(path, self.requests.count - 1) { r = other }
@@ -179,10 +183,11 @@ final class SiteTests: XCTestCase {
         private func look(_ i: Int) { lock.withLock { let now = monotonicNow(); most = max(most, now - seen[i]); seen[i] = now } }
     }
 
-    private func grab(_ plan: GrabPlan) async throws -> (SiteGrabber.Progress, [SiteGrabber.Found]) {
+    /// - Parameter patience: for how long the website may be away. Then it is only asked once, because it doesn't matter how long anything takes.
+    private func grab(_ plan: GrabPlan, patience: Double? = nil) async throws -> (SiteGrabber.Progress, [SiteGrabber.Found]) {
         var tries = 0
         again: while true {
-            let g = SiteGrabber(plan: plan), still = Standstill()
+            let g = SiteGrabber(plan: plan, patience: patience ?? 60), still = Standstill()
             tries += 1
             g.start()
             var all: [Int: SiteGrabber.Found] = [:]
@@ -190,7 +195,7 @@ final class SiteTests: XCTestCase {
                 let (p, news) = g.news()
                 news.forEach { all[$0.id] = $0 }
                 // Nobody waits longer than 12 seconds for a server here. If the Mac has used up much of that, this says nothing.
-                if p.isDone { if tries < 3, still.longest > 4 { continue again }; return (p, all.values.sorted { $0.id < $1.id }) }
+                if p.isDone { if patience == nil, tries < 3, still.longest > 4 { continue again }; return (p, all.values.sorted { $0.id < $1.id }) }
                 try await Task.sleep(for: .milliseconds(20))
             }
             XCTFail("never finished")
@@ -572,6 +577,35 @@ final class SiteTests: XCTestCase {
         XCTAssertTrue(try page("index.html").contains("href=\(site.base)/data/table.sas7bdat>"))
         XCTAssertLessThan(job.snapshot().received, 1_000_000, "fetched a large file only to find out that it is one")
         XCTAssertTrue(Set(site.requests).isDisjoint(with: ["/secure/Logout.jspa", "/posts/12.delete"]))
+    }
+
+    /// Wi-Fi drops for a few seconds, or somebody opens a VPN. What was due in the meantime is read after that.
+    func testTheNetworkIsAwayForAWhile() async throws {
+        var pages = ["/": html((1...20).map { "<a href=/p\($0)>\($0)</a>" }.joined() + "<a href=/dead>x</a>")]
+        for i in 1...20 { pages["/p\(i)"] = html("<a href=/\(i).pdf>PDF</a>"); pages["/\(i).pdf"] = file(100 + i, "application/pdf") }
+        let site = try PageServer(pages), plan = GrabPlan(start: site.base.appendingPathComponent("/"))
+        nonisolated(unsafe) var since: Double?
+        site.isAway = { asked in if asked > 4, since == nil { since = monotonicNow() }; return since.map { monotonicNow() - $0 < 4 } ?? false }
+        let (progress, found) = try await grab(plan)
+        XCTAssertEqual(Set(found.map(\.name)), Set((1...20).map { "\($0).pdf" }))
+        XCTAssertEqual(progress.pagesRead, 22)
+        XCTAssertEqual(progress.pagesMissing, 0, "a link that is dead is nothing to talk about")
+        XCTAssertNil(progress.problem)
+    }
+
+    /// It doesn't come back. That is said, and nobody waits for it for ever.
+    func testAWebsiteThatGoesAway() async throws {
+        var pages = ["/": html((1...20).map { "<a href=/p\($0)>\($0)</a>" }.joined() + "<a href=/john.smith>John</a>")]
+        for i in 1...20 { pages["/p\(i)"] = html("<a href=/\(i).pdf>PDF</a>") }
+        let site = try PageServer(pages)
+        site.isAway = { $0 > 4 }
+        let (progress, found) = try await grab(GrabPlan(start: site.base.appendingPathComponent("/")), patience: 1)
+        XCTAssertGreaterThan(progress.pagesMissing, 15)
+        XCTAssertEqual(progress.pagesRead + progress.pagesMissing, 22)
+        XCTAssertEqual(progress.pagesKnown, 22)
+        XCTAssertNil(progress.problem, "there is something to see")
+        XCTAssertTrue(found.contains { $0.name == "john.smith" }, "it could be a file, and there was no time to find out")
+        XCTAssertLessThan(site.requests.count, 80, "went on asking")
     }
 
     /// Nobody wants to be signed out, or to lose a message, because a website has words of its own for that.
