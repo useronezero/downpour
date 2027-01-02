@@ -96,7 +96,7 @@ const tests = {
   },
   /// It says neither how much it will be nor, in the end, that this was all. Whether that is missing only shows in what becomes of the connection.
   async 'a stream that breaks off is fetched again'() {
-    const all = await Promise.all([['http', {}], ['https', { tls: true }], ['twice', { breaksOff: [2 * MB, 1 * MB] }], ['as it is about to end', { breaksOff: [4 * MB - 1] }], ['hardly begun', { breaksOff: [70000] }], ['and the next answer takes its time', { latency: [0, 3000] }]].map(async ([name, more], i) => {
+    const all = await Promise.all([['http', {}], ['https', { tls: true }], ['twice', { breaksOff: [2 * MB, 1 * MB] }], ['as it is about to end', { breaksOff: [4 * MB - 1] }], ['hardly begun', { breaksOff: [70000] }], ['a long one', { size: 14 * MB, perConn: 4 * MB, breaksOff: [13 * MB] }], ['and the next answer takes its time', { latency: [0, 3000] }]].map(async ([name, more], i) => {
       const s = await serve({ size: 4 * MB, chunked: true, noRange: true, breaksOff: [2 * MB], ...more }), r = await run(`broken${i}`, [s.url + '/f.bin']);
       same(r, s.sha()); check(r.note === '' && s.stats.log.length === (more.breaksOff?.length ?? 1) + 1, `${name}: “${r.note}” after ${s.stats.log.length} tries`); return `${name} ${r.seconds.toFixed(1)}s`;
     }));

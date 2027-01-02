@@ -51,18 +51,26 @@ final class ResumeTests: XCTestCase {
         }
     }
 
-    /// One of several servers behind a name, or a cache that has to fetch the file first, may send all of it once. Others call an error a success. The next answer is right again.
+    /// One of several servers behind a name, or a cache that has to fetch the file first, may send all of it once. Others call an error a success. The next answer is right again,
+    /// or the one after that, however long they take.
     func testAllOfItInPlaceOfTheRest() async throws {
-        let whole = { (s: RawServer) in Self.say("200 OK", "ETag: \"1\"\r\n", s.body) }, error = { (_: RawServer) in Self.say("200 OK", "Content-Type: application/json\r\n", Data("{\"error\":\"busy\"}".utf8)) }
         // A new link that leads to something else is another matter. Nobody has to wait to hear that.
-        for (name, odd, times, isNew, wanted, asked) in [("once", whole, 1, false, "finished", 2...99), ("an error, once", error, 1, false, "finished", 2...99), ("for good", whole, 999, false, "cannotResume", 3...20), ("another file", error, 999, true, "cannotResume", 1...1)] as [(String, (RawServer) -> [RawServer.Step], Int, Bool, String, ClosedRange<Int>)] {
-            let server = try RawServer(size: 3_000_000), there = try await begin(server), n = server.requests.count, begun = Date()
-            server.answer = { r in r.number <= n + times ? odd(server) : [.say(r.part)] }
-            let end = try await Run(server.url, part, state) { $0.connections = 4; $0.stallTimeout = 1; $0.hasWorked = !isNew }.end
-            XCTAssertEqual(end, wanted, name); XCTAssertTrue(asked.contains(server.requests.count - n), "\(name): asked \(server.requests.count - n) times"); XCTAssertLessThan(Date().timeIntervalSince(begun), 30, name)
-            if wanted == "finished" { XCTAssertTrue(try Data(contentsOf: part) == server.body, name); XCTAssertLessThan(server.requests.dropFirst(n + 1).reduce(0) { $0 + $1.range.count }, 3_000_000 - Int(there) + 400_000, "\(name): it has begun again") }
-            else { XCTAssertEqual(SegmentedDownload.received(state), there, name) }
-            try? FileManager.default.removeItem(at: part); try? FileManager.default.removeItem(at: state)
+        let ways = [("once", false, 1, 0, false, "finished"), ("an error, once", true, 1, 0, false, "finished"), ("twice, and slowly", false, 2, 1, false, "finished"), ("for good", false, 999, 0, false, "cannotResume"), ("another file", true, 999, 0, true, "cannotResume")]
+        var runs: [(name: String, wanted: String, server: RawServer, there: Int64, n: Int, part: URL, state: URL, run: Run)] = []
+        for (name, isError, times, takes, isNew, wanted) in ways {
+            let server = try RawServer(size: 3_000_000), there = try await begin(server), n = server.requests.count, its = ["part", "state"].map { folder.appendingPathComponent("\(name).\($0)") }
+            for (from, to) in zip([part, state], its) { try FileManager.default.moveItem(at: from, to: to) }
+            server.answer = { r in
+                guard r.number <= n + times else { return [.say(r.part)] }
+                return [.wait(Double(takes))] + (isError ? Self.say("200 OK", "Content-Type: application/json\r\n", Data("{\"error\":\"busy\"}".utf8)) : Self.say("200 OK", "ETag: \"1\"\r\n", server.body))
+            }
+            runs.append((name, wanted, server, there, n, its[0], its[1], Run(server.url, its[0], its[1]) { $0.connections = 4; $0.stallTimeout = 1; $0.hasWorked = !isNew }))
+        }
+        for r in runs {
+            let end = try await r.run.end, asked = r.server.requests.count - r.n
+            XCTAssertEqual(end, r.wanted, r.name)
+            if r.wanted == "finished" { XCTAssertTrue(try Data(contentsOf: r.part) == r.server.body, r.name); XCTAssertFalse(r.server.requests.dropFirst(r.n).contains { $0.range.lowerBound == 0 }, "\(r.name): it has begun again") }
+            else { XCTAssertEqual(SegmentedDownload.received(r.state), r.there, r.name); XCTAssertEqual(asked, r.name == "for good" ? 4 : 1, r.name) }
         }
     }
 

@@ -89,8 +89,8 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     private var answerTimes: [Double] = []
     /// The same for connections that were already open, which saves them the handshakes.
     private var quickAnswerTimes: [Double] = []
-    /// Since when only web pages, or all of the file, have come in place of the rest of it.
-    private var politeSince: Double?
+    /// Since when only web pages, or all of the file, have come in place of the rest of it, and how often it was all of it.
+    private var politeSince: Double?, wholes = 0
     /// Another version of the file than ours, if that is all that there has been lately: how often in a row, and since when.
     private var otherVersion: (said: ResourceInfo, times: Int, since: Double)?
     private var everAnswered = false
@@ -825,8 +825,10 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             // It has given out parts before. One of several servers behind a name, or a cache that hasn't got the file yet, may not do that just now. Unless a new link
             // leads to something else.
             politeSince = politeSince ?? now
+            wholes += 1
             let isOurs = options.hasWorked || candidate.total == nil || candidate.total == saved.map.total
-            c.failure = isOurs && now - politeSince! < options.stallTimeout * 0.7 ? .http(503) : .cannotResume
+            // Some take long to answer, so the time alone says nothing.
+            c.failure = isOurs && (wholes < 4 || now - politeSince! < options.stallTimeout * 0.7) ? .http(503) : .cannotResume
         } else {
             ranges = .no
             c.failure = .network("The connection was lost.")
