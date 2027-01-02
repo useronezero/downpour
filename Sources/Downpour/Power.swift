@@ -32,13 +32,13 @@ enum Power {
         }
     }
 
-    // MARK: Is anybody there?
     /// - Parameter asking: whether macOS may ask somebody if it doesn't know. That can take as long as they like.
     static func mayShutDown(asking: Bool = false) -> Bool {
         if UserDefaults.isTest { return ProcessInfo.processInfo.environment["DOWNPOUR_MAY_SHUT_DOWN"] != "no" }
         return AEDeterminePermissionToAutomateTarget(loginWindow.aeDesc, AEEventClass(kCoreEventClass), AEEventID(kAEShutDown), asking) == noErr
     }
 
+    // MARK: Is anybody there?
 
     /// Whether nobody has touched this Mac for five minutes, and no other app wants it to stay awake.
     static var isUnused: Bool {
