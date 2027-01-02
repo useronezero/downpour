@@ -37,6 +37,7 @@ typedef struct {
     int64_t size;          // -1 if unknown
     int64_t modified;      // seconds since 1970, or -1
     char message[256];
+    char refusal[512];     // what the server has said when it last turned something down
 } ftp_result;
 
 ftp_result ftp_fetch(const ftp_request *request);

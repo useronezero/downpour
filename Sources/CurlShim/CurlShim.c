@@ -14,7 +14,15 @@ static size_t receive(char *data, size_t size, size_t count, void *p) {
     const ftp_request *r = p;
     return r->receive(data, size * count, r->context) ? size * count : 0;
 }
-/// Directory listings and header lines are of no interest.
+/// Gets every line that the server says, and keeps what it has said since it last agreed to something.
+static size_t hear(char *data, size_t size, size_t count, void *p) {
+    ftp_result *result = p;
+    size_t n = size * count, had = strlen(result->refusal);
+    if (n && data[0] >= '1' && data[0] <= '3') result->refusal[0] = 0;
+    else snprintf(result->refusal + had, sizeof result->refusal - had, "%.*s", (int)n, data);
+    return n;
+}
+/// Directory listings are of no interest.
 static size_t ignore(char *data, size_t size, size_t count, void *p) { (void)data; (void)p; return size * count; }
 static int progress(void *p, curl_off_t a, curl_off_t b, curl_off_t c, curl_off_t d) {
     (void)a; (void)b; (void)c; (void)d;
@@ -51,7 +59,8 @@ ftp_result ftp_fetch(const ftp_request *r) {
         // Otherwise a web proxy would be asked to fetch the file itself, and an error page of its would be saved.
         curl_easy_setopt(c, CURLOPT_HTTPPROXYTUNNEL, 1L);
     }
-    curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, ignore);
+    curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, hear);
+    curl_easy_setopt(c, CURLOPT_HEADERDATA, &result);
     curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, progress);
     curl_easy_setopt(c, CURLOPT_XFERINFODATA, r);
@@ -75,6 +84,9 @@ ftp_result ftp_fetch(const ftp_request *r) {
     result.size = n;
     result.modified = t;
     if (!result.message[0]) strlcpy(result.message, curl_easy_strerror(result.code), sizeof result.message);
-    curl_easy_setopt(c, CURLOPT_ERRORBUFFER, NULL); // it is about to go out of scope
+    // All of these are about to go out of scope.
+    curl_easy_setopt(c, CURLOPT_ERRORBUFFER, NULL);
+    curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, ignore);
+    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 1L);
     return result;
 }

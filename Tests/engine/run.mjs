@@ -40,6 +40,7 @@ function run(name, args, { killAfterBytes, env } = {}) {
 const sha = f => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
 const check = (ok, why) => { if (!ok) throw new Error(why); };
 const same = (r, want) => { check(r.result === 'finished', r.result + ' ' + (r.err ?? '')); check(sha(r.out) === want, 'CONTENT DIFFERS'); };
+const until = async what => { for (const end = Date.now() + 30000 * slack; !what();) { check(Date.now() < end, `it never came to ${what}`); await new Promise(r => setTimeout(r, 10)); } };
 
 const tests = {
   async 'fast: 200 MB, no limits'() {
@@ -367,10 +368,11 @@ const tests = {
     return `${r.seconds.toFixed(1)}s instead of 24s, ${s.stats.peak} at once`;
   },
   async 'FTP: only two allowed'() {
-    const s = await serveFTP({ size: 6 * MB, perConn: 1 * MB, maxConn: 2 });
-    const r = await run('ftp2', [s.url + '/f.bin']);
-    same(r, s.sha()); check(s.stats.refused < 20, `${s.stats.refused} refusals`);
-    return `${r.seconds.toFixed(1)}s, ${s.stats.refused} refusals`;
+    const all = await Promise.all([false, true].map(async atDoor => {
+      const s = await serveFTP({ size: 6 * MB, perConn: 1 * MB, maxConn: 2, atDoor }), r = await run(`ftp2-${atDoor}`, [s.url + '/f.bin']);
+      same(r, s.sha()); check(s.stats.refused < 20, `${s.stats.refused} refusals`); return `${r.seconds.toFixed(1)}s, ${s.stats.refused} refusals`;
+    }));
+    return all.join(', ');
   },
   async 'FTP: cannot start in the middle'() { const s = await serveFTP({ size: 5 * MB, noRest: true }); same(await run('ftprest', [s.url + '/f.bin']), s.sha()); },
   async 'FTP: does not know the size'() { const s = await serveFTP({ size: 5 * MB, noSize: true }); same(await run('ftpsize', [s.url + '/f.bin']), s.sha()); },
@@ -389,7 +391,7 @@ const tests = {
   async 'FTP: password, and a missing file'() {
     const s = await serveFTP({ size: 2 * MB, login: 'bob:se cret' });
     same(await run('ftpauth', [s.url + '/f.bin', '--user', 'bob:se cret']), s.sha());
-    const a = await run('ftpauth2', [s.url + '/f.bin']); check(a.result.includes('authRequired'), a.result);
+    const a = await run('ftpauth2', [s.url + '/f.bin']); check(a.result.includes('authRequired') && s.stats.denied === 1, `${a.result} ${s.stats.denied}`);
     const b = await run('ftpgone', [s.url + '/other.bin', '--user', 'bob:se cret']); check(b.result.includes('http(404)') && b.seconds < 3, `${b.result} ${b.seconds}`);
   },
   async 'FTP: pause and resume'() {
@@ -404,6 +406,14 @@ const tests = {
   async 'FTP: speed limit'() {
     const s = await serveFTP({ size: 8 * MB }); const r = await run('ftplimit', [s.url + '/f.bin', '-l', String(2 * MB)]);
     same(r, s.sha()); check(r.seconds > 2.8 && r.seconds < 6 * slack, `took ${r.seconds}`); return `${(8 / r.seconds).toFixed(2)} MB/s`;
+  },
+  async 'FTP: a full server that says so as if the password were wrong'() {
+    // At first, and after everybody has been cut off: it still counts those who have gone.
+    const o = { size: 6 * MB, perConn: 1 * MB, full: '530 Sorry, the maximum number of clients (8) from your host are already connected.' }, s = await serveFTP({ ...o, maxConn: -1 }), job = run('ftpfull', [s.url + '/f.bin']);
+    await until(() => s.stats.refused > 0); s.options.maxConn = 8; await until(() => s.stats.sent > 2 * MB);
+    s.options.maxConn = -1; s.cut(); const n = s.stats.refused; await until(() => s.stats.refused > n); s.options.maxConn = 8; same(await job, s.sha());
+    // One that lets in a single guest, and takes a moment to notice that it has left. Before the first one comes for the file, somebody has looked how large it is.
+    const t = await serveFTP({ ...o, size: 1 * MB, maxConn: 1, linger: 200 }); same(await run('ftpfull2', [t.url + '/f.bin']), t.sha()); check(t.stats.refused > 0, 'it never said that');
   },
   async 'FTP: a slow disk, and one that has gone'() {
     // The app asks all the time how far it is. It mustn't have to wait until the disk has written down what came last, so this disk is only done once there is an answer.

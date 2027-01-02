@@ -262,7 +262,7 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
                     canResume = false
                     return
                 }
-                lastProblem = w.problem ?? error(for: result)
+                lastProblem = w.problem ?? error(for: result, wasIn: true)
                 failures = w.bytes > 0 ? 1 : failures + 1
             }
             return
@@ -316,15 +316,23 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
         return !(isDone && count < n)
     }
 
-    private func error(for r: ftp_result) -> DownloadError {
-        var r = r
-        let message = withUnsafeBytes(of: &r.message) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+    /// - Parameter wasIn: whether the server has accepted the name and the password a moment ago, so that it can't be that.
+    private func error(for r: ftp_result, wasIn: Bool = false) -> DownloadError {
+        func text<T>(_ letters: T) -> String { withUnsafeBytes(of: letters) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) } }
+        let message = text(r.message), isFull = Self.isFull(text(r.refusal)), full = DownloadError.network("The server is full. Trying again later may help.")
         switch r.code {
-        case FTP_LOGIN_DENIED: return r.reply == 421 ? .network("The server is full. Trying again later may help.") : .authRequired(nil)
+        case FTP_LOGIN_DENIED: return r.reply == 421 || isFull || wasIn ? full : .authRequired(nil)
         case FTP_NO_SUCH_FILE: return .http(404)
         case FTP_ACCESS_DENIED: return r.reply == 550 ? .http(404) : .network(message)
-        default: return r.reply == 550 ? .http(404) : .network(message)
+        default: return r.reply == 550 ? .http(404) : isFull ? full : .network(message)
         }
+    }
+
+    /// Some servers have the same number for having too many guests as for a wrong password. Only the words next to it tell the two apart.
+    static func isFull(_ refusal: String) -> Bool {
+        let words = refusal.lowercased()
+        func has(_ some: String...) -> Bool { some.contains { words.contains($0) } }
+        return has("too many", "maximum", "max ", "connect more than", "no more than", "already logged in", "already connected") && has("client", "user", "connect", "session", "login", "logged in") && !has("attempt", "tries", "fail", "incorrect", "password")
     }
 }
 
