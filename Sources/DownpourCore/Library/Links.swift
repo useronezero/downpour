@@ -32,18 +32,102 @@ public enum Links {
         return words(of: text).flatMap(addresses).filter { seen.insert($0).inserted }
     }
 
-    private static func words(of text: String) -> [String] { text.split(whereSeparator: { $0.isWhitespace || $0 == "\"" || $0 == "<" || $0 == ">" }).map(trimmed) }
+    /// What stands between two spaces, without the brackets and the punctuation around it. In some languages there is no space between an address and the
+    /// sentence that it is in, and elsewhere there can be a label in front of it. So where one begins, there begins another word.
+    private static func words(of text: String) -> [String] {
+        var text = FileNaming.visible(text)
+        if let address = spaced(text) { return [address] }
+        // In programs and in the source of a page, some signs are written in another way.
+        if text.rangeOfCharacter(from: CharacterSet(charactersIn: "\\&")) != nil { for (sign, plain) in [("\\/", "/"), ("&amp;", "&"), ("&quot;", "\""), ("&#39;", "'"), ("&lt;", "<"), ("&gt;", ">")] { text = text.replacingOccurrences(of: sign, with: plain) } }
+        return text.split { $0.isWhitespace || $0 == "\"" || $0 == "<" || $0 == ">" || $0 == "`" || !$0.isASCII && quotes.contains($0) }.flatMap { part -> [String] in
+            let word = trimmed(part)
+            // Most are nothing but an address.
+            if !part.contains(":") || word.range(of: #"^https?://[A-Za-z0-9._~/%?=&-]+$"#, options: .regularExpression) != nil { return [String(word)] }
+            // A whole file can be written into an address, and then the others in it belong to the file.
+            guard word.range(of: #"^data:[\w/+.;=-]*,"#, options: [.regularExpression, .caseInsensitive]) == nil else { return [String(word)] }
+            let part = String(part), all = beginning.matches(in: part, range: NSRange(part.startIndex..., in: part)).compactMap { Range($0.range, in: part)?.lowerBound }
+            // One that is written inside of another address belongs to that.
+            let isBare = all.first.map { $0 > part.startIndex } == true && isBare(String(word), isAlone: false), starts = all.enumerated().filter { n, i in n == 0 && !isBare || !isInside(part[..<i]) }.map(\.element)
+            guard let first = starts.first else { return [String(all.isEmpty ? part.range(of: other, options: .regularExpression).map { trimmed(part[$0.lowerBound...]) } ?? word : word)] }
+            var words = [trimmed(part[..<first])]
+            for (i, end) in zip(starts, starts.dropFirst() + [part.endIndex]) {
+                let address = trimmed(address(in: part[i..<end], after: part[..<i].last))
+                words += [address, trimmed(part[address.endIndex..<end])]
+            }
+            return words.filter { !$0.isEmpty }.map(String.init)
+        }
+    }
+    /// "https://example.com/My File.zip", if there is nothing else. Browsers take that for an address as well when it is pasted where theirs goes.
+    private static func spaced(_ text: String) -> String? {
+        guard text.utf8.count < 1000, text.contains("://") else { return nil }
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.range(of: #"(?i)^(?:https?|ftps?)://[^/\s]+/\S*[^/\s] (?!.*://)[^\n\r\t]+$"#, options: .regularExpression) != nil, isFile(text[...]) else { return nil }
+        // An address that is complete without the rest of it needs no more, and neither does one with a sentence behind it.
+        return text.split(separator: " ").dropLast().contains { isFile($0) || ends.contains($0.last ?? ".") } ? nil : text
+    }
+
+    /// Not in "sftp://", nor in "blob:https://…" and "git+https://…", which are something else.
+    private static let beginning = try! NSRegularExpression(pattern: #"(?i)(?<![a-z\d+.-])(?:ftps?://|magnet:\?)|(?<!\+|blob:)https?://"#)
+    /// Of a kind that Downpour can't use, and says so.
+    private static let other = #"(?i)(?<![a-z\d+.-])(?:(?:blob|data|file):|[a-z][a-z\d+.-]*+://)"#
+    /// Whether an address that begins after this is a part of another one: "/web/https://…", "?url=https://…", "%20https://…".
+    private static func isInside(_ before: Substring) -> Bool {
+        guard let c = before.last else { return false }
+        return c == "/" ? !before.hasSuffix("://") : "=?&#:+".contains(c) || before.suffix(3).first == "%" && before.suffix(2).allSatisfy(\.isHexDigit)
+    }
+
+    private static let quotes = Set("“”„«»"), marks = Set("，。、；：！？،؛؟।"), ends = marks.union(".,;:!?'’‘*|\\…—")
+    private static let pairs: [Character: Character] = ["(": ")", "[": "]", "{": "}", "（": "）", "［": "］", "【": "】", "「": "」", "『": "』", "《": "》", "〈": "〉"], openings = Dictionary(uniqueKeysWithValues: pairs.map { ($1, $0) })
+
+    /// The address that a text begins with, if there is no space behind it.
+    /// - Parameter sign: what stands in front of it.
+    private static func address(in text: Substring, after sign: Character?) -> Substring {
+        // A torrent can be called anything, and what it is known by can come after that.
+        let isMagnet = text.prefix(7).lowercased() == "magnet:", end = sign.flatMap { pairs[$0] }
+        var open: [Character: Int] = [:], isPlain = !isMagnet
+        for i in text.indices {
+            let c = text[i], before = text[..<i], rest = text[i...]
+            if c.isASCII, c.isLetter || c.isNumber { continue }
+            // "rain.zip，谢谢", "rain.zipをダウンロード", "rain.zip|12 MB", "rain.zip(12MB)". But not "rain.svg(1).png" and "rain.z[01-12]".
+            if !isMagnet, !c.isASCII || "|\\'([".contains(c), isFile(before), c != "(" && c != "[" || !goesOn(rest) && rest.range(of: #"^\[\w+-\w+\]"#, options: .regularExpression) == nil { return before }
+            if isPlain, !c.isASCII {
+                // In an address that has such letters itself, the punctuation can be a part of it as well.
+                if marks.contains(c) || pairs[c] != nil && before.last != "/" && before.last != "=" && !goesOn(rest) { return before }
+                // "https://youtu.be/abcを見て。" That is a sentence, and "…/wiki/T細胞" is none.
+                if before.last?.isLetter == true || before.last?.isNumber == true, rest.prefix(60).contains(where: marks.contains), !goesOn(rest) { return before }
+                isPlain = false
+            }
+            if let other = pairs[c] {
+                if rest.hasPrefix("[/") { return before } // "[url]https://…[/url]"
+                open[other, default: 0] += 1
+            } else if openings[c] != nil {
+                // A round one can be alone in the name of a file, unless there is one in front of the address.
+                if open[c, default: 0] > 0 { open[c]! -= 1 } else if c == end || c != ")" && !isMagnet { return before }
+            }
+        }
+        return text
+    }
+    private static func isFile(_ text: Substring) -> Bool { text.suffix(12).split(separator: ".", omittingEmptySubsequences: false).dropFirst().last.map { ContentFinder.kinds[$0.lowercased()] != nil } ?? false }
+    private static func goesOn(_ text: Substring) -> Bool { text.prefix(60).range(of: #"/|\.[A-Za-z]"#, options: .regularExpression) != nil }
+
     /// Whatever has no scheme isn't an address, however many "[1-9000]" there are in a text.
     private static func addresses(in word: String) -> [URL] {
         word.contains(":") ? expand(word).filter { $0.isMagnet || schemes.contains($0.scheme?.lowercased() ?? "") && $0.host?.isEmpty == false } : []
     }
 
-    /// Without the full stop or bracket of the sentence around it.
-    private static func trimmed(_ word: Substring) -> String {
-        var word = word
-        while let last = word.last, ".,;:!?'".contains(last) || last == ")" && !word.contains("(") { word.removeLast() }
-        while word.first == "(" || word.first == "'" { word.removeFirst() }
-        return String(word)
+    /// Without the full stop or bracket of the sentence around it. A bracket can only stay if its other half is there.
+    private static func trimmed(_ word: Substring) -> Substring {
+        func isPlain(_ c: UInt8?) -> Bool { c.map { $0 | 32 >= 97 && $0 | 32 <= 122 || $0 >= 48 && $0 <= 57 } == true }
+        var word = isPlain(word.utf8.first) ? word : word.drop { pairs[$0] != nil || "'‘*|".contains($0) }, alone: [Character: Int] = [:]
+        while !isPlain(word.utf8.last), let last = word.last {
+            if let opening = openings[last] {
+                let count = alone[last] ?? word.reduce(0) { $1 == last ? $0 + 1 : $1 == opening ? $0 - 1 : $0 }
+                if count <= 0 { break }
+                alone[last] = count - 1
+            } else if let closing = pairs[last] { alone[closing] = alone[closing].map { $0 + 1 } } else if !ends.contains(last) { break }
+            word.removeLast()
+        }
+        return word
     }
 
     /// "photo[01-20].jpg" → twenty addresses. Also understands "[a-f]". Anything else is returned as it is.
