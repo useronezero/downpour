@@ -50,8 +50,9 @@ struct DownloadCard: View {
     /// All of it came while the window was asking. So the only question left is where to keep it.
     private var isHere: Bool { d.status == .finished && picking == nil }
 
-    /// Where there has to be room for it, if there wasn't enough. Other things than files are put together on the startup disk first.
-    private var tightPlace: URL? { d.lacksRoom == nil ? nil : !d.growsInItsFolder ? DownloadCenter.defaultHome : stage == .asking ? folder : d.record.folder }
+    /// Where there has to be room for it, if there wasn't enough. Other things than files are put together on the startup disk first. And once there is something of a
+    /// file, the rest has to go to the same place, also if somebody has chosen another folder since.
+    private var tightPlace: URL? { d.lacksRoom == nil ? nil : !d.growsInItsFolder ? DownloadCenter.defaultHome : stage == .asking ? folder : d.received == 0 ? d.record.folder : d.record.part.deletingLastPathComponent() }
     /// Whether it is worth another try. Before anybody has looked, it isn't.
     private var isWorthATry: Bool {
         // Nothing can be saved there, but perhaps in the folder that has been chosen since.
@@ -336,6 +337,8 @@ struct DownloadCard: View {
             // As soon as there is enough, there is nothing to say about it any more.
             let isSolved = room.map { $0.folder == tightPlace && $0.takes(need) } ?? false
             if stage != .asking || !isSolved { noRoom(need) }
+        } else if stage == .running, case .cannotWrite? = d.record.error, d.record.source == nil || d.record.ready != nil {
+            locked
         } else if d.record.error == .passwordRequired {
             Panel {
                 Text("This file has a password. The page that the link is from usually says which.").fixedSize(horizontal: false, vertical: true)
@@ -369,6 +372,16 @@ struct DownloadCard: View {
                 Text(canMove ? begins : "Make some room, and it can go on.").foregroundStyle(.secondary)
                 if canMove { if d.received > 1_000_000 { Button("Choose another folder…", action: choose) } else { primary("Choose another folder…", choose) } }
             } else if canMove, stage == .running { Button("Choose another folder…", action: choose) }
+        }
+    }
+
+    /// Nothing can be saved in its folder, perhaps because the disk isn't connected. That may change, but it doesn't have to wait for that.
+    private var locked: some View {
+        Panel {
+            Label(Words.problem(d) ?? "", systemImage: "exclamationmark.triangle.fill").foregroundStyle(d.ink).fixedSize(horizontal: false, vertical: true)
+            if d.record.ready != nil { Text("All of it has arrived. It only has to be put somewhere.").foregroundStyle(.secondary) }
+            else if d.received > 1_000_000 { Text("Once \(Words.folder(d.record.part.deletingLastPathComponent())) can be used again, it goes on there. In another folder, it begins again.").foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+            Button("Choose another folder…", action: choose)
         }
     }
 

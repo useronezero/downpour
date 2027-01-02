@@ -159,9 +159,15 @@ enum Snapshots {
         w.showNew(for: offer("/bundle.zip", "Holiday photos.zip"), startNow: false)
         let linkedZip = c.downloads.last!, first = size(later)
         let running = start("/slow?size=94000000&pace=0.1", "ubuntu-26.04-desktop-arm64.iso"), whole = start("/whole?size=90000000&pace=0.1", "source-code.zip"), gone = start("/dies?size=40000000&pace=0.1", "design-assets.7z"), refused = start("/members?3", "Lecture 12 - Slides.pdf"), pasted = start("/members?4", "handout.pdf", hasPage: false), changed = start("/changes?size=40000000&pace=0.1", "dataset.csv")
-        await wait(2); c.pause(changed); await wait(1); c.begin(changed)
+        // After a while, nothing can be saved in the folder of this one any more. And the server of the other has no time for a look inside.
+        let trips = DownloadCenter.defaultHome.appendingPathComponent("Backup/Field trips"); var there = offer("/slow?size=44000000&pace=0.5", "Recordings 2026.wav"); there.folder = trips
+        let stuck = c.add(there), busy = await ask("/bundle.zip?busy=99", "Holiday photos.zip"); c.begin(stuck); w.showProgress(stuck)
+        await wait(2); c.pause(changed); c.pause(stuck); await wait(1)
+        for (file, mode) in [(stuck.record.part, 0o444), (trips, 0o555)] { try? FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: file.path) }
+        c.begin(changed); c.begin(stuck)
         await wait(3.5)
-        for (d, name) in [(coming, "asking"), (small, "here"), (little, "small"), (later, "here-later"), (linked, "linked"), (linkedZip, "linked-zip"), (running, "running"), (whole, "whole"), (gone, "expired"), (refused, "refused"), (turnedAway, "refused-asking"), (pasted, "refused-pasted"), (changed, "changed")] { shoot("card-\(d.id)", "card-\(name)-\(end)") }
+        for (d, name) in [(coming, "asking"), (small, "here"), (little, "small"), (later, "here-later"), (linked, "linked"), (linkedZip, "linked-zip"), (running, "running"), (whole, "whole"), (gone, "expired"), (refused, "refused"), (turnedAway, "refused-asking"), (pasted, "refused-pasted"), (changed, "changed"), (stuck, "locked"), (busy, "inside-busy")] { shoot("card-\(d.id)", "card-\(name)-\(end)") }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: trips.path) // or nobody could clear up after this
         print("while asking: \(first), and once it is here: \(size(later))")
         c.pause(running); w.card(running)?.question = .remove; w.card(whole)?.question = .startOver
         await wait(0.6); shoot("card-\(running.id)", "card-cancel-\(end)"); shoot("card-\(whole.id)", "card-startover-\(end)"); w.card(running)?.question = nil
@@ -210,6 +216,7 @@ enum Snapshots {
             (window(d)?.contentView.flatMap { ask($0, "accessibilityChildren") } as? [Any] ?? []).filter { ["AXButton", "AXMenuButton"].contains(ask($0, "accessibilityRole") as? String) }.map { o in (["accessibilityLabel", "accessibilityTitle"].compactMap { ask(o, $0) as? String }.first { !$0.isEmpty } ?? "?", (o as? NSObject)?.value(forKey: "accessibilityEnabled") as? Bool ?? true, { (o as? NSObject)?.perform(NSSelectorFromString("accessibilityPerformPress")) }) }
         }
         @MainActor func titles(_ d: Download) -> String { buttons(d).map { $0.title + ($0.isOn ? "" : " (off)") }.joined(separator: ", ") }
+        @MainActor func says(_ d: Download) -> String { (window(d)?.contentView.flatMap { ask($0, "accessibilityChildren") } as? [Any] ?? []).compactMap { ask($0, "accessibilityValue") as? String ?? ask($0, "accessibilityLabel") as? String }.joined(separator: " ") }
         @MainActor func click(_ title: String, in d: Download) async { if let b = buttons(d).first(where: { $0.title == title }) { b.press() } else { print("     no button \(title) among \(titles(d))") }; await wait(0.4) }
 
         // Otherwise the keys would go there.
@@ -314,6 +321,10 @@ enum Snapshots {
         await check("in another folder, it can", titles(map) == "Choose…, Cancel, Download later, Download", titles(map))
         await press("\r", 36, in: map); for _ in 0..<40 where map.status != .finished || map.record.ready != nil { await wait(0.1) }
         await check("and Return downloads it there", map.record.folder.lastPathComponent == "Documents" && FileManager.default.fileExists(atPath: map.record.file.path), map.record.error as Any); w.closeCard(map)
+        // The same for one that is in the list already.
+        let chart = c.add(.init(request: RequestSpec(url: URL(string: base + "/quick?size=182000&pace=1&n=3")!), name: "chart.zip")); c.begin(chart); w.showProgress(chart)
+        for _ in 0..<40 where chart.status != .failed { await wait(0.1) }
+        await check("its window has a way on, too", titles(chart) == "Choose another folder…, Cancel, Options, Hide, Try again", titles(chart)); c.remove([chart], deleteFiles: false); w.closeCard(chart)
         c.settings.categories[compressed].folder = nil
 
         // Never with the disk of whoever runs this.
@@ -329,8 +340,21 @@ enum Snapshots {
         await press("\r", 36, in: large); for _ in 0..<60 where large.status != .finished || large.record.ready != nil { await wait(0.1) }
         await check("and Return downloads it", FileManager.default.fileExists(atPath: disk.appendingPathComponent("Compressed/Season archive.7z").path), large.record)
 
-        // There would be enough for this one, but not next to another one that is under way.
+        // Some of this one is there when the disk gets full. That there is room in the folder where it will go in the end is of no use to the rest.
         c.remove([large], deleteFiles: false); try? FileManager.default.removeItem(at: disk.appendingPathComponent("Compressed/Season archive.7z")); w.closeCard(large)
+        let moved = c.add(.init(request: RequestSpec(url: URL(string: base + "/slow?size=30000000&pace=0.5&n=3")!), name: "Season 3.7z")); c.begin(moved); w.showProgress(moved)
+        for _ in 0..<100 where moved.received < 1_500_000 { await wait(0.1) }
+        c.pause(moved); await wait(0.5)
+        // On such a disk, the file keeps the room that it has been given for the rest. A copy of it has none.
+        let unfinished = moved.record.part, copy = unfinished.appendingPathExtension("copy")
+        try? FileManager.default.copyItem(at: unfinished, to: copy); try? FileManager.default.removeItem(at: unfinished); try? FileManager.default.moveItem(at: copy, to: unfinished)
+        try? Data(count: max(0, Int(DownloadCenter.room(in: disk)?.now ?? 0) - 3_000_000)).write(to: ballast)
+        c.move(moved, to: DownloadCenter.defaultHome.appendingPathComponent("Elsewhere")); c.begin(moved)
+        for _ in 0..<60 where moved.lacksRoom == nil { await wait(0.1) }
+        await check("one that is under way needs room where it is", moved.lacksRoom != nil && moved.received > 0 && says(moved).contains("Make some room, and it goes on where it is"), (moved.status, moved.received, says(moved)))
+        c.remove([moved], deleteFiles: false); w.closeCard(moved); try? FileManager.default.removeItem(at: ballast)
+
+        // There would be enough for this one, but not next to another one that is under way.
         let first = c.add(.init(request: RequestSpec(url: URL(string: base + "/slow?size=40000000&pace=0.01")!), name: "Season 1.7z")); c.begin(first)
         for _ in 0..<60 where first.received == 0 { await wait(0.1) }
         let second = await ask("/quick?size=30000000&pace=1&n=2", "Season 2.7z"); await wait(1)

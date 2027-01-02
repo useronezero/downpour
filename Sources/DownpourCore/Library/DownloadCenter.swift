@@ -289,10 +289,11 @@ public final class DownloadCenter {
         } else if d.status != .running { begin(d) }
     }
 
-    /// Where there is no room for a file, there may be some in another folder.
+    /// Where there is no room for a file, or nothing can be saved, another folder may do.
     public func begin(_ d: Download, in folder: URL) {
-        guard d.record.source == nil else { return }
-        let isElsewhere = isOnAnotherDisk(d, than: folder)
+        guard d.record.source == nil || d.record.ready != nil else { return }
+        // What is complete only has to be put there.
+        let isElsewhere = d.record.ready == nil && isOnAnotherDisk(d, than: folder)
         d.record.folder = folder
         dirty = true
         if isElsewhere { takeAlong(d, to: folder) { [self] in begin(d) } } else { begin(d) }
@@ -300,8 +301,8 @@ public final class DownloadCenter {
 
     /// Whether it is under way on another disk than the one where it is meant to be now.
     private func isOnAnotherDisk(_ d: Download, than folder: URL) -> Bool {
-        // Where nothing could be saved, nothing will be, although it may be on the same disk.
-        if d.record.source == nil, d.status == .failed, case .cannotWrite? = d.record.error, d.record.received == 0 { return folder != d.record.folder }
+        // Where nothing could be saved, nothing will be, although it may be on the same disk. That is where the unfinished file is, whatever folder has been chosen since.
+        if d.record.source == nil, d.status == .failed, case .cannotWrite? = d.record.error { return !grows(d, in: folder) }
         // The disk that is full is the one with the unfinished file on it, whatever folder has been chosen since.
         return d.growsInItsFolder && Self.volume(folder) != Self.volume(d.record.source == nil && d.lacksRoom != nil ? d.record.part : d.record.folder)
     }
@@ -324,6 +325,9 @@ public final class DownloadCenter {
             next()
         }
     }
+
+    /// Whether the unfinished file is in this folder. It stays where it is when somebody chooses another one.
+    private func grows(_ d: Download, in folder: URL) -> Bool { d.record.part.deletingLastPathComponent().path == folder.path }
 
     /// How much room there is in a folder, which may not be there yet: right now, and once macOS has cleared away what it doesn't need. And how much of
     /// that the downloads that are under way will still take. Nil if the disk doesn't say.
@@ -414,6 +418,11 @@ public final class DownloadCenter {
         }
         d.record.waitsForData = false
         d.record.notBefore = nil
+        // With nothing noted down, it begins from the beginning. So it does that where it is meant to be by now, and not in the folder that it had at first, which may be gone.
+        if d.record.source == nil, d.record.ready == nil, !grows(d, in: d.record.folder), SegmentedDownload.received(state(d)) == 0 {
+            unlink(d.record.part.path)
+            d.record.part = freePart(d.record.name, in: d.record.folder)
+        }
         useSavedLogin(d)
         var options = EngineOptions()
         options.connections = d.record.connections ?? settings.connections(for: d.record.request.url.host)
