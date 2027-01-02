@@ -13,20 +13,27 @@ enum ServiceKeys {
         set { if let testFile { try? JSONEncoder().encode(newValue).write(to: testFile, options: .atomic) } }
     }
 
-    static func save(_ key: String, for id: ServiceID) {
-        if testFile != nil { testKeys[id.rawValue] = key; return }
-        SecItemDelete(query(id) as CFDictionary)
+    /// - Returns: whether the keychain has taken it. One that takes nothing keeps the key from before.
+    static func save(_ key: String, for id: ServiceID) -> Bool {
+        if testFile != nil { testKeys[id.rawValue] = key; return true }
         var q = query(id)
         q[kSecAttrLabel] = "Downpour: \(id.name)"
         q[kSecValueData] = Data(key.utf8)
-        SecItemAdd(q as CFDictionary, nil)
+        var status = SecItemAdd(q as CFDictionary, nil)
+        // A new one belongs to this version of the app, which can read it without a question. One that is only changed still belongs to the version that has saved it.
+        if status == errSecDuplicateItem, SecItemDelete(query(id) as CFDictionary) == errSecSuccess { status = SecItemAdd(q as CFDictionary, nil) }
+        return status == errSecSuccess
     }
 
-    static func find(_ id: ServiceID) -> String? {
+    /// Nil if there is none.
+    /// - Throws: if macOS doesn't give it out, because the user has said no or the keychain is locked.
+    static func find(_ id: ServiceID) throws -> String? {
         if testFile != nil { return testKeys[id.rawValue] }
         var q = query(id), result: CFTypeRef?
         q[kSecReturnData] = true
-        guard SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess, let data = result as? Data else { return nil }
+        let status = SecItemCopyMatching(q as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = result as? Data else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
         return String(decoding: data, as: UTF8.self)
     }
 
@@ -52,9 +59,8 @@ final class ServicesModel {
     func look() { for s in center.settings.services where s.isOn && states[s.id] ?? .unknown == .unknown { Task { await look(at: s.id) } } }
 
     private func look(at id: ServiceID) async {
-        guard let key = ServiceKeys.find(id) else { states[id] = .bad("Its key isn’t in your keychain any more."); return }
         states[id] = .checking
-        states[id] = Self.state(await center.desk.check(id, key: key, proxy: center.settings.proxy))
+        states[id] = Self.state(await center.desk.check(id))
     }
 
     private static func state(_ r: Result<ServiceAccount, ServiceRefusal>) -> State {
@@ -65,7 +71,7 @@ final class ServicesModel {
     func setUp(_ id: ServiceID, key: String) async -> String? {
         let result = await center.desk.check(id, key: key, proxy: center.settings.proxy)
         if case .failure(let e) = result { return e.message }
-        ServiceKeys.save(key, for: id)
+        guard ServiceKeys.save(key, for: id) else { return "This key works, but macOS didn’t save it in your keychain. Try again, and allow it if macOS asks." }
         states[id] = Self.state(result)
         let wasOn = center.settings.services.contains { $0.id == id && $0.isOn }
         if wasOn { center.servicesChanged() } else {

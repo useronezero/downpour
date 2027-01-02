@@ -200,7 +200,9 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
         if let mine = note.service, desk.inUse.contains(mine) { list = [mine] + list.filter { $0 != mine } }
         for id in list where refused[id] == nil {
             if let mine = note.service, mine != id, note.ticket != nil, let why = refused[mine], isWorthWaiting(why) { return nil }
-            guard let client = desk.client(id) else { continue }
+            let client: any LinkService
+            // The next download asks for the key again.
+            do { client = try desk.client(for: id) } catch let p as ServiceProblem { refused[id] = p; continue }
             // Until this one has really taken it, it stays with the one that has begun.
             var own = note.service == id ? note : Note(service: id)
             let isKnown = own.ticket != nil

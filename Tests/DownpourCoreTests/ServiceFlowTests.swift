@@ -213,6 +213,23 @@ final class ServiceFlowTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: d.record.file.path).sorted(), ["2.mp3", "3.mp3", "Rain songs (3)"])
     }
 
+    /// Somebody has thrown the key out of their keychain. They should hear about that, and not that nobody can do it.
+    func testAKeyThatIsNotThere() async throws {
+        let c = try await center([.realDebrid]); c.serviceKey = { _ in nil }
+        for url in [magnet, link] {
+            let d = c.add(offer(url)); c.begin(d); try await until { d.status == .failed }
+            XCTAssertEqual(d.record.error, .service("Real-Debrid: There is no key for it in your keychain any more. Enter it again."))
+        }
+        XCTAssertEqual(first.calls, [])
+        // It is there, but the user has told macOS not to give it out. Whoever else can do it does it.
+        c.serviceKey = { _ in throw CocoaError(.userCancelled) }
+        let d = c.add(offer(magnet)); c.begin(d); try await until { d.status == .failed }
+        XCTAssertEqual(d.record.error, .service("Real-Debrid: macOS didn’t let Downpour read its key. Choose “Always Allow” when it asks."))
+        let server = try MiniServer(size: 100_000), both = try await center(); (second.toLink, second.addresses) = ([.success(.ready(ticket: "", [remote("A.zip")]))], [server.url])
+        both.serviceKey = { id in if id == .realDebrid { throw CocoaError(.userCancelled) }; return "key" }
+        let e = both.add(offer(link)); both.begin(e); try await until { [.finished, .failed].contains(e.status) && e.record.ready == nil }; XCTAssertEqual(e.status, .finished, "\(String(describing: e.record.error))")
+    }
+
     func testATorrentFileBecomesWhatItHolds() async throws {
         let server = try MiniServer(size: 200_000), torrent = Data("d8:announce3:abce".utf8), c = try await center([.realDebrid])
         first.toTorrent = [.success(.ready(ticket: "t1", [remote("Two/a.txt", "1", 200_000), remote("Two/b.txt", "2", 200_000)]))]; first.addresses = [server.url]
