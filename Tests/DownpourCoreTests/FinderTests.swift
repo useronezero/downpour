@@ -329,7 +329,8 @@ final class FinderTests: XCTestCase {
         ])
         let (progress, left, gone) = try await finish(finder(site.base.appendingPathComponent("/")))
         XCTAssertEqual(Set(left.map { "\($0.kind) \($0.name)" }), ["document film.pdf", "picture photo.webp", "document letter.docx", "document Büro.xlsx", "audio song.m4a", "program latest.dmg"])
-        XCTAssertEqual(Set(gone.map(\.url.lastPathComponent)), ["gone.zip", "login.pdf", "tiny.mp4", "api.mp4", "dot.png"])
+        // If the second link to the latest one is answered first, it is there for a moment.
+        XCTAssertEqual(Set(gone.filter { $0.heir == nil }.map(\.url.lastPathComponent)), ["gone.zip", "login.pdf", "tiny.mp4", "api.mp4", "dot.png"])
         XCTAssertFalse(site.requests.contains("/icon.png") || site.requests.contains("/icons/fast.png"), "icons aren't worth asking about")
         XCTAssertNil(progress.problem)
         let (none, nothing, _) = try await finish(finder(site.base.appendingPathComponent("missing")))
@@ -370,6 +371,39 @@ final class FinderTests: XCTestCase {
         XCTAssertEqual(left.first { $0.name.hasPrefix("cat") }?.detail, "1200 × 800")
         XCTAssertEqual(left.first { $0.name == "fish.jpg" }?.picture?.lastPathComponent, "fish-150x150.jpg")
         XCTAssertEqual(left.first { $0.name.hasPrefix("bird") }?.picture?.lastPathComponent, "bird-thumb.jpg")
+    }
+
+    /// Several links lead to the same file, and only one of them stays in the list. Which one and what it says must not depend on who is answered first.
+    func testWhoeverIsAnsweredFirst() async throws {
+        let files = try PageServer(["/app-1.2.dmg": file("application/x-apple-diskimage"), "/marsh.jpg": file("image/jpeg"), "/clip.mp4": file("video/mp4")]), words = "Version 1.2 for Mac"
+        func moved(_ wait: Int, to name: String = "app-1.2.dmg") -> PageServer.Reply { .init(body: Data(), headers: ["Location": "\(files.base)/\(name)"], status: 302, wait: Double(wait) * 0.06) }
+        // Those with a file's name are in the list at once. The others only are when it is clear what they lead to, and then the first on the page stays.
+        for (links, stays) in [(["/latest.dmg", "/download/1"], 0), (["/download/1", "/latest.dmg"], 1), (["/latest.dmg", "/newest.dmg"], 0), (["/download/1", "/download/2"], 0),
+                               (["/download/1", "/latest.dmg", "/download/2", "/newest.dmg"], 1), (["/download/1", "/download/2", "/download/3"], 0), (["/a.jpg", "/b.jpg"], 0)] {
+            for waits in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 3, 0, 2]] {
+                var replies = ["/": html("<title>Clouds</title>" + links.enumerated().map { "<a href='\($1)'>\($0 == 0 ? "Download" : words)</a>" }.joined())]
+                for (link, wait) in zip(links, waits) { replies[link] = moved(wait, to: link.hasSuffix(".jpg") ? "marsh.jpg" : "app-1.2.dmg") }
+                let site = try PageServer(replies), (_, left, gone) = try await finish(finder(site.base.appendingPathComponent("/"))), name = links[stays].contains(".") ? String(links[stays].dropFirst()) : "app-1.2.dmg"
+                XCTAssertEqual(left.map { [$0.url.path, $0.request.url.path, $0.title, $0.name] }, [[links[stays], links[stays], words, name]], "\(links), \(waits)")
+                // What is ticked goes from one to the next, and ends up there.
+                let heirs = Dictionary(uniqueKeysWithValues: gone.map { ($0.id, $0.heir) })
+                XCTAssertTrue(gone.allSatisfy { var id = $0.id; while let next = heirs[id] ?? nil { id = next }; return id == left.first?.id }, "\(links), \(waits): \(heirs)")
+            }
+        }
+        // If the engine has the file for one of its videos, that stands for both of them.
+        for waits in [[0, 1], [1, 0]] {
+            let site = try PageServer(["/": html("<title>Item</title><video src=/latest.mp4></video><video src=/play/1></video>"), "/latest.mp4": moved(waits[0], to: "clip.mp4"), "/play/1": moved(waits[1], to: "clip.mp4")]), urls = ["\(files.base)/clip.mp4", "https://cdn.example/hd.mp4"]
+            let (_, left, _) = try await finish(finder(site.base.appendingPathComponent("/")) { _, _, _ in Self.film("7", "Film", heights: [360, 1080], at: "https://tube.example/7", urls: urls) })
+            XCTAssertEqual(left.map(\.url.absoluteString), ["https://tube.example/7"], "\(waits)")
+        }
+        // What the page names itself stays, and not what an advert does. That one is asked for without the user's login.
+        for waits in [[0, 1], [1, 0]] {
+            let site = try PageServer(["/": html("<title>Clouds</title>"), "/download/1": moved(waits[0]), "/download/2": moved(waits[1])]), page = site.base.appendingPathComponent("/")
+            let leads = [Lead(url: site.base.appendingPathComponent("download/1"), way: .link, text: "Download", page: URL(string: "https://ads.example.net/frame")!), Lead(url: site.base.appendingPathComponent("download/2"), way: .link, text: words)]
+            let (_, left, _) = try await finish(finder(page, leads, visitor: RequestSpec(url: page, cookies: [.init(name: "login", value: "x", domain: "127.0.0.1")])))
+            XCTAssertEqual(left.map { [$0.url.path, $0.request.cookies.first?.name] }, [["/download/2", "login"]], "\(waits)")
+            XCTAssertEqual([site.cookies["/download/1"], site.cookies["/download/2"]], [[""], ["login=x"]])
+        }
     }
 
     func testRiskyAddressesAreListedAndLeftAlone() async throws {

@@ -109,6 +109,8 @@ final class ContentSearch: @unchecked Sendable {
     /// of the most telling way in which it has come.
     private var seen: [String: Int] = [:]
     private var hearsay: [String: Int] = [:]
+    /// How many have been let through, which is the turn of the last one. See `Tip`.
+    private var turns = 0
     /// Playlists of a single quality. They wait here for a moment, because there may be an overview with them in it.
     private var singles: [(Found, Finds.Note)] = []
     /// How often something was done, and how often it will have been in the end.
@@ -600,6 +602,8 @@ final class ContentSearch: @unchecked Sendable {
             if let id = finds.place(of: key) { learn(tip, about: id); return false }
             // What hasn't come to anything gets another chance when it comes in a more telling way.
             guard seen.count + hearsay.count < Most.addresses, !finds.isInner(key), weight > seen[key] ?? -1 else { return false }
+            turns += 1
+            tip.turn = turns
             // Without the user's login, it may not have been there. So if the page names it as well, that counts once more.
             guard isHearsay else { seen[key] = weight; return true }
             guard weight > hearsay[key] ?? -1 else { return false }
@@ -723,6 +727,7 @@ final class ContentSearch: @unchecked Sendable {
         let find = Found(id: 0, kind: verdict.kind, name: verdict.name, title: tip.text, url: tip.url, page: tip.page, size: info?.total ?? tip.size, detail: full.map { "\($0.width) × \($0.height)" } ?? tip.seconds.flatMap(MediaInspector.clock),
                          picture: tip.picture.flatMap { border.isOpen($0) ? $0 : nil }, request: spec(for: tip, led: info?.finalURL))
         var note = Finds.Note(tip: tip, version: version ?? (verdict.kind == .picture ? ContentFinder.version(of: tip.url) : nil))
+        if info == nil { note.tip.turn = 0 } // in the list before anybody has answered
         // A podcast says how long its episodes are, so there is no need to ask about hundreds of them.
         note.isAsked = isAsked || info != nil || tip.size != nil && tip.type != nil
         note.hasTitle = verdict.hasTitle
@@ -895,8 +900,7 @@ final class ContentSearch: @unchecked Sendable {
             case .file(let verdict, let info):
                 if verdict.name != before?.name, finds.notes[id].tip.name == tip.name { finds.note(id) { $0.hasTitle = verdict.hasTitle }; finds.rename(id, verdict.name) }
                 finds.change(id) { $0.kind = verdict.kind; $0.size = info.total ?? $0.size; $0.request = request }
-                let key = ContentFinder.key(info.finalURL)
-                if let other = finds.place(of: key), other != id { finds.join(id, to: other) } else { finds.alias(key, of: id) }
+                finds.arrive(id, at: ContentFinder.key(info.finalURL))
             case .playlist(let answer): finds.giveUp(id); put(.inspect(tip, answer), .playlists)
             case .gone, .page, .refused:
                 guard let spare = finds.fallBack(id) else { if case .refused = outcome { finds.lose(id, isRefused: true) } else { finds.lose(id) }; return }
@@ -967,10 +971,27 @@ final class ContentSearch: @unchecked Sendable {
         var verdict = verdict
         if verdict == nil, case .file(let v, _) = self.verdict(tip, info, type ?? "") { verdict = v }
         guard let verdict else { return }
-        let key = ContentFinder.key(info.finalURL)
-        guard lock.withLock({ if let id = finds.place(of: key) { learn(tip, about: id); return false } else { return true } }) else { return }
+        let key = ContentFinder.key(info.finalURL), own = ContentFinder.key(tip.url)
+        let isKnown = lock.withLock { () -> Bool in
+            guard let id = finds.place(of: key).map({ finds.standing(for: $0) }) else { return false }
+            let its = ContentFinder.key(finds.list[id].url), old = finds.notes[id].tip
+            // Another address leads there as well. If that comes later on the page and was only answered sooner, or if somebody else has named it, this one takes its place.
+            if finds.notes[id].origin == .file, verdict.kind != .picture, its != key, its != own, tip.isForeign == old.isForeign ? tip.turn < old.turn : old.isForeign {
+                let request = spec(for: tip, led: info.finalURL)
+                finds.note(id) { $0.tip = tip; $0.hasTitle = verdict.hasTitle; if old.way == .link { $0.tip.way = .link } }
+                finds.rename(id, verdict.name)
+                finds.change(id) {
+                    ($0.kind, $0.url, $0.page, $0.request) = (verdict.kind, tip.url, tip.page, request)
+                    if let text = tip.text, !ContentFinder.isPhrase(text) || $0.title.map(ContentFinder.isPhrase) ?? true { $0.title = text }
+                }
+                finds.alias(own, of: id)
+            }
+            learn(tip, about: id)
+            return true
+        }
+        if isKnown { return }
         list(tip, verdict, info: info)
-        lock.withLock { if let id = finds.place(of: ContentFinder.key(tip.url)) { finds.alias(key, of: id) } }
+        lock.withLock { if let id = finds.place(of: own) { finds.arrive(id, at: key) } }
     }
 
     // MARK: - Streams
