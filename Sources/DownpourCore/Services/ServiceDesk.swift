@@ -318,11 +318,13 @@ public struct ServiceRefusal: Error, Equatable, Sendable {
 
     init(_ id: ServiceID, _ error: Error) {
         let p = error as? ServiceProblem ?? ServiceProblem(.network), name = id.name
+        // Where Downpour knows more about it than the service says, it has a sentence of its own.
+        let own = p.words.flatMap { $0.hasPrefix(name) ? $0 : nil }
         isAboutAccount = [.key, .premium].contains(p.kind)
         message = switch p.kind {
         case .key: p.words.map { "\(name): \($0)" } ?? "\(name) doesn’t accept this key."
         case .premium: "This \(name) account isn’t premium, or not any more."
-        case .unsupported: "\(name) can’t fetch this."
+        case .unsupported: own ?? "\(name) can’t fetch this."
         case .hostDown: "\(name) can’t reach this site right now."
         case .gone: "\(name) says that the file isn’t there any more."
         case .hostLimit: "\(name) has reached its limit for this site today."

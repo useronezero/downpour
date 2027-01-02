@@ -990,6 +990,34 @@ final class ServiceTests: XCTestCase {
         XCTAssertTrue(desk.questions.last?.body.contains("name=\"file\"; filename=\"Köln.torrent\"") == true)
     }
 
+    /// A collection can have hundreds of folders, and Premiumize has to be asked about each of them. Whatever is left out would be missing without a word.
+    func testALargeTorrentInTheCloud() async throws {
+        func folder(_ content: [String]) -> PreparedServer.Reply { .init(stringLiteral: #"{"status":"success","name":"Rain","parent_id":"p","content":[\#(content.joined(separator: ","))]}"#) }
+        func inner(_ n: Int) -> String { #"{"id":"f\#(n)","name":"Album \#(n)","type":"folder"}"# }
+        func song(_ n: Int) -> String { #"{"id":"i\#(n)","name":"\#(n).mp3","type":"file","size":5,"link":"https://x.com/\#(n)"}"# }
+        let (pm, desk) = try ask(.premiumize, ["GET /transfer/list": [#"{"status":"success","transfers":[{"id":"t1","name":"Rain","status":"finished","folder_id":"f"}]}"#], "GET /folder/list": [folder((0..<250).map(inner))] + (0..<250).map { folder([song($0)]) }])
+        func look() async throws -> [RemoteFile] { files(try await pm.look(atTorrent: "transfer=t1&name=Rain")) }
+        func asked() -> [String?] { desk.questions.filter { $0.path == "/folder/list" }.map { $0.asked["id"] } }
+        let all = try await look()
+        XCTAssertEqual(all.count, 250); XCTAssertEqual(Set(all.map(\.id)).count, 250)
+        XCTAssertEqual(asked().count, 251)
+        // One that leads back to where it came from.
+        desk.prepare("GET /folder/list", folder([inner(1), song(1)]), folder([#"{"id":"f","name":"Rain","type":"folder"}"#, inner(1), song(2)]))
+        let round = try await look()
+        XCTAssertEqual(round.map(\.id).sorted(), ["i1", "i2"])
+        XCTAssertEqual(asked().dropFirst(251), ["f", "f1"])
+        // So many questions can be too many at once. Then it goes on where it was, because from the beginning it would be too many again.
+        desk.prepare("GET /folder/list", folder([inner(1), inner(2)]), folder([song(1)]), .init(429, #"{"status":"error","code":"rate_limit_reached","message":"Slow down."}"#, ["Retry-After": "2"]), folder([song(2)]))
+        let slow = try await look()
+        XCTAssertEqual(slow.map(\.id).sorted(), ["i1", "i2"])
+        XCTAssertEqual(asked().dropFirst(253), ["f", "f2", "f1", "f1"])
+        // There has to be an end to it. Then none of it is better than a part that looks like all.
+        var strict = Premiumize(ServiceLine(.premiumize, key: "my-key", base: desk.base)); strict.most = 20
+        desk.prepare("GET /folder/list", folder((0..<30).map(inner) + [song(1)]))
+        let many = await problem { try await strict.look(atTorrent: "transfer=t1&name=Rain") }
+        XCTAssertEqual(many?.kind, .unsupported)
+    }
+
     /// When the user says no to a torrent, it goes away again. Nothing else ever does, and least of all what the user had there before.
     func testRemovingTorrents() async throws {
         let now = Int(Date().timeIntervalSince1970), long = now - 86400, iso: (Int) -> String = { ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: Double($0))) }

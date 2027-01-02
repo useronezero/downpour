@@ -7,6 +7,8 @@ struct Premiumize: LinkService {
     private let line: ServiceLine
     /// Seconds between two questions about the same thing, as in its own advice to others.
     var pace = 10.0
+    /// How many folders a torrent can have. Each of them is a question, and something could lead in a circle.
+    var most = 5000
     init(_ line: ServiceLine) { self.line = line }
 
     /// It has no names for its users, only numbers.
@@ -117,10 +119,11 @@ struct Premiumize: LinkService {
     /// - Parameter name: what the transfer is called. The folder should have the same name, because it was made for it. If it has something
     ///   with that name in it instead, it is one that the user keeps many things in, and the others are none of our business.
     private func files(in folder: String, of name: String?, _ ticket: ServiceTicket) async throws -> [RemoteFile] {
-        var files: [RemoteFile] = [], open = [(number: folder, path: "")], isFirst = true, room = 200
-        while let next = open.popLast(), room > 0 {
-            room -= 1
-            let a = try await ask("GET", "/folder/list", query: ["id": next.number])
+        var files: [RemoteFile] = [], open = [(number: folder, path: "")], isFirst = true, known: Set = [folder]
+        while let next = open.popLast() {
+            // Some of the files would look like all of them.
+            guard known.count <= most else { throw ServiceProblem(.unsupported, "Premiumize has this torrent, but with more folders than Downpour can list.") }
+            let a = try await list(next.number)
             var content = a["content"].list
             if isFirst, let name, a["name"].text != name {
                 if let own = content.first(where: { $0["name"].text == name }) {
@@ -130,10 +133,17 @@ struct Premiumize: LinkService {
             isFirst = false
             for item in content {
                 guard let number = item["id"].text else { continue }
-                if item["type"].text == "folder" { open.append((number, next.path + "/" + (item["name"].text ?? ""))) } else { files.append(file(item, number, next.path, ticket)) }
+                if item["type"].text != "folder" { files.append(file(item, number, next.path, ticket)) } else if known.insert(number).inserted { open.append((number, next.path + "/" + (item["name"].text ?? ""))) }
             }
         }
         return RemoteFile.inFolder(Loose(name).title, files.sorted { $0.path < $1.path })
+    }
+    /// If that is too many questions in a short time, it goes on here after a break. From the beginning, it would be too many again.
+    private func list(_ folder: String) async throws -> Loose {
+        for _ in 0..<10 {
+            do { return try await ask("GET", "/folder/list", query: ["id": folder]) } catch let problem as ServiceProblem where problem.kind == .tooFast { try await Task.sleep(for: .seconds(problem.pause ?? 60)) }
+        }
+        throw ServiceProblem(.tooFast, pause: 600)
     }
 
     func address(of file: RemoteFile) async throws -> DirectAddress {
