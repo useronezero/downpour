@@ -400,6 +400,51 @@ final class CenterTests: XCTestCase {
         XCTAssertEqual(notes, [note(d)], "it may still be wanted")
     }
 
+    /// Somebody tidies up in Finder while large files are still arriving.
+    func testTidyingUpWhileItArrives() async throws {
+        let server = try MiniServer(size: 6_000_000), fm = FileManager.default, c = center()
+        server.speed = 100_000
+        c.settings.connections = 4
+        func place(_ path: String) -> URL { home.appendingPathComponent(path) }
+        func begin(_ folder: String) -> Download { let d = c.add(.init(request: RequestSpec(url: server.url), folder: place(folder))); c.begin(d); return d }
+        func isOver(_ d: Download) -> Bool { if d.status == .failed { return true }; return d.status == .finished && d.record.ready == nil }
+        let renamed = begin("Films"), sorted = begin("Inbox"), chosen = begin("Temporary"), thrown = begin("Rubbish"), deleted = begin("Old"), part = thrown.record.part
+        c.move(chosen, to: place("Archive"))
+        try await wait { [renamed, sorted, chosen, thrown, deleted].allSatisfy { self.noted($0) > 300_000 } }
+        for folder in [".Trash", "Sorted"] { try fm.createDirectory(at: place(folder), withIntermediateDirectories: false) }
+        try fm.moveItem(at: place("Films"), to: place("Movies")); try fm.moveItem(at: place("Temporary"), to: place("Later"))
+        try fm.moveItem(at: part, to: place(".Trash/" + part.lastPathComponent)); try fm.removeItem(at: deleted.record.part)
+
+        // Nobody has to wait for the end to learn that it was in vain.
+        try await wait(12, "a word about those that are gone") { [thrown, deleted].allSatisfy { $0.status == .failed } }
+        XCTAssertTrue(thrown.record.error?.message.contains("“\(part.lastPathComponent)” isn’t in “Rubbish” any more") == true, thrown.record.error?.message ?? "-")
+        XCTAssertTrue(deleted.record.error?.message.contains("was deleted") == true, deleted.record.error?.message ?? "-")
+        XCTAssertGreaterThan(thrown.received, 300_000); XCTAssertEqual(deleted.received, 0); XCTAssertEqual(noted(deleted), 0)
+        // The others go on, and the list knows where. That is good for a pause as well, and after a restart.
+        try await wait(12, "the list to know") { renamed.record.folder.lastPathComponent == "Movies" && chosen.record.part.path.contains("/Later/") }
+        XCTAssertTrue(renamed.record.part.path.contains("/Movies/")); XCTAssertTrue(renamed.isRunning); XCTAssertTrue(chosen.isRunning)
+        XCTAssertEqual(chosen.record.folder.lastPathComponent, "Archive", "that is where it was to go")
+        c.pause(renamed)
+        try await wait { renamed.live.phase == .stopped }
+        c.begin(renamed)
+        // And one in the last moment.
+        try fm.moveItem(at: sorted.record.part, to: place("Sorted/" + sorted.record.part.lastPathComponent))
+        server.speed = 0
+        try await wait(30, "the end") { [renamed, sorted, chosen].allSatisfy(isOver) }
+        for (d, folder) in [(renamed, "Movies"), (sorted, "Sorted"), (chosen, "Archive")] {
+            XCTAssertEqual(d.record.file.deletingLastPathComponent().lastPathComponent, folder, d.record.error?.message ?? "")
+            XCTAssertEqual(try? Data(contentsOf: place(folder + "/" + d.record.name)), server.body, folder)
+        }
+        XCTAssertFalse(["Films", "Temporary"].contains { fm.fileExists(atPath: place($0).path) }, "the old folder is back")
+
+        // What was thrown away by mistake goes on once it is back. What is gone begins again.
+        try fm.moveItem(at: place(".Trash/" + part.lastPathComponent), to: part)
+        XCTAssertGreaterThan(noted(thrown), 300_000)
+        for d in [thrown, deleted] { c.begin(d) }
+        try await wait { [thrown, deleted].allSatisfy(isOver) }
+        for d in [thrown, deleted] { XCTAssertEqual(try Data(contentsOf: d.record.file), server.body) }
+    }
+
     /// What has arrived of each file is noted down in a place of its own, with the address, which can have a secret in it.
     private var notes: Set<String> { Set((try? FileManager.default.contentsOfDirectory(atPath: home.appendingPathComponent("support/State").path)) ?? []) }
     private func note(_ d: Download) -> String { d.id.uuidString + ".json" }

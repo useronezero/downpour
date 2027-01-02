@@ -501,6 +501,14 @@ const tests = {
     s.options.asked = () => { if (!n++) s.replace(7 * MB); };
     same(await run('ftpnew', [s.url + '/f.bin']), s.sha());
   },
+  async 'FTP: somebody tidies up while it downloads'() {
+    // One folder gets another name, and a file is deleted. The first one goes on where it is, and of the other one, nobody fetches the rest.
+    const at = f => path.join(dir, f); for (const f of ['ftptidy', 'ftprubbish']) fs.mkdirSync(at(f));
+    const s = await serveFTP({ size: 12 * MB, perConn: 0.5 * MB }), t = await serveFTP({ size: 48 * MB, perConn: 0.5 * MB }), a = run('ftptidy/f', [s.url + '/f.bin']), b = run('ftprubbish/f', [t.url + '/f.bin']);
+    await until(() => s.stats.sent > 2 * MB && t.stats.sent > 2 * MB && fs.existsSync(at('ftprubbish/f.state')));
+    fs.renameSync(at('ftptidy'), at('ftptidied')); fs.mkdirSync(at('ftptidy')); fs.rmSync(at('ftprubbish/f.part')); // where the finished one is put in the end
+    same(await a, s.sha()); const r = await b; check(r.result.includes('partDeleted') && t.stats.sent < 40 * MB, `${r.result} after ${t.stats.sent}`); check(!fs.existsSync(at('ftprubbish/f.state')), 'it is still noted down');
+  },
   async 'FTP: everybody is cut off at once'() {
     const s = await serveFTP({ size: 24 * MB, perConn: 1 * MB }), job = run('ftpcut', [s.url + '/f.bin']);
     await until(() => s.stats.sent > 6 * MB); s.cut(); s.stats.peak = 0;

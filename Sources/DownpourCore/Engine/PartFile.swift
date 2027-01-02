@@ -10,6 +10,8 @@ final class PartFile {
     let url: URL
     private let fd: Int32
     private var disk: dev_t = 0, size: Int64 = 0, reservation: Reservation?
+    /// Whether this disk says how many names a file has. A few odd ones always say none.
+    private let countsNames: Bool
     /// Whether it can have parts that nobody has written yet, without anything having to be there instead.
     let hasGaps: Bool
 
@@ -21,9 +23,10 @@ final class PartFile {
         fd = open(url.path, O_RDWR | O_CREAT | O_CLOEXEC, 0o644)
         guard fd >= 0 else { throw DownloadError.cannotWrite(String(cString: strerror(errno))) }
 
-        guard let size else { return }
         var info = stat()
         fstat(fd, &info)
+        countsNames = info.st_nlink > 0
+        guard let size else { return }
         disk = info.st_dev
         self.size = size
         // These disks can't have it, however much room there is. That would only show after 4 GB, because the file doesn't get its length now.
@@ -58,6 +61,23 @@ final class PartFile {
     }
 
     deinit { close(fd) }
+
+    enum Place: Equatable { case at(URL), inTrash, deleted }
+    /// Where it is by now. Somebody can rename its folder while it is being written, move it or throw it away. Whoever is writing doesn't notice any of
+    /// that.
+    /// - Parameter last: where it was before.
+    func place(after last: URL) -> Place {
+        var mine = stat(), path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        func isMine(_ path: String) -> Bool { var there = stat(); return stat(path, &there) == 0 && there.st_ino == mine.st_ino && there.st_dev == mine.st_dev }
+        // A disk that has gone knows nothing any more.
+        guard fstat(fd, &mine) == 0 else { return .at(last) }
+        if countsNames, mine.st_nlink == 0 { return .deleted }
+        guard !isMine(last.path), fcntl(fd, F_GETPATH, &path) == 0 else { return .at(last) }
+        let now = path.withUnsafeBytes { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        // Nobody may look in there, not even for a file of their own.
+        if now.contains("/.Trash/") || now.contains("/.Trashes/") { return .inTrash }
+        return .at(isMine(now) ? URL(fileURLWithPath: now, isDirectory: false) : last)
+    }
 
     /// Each disk has its own, so that one that doesn't answer any more only keeps those waiting that need it.
     private static let turns = OSAllocatedUnfairLock(uncheckedState: [dev_t: NSLock]())

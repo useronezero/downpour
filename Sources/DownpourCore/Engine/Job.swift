@@ -50,6 +50,8 @@ public struct JobSnapshot: Equatable, Sendable {
     public var isBusy = false
     /// What the user should know about the result, in a sentence.
     public var note: String?
+    /// Where the unfinished file is by now, if people can move it.
+    public var part: URL?
     /// A link service is still busy with it. The progress is that of the service, and nothing arrives here yet.
     public var isElsewhere = false
     /// How fast it gets it, if it says so.
@@ -175,6 +177,9 @@ public struct EngineOptions: Sendable {
     public var largestRequest: Int64?
     /// The address has something in it that is worth more than the file. What is written down about an unfinished download leaves that out.
     public var isSecret = false
+    /// It is a file of its own in the list, and people can see it while it arrives. So they can rename its folder, move it or throw it away. And what is
+    /// noted down about it stays until the list has been saved, which knows better then.
+    public var isListed = false
     /// The server is known to give out parts of a file. So if it turns down a request, that isn't what it doesn't understand.
     public var knowsRanges = false
     /// Whether the engine may make connections of its own, where it can.

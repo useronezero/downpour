@@ -477,10 +477,11 @@ public final class DownloadCenter {
         options.ignoresDates = d.record.ignoresDates
         // Videos and link services have other addresses to try, and a new link may be a wrong one.
         options.hasWorked = d.record.source == nil && d.record.previousRequest == nil && (d.record.version != nil || d.record.received > 0)
+        options.isListed = d.record.source == nil
         // In a queue, the others would have to wait for it, and it gets another turn anyway.
         options.patience = d.record.inQueue ? 180 : 3600
         let limiters = [limiter, d.limiter]
-        if let lost = lostPart(of: d) { return failed(d, .partGone(file: lost.lastPathComponent, folder: FileManager.default.displayName(atPath: lost.deletingLastPathComponent().path))) }
+        if let lost = lostPart(of: d) { return failed(d, .partGone(lost)) }
         do {
             try FileManager.default.createDirectory(at: d.record.part.deletingLastPathComponent(), withIntermediateDirectories: true)
         } catch {
@@ -821,6 +822,7 @@ public final class DownloadCenter {
         if let s = d.job?.snapshot(), s.received > 0 || d.record.received == 0 { count(s, for: d); absorb(s, into: d) }
         d.job = nil
         d.record.error = error
+        if case .partDeleted = error { d.record.received = 0 }
         // It is so large that nothing of it has arrived, not even how large it is.
         if case .diskFull(let needed) = error, needed > 0, d.record.source == nil, d.record.total == nil, d.record.received == 0 { d.record.total = needed }
         dirty = true
@@ -888,6 +890,15 @@ public final class DownloadCenter {
         // That it can't go on later is only certain once something arrives.
         if let r = s.resumable, r != d.record.resumable, r || s.phase == .downloading { d.record.resumable = r }
         if let note = s.note, note != d.record.note { d.record.note = note }
+        if let part = s.part, part != d.record.part { follow(d, to: part) }
+    }
+
+    /// Somebody has renamed the folder of a file that is still arriving, or has moved it. Then the finished one belongs there as well, unless it was to go
+    /// somewhere else anyway.
+    private func follow(_ d: Download, to part: URL) {
+        if d.record.folder.path == d.record.part.deletingLastPathComponent().path { d.record.folder = part.deletingLastPathComponent() }
+        d.record.part = part
+        dirty = true
     }
 
     public func pause(_ d: Download) { pause([d]) }

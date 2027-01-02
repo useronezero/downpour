@@ -18,6 +18,7 @@ func flag(_ name: String) -> Bool {
 }
 
 var options = EngineOptions()
+options.isListed = true
 if let n = option("-n").flatMap(Int.init) { options.connections = n }
 if let n = option("--stall").flatMap(Double.init) { options.stallTimeout = n }
 if let n = option("--pause").flatMap(Double.init) { options.longestPause = n }

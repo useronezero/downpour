@@ -7,7 +7,8 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
     public var onEvent: ((JobEvent) -> Void)?
 
     private let spec: RequestSpec
-    private let part: URL
+    /// Only the thread in charge changes it, with the `lock`.
+    private var part: URL
     private let state: URL
     private let options: EngineOptions
     private let limiters: [RateLimiter]
@@ -86,6 +87,7 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
             s.received = map?.received ?? streamed
             s.total = map?.total
             s.resumable = map != nil && canResume
+            if options.isListed { s.part = part }
             meter.sample(s.received)
             s.speed = phase == .downloading ? meter.rate : 0
             s.connections = workers.map { ConnectionInfo(id: $0.id, received: $0.bytes, speed: $0.meter.rate, status: $0.bytes > 0 ? .receiving : .connecting) }
@@ -138,8 +140,24 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
                 // One after the other, as servers tend to dislike a crowd at the door.
                 Thread.sleep(forTimeInterval: 0.03)
             }
-            if lock.withLock({ monotonicNow() - lastSave > 2 }) { save() }
+            if lock.withLock({ monotonicNow() - lastSave > 2 }) { save(); if let why = follow() { return end(.failed(why)) } }
         }
+    }
+
+    /// Goes on with the file where it is by now, if somebody has renamed its folder or moved it.
+    /// - Returns: what to say if it is gone.
+    private func follow() -> DownloadError? {
+        guard options.isListed, let file = lock.withLock({ file }) else { return nil }
+        let place = file.place(after: part)
+        if case .at(let url) = place { lock.withLock { part = url }; return nil }
+        lock.withLock { workers.forEach { $0.isCancelled = true } }
+        while lock.withLock({ !workers.isEmpty }) { Thread.sleep(forTimeInterval: 0.02) }
+        // Out of the Trash it can be put back, and then it goes on.
+        if place == .inTrash, lock.withLock({ canResume && map != nil }) { return .partGone(part) }
+        // Nothing of what was noted down is true any more.
+        lock.withLock { (map, streamed) = (nil, 0) }
+        try? FileManager.default.removeItem(at: state)
+        return .partDeleted(file: part.lastPathComponent)
     }
 
     /// Waits before another try, longer and longer. Without a network, only until there is one again, and that isn't the server's fault.
@@ -160,6 +178,7 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
             target?.truncate(to: size)
             if target?.barrier() == false { last = .failed(.cannotWrite(String(cString: strerror(EIO)))) }
         }
+        if let why = follow(), last == .finished { last = .failed(why) }
         // A disk that takes nothing any more may not have what it got just before that either.
         if case .failed(.cannotWrite) = last {} else if last != .finished { save() }
         let waiting: [() -> Void] = lock.withLock {

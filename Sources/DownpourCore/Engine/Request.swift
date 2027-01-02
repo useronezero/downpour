@@ -204,6 +204,8 @@ public enum DownloadError: Error, Equatable, Codable, Sendable {
     case passwordRequired
     /// The unfinished file isn't where it was. Somebody has renamed or moved its folder, or has thrown it away.
     case partGone(file: String, folder: String)
+    /// The same, but there is nothing that could be put back, or the server doesn't let anybody go on with it.
+    case partDeleted(file: String)
     /// Instead of the file: that somebody has to sign in first, or that it isn't there any more. Many servers send that as if all were well.
     case sentPage
 
@@ -231,12 +233,15 @@ public enum DownloadError: Error, Equatable, Codable, Sendable {
         case .unsupported(let why), .service(let why): return why
         case .passwordRequired: return "This file has a password."
         case .partGone(let file, let folder): return "“\(file)” isn’t in “\(folder)” any more. Put it back and try again, or start over."
+        case .partDeleted(let file): return "“\(file)” was deleted, so this download has to start over."
         case .sentPage: return "The server sent a web page instead of the file."
         }
     }
 
     /// For a video whose key everybody gets, but not this one.
     static let wrongKey = unsupported("The key that this site gives out doesn’t fit the video. Play it in the browser, and try again from there.")
+
+    static func partGone(_ part: URL) -> DownloadError { .partGone(file: part.lastPathComponent, folder: FileManager.default.displayName(atPath: part.deletingLastPathComponent().path)) }
 
     /// The same link will never work, but a new link to the same file would.
     public var needsFreshLink: Bool { if case .linkExpired = self { return true } else { return self == .differentFile } }
