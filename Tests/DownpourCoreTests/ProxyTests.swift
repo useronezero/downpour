@@ -49,6 +49,15 @@ final class ProxyTests: XCTestCase {
         XCTAssertEqual(server.log.count, before)
     }
 
+    /// The engine finds these by itself.
+    func testProxiesThatTheEngineGoesBy() {
+        func all(_ environment: [String: String], _ settings: [String: Any]?) -> [String] { ProxySettings.withoutBeingTold(environment, settings).map(\.address).sorted() }
+        XCTAssertEqual(all([:], ["HTTPEnable": 1, "HTTPProxy": "127.0.0.1", "HTTPPort": 7890, "HTTPSEnable": 1, "HTTPSProxy": "localhost", "HTTPSPort": 7891]), ["http://127.0.0.1:7890", "http://localhost:7891"])
+        XCTAssertEqual(all([:], ["HTTPEnable": 0, "HTTPProxy": "127.0.0.1", "HTTPPort": 7890, "HTTPSEnable": 1, "HTTPSProxy": "::1"]), ["http://::1:80"])
+        XCTAssertEqual(all(["https_proxy": "http://127.0.0.1:7892", "ALL_PROXY": "socks5://127.0.0.1:7893", "no_proxy": "localhost", "http_proxy": ""], nil), ["http://127.0.0.1:7892", "socks5h://127.0.0.1:7893"])
+        XCTAssertEqual(all([:], [:]) + all([:], nil), [])
+    }
+
     /// Whoever has the address of one copies all of it.
     func testAWholeAddressWhereOnlyTheNameBelongs() throws {
         let before = ProxySettings(kind: .http, host: "old.example", port: 8080)

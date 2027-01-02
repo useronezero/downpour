@@ -30,7 +30,7 @@ async function world(name, answer, o = {}) {
   await new Promise(f => server.listen(0, '127.0.0.1', f));
   const url = `http://127.0.0.1:${server.address().port}`, tool = path.join(home, 'Tools/yt-dlp/yt-dlp_macos');
   const w = { url, home, calls, asked, peak: () => peak, close: () => { server.closeAllConnections(); server.close(); }, tool: engine(url),
-    run: async (args, env = {}) => { try { return (await sh(cli, [o.page ?? page, '--page', ...args], { timeout: 50000, env: { ...process.env, DOWNPOUR_HOME: home, DOWNPOUR_NO_TOOLS: '1', DOWNPOUR_ENGINE: path.join(home, 'engine'), DOWNPOUR_FENCE_ALSO: path.dirname(path.dirname(fs.realpathSync(process.execPath))), ...env } })).stdout.trim(); } catch (e) { return (e.stdout ?? '').trim() || String(e) + e.signal + e.code + (e.stderr ?? "").slice(0, 900); } } };
+    run: async (args, env = {}) => { try { return (await sh(cli, [o.page ?? page, '--page', ...args], { timeout: 50000, env: { ...process.env, DOWNPOUR_HOME: home, DOWNPOUR_NO_TOOLS: '1', DOWNPOUR_ENGINE: path.join(home, 'engine'), DOWNPOUR_FENCE_ALSO: path.dirname(path.dirname(fs.realpathSync(process.execPath))), DOWNPOUR_FENCE_PORT: String(server.address().port), ...env } })).stdout.trim(); } catch (e) { return (e.stdout ?? '').trim() || String(e) + e.signal + e.code + (e.stderr ?? "").slice(0, 900); } } };
   if (!o.isBare) { fs.mkdirSync(path.dirname(tool), { recursive: true }); fs.writeFileSync(tool, w.tool, { mode: 0o755 }); fs.mkdirSync(path.join(home, 'engine')); fs.writeFileSync(path.join(home, 'engine/qjs'), '', { mode: 0o755 }); }
   return w;
 }

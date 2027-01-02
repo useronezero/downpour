@@ -406,6 +406,25 @@ final class StreamTests: XCTestCase {
         XCTAssertLessThan(asked, 4)
     }
 
+    /// The engine goes wherever a website leads it. Programs on this Mac are none of that one's business, except for a proxy.
+    func testWebsitesDontGetAtThisMacThroughTheEngine() async throws {
+        let program = try PageServer([:]), proxy = try PageServer([:]), ports = [program, proxy].map { $0.base.port! }, hosts = ["127.0.0.1", "localhost", "0.0.0.0", "::ffff:127.0.0.1"]
+        try pretend("for a in \(hosts.joined(separator: " ")); do for p in \(ports[0]) \(ports[1]); do if (exec 3<>/dev/tcp/$a/$p) 2>/dev/null; then echo \"$a $p\"; fi; done; done")
+        func reached(from page: URL, by proxy: ProxySettings? = nil) async throws -> [String] {
+            String(decoding: try await EngineRoom.run(page, as: nil, [], proxy: proxy).output, as: UTF8.self).split(separator: "\n").map(String.init)
+        }
+        func all(_ port: Int) -> [String] { hosts.map { "\($0) \(port)" } }
+        let away = try await reached(from: page), here = try await reached(from: program.base)
+        XCTAssertEqual(away, [])
+        XCTAssertEqual(Set(here), Set(ports.flatMap(all)), "a page on this Mac may")
+        for host in ["127.0.0.1", "localhost"] {
+            let way = try await reached(from: page, by: ProxySettings(kind: .http, host: host, port: ports[1]))
+            XCTAssertEqual(way, all(ports[1]), host)
+        }
+        let other = try await reached(from: page, by: ProxySettings(kind: .socks, host: "192.0.2.1", port: ports[1]))
+        XCTAssertEqual(other, [], "a proxy on another computer")
+    }
+
     /// For a photo, the engine has nothing but an error. The videos in the same post are there all the same.
     func testAPostWithPhotosInIt() async throws {
         let who = RequestSpec(url: page, cookies: [.init(name: "login", value: "x", domain: "site.example")]), error = "echo 'ERROR: [Instagram] C1: No video formats found!' >&2\nexit 1"

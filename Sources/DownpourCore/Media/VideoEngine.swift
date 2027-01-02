@@ -271,6 +271,12 @@ actor EngineRoom {
         var way = proxy ?? .system
         if way == nil { way = await .fromFile(for: page) }
         if let way { arguments += ["--proxy", way.address] }
+        // A page that is on this Mac itself may go wherever it wants here. To all the others, only a proxy is open.
+        var doors: [Int]?
+        if !ContentFinder.isThisMac(page.host ?? "") {
+            doors = []
+            for proxy in way.map({ [$0] }) ?? ProxySettings.withoutBeingTold() where (1...65_535).contains(proxy.port) { if await ContentFinder.leadsHere(proxy.host) { doors?.append(proxy.port) } }
+        }
         if let visitor, !visitor.cookies.isEmpty {
             let jar = desk.appendingPathComponent("cookies")
             guard fm.createFile(atPath: jar.path, contents: Data(cookieFile(visitor.cookies).utf8), attributes: [.posixPermissions: 0o600]) else { throw DownloadError.cannotWrite("the disk may be full") }
@@ -279,15 +285,16 @@ actor EngineRoom {
         }
         // Everybody on this Mac can see what programs are started with, so the address is given to it to read.
         arguments += ["--batch-file", "-"]
-        let program = real(Tool.managedTool), fence = fence(work: work, desk: desk, cache: cache)
+        let program = real(Tool.managedTool), fence = fence(work: work, desk: desk, cache: cache, doors: doors)
         return try await Tool.run(URL(fileURLWithPath: fence.first ?? program), (fence.isEmpty ? [] : fence.dropFirst() + [program]) + arguments, input: Data((page.absoluteString + "\n").utf8),
                                   environment: ["TMPDIR": desk.path + "/"], deadline: deadline, onLine: onLine)
     }
 
     /// yt-dlp reads whatever a website sends, and runs some of it. So macOS keeps it away from everything that is the
     /// user's: it can't read their files or the clipboard, only write where it is told to, and start nothing but its own helpers. Nor can it
-    /// get macOS or another app to do any of that.
-    private static func fence(work: URL?, desk: URL, cache: URL) -> [String] {
+    /// get macOS or another app to do any of that, or talk to programs on this Mac.
+    /// - Parameter doors: the ports on this Mac that are open to it all the same. Nil stands for all of them.
+    private static func fence(work: URL?, desk: URL, cache: URL, doors: [Int]?) -> [String] {
         let guardian = "/usr/bin/sandbox-exec"
         guard FileManager.default.isExecutableFile(atPath: guardian) else { return [] }
         let helpers = [solver, Tool.find("ffmpeg"), Tool.find("ffprobe")].compactMap { $0.map(real) }
@@ -308,8 +315,10 @@ actor EngineRoom {
         var values = ["HOME": NSHomeDirectory(), "TOOLS": real(Tool.folder), "DESK": real(desk), "CACHE": real(cache)]
         if let work { values["WORK"] = real(work); rules += "\n(allow file-read-data file-write* (subpath (param \"WORK\")))" }
         for (i, path) in helpers.enumerated() { values["HELPER\(i)"] = path; rules += "\n(allow process-exec* file-read-data (literal (param \"HELPER\(i)\")))" }
+        if let doors { rules += "\n(deny network-outbound (remote ip \"localhost:*\"))" + doors.map { "\n(allow network-outbound (remote ip \"localhost:\($0)\"))" }.joined() }
         #if DEBUG
-        // The tests have a stand-in for yt-dlp, which is a script.
+        // The tests have a stand-in for yt-dlp, which is a script and may ask a server of theirs.
+        if let door = ProcessInfo.processInfo.environment["DOWNPOUR_FENCE_PORT"] { rules += "\n(allow network-outbound (remote ip \"localhost:\(door)\"))" }
         if let test = ProcessInfo.processInfo.environment["DOWNPOUR_FENCE_ALSO"] { values["TEST"] = real(URL(fileURLWithPath: test)); rules += "\n(allow process-exec* file-read-data (subpath (param \"TEST\")))" }
         #endif
         return [guardian] + values.flatMap { ["-D", "\($0)=\($1)"] } + ["-p", rules]
@@ -367,6 +376,15 @@ extension ProxySettings {
         guard let all = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any], (all[kCFNetworkProxiesSOCKSEnable as String] as? NSNumber)?.boolValue == true,
               let host = all[kCFNetworkProxiesSOCKSProxy as String] as? String, !host.isEmpty else { return nil }
         return ProxySettings(kind: .socks, host: host, port: (all[kCFNetworkProxiesSOCKSPort as String] as? NSNumber)?.intValue ?? 1080)
+    }
+
+    /// The ones that Python goes by when it isn't told about any: those in the environment, or in the Mac's settings.
+    static func withoutBeingTold(_ environment: [String: String] = ProcessInfo.processInfo.environment, _ settings: [String: Any]? = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any]) -> [ProxySettings] {
+        environment.filter { ["http_proxy", "https_proxy", "all_proxy"].contains($0.key.lowercased()) && !$0.value.isEmpty }.values.map { var p = ProxySettings(kind: .http, host: "", port: 80); p.understand($0); return p }
+            + ["HTTP", "HTTPS"].compactMap { kind in
+                guard (settings?[kind + "Enable"] as? NSNumber)?.boolValue == true, let host = settings?[kind + "Proxy"] as? String, !host.isEmpty else { return nil }
+                return ProxySettings(kind: .http, host: host, port: (settings?[kind + "Port"] as? NSNumber)?.intValue ?? 80)
+            }
     }
 
     /// In companies and universities, and with some apps that are proxies themselves, the Mac's settings only name a file that says which proxy is for which address. Python

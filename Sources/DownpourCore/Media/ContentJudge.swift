@@ -1,4 +1,5 @@
 import Foundation
+import SystemConfiguration
 
 /// What can be told about an address without asking anybody, and what the little that a server says about a file means.
 /// The search in ContentFinder.swift goes by this.
@@ -583,13 +584,8 @@ extension ContentFinder {
 
     /// Whether a host is this Mac or something in the user's own network, going by its name or number alone.
     static func isLocal(_ host: String) -> Bool {
-        var host = host.lowercased()
-        while host.hasSuffix(".") { host.removeLast() }
-        if let percent = host.firstIndex(of: "%") { host = String(host[..<percent]) }
-        var four = in_addr(), six = in6_addr()
-        if inet_pton(AF_INET6, host, &six) == 1 { return isLocal(withUnsafeBytes(of: &six) { Array($0) }) }
-        // Also takes the odd spellings, such as "127.1" and "2130706433".
-        if inet_aton(host, &four) == 1 { return isLocal(withUnsafeBytes(of: &four) { Array($0) }) }
+        let host = plain(host)
+        if let number = number(host) { return isLocal(number) }
         // Names on the internet have a dot in them.
         return !host.contains(".") || [".localhost", ".local", ".localdomain", ".internal", ".intranet", ".lan", ".home", ".corp", ".private", ".home.arpa"].contains { host.hasSuffix($0) }
     }
@@ -622,6 +618,36 @@ extension ContentFinder {
     static func leadsNowhere(_ host: String) async -> Bool {
         let all = await addresses(of: host)
         return !all.isEmpty && all.allSatisfy { $0.allSatisfy { $0 == 0 } }
+    }
+
+    /// Whether a host is this very Mac, going by its name or number alone as well.
+    static func isThisMac(_ host: String) -> Bool {
+        let host = plain(host)
+        if let number = number(host) { return isThisMac(number) }
+        return host == "localhost" || host.hasSuffix(".localhost") || host == (SCDynamicStoreCopyLocalHostName(nil) as String?).map { $0.lowercased() + ".local" }
+    }
+    private static func isThisMac(_ b: [UInt8]) -> Bool {
+        // IPv4 in disguise.
+        if b.count == 16, b[..<10].allSatisfy({ $0 == 0 }), b[10] == 0xFF, b[11] == 0xFF { return isThisMac(Array(b[12...])) }
+        if b.allSatisfy({ $0 == 0 }) || (b.count == 4 ? b[0] == 127 : b.dropLast().allSatisfy { $0 == 0 } && b[15] == 1) { return true }
+        return SocketAddress.ofThisMac.contains { _, own in own.bytes.dropFirst(b.count == 4 ? 4 : 8).prefix(b.count) == b[...] && own.family == (b.count == 4 ? AF_INET : AF_INET6) }
+    }
+    /// The same for what a name stands for.
+    static func leadsHere(_ name: String) async -> Bool {
+        let host = name.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        return if isThisMac(host) { true } else { await addresses(of: host).contains(where: isThisMac) }
+    }
+
+    private static func plain(_ host: String) -> String {
+        var host = host.lowercased()
+        while host.hasSuffix(".") { host.removeLast() }
+        return String(host.prefix { $0 != "%" })
+    }
+    /// The 4 or 16 bytes of an address. Also takes the odd spellings, such as "127.1" and "2130706433".
+    private static func number(_ host: String) -> [UInt8]? {
+        var four = in_addr(), six = in6_addr()
+        if inet_pton(AF_INET6, host, &six) == 1 { return withUnsafeBytes(of: &six) { Array($0) } }
+        return inet_aton(host, &four) == 1 ? withUnsafeBytes(of: &four) { Array($0) } : nil
     }
 
     private static func addresses(of host: String) async -> [[UInt8]] {
