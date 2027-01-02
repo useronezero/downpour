@@ -106,7 +106,8 @@ public enum MediaInspector {
         if sample.isLive { throw DownloadError.unsupported("This is a live stream. Only finished videos can be downloaded.") }
 
         var choices: [MediaChoice] = []
-        for v in bestPerHeight(list.variants.filter { !$0.isAudioOnly }) {
+        let videos = bestPerHeight(list.variants.filter { !$0.isAudioOnly })
+        for v in videos {
             choices.append(MediaChoice(id: v.url.absoluteString, label: label(height: v.height, width: v.width, fps: v.frameRate) ?? "Video", detail: clock(sample.duration),
                                        size: v.bandwidth > 0 ? Int64(checked: Double(v.bandwidth) / 8 * sample.duration) : nil, ext: "mp4",
                                        source: .hls(playlist: v.url, audio: list.audioTrack(for: v)), url: base))
@@ -117,7 +118,8 @@ public enum MediaInspector {
         // Words and small pictures have playlists of their own.
         let others = text.split(whereSeparator: \.isNewline).filter { $0.hasPrefix("#EXT-X-MEDIA:") || $0.hasPrefix("#EXT-X-I-FRAME-STREAM-INF:") }.prefix(1000)
             .compactMap { HLSPlaylist.attributes(String($0.drop { $0 != ":" }.dropFirst()))["URI"].flatMap { Links.url($0, relativeTo: base) } }
-        return Stream(offer: MediaOffer(choices: choices, seconds: sample.duration), inner: list.variants.map(\.url) + others, pieces: pieces(sample))
+        let note = note(videos.filter { !PageFormat.plays($0.codecs) }.map { label(height: $0.height, width: $0.width, fps: $0.frameRate) ?? "Video" }, of: videos.count)
+        return Stream(offer: MediaOffer(choices: choices, note: note, seconds: sample.duration), inner: list.variants.map(\.url) + others, pieces: pieces(sample))
     }
 
     /// The first, the middle and the last.
@@ -125,9 +127,11 @@ public enum MediaInspector {
 
     private static func bestPerHeight(_ variants: [HLSPlaylist.Variant]) -> [HLSPlaylist.Variant] {
         var best: [String: HLSPlaylist.Variant] = [:]
+        // More bits are no help if this Mac can't show them.
+        func rank(_ v: HLSPlaylist.Variant) -> (Int, Int) { (PageFormat.plays(v.codecs) ? 1 : 0, v.bandwidth) }
         for v in variants {
             let key = label(height: v.height, width: v.width, fps: v.frameRate) ?? "\(v.bandwidth)"
-            if let old = best[key], old.bandwidth >= v.bandwidth { continue }
+            if let old = best[key], rank(old) >= rank(v) { continue }
             best[key] = v
         }
         return best.values.sorted { ($0.height ?? 0, $0.bandwidth) > ($1.height ?? 0, $1.bandwidth) }
@@ -142,15 +146,17 @@ public enum MediaInspector {
         guard !usable.isEmpty else { throw DownloadError.protected }
 
         var best: [String: DASHManifest.Representation] = [:]
-        // A picture without its sound is worth little. MP4 plays everywhere on a Mac, so prefer it over WebM at the same size.
-        func rank(_ r: DASHManifest.Representation) -> (Int, Int, Int) { (mpd.bestAudio(for: r) != nil ? 1 : 0, r.mime.contains("mp4") ? 1 : 0, r.bandwidth) }
+        // A picture without its sound is worth little, and so is one that this Mac can't show. MP4 plays everywhere on a Mac, so prefer it over WebM at the same size.
+        func plays(_ r: DASHManifest.Representation) -> Bool { !r.mime.contains("webm") && PageFormat.plays(r.codecs) }
+        func rank(_ r: DASHManifest.Representation) -> (Int, Int, Int, Int) { (mpd.bestAudio(for: r) != nil ? 1 : 0, plays(r) ? 1 : 0, r.mime.contains("mp4") ? 1 : 0, r.bandwidth) }
         for r in usable where r.kind == .video {
             let key = label(height: r.height, width: r.width, fps: r.frameRate) ?? r.id
             if let old = best[key], rank(old) >= rank(r) { continue }
             best[key] = r
         }
         let hasSound = mpd.representations.contains { $0.kind == .audio }
-        var choices = best.values.sorted { ($0.height ?? 0, $0.bandwidth) > ($1.height ?? 0, $1.bandwidth) }.map { v -> MediaChoice in
+        let videos = best.values.sorted { ($0.height ?? 0, $0.bandwidth) > ($1.height ?? 0, $1.bandwidth) }
+        var choices = videos.map { v -> MediaChoice in
             let audio = mpd.bestAudio(for: v)
             return MediaChoice(id: v.id, label: (label(height: v.height, width: v.width, fps: v.frameRate) ?? "Video") + (hasSound && audio == nil ? ", no sound" : ""), detail: clock(mpd.duration),
                                size: Int64(checked: Double(v.bandwidth + (audio?.bandwidth ?? 0)) / 8 * mpd.duration), ext: "mp4",
@@ -161,7 +167,8 @@ public enum MediaInspector {
                                        ext: "m4a", source: .dash(manifest: base, video: nil, audio: audio.id), url: base))
         }
         let largest = usable.filter { $0.kind == .video }.max { $0.bandwidth < $1.bandwidth } ?? usable[0]
-        return Stream(offer: MediaOffer(choices: choices, note: mpd.isPartial ? "Some parts of this video can’t be saved with the rest. They are often adverts." : nil, seconds: mpd.duration), pieces: largest.singleFile.map { [$0] } ?? some(largest.parts.filter { !$0.isHead }.map(\.url)))
+        let notes = [mpd.isPartial ? "Some parts of this video can’t be saved with the rest. They are often adverts." : nil, note(videos.filter { !plays($0) }.map { label(height: $0.height, width: $0.width, fps: $0.frameRate) ?? "Video" }, of: videos.count)].compactMap { $0 }
+        return Stream(offer: MediaOffer(choices: choices, note: notes.isEmpty ? nil : notes.joined(separator: " "), seconds: mpd.duration), pieces: largest.singleFile.map { [$0] } ?? some(largest.parts.filter { !$0.isHead }.map(\.url)))
     }
 
     // MARK: Sites that hide their videos

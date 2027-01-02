@@ -347,6 +347,35 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(inside.map(\.label), ["720p"], "the sound may be in the same file")
     }
 
+    /// The same quality can be there as H.264 and as AV1, which Macs before the M3 can't show. The one with more bits isn't always the better one.
+    func testWhatThisMacCanShowComesFirst() async throws {
+        let own = PageFormat.hasAV1
+        defer { PageFormat.hasAV1 = own }
+        let list = PageServer.Reply(type: "application/vnd.apple.mpegurl", body: Data("#EXTM3U\n#EXTINF:4,\na.ts\n#EXT-X-ENDLIST\n".utf8)), server = try PageServer(["/high": list, "/newer": list]), address = server.base.appendingPathComponent("all")
+        func offer(_ list: [(id: String, height: Int, bandwidth: Int, codecs: String?)], isHLS: Bool) async throws -> MediaOffer {
+            let lines = list.map { "#EXT-X-STREAM-INF:BANDWIDTH=\($0.bandwidth),RESOLUTION=\($0.height * 16 / 9)x\($0.height)\($0.codecs.map { ",CODECS=\"\($0),mp4a.40.2\"" } ?? "")\n\($0.id)" }
+            let sets = list.map { "<Representation id='\($0.id)' bandwidth='\($0.bandwidth)' height='\($0.height)'\($0.codecs.map { " codecs='\($0)'" } ?? "")><BaseURL>\($0.id)</BaseURL></Representation>" }
+            let text = isHLS ? "#EXTM3U\n" + lines.joined(separator: "\n") : "<MPD mediaPresentationDuration='PT60S'><Period><AdaptationSet mimeType='video/mp4'>\(sets.joined())</AdaptationSet></Period></MPD>"
+            return try await MediaInspector.stream(RequestSpec(url: address), proxy: nil, border: nil, known: (Data(text.utf8), address)).offer
+        }
+        func source(_ id: String, _ isHLS: Bool) -> MediaSource { isHLS ? .hls(playlist: server.base.appendingPathComponent(id), audio: nil) : .dash(manifest: address, video: id, audio: nil) }
+        for isHLS in [false, true] {
+            for hasChip in [false, true] {
+                PageFormat.hasAV1 = hasChip
+                let both = try await offer([("older", 720, 1_500_000, "avc1.64001f"), ("newer", 720, 1_900_000, "av01.0.05M.08")], isHLS: isHLS)
+                XCTAssertEqual(both.choices.map(\.source), [source(hasChip ? "newer" : "older", isHLS)])
+                XCTAssertNil(both.note)
+                // What isn't there in any other way is still on offer, but not without a word.
+                let high = try await offer([("older", 720, 1_500_000, "avc1.64001f"), ("high", 2160, 9_000_000, "av01.0.12M.08")], isHLS: isHLS)
+                XCTAssertEqual(high.choices.map(\.source), [source("high", isHLS), source("older", isHLS)])
+                XCTAssertEqual(high.note, hasChip ? nil : "4K needs a player such as IINA or VLC.")
+            }
+            // Nobody has said what it is.
+            let plain = try await offer([("older", 720, 1_500_000, nil), ("newer", 720, 1_900_000, nil)], isHLS: isHLS)
+            XCTAssertEqual(plain.choices.map(\.source), [source("newer", isHLS)]); XCTAssertNil(plain.note)
+        }
+    }
+
     /// A film with several sounds. Each has a bitrate of its own by chance, and that of a dub, or of somebody who describes the pictures, can be the highest.
     func testTheSoundThatBelongsToTheFilm() async throws {
         setenv("DOWNPOUR_NO_TOOLS", "1", 1)
