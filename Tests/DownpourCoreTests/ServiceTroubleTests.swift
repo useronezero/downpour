@@ -569,6 +569,22 @@ final class ServiceTroubleTests: XCTestCase {
         XCTAssertTrue((try? Data(contentsOf: file("video.mkv"))) == body)
     }
 
+    /// A service lists what is in a folder without a password, and only says so when it is to hand out a file.
+    func testAFolderWhoseFilesHaveAPassword() async throws {
+        let body = Self.noise(100_000, 1), server = try FlexServer { FlexServer.file(body, $0) }, c = try await center()
+        service.toLink = { _ in .ready(ticket: "", ["a", "b"].map { RemoteFile(id: $0, path: "Rain/\($0).bin", size: 100_000) }) }
+        var isOpen = false
+        service.toAddress = { _, _ in if !isOpen { throw ServiceProblem(.password) }; return DirectAddress(url: server.url()) }
+        let d = c.add(.init(request: RequestSpec(url: link))); c.begin(d)
+        try await until { self.isOver(d) }
+        XCTAssertEqual(d.record.error, .passwordRequired, "nobody asks for it")
+        isOpen = true
+        c.unlock(d, password: "sesame")
+        try await until { self.isOver(d) }
+        XCTAssertEqual(d.status, .finished, "\(String(describing: d.record.error))"); XCTAssertEqual(inside(d), ["a.bin", "b.bin"])
+        XCTAssertEqual(service.calls.last { $0.hasPrefix("open") }, "open \(link.absoluteString) sesame")
+    }
+
     /// The service calls a torrent finished, but has fewer links than files. What there is arrives, and the user hears about the rest.
     func testFilesThatAServiceDoesNotHave() async throws {
         let body = Self.noise(50_000, 1), server = try FlexServer { FlexServer.file(body, $0) }, before = Int(Date().timeIntervalSince1970) - 100

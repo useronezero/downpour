@@ -140,6 +140,8 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
         while true {
             if let id = try await obtain(&note, &refused), let client = desk.client(id) {
                 do { return try await fetch(note, from: client) } catch let p as ServiceProblem {
+                    // For a file in a folder, it only says so now.
+                    if p.kind == .password { throw DownloadError.passwordRequired }
                     // It had the file, but doesn't give it out. Perhaps the next one does.
                     desk.note(p, from: id, about: link)
                     refused[id] = p
