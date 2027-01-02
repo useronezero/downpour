@@ -219,6 +219,8 @@ enum WebMJoiner {
             case ID.group where cluster != nil:
                 let parts = try file.boxes(b.contents)
                 if let body = parts.first(where: { $0.id == ID.block }) { return try block(body.contents, with: parts.filter { ![ID.block, ID.void, ID.checksum].contains($0.id) }) }
+            // None of these is ever outside of a cluster. So a damaged one has led us astray, and its successor has gone by.
+            case ID.time, ID.simpleBlock, ID.group: if clusters > 0 { throw DownloadError.damaged }
             default: break
             }
             return nil

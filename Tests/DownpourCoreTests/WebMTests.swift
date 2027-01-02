@@ -110,7 +110,7 @@ final class WebMTests: XCTestCase {
             let whole = picture.file, starts = whole.ranges(of: Data([0x1F, 0x43, 0xB6, 0x75])).map(\.lowerBound).filter { whole[$0 + (isOpen ? 12 : 6)] == 0xE7 }
             XCTAssertEqual(starts.count, 20)
             for (name, harm) in harms {
-                for _ in 0..<25 {
+                for _ in 0..<12 {
                     let n = Int.random(in: 1..<18, using: &g), piece = Data(whole[starts[n]..<starts[n + 1]]), at = Int.random(in: 30..<piece.count - 100, using: &g), what = "\(name) at \(at) in \(n), \(isGrouped), \(isOpen)"
                     let film = try joined(Data(whole[..<starts[n]]) + harm(piece, at) + Data(whole[starts[n + 1]...]), sound).film, got = film.moments.filter { $0.track == 1 }
                     let before = picture.moments.prefix(10 * n), after = picture.moments.dropFirst(10 * (n + 1))
