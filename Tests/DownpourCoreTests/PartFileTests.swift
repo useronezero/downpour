@@ -248,25 +248,33 @@ final class PartFileTests: XCTestCase {
     /// The pieces of a video come side by side. Whoever waits for the disk holds up the others, and that is no reason to hang up on anybody.
     func testPiecesWaitUntilTheDiskIsCleared() async throws {
         nonisolated(unsafe) let disk = try SmallDisk(); let ask = PartFile.mostRoom, folder = disk.url.appendingPathComponent(UUID().uuidString); defer { PartFile.mostRoom = ask; try? FileManager.default.removeItem(at: folder); disk.giveBack() }
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let pieces = (0..<12).map { Data(repeating: UInt8(200 + $0), count: 1 << 20) }, server = try PageServer(Dictionary(uniqueKeysWithValues: pieces.enumerated().map { ("/\($0.offset).ts", .init(type: "video/mp2t", body: $0.element)) }))
-        func job() -> PieceDownload { PieceDownload([.init(isVideo: true, request: RequestSpec(url: server.base), parts: pieces.indices.map { .init(url: server.base.appendingPathComponent("\($0).ts"), duration: 1) }, container: "ts", id: "x")], work: folder, connections: 4, proxy: nil, limiters: []) }
+        func begin(_ connections: Int) throws -> PieceDownload {
+            try? FileManager.default.removeItem(at: folder)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            return PieceDownload([.init(isVideo: true, request: RequestSpec(url: server.base), parts: pieces.indices.map { .init(url: server.base.appendingPathComponent("\($0).ts"), duration: 1) }, container: "ts", id: "x")], work: folder, connections: connections, proxy: nil, limiters: [])
+        }
         // If macOS has nothing to clear away, it is over at once.
         try disk.leave(3_000_000)
         PartFile.mostRoom = { _ in 0 }
-        let start = Date()
-        do { _ = try await job().run {}; XCTFail("there is no room") } catch { if case .diskFull = error as? DownloadError {} else { XCTFail("\(error)") } }
+        var start = Date()
+        do { _ = try await begin(4).run {}; XCTFail("there is no room") } catch { if case .diskFull = error as? DownloadError {} else { XCTFail("\(error)") } }
         XCTAssertLessThan(Date().timeIntervalSince(start), 10)
-        // Nobody who pauses has to wait for that either.
+        // Nobody who pauses has to wait either, not even while a piece that is there waits for its place in the film.
         PartFile.mostRoom = { _ in 1 << 30 }
-        let paused = Task { try await job().run {} }, late = Date()
+        let one = try begin(1)
+        try disk.leave(1_500_000)
+        let paused = Task { try await one.run {} }
+        for _ in 0..<200 where one.snapshot().received < 1 << 20 { try await Task.sleep(for: .milliseconds(20)) }
         try await Task.sleep(for: .seconds(1))
+        start = Date()
         paused.cancel()
         _ = await paused.result
-        XCTAssertLessThan(Date().timeIntervalSince(late), 10)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 10)
 
+        let all = try begin(4)
         Thread { usleep(1_500_000); disk.makeRoom() }.start()
-        let files = try await job().run {}
+        let files = try await all.run {}
         XCTAssertEqual(try Data(contentsOf: files[0]), pieces.reduce(Data(), +))
     }
 
