@@ -254,7 +254,7 @@ enum MP4Joiner {
         /// - Parameter part: another number means that the clock isn't the same as before.
         final func begin(_ time: Int64, part: Int) {
             let isAnew = parts.count <= part
-            if !isPicture, let last = samples.last, isAnew || abs(time - clock) > scale / 500 { ends.append((samples.count - 1, clock - last.time)) }
+            if !isPicture, let last = samples.last, isAnew || abs(time - clock) > scale / 500 || isNothing(clock - last.time) { ends.append((samples.count - 1, clock - last.time)) }
             while parts.count <= part {
                 if !parts.isEmpty { parts[parts.count - 1].end = clock }
                 parts.append((samples.count, 0))
@@ -361,12 +361,27 @@ enum MP4Joiner {
             }
         }
 
+        /// Recorders that write down every moment at once can't tell yet how long it is, and some say: for no time at all, or for a single tick.
+        private func isNothing(_ length: Int64) -> Bool { length <= scale / 1000 }
+
+        /// How long most moments of each kind of sound are. Where they don't say so, it shows in when the next one begins, but that counts for less.
+        private func usualLengths() -> [UInt8: Int64] {
+            var counts: [UInt8: [Int64: Int]] = [:], next = 0
+            for i in samples.indices {
+                let isEnd = next < ends.count && ends[next].sample == i, until = (i + 1 < samples.count ? samples[i + 1].time : clock) - samples[i].time, length = isEnd ? ends[next].length : until
+                if isEnd { next += 1 }
+                if !isNothing(length) { counts[samples[i].kind, default: [:]][length, default: 0] += 4 } else if until > 0 { counts[samples[i].kind, default: [:]][until, default: 0] += 1 }
+            }
+            return counts.compactMapValues { $0.max { ($0.value, $0.key) < ($1.value, $1.key) }?.key }
+        }
+
         /// Players run through sound without a break. macOS doesn't notice when a moment of it should come later than the one
         /// before ends, and is early from then on. So gaps are filled with silence, and what overlaps is left out.
         /// - Returns: where that doesn't work. There the list of what is played has to say so. macOS does it right then, but ffmpeg
         ///   plays the beginning of the film.
         private func closeGaps() -> [(time: Int64, length: Int64)] {
-            let old = samples, end = clock
+            let old = samples, end = clock, usual = usualLengths()
+            for n in ends.indices where isNothing(ends[n].length) { ends[n].length = usual[old[ends[n].sample].kind] ?? ends[n].length }
             var breaks: [(time: Int64, length: Int64)] = [], next = 0, late: Int64 = 0, skip: Int64 = 0
             /// How much later the next one comes than this one ends.
             func gap(_ n: Int) -> Int64 { let i = ends[n].sample; return i + 1 < old.count ? old[i + 1].time - old[i].time - ends[n].length : 0 }
@@ -378,7 +393,7 @@ enum MP4Joiner {
                 let length = next < ends.count && ends[next].sample == i ? ends[next].length : (i + 1 < old.count ? old[i + 1].time : end) - old[i].time
                 if isAfterGap {
                     // Silence is of the same kind as what comes after it, and as long. After an advert, that can be another one than before.
-                    let step = max(1, length), silence = old[i].kind < silences.count ? silences[Int(old[i].kind)] : nil, most = max(scale / 50, step * 3 / 4)
+                    let step = max(1, isNothing(length) ? usual[old[i].kind] ?? length : length), silence = old[i].kind < silences.count ? silences[Int(old[i].kind)] : nil, most = max(scale / 50, step * 3 / 4)
                     // Nobody notices a little. And a clock that trembles comes back by itself: making up for that would crackle.
                     var later = late
                     let stays = abs(late) > most && (next..<min(next + 8, ends.count)).allSatisfy { later += gap($0); return (late > 0 ? later : -later) > most || old[ends[$0].sample].time > old[i].time + 5 * scale }
