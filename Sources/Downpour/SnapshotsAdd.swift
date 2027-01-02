@@ -170,6 +170,13 @@ extension Snapshots {
         await check("file types are understood however they are written", c.settings.skipExtensions == ["zip", "iso", "rar"] && shown(types) == "zip iso rar", (c.settings.skipExtensions, shown(types)))
         await write("https://www.Bank.com/login, *.shop.example intranet", in: sites); await hands.press("\r", 36)
         await check("and so are websites", c.settings.skipHosts == ["bank.com", "shop.example", "intranet"] && shown(sites) == "bank.com shop.example intranet", (c.settings.skipHosts, shown(sites)))
+        // What somebody has of a proxy is often a whole address.
+        c.settings.proxy = ProxySettings(kind: .http, host: "", port: 8080); w.showSettings(.network); await wait(0.6)
+        for (text, kind, port) in [("socks5://proxy.example:1080", ProxySettings.Kind.socks, 1080), ("http://proxy.example:3128/", .http, 3128), ("proxy.example:8081", .http, 8081), ("proxy.example", .http, 8081)] {
+            await write(text, in: 0); await hands.press("\r", 36)
+            await check("a proxy is understood when it is written as \(text)", c.settings.proxy == ProxySettings(kind: kind, host: "proxy.example", port: port) && shown(0) == "proxy.example" && shown(1) == "\(port)", (c.settings.proxy as Any, shown(0), shown(1)))
+        }
+        c.settings.proxy = nil; w.showSettings(.browser); await wait(0.6)
         await write("rain.example", in: sites); w.close("settings"); await wait(0.6)
         await check("closing the window makes it count as well", c.settings.skipHosts == ["rain.example"], c.settings.skipHosts)
     }

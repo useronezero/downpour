@@ -187,6 +187,17 @@ public struct ProxySettings: Codable, Equatable, Sendable {
 
     public init(kind: Kind, host: String, port: Int) { self.kind = kind; self.host = host; self.port = port }
 
+    /// What somebody has written where the name of the server goes. Often that is a whole address, such as "http://proxy.example:8080", and that also says the rest.
+    public mutating func understand(_ text: String) {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines), address = URLComponents(string: text.contains("://") ? text : "//" + text)
+        guard let address, let name = address.encodedHost, !name.isEmpty else { host = text; return }
+        let scheme = address.scheme?.lowercased() ?? "", isSocks = scheme.hasPrefix("socks")
+        host = name
+        if isSocks { kind = .socks } else if scheme.hasPrefix("http") { kind = .http }
+        // 8080 is only what the field begins with, and these are usually somewhere else.
+        if let given = address.port { port = given } else if isSocks, port == 8080 { port = 1080 }
+    }
+
     /// The one in the settings, for requests that don't belong to a download.
     static var current: ProxySettings? {
         get { lock.withLock { stored } }

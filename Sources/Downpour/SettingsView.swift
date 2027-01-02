@@ -212,7 +212,7 @@ struct SettingsPane: View {
                     Text("SOCKS proxy").tag(ProxySettings.Kind?.some(.socks))
                 }
                 if center.settings.proxy != nil {
-                    TextField("Server", text: Binding { center.settings.proxy?.host ?? "" } set: { center.settings.proxy?.host = $0 })
+                    PatientField(title: "Server", current: center.settings.proxy?.host ?? "", others: center.settings) { center.settings.proxy?.understand($0) }
                     TextField("Port", value: Binding { center.settings.proxy?.port ?? 0 } set: { center.settings.proxy?.port = $0 }, format: .number.grouping(.never))
                 }
             }
