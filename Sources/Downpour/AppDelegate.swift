@@ -121,7 +121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let stuck = unmoved.filter { $0.why != nil }, list = (stuck.isEmpty ? unmoved : stuck).map(\.download), isOne = list.count == 1
         if let why = stuck.first?.why { if windows.asks(Words.stillThere(list), why, yes: "Show in Finder", no: "OK") { windows.showInFinder(list) } }
         else if windows.asks(isOne ? "“\(list[0].record.name)” isn’t in \(Words.folder(list[0].record.folder)) any more." : "\(list.count) files aren’t where they were saved.", isOne ? "It was moved or deleted." : "They were moved or deleted.",
-                             yes: "Download again", no: "OK") { list.forEach(center.startOver) }
+                             yes: "Download again", no: "OK") { center.startOver(list) }
     }
 
     /// What was started together ends with one sound and one message.
