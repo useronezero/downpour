@@ -87,7 +87,7 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
     private var answerTimes: [Double] = []
     /// The same for connections that were already open, which saves them the handshakes.
     private var quickAnswerTimes: [Double] = []
-    /// Since when only web pages have come in place of the file.
+    /// Since when only web pages, or all of the file, have come in place of the rest of it.
     private var politeSince: Double?
     /// Another version of the file than ours, if that is all that there has been lately: how often in a row, and since when.
     private var otherVersion: (said: ResourceInfo, times: Int, since: Double)?
@@ -800,15 +800,19 @@ public final class SegmentedDownload: DownloadJob, @unchecked Sendable {
             begin(on: c)
             return true
         }
+        let now = monotonicNow()
         if isPage, validated ? ranges == .yes : saved != nil {
             // A page in place of the rest. A busy server may say so politely, but if it keeps doing that, the link has been used up.
-            let now = monotonicNow()
             politeSince = politeSince ?? now
             c.failure = .http(now - politeSince! > 12 && receiving == 0 ? 403 : 503)
         } else if validated, ranges == .yes {
             c.failure = .http(503) // it does support ranges, just not on this connection
-        } else if saved != nil {
-            c.failure = .cannotResume
+        } else if let saved {
+            // It has given out parts before. One of several servers behind a name, or a cache that hasn't got the file yet, may not do that just now. Unless a new link
+            // leads to something else.
+            politeSince = politeSince ?? now
+            let isOurs = options.hasWorked || candidate.total == nil || candidate.total == saved.map.total
+            c.failure = isOurs && now - politeSince! < options.stallTimeout * 0.7 ? .http(503) : .cannotResume
         } else {
             ranges = .no
             c.failure = .network("The connection was lost.")
