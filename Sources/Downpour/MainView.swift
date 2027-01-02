@@ -23,8 +23,11 @@ final class MainState {
     var shelf: Shelf? = .all
     var selection = Set<UUID>()
     var search = ""
-    /// These wait for an answer: whether to remove them, and whether to open so many at once.
+    /// These wait for an answer: whether to delete them, and whether to open so many at once.
     var removing: [Download] = []
+    /// Whether those are all that the list shows, and whether the answer counts from now on.
+    private(set) var removesAll = false
+    var remembers = false
     var opening: [Download] = []
     /// The finished files that Quick Look has, and the one that it shows.
     var preview: URL?
@@ -43,6 +46,8 @@ final class MainState {
     func shows(_ d: Download) -> Bool {
         (shelf ?? .all).holds(d) && (search.isEmpty || d.record.name.localizedCaseInsensitiveContains(search) || (d.record.request.url.host ?? "").localizedCaseInsensitiveContains(search))
     }
+    /// What the list shows: with a search, or for only one sort of downloads, that isn't everything.
+    var inView: [Download] { center.visible.filter(shows) }
     /// Only of those in view. Nobody expects something to happen to what a search has hidden.
     var chosen: [Download] { selection.isEmpty ? [] : center.visible.filter { selection.contains($0.id) && shows($0) } }
 
@@ -93,9 +98,52 @@ final class MainState {
         return preview != nil
     }
 
+    /// Deletes these downloads. One question is enough for all of them, and none if somebody has answered it for good.
+    func delete(_ list: [Download]) { ask(list, isAll: list.count > 1 && list.count == inView.count) }
+    /// With nothing chosen, that is everything in view.
+    func deleteChosenOrAll() { let some = chosen; if some.isEmpty { deleteAll() } else { delete(some) } }
+    func deleteAll() { ask(inView, isAll: true) }
+
+    private func ask(_ list: [Download], isAll: Bool) {
+        guard !list.isEmpty else { return }
+        // One click too many may not empty the whole list. And what has arrived of unfinished files doesn't go to the Trash, it is gone.
+        let lost = list.filter { $0.status != .finished }.reduce(0) { $0 + $1.received }
+        if let files = center.settings.deletesFiles, !isAll, lost <= 10_000_000 { return remove(list, files: files) }
+        (removing, removesAll, remembers) = (list, isAll, false)
+    }
+
+    /// Whether there is a choice: not if nothing has arrived yet, and not if somebody has said already what is to become of the files.
+    var asksAboutFiles: Bool { center.settings.deletesFiles == nil && removing.contains { $0.status == .finished } }
+
+    var removalTitle: String {
+        guard removesAll, removing.count > 1 else { return Words.removal(of: removing) }
+        let all = removing.count == 2 ? "both" : "all \(removing.count)"
+        if !search.isEmpty { return "Delete \(all) downloads that were found?" }
+        switch shelf ?? .all {
+        case .all: return "Delete \(all) downloads?"
+        case .unfinished: return "Delete \(all) unfinished downloads?"
+        case .finished: return "Delete \(all) finished downloads?"
+        case .queue(let id): return "Delete \(all) downloads in “\(center.settings.queue(id).name)”?"
+        case .category(let id): return "Delete \(all) downloads in “\(center.settings.category(id: id).name)”?"
+        }
+    }
+
+    var removalText: String {
+        let done = removing.count { $0.status == .finished }, isOne = done == 1
+        let files = done == 0 ? nil : asksAboutFiles ? (isOne ? "Delete its file from disk too? You’ll find it in the Trash." : "Delete their files from disk too? You’ll find them in the Trash.")
+            : center.settings.deletesFiles == true ? (isOne ? "Its file goes to the Trash too." : "Their files go to the Trash too.") : (isOne ? "Its file stays where it is." : "Their files stay where they are.")
+        return [files, done < removing.count ? Words.removalCosts : nil].compactMap(\.self).joined(separator: "\n\n")
+    }
+
+    /// The answer to that question.
     func remove(files: Bool) {
         let list = removing
         removing = []
+        if remembers { center.settings.deletesFiles = files }
+        remove(list, files: files)
+    }
+
+    private func remove(_ list: [Download], files: Bool) {
         // They would go on offering what can't be done with it any more.
         list.forEach(windows.closeCard)
         // Not before the dialog has gone that has asked about this.
@@ -166,17 +214,24 @@ struct MainView: View {
         .onChange(of: isSearching) { if !isSearching { state.takeKeyboard { $0 is NSWindow } } }
         .dropDestination(for: URL.self) { urls, _ in windows.add(urls.filter { !$0.isFileURL }); return true } isTargeted: { isTargeted = $0 }
         .overlay { if isTargeted { RoundedRectangle(cornerRadius: 12).strokeBorder(Palette.water, lineWidth: 3).padding(5).allowsHitTesting(false) } }
-        .confirmationDialog(Words.removal(of: state.removing), isPresented: Binding { !state.removing.isEmpty } set: { if !$0 { state.removing = [] } }) {
-            Button("Remove from list") { state.remove(files: false) }
-            if state.removing.contains(where: { $0.status == .finished }) { Button("Remove and move files to Trash", role: .destructive) { state.remove(files: true) } }
-        } message: {
-            if state.removing.contains(where: { $0.status != .finished }) { Text(Words.removalCosts) }
-        }
+        .confirmationDialog(state.removalTitle, isPresented: isAsking(aboutFiles: true)) {
+            Button("Delete from list only") { state.remove(files: false) }
+            Button(state.removing.count { $0.status == .finished } == 1 ? "Delete file too" : "Delete files too", role: .destructive) { state.remove(files: true) }
+        } message: { Text(state.removalText) }
+        // Only for what is above this. The next question leaves no choice that could be remembered.
+        .dialogSuppressionToggle("Remember my choice", isSuppressed: $state.remembers)
+        .confirmationDialog(state.removalTitle, isPresented: isAsking(aboutFiles: false)) {
+            Button(state.removesAll && state.removing.count > 1 ? "Delete all" : "Delete", role: .destructive) { state.remove(files: center.settings.deletesFiles ?? false) }
+        } message: { Text(state.removalText) }
         .confirmationDialog("Open \(state.opening.count) downloads at once?", isPresented: Binding { !state.opening.isEmpty } set: { if !$0 { state.opening = [] } }) { Button("Open") { state.open(state.opening, isSure: true); state.opening = [] } }
         // Not in pictures and tests, because it opens a window of its own.
         .quickLookPreview(Snapshots.isRunning ? .constant(nil) : $state.preview, in: state.previews)
         .tint(Palette.water)
         .frame(minWidth: 640, minHeight: 400)
+    }
+
+    private func isAsking(aboutFiles: Bool) -> Binding<Bool> {
+        Binding { !state.removing.isEmpty && state.asksAboutFiles == aboutFiles } set: { if !$0 { state.removing = [] } }
     }
 
     // MARK: Sidebar
@@ -287,7 +342,7 @@ struct MainView: View {
                 Section {
                     ForEach(Array(bunch.rows.enumerated()), id: \.element.id) { n, d in
                         let isChosen = state.selection.contains(d.id), next = n + 1 < bunch.rows.count ? bunch.rows[n + 1].id : nil
-                        DownloadRow(d: d, center: center, windows: windows) { state.removing = [d] }.tag(d.id)
+                        DownloadRow(d: d, center: center, windows: windows) { state.delete([d]) }.tag(d.id)
                             // Lines only separate downloads of the same group. A chosen one has edges of its own.
                             .listRowSeparator(isChosen || next.map(state.selection.contains) ?? true ? .hidden : .automatic, edges: .bottom)
                             .listRowBackground(Highlight(isChosen: isChosen).padding(.horizontal, 10).padding(.vertical, 1))
@@ -310,7 +365,7 @@ struct MainView: View {
         .contextMenu(forSelectionType: UUID.self) { ids in menu(for: center.visible.filter { ids.contains($0.id) }) } primaryAction: { ids in state.open(center.visible.filter { ids.contains($0.id) }) }
         .onKeyPress(keys: [.return, "\u{3}"]) { _ in state.open(state.chosen); return .handled }
         .onKeyPress(.space) { state.look() ? .handled : .ignored }
-        .onDeleteCommand { state.removing = state.chosen }
+        .onDeleteCommand { state.delete(state.chosen) }
         .overlay { if bunches.isEmpty { empty } }
     }
 
@@ -354,6 +409,7 @@ struct MainView: View {
     @ViewBuilder private func menu(for list: [Download]) -> some View {
         if list.isEmpty {
             Button("Add link…") { windows.showAdd() }
+            if !state.inView.isEmpty { Divider(); Button("Delete all…") { state.deleteAll() } }
         } else {
             let one = list.count == 1 ? list[0] : nil
             let done = list.filter { $0.status == .finished }, open = list.filter { $0.status != .finished }
@@ -380,7 +436,7 @@ struct MainView: View {
             if let one, one.status == .finished, one.record.source?.isVideo != false { Button("Check file…") { windows.check(one) } }
             Button(done.isEmpty ? "Start over…" : "Download again") { windows.startOver(list) }
             Divider()
-            Button("Remove…") { state.removing = list }
+            Button(center.settings.deletesFiles == nil ? "Delete…" : "Delete") { state.delete(list) }
         }
     }
 
@@ -397,6 +453,9 @@ struct MainView: View {
             } else {
                 Button { center.pauseAll() } label: { Label("Pause all", systemImage: "pause") }.help("Pause everything")
             }
+            let some = state.chosen.count
+            Button { state.deleteChosenOrAll() } label: { Label(some == 0 ? "Delete all" : "Delete selected", systemImage: "trash") }
+                .disabled(some == 0 && state.inView.isEmpty).help(some == 0 ? "Delete all" : some == 1 ? "Delete the selected download" : "Delete the \(some) selected downloads")
             Menu {
                 Picker("Sort by", selection: $order) { ForEach(Order.allCases, id: \.self) { Text($0.rawValue) } }.pickerStyle(.inline)
             } label: { Label("Sort", systemImage: "arrow.up.arrow.down") }.help("Sort")
@@ -539,7 +598,7 @@ struct DownloadRow: View {
             else if d.record.error?.needsFreshLink != true { Button(d.resumeTitle) { if d.status == .failed { center.begin(d) } else { center.startNow(d) } } }
             if d.hasLink { Button("Update link") { windows.updateLink(d) } }
         }
-        Button("Remove", action: remove)
+        Button("Delete", action: remove)
     }
 
     private var details: some View {
@@ -585,13 +644,13 @@ struct DownloadRow: View {
     @ViewBuilder private var buttons: some View {
         switch d.status {
         case .finished:
-            if isHovered { icon("xmark", "Remove", remove) }
+            if isHovered { icon("xmark", "Delete", remove) }
             icon("folder", "Show in Finder") { windows.main.showInFinder([d]) }
         case .failed where d.record.error?.needsFreshLink == true:
-            icon("xmark", "Remove", remove).opacity(isHovered ? 1 : 0)
+            icon("xmark", "Delete", remove).opacity(isHovered ? 1 : 0)
             Button("Get new link") { windows.updateLink(d) }.controlSize(.small).fixedSize()
         default:
-            if isHovered { icon("xmark", "Remove", remove); if d.hasLink { icon("link", "Update link") { windows.updateLink(d) } } }
+            if isHovered { icon("xmark", "Delete", remove); if d.hasLink { icon("link", "Update link") { windows.updateLink(d) } } }
             if d.isRunning { if d.canPause { icon("pause.fill", "Pause") { center.pause(d) } } }
             else if d.status == .failed { icon("arrow.clockwise", "Try again") { center.begin(d) } }
             else { icon("play.fill", d.status == .queued ? "Start now" : "Resume") { center.startNow(d) } }

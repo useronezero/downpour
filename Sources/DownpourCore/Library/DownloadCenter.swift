@@ -42,7 +42,7 @@ public final class DownloadCenter {
     /// Knows which link service can fetch what.
     @ObservationIgnored public let desk: ServiceDesk
     /// How files are thrown away. The tests have a bin of their own.
-    @ObservationIgnored var trash: @Sendable (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
+    @ObservationIgnored package var trash: @Sendable (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
 
     @ObservationIgnored private let home: URL
     @ObservationIgnored private let limiter = RateLimiter()

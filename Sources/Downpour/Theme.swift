@@ -134,8 +134,8 @@ enum Words {
 
     // MARK: Before something is lost
 
-    /// Asked about a removal, in the list as well as in the window of a single download.
-    @MainActor static func removal(of list: [Download]) -> String { list.count == 1 ? "Remove “\(list[0].record.name)”?" : "Remove \(list.count) downloads?" }
+    /// Asked before something is deleted, in the list as well as in the window of a single download.
+    @MainActor static func removal(of list: [Download]) -> String { list.count == 1 ? "Delete “\(list[0].record.name)”?" : "Delete \(list.count) downloads?" }
     /// Although they should have gone to the Trash, or to another folder.
     @MainActor static func stillThere(_ list: [Download]) -> String { list.count == 1 ? "“\(list[0].record.name)” is still in \(folder(list[0].record.folder))." : "\(list.count) files are still where they were." }
     static let removalCosts = "What has been downloaded of unfinished files will be deleted."

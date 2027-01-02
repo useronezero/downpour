@@ -54,6 +54,15 @@ final class BatchTests: XCTestCase {
         c.download(add(c, server.url, (1...6).map { "m\($0).zip" })); try await wait("the second message") { said.count == 2 }; says([(9, 1, "night"), (6, 0, Queue.main)])
     }
 
+    /// Whether files go along when downloads are deleted is asked until somebody has said so for good. Whoever comes from an older version has never been asked.
+    func testWhatBecomesOfDeletedFilesIsRemembered() throws {
+        XCTAssertNil(Settings().deletesFiles); XCTAssertNil(try JSONDecoder().decode(Settings.self, from: Data("{\"playSound\":false}".utf8)).deletesFiles)
+        for answer in [nil, true, false] {
+            var s = Settings(); s.deletesFiles = answer
+            XCTAssertEqual(try JSONDecoder().decode(Settings.self, from: JSONEncoder().encode(s)).deletesFiles, answer)
+        }
+    }
+
     func testWhoeverStopsItKnowsAlready() async throws {
         let server = try MiniServer(size: 3_000_000), quick = try MiniServer(size: 1000), c = center(); server.speed = 60_000
         // One of three is stopped. The other two are still a pair.

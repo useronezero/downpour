@@ -167,6 +167,8 @@ public struct Settings: Codable, Equatable, Sendable {
     public var showMenuBarIcon = true
     public var showDropTarget = false
     public var resumeAtLaunch = true
+    /// Whether the file goes to the Trash when its download is deleted from the list. Nil: that is asked each time.
+    public var deletesFiles: Bool?
     /// Whether the Mac stays awake until everything has been downloaded.
     public var staysAwake = true
     /// Even with its lid closed, as long as it is plugged in.
@@ -218,7 +220,7 @@ public struct Settings: Codable, Equatable, Sendable {
         c.read(.checkForUpdates, &checkForUpdates); c.read(.updatesEngine, &updatesEngine); c.read(.services, &services); c.read(.sendsTorrents, &sendsTorrents); c.read(.catchesHosts, &catchesHosts); c.read(.limitOn, &limitOn); c.read(.limit, &limit); c.read(.quota, &quota)
         c.read(.captureOn, &captureOn); c.read(.captureVideo, &captureVideo); c.read(.captureMinimum, &captureMinimum)
         c.read(.skipHosts, &skipHosts); c.read(.skipExtensions, &skipExtensions)
-        script = try? c.decodeIfPresent(String.self, forKey: .script)
+        script = try? c.decodeIfPresent(String.self, forKey: .script); deletesFiles = try? c.decodeIfPresent(Bool.self, forKey: .deletesFiles)
         proxy = try? c.decodeIfPresent(ProxySettings.self, forKey: .proxy)
         services = ServiceChoice.complete(services)
         // What had been written there as "https://example.com/" or ".zip" was kept like that, and had no effect.

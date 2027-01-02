@@ -524,7 +524,7 @@ struct DownloadCard: View {
             case .running:
                 if let question = state.question {
                     Spacer()
-                    Button { answer(question) } label: { Text(question == .remove ? "Remove from list" : "Start over").foregroundStyle(Palette.clayButton) }
+                    Button { answer(question) } label: { Text(question == .remove ? "Delete" : "Start over").foregroundStyle(Palette.clayButton) }
                     primary("Keep it") { state.question = nil }
                         // Escape means the same, and doesn't hide the window with the question in it.
                         .background { Button("Keep it") { state.question = nil }.keyboardShortcut(.cancelAction).opacity(0).accessibilityHidden(true) }

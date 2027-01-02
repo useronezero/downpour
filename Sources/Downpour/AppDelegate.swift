@@ -243,7 +243,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func openChosen() { main.map { $0.open($0.chosen) } }
     @objc func showChosenInFinder() { main.map { $0.showInFinder($0.chosen) } }
     @objc func pauseOrResumeChosen() { main?.pauseOrResume() }
-    @objc func removeChosen() { main.map { $0.removing = $0.chosen } }
+    @objc func removeChosen() { main.map { $0.delete($0.chosen) } }
+    @objc func removeAll() { main?.deleteAll() }
 
     /// "Copy" and "Paste" in the Edit menu end up here if no field wants them.
     @objc func copy(_ sender: Any?) { main.map { $0.copyLinks(of: $0.chosen) } }
@@ -306,7 +307,10 @@ extension AppDelegate: NSMenuItemValidation {
             item.title = main.map { $0.isPausing ? "Pause" : $0.resumeTitle(for: $0.chosen) } ?? "Pause"
             return main?.canPauseOrResume ?? false
         // While somebody types, these keys take away what is in front of the cursor.
-        case #selector(removeChosen): return !(main?.chosen.isEmpty ?? true) && !(front?.firstResponder is NSText)
+        case #selector(removeChosen):
+            item.title = center.settings.deletesFiles == nil ? "Delete…" : "Delete"
+            return !(main?.chosen.isEmpty ?? true) && !(front?.firstResponder is NSText)
+        case #selector(removeAll): return !(main?.inView.isEmpty ?? true) && !(front?.firstResponder is NSText)
         case #selector(copy(_:)): return !(main?.chosen.isEmpty ?? true)
         case #selector(paste(_:)): return main != nil && Clipboard.hasText
         case #selector(find): return searchField != nil
@@ -357,7 +361,7 @@ enum MainMenu {
         ])
         _ = menu("Downloads", [
             item("Open", #selector(AppDelegate.openChosen)), item("Show in Finder", #selector(AppDelegate.showChosenInFinder)),
-            item("Pause", #selector(AppDelegate.pauseOrResumeChosen)), item("Remove…", #selector(AppDelegate.removeChosen), "\u{8}"), .separator(),
+            item("Pause", #selector(AppDelegate.pauseOrResumeChosen)), item("Delete…", #selector(AppDelegate.removeChosen), "\u{8}"), item("Delete all…", #selector(AppDelegate.removeAll), "\u{8}", [.command, .shift]), .separator(),
             item("Pause all", #selector(AppDelegate.pauseAll), ".", [.command, .shift]), item("Resume all", #selector(AppDelegate.resumeAll), "r", [.command, .shift]), .separator(),
             item("Start queue", #selector(AppDelegate.toggleQueue), "k"), item("Limit speed", #selector(AppDelegate.toggleLimit), "l"), .separator(),
             item("Keep this Mac awake until everything is done", #selector(AppDelegate.toggleAwake)), item("Then put it to sleep", #selector(AppDelegate.toggleSleep)),

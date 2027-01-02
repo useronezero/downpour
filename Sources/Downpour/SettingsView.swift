@@ -61,6 +61,14 @@ struct SettingsPane: View {
                 }
             }
             Section {
+                Picker(selection: $center.settings.deletesFiles) {
+                    Text("Ask every time").tag(Bool?.none)
+                    Text("Always").tag(Bool?.some(true))
+                    Text("Never").tag(Bool?.some(false))
+                } label: {
+                    Text("When I delete a download, delete its file too")
+                    Text("It goes to the Trash.")
+                }
                 Toggle("Continue unfinished downloads when Downpour opens", isOn: $center.settings.resumeAtLaunch)
                 Toggle("Show in menu bar", isOn: $center.settings.showMenuBarIcon)
                 Toggle("Open at login", isOn: Binding { SMAppService.mainApp.status == .enabled } set: { on in

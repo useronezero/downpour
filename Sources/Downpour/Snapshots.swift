@@ -33,6 +33,7 @@ enum Snapshots {
             if let page = ProcessInfo.processInfo.environment["DOWNPOUR_PAGE"].flatMap(URL.init(string:)) { await visit(page, app, end, shoot); exit(0) }
             if part == "keys" { await keys(app, base); exit(0) }
             if part == "list" { await list(app, offer); exit(0) }
+            if part == "delete" { await deletes(app, offer, folder, end); exit(0) }
             if part == "finder" { await finder(app, base, end, shoot); exit(0) }
             if part == "links" { await links(app, end, shoot); exit(0) }
             if part == "browser" { await setup(app, end, shoot); exit(0) }
@@ -255,7 +256,7 @@ enum Snapshots {
         w.showProgress(zip); await wait(0.5)
         for _ in 0..<60 where zip.received < 12_000_000 { await wait(0.1) }
         await click("Cancel", in: zip)
-        await check("Cancel asks first", window(zip) != nil && titles(zip).hasSuffix(", Remove from list, Keep it") && !titles(zip).contains("Cancel") && c.visible.contains { $0 === zip }, titles(zip))
+        await check("Cancel asks first", window(zip) != nil && titles(zip).hasSuffix(", Delete, Keep it") && !titles(zip).contains("Cancel") && c.visible.contains { $0 === zip }, titles(zip))
         await press("\u{1b}", 53, in: zip)
         await check("Escape keeps it, and the window", window(zip) != nil && titles(zip).contains("Pause"), titles(zip))
         await click("Cancel", in: zip); await press("\r", 36, in: zip)
@@ -278,7 +279,7 @@ enum Snapshots {
         let goesOn = zip.isRunning; c.settings.quota.isOn = false; await wait(0.3)
         await check("Continue now continues", goesOn && zip.isRunning && titles(zip).hasSuffix("Hide, Pause"), titles(zip))
         let part = zip.record.part
-        await click("Cancel", in: zip); await click("Remove from list", in: zip)
+        await click("Cancel", in: zip); await click("Delete", in: zip)
         await check("then it is gone, and nothing is left behind", window(zip) == nil && !c.downloads.contains { $0 === zip } && !FileManager.default.fileExists(atPath: part.path), titles(zip))
 
         // A small file is here before anybody has read the question.
@@ -632,9 +633,9 @@ enum Snapshots {
         await wait()
     }
     /// With Command. Menus take keys like the one above for others that also have Shift, so these are made the way a keyboard does it.
-    private static func command(_ code: CGKeyCode) async {
+    private static func command(_ code: CGKeyCode, shift: Bool = false) async {
         let key = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true)!
-        key.flags = .maskCommand
+        key.flags = shift ? [.maskCommand, .maskShift] : .maskCommand
         NSApp.postEvent(NSEvent(cgEvent: key)!, atStart: false)
         await wait()
     }
@@ -706,7 +707,7 @@ enum Snapshots {
             await check("one thing for each row", heard.count > 5 && heard.allSatisfy { $0.parts == 0 }, heard)
             await check("with how far it is", row(slow)?.value.hasSuffix("Downloading") == true && row(done[0])?.value == "Finished" && row(late)?.value == "In queue", heard.map(\.value))
             await check("the rest on request", row(done[0])?.more == ["Amount: \(Words.size(done[0].total))", "From: \(done[0].host)"] && ["Amount", "Speed", "Time left"].allSatisfy { part in row(slow)?.more.contains { $0.hasPrefix(part) } == true }, heard.map(\.more))
-            await check("and what can be done", Set(row(slow)?.actions ?? []) == ["AXPress", "Show progress", "Pause", "Update link", "Remove"] && Set(row(done[0])?.actions ?? []) == ["AXPress", "Open", "Show in Finder", "Remove"], heard.map(\.actions))
+            await check("and what can be done", Set(row(slow)?.actions ?? []) == ["AXPress", "Show progress", "Pause", "Update link", "Delete"] && Set(row(done[0])?.actions ?? []) == ["AXPress", "Open", "Show in Finder", "Delete"], heard.map(\.actions))
         } else { print("     macOS doesn't say what VoiceOver would hear: the screen is locked, or nobody has allowed this app to ask") }
         state.selection = [done[0].id, done[2].id]
         await check("the menu for what is finished", entry(#selector(AppDelegate.openChosen)) == "Open" && entry(#selector(AppDelegate.pauseOrResumeChosen)) == nil)
@@ -760,6 +761,78 @@ enum Snapshots {
         for _ in 0..<80 where w.open["power"] == nil { await wait(0.1) }
         let isLeaving = w.open["power"] != nil; c.settings.queues[0].after = .nothing
         await check("and a queue that is told to do nothing calls off what it wanted", isLeaving && w.open["power"] == nil, isLeaving)
+    }
+
+    /// Deletes what is chosen, and everything, with the button at the top and with the keys. What is thrown away goes to a folder next to the downloads, and not to the Trash of whoever runs this.
+    private static func deletes(_ app: AppDelegate, _ offer: (String, String) -> DownloadCenter.Offer, _ folder: URL, _ end: String) async {
+        let c = app.center, w = app.windows, state = w.main, fm = FileManager.default, bin = URL(fileURLWithPath: c.settings.folder).appendingPathComponent("../Thrown away").standardizedFileURL
+        guard let window = w.open["main"] else { return print("FAIL no window") }
+        try? fm.createDirectory(at: bin, withIntermediateDirectories: true)
+        c.trash = { try FileManager.default.moveItem(at: $0, to: bin.appendingPathComponent($0.lastPathComponent)) }
+        func thrown() -> [String] { ((try? fm.contentsOfDirectory(atPath: bin.path)) ?? []).sorted() }
+        func names() -> [String] { c.visible.map(\.record.name).sorted() }
+        func button(_ name: String) async { _ = await voices(in: window.contentView?.superview, pressing: name, within: 0.3); await wait(0.5) }
+        var question: NSWindow? { window.attachedSheet }
+        /// What the question says, with its buttons.
+        func words() async -> String { await voices(in: question?.contentView, within: 0.3).joined(separator: " | ") }
+        func answer(_ name: String) async { _ = await voices(in: question?.contentView, pressing: name, within: 0.3); for _ in 0..<30 where question != nil { await wait(0.1) }; await wait(0.3) }
+        func tick(_ box: String) {
+            func look(in view: NSView?) { if let b = view as? NSButton, b.title == box { b.performClick(nil) }; view?.subviews.forEach(look) }
+            look(in: question?.contentView)
+        }
+        /// Command-Delete, also with Shift.
+        func deleteKey(shift: Bool = false) async { await command(51, shift: shift); await wait(0.5) }
+
+        let done = ["a.pdf", "b.pdf", "c.pdf", "d.pdf"].map { c.add(offer("/quick?size=10000&name=\($0)", $0)) }, film = c.add(offer("/slow?size=400000000&pace=5", "film.iso"))
+        done.forEach(c.begin); c.begin(film)
+        for _ in 0..<100 where film.received < 11_000_000 || !done.allSatisfy({ $0.status == .finished }) { await wait(0.1) }
+        done.forEach(w.closeCard); w.closeCard(film); c.pause(film); for _ in 0..<50 where film.phase != .stopped { await wait(0.1) }; window.makeKeyAndOrderFront(nil); await wait(0.6)
+
+        await button("Delete all")
+        var text = await words()
+        await check("the button at the top offers to delete everything", state.removing.count == 5 && text.contains("Delete all 5 downloads?") && text.contains("Delete from list only") && text.contains("Delete files too"), text)
+        await check("says what becomes of the files, and of what isn’t finished", text.contains("You’ll find them in the Trash.") && text.contains(Words.removalCosts), text)
+        await check("and can remember the answer", text.contains("Remember my choice"), text)
+        if let question { save(question, folder.appendingPathComponent("delete-all-\(end).png")) }; save(window, folder.appendingPathComponent("delete-window-\(end).png"))
+        await answer("Cancel"); await check("Cancel deletes nothing", question == nil && names().count == 5 && thrown().isEmpty, names())
+
+        state.selection = [done[0].id, done[1].id]; await wait(0.5); await button("Delete selected")
+        text = await words(); await check("with something chosen, only that", state.removing.count == 2 && text.contains("Delete 2 downloads?") && !text.contains(Words.removalCosts), text)
+        await answer("Delete from list only")
+        await check("only from the list: the files stay", names() == ["c.pdf", "d.pdf", "film.iso"] && fm.fileExists(atPath: done[0].record.file.path) && fm.fileExists(atPath: done[1].record.file.path) && thrown().isEmpty, (names(), thrown()))
+        await check("and it asks again the next time", c.settings.deletesFiles == nil)
+
+        state.selection = [done[2].id]; await wait(0.5); await deleteKey()
+        text = await words(); await check("one of them by name", text.contains("Delete “c.pdf”?") && text.contains("Delete file too") && text.contains("its file"), text)
+        if let question { save(question, folder.appendingPathComponent("delete-one-\(end).png")) }
+        tick("Remember my choice"); await wait(0.2); await answer("Delete file too")
+        await check("the file goes, too", names() == ["d.pdf", "film.iso"] && thrown() == ["c.pdf"] && !fm.fileExists(atPath: done[2].record.file.path), (names(), thrown()))
+        await check("and that is remembered", c.settings.deletesFiles == true, c.settings.deletesFiles as Any)
+
+        state.selection = [done[3].id]; await wait(0.5); await deleteKey()
+        await check("from now on, nobody is asked", question == nil && names() == ["film.iso"] && thrown() == ["c.pdf", "d.pdf"], (names(), thrown()))
+        state.selection = [film.id]; await wait(0.5); await deleteKey()
+        text = await words(); await check("but before something is lost for good", text.contains("Delete “film.iso”?") && text.contains(Words.removalCosts) && !text.contains("Remember"), text)
+        await answer("Cancel")
+
+        let more = ["e.pdf", "f.pdf"].map { c.add(offer("/quick?size=10000&name=\($0)", $0)) }; more.forEach(c.begin)
+        for _ in 0..<50 where !more.allSatisfy({ $0.status == .finished }) { await wait(0.1) }
+        more.forEach(w.closeCard); state.selection = []; state.shelf = .finished; window.makeKeyAndOrderFront(nil); await wait(0.6)
+        await deleteKey(shift: true)
+        text = await words(); await check("nor is everything ever deleted without a question", text.contains("Delete both finished downloads?") && text.contains("Their files go to the Trash too.") && !text.contains("Remember"), text)
+        if let question { save(question, folder.appendingPathComponent("delete-both-\(end).png")) }
+        await answer("Delete all")
+        await check("and only what is in view goes", names() == ["film.iso"] && thrown() == ["c.pdf", "d.pdf", "e.pdf", "f.pdf"], (names(), thrown()))
+        w.showSettings(.general); await wait(0.6)
+        if let settings = w.open["settings"] {
+            let said = await voices(in: settings.contentView).joined(separator: " | ")
+            await check("the answer can be changed in the settings", said.contains("When I delete a download, delete its file too") && said.contains("Always"), said)
+            func bottom(_ view: NSView?) { if let list = view as? NSScrollView, let all = list.documentView { all.scroll(NSPoint(x: 0, y: all.isFlipped ? all.frame.height : 0)) }; view?.subviews.forEach(bottom) }
+            bottom(settings.contentView); await wait(0.4); save(settings, folder.appendingPathComponent("delete-settings-\(end).png")); w.close("settings")
+        }
+        window.makeKeyAndOrderFront(nil); state.shelf = .all; await wait(0.4); let part = film.record.part; await button("Delete all"); await answer("Delete")
+        await check("in the end, nothing is left", names().isEmpty && !fm.fileExists(atPath: part.path), (names(), part.path))
+        let all = await voices(in: window.contentView?.superview, within: 0.3); await check("and there is nothing more to delete", all.contains { $0.contains("Delete all") } && state.inView.isEmpty, all)
     }
 
     /// The mouse chooses like anywhere else on the Mac, also what has arrived and can be dragged out of the list.
