@@ -213,10 +213,13 @@ public struct HLSPlaylist {
     }
 
     /// The best sound to have without a picture. How good it is, only the variants say that go with it. If it has no address, it is in the variants
-    /// themselves, and one of them may have nothing else in it. What does have an address then is often another language.
+    /// themselves, and one of them may have nothing else in it.
     var soundAlone: URL? {
         func rank(_ v: Variant) -> (Int, Int) { (rendition(for: v)?.channels ?? 2 <= 2 ? 1 : 0, v.bandwidth) }
-        return variants.max { rank($0) < rank($1) }.flatMap(audioTrack) ?? variants.filter(\.isAudioOnly).max { $0.bandwidth < $1.bandwidth }?.url
-            ?? audio.first { $0.isDefault && $0.url != nil }?.url ?? audio.first { $0.url != nil }?.url
+        let best = variants.max { rank($0) < rank($1) }
+        if let url = best.flatMap(audioTrack) ?? variants.filter(\.isAudioOnly).max(by: { $0.bandwidth < $1.bandwidth })?.url { return url }
+        // Then the others that do have an address are in another language, or describe the pictures. Only one that is called the same is the same.
+        if let own = best.flatMap(rendition) { return audio.first { $0.url != nil && ($0.name, $0.language) == (own.name, own.language) }?.url }
+        return audio.first { $0.isDefault && $0.url != nil }?.url ?? audio.first { $0.url != nil }?.url
     }
 }

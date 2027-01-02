@@ -142,12 +142,99 @@ final class EndTests: XCTestCase {
             return [.say(Data("HTTP/1.1 200 OK\r\nContent-Length: \(body.count)\r\n\r\n".utf8) + body)]
         }
         let parts = (0..<15).map { StreamPlan.Part(url: server.url.deletingLastPathComponent().appendingPathComponent("\($0).ts"), duration: 1) }
-        let job = PieceDownload([.init(isVideo: true, request: RequestSpec(url: server.url), parts: parts, container: "ts", id: "x")], work: folder, connections: 16, proxy: nil, limiters: [], pause: 0.005)
+        let job = PieceDownload([.init(isVideo: true, request: RequestSpec(url: server.url), parts: parts, container: "ts", id: "x")], work: folder, connections: 16, proxy: nil, limiters: [], pause: 0.005, lull: 30)
         let task = Task { do { _ = try await job.run {} } catch { why = error } }, end = Date().addingTimeInterval(60)
         while why == nil, job.snapshot().received < all, Date() < end { try await Task.sleep(for: .milliseconds(20)) }
         XCTAssertNil(why); XCTAssertEqual(job.snapshot().received, all); XCTAssertGreaterThan(asked, 8)
         task.cancel()
         await task.value
+    }
+
+    private func video(_ server: URL, _ count: Int) -> [StreamPlan.Track] {
+        [.init(isVideo: true, request: RequestSpec(url: server), parts: (0..<count).map { .init(url: server.appendingPathComponent("\($0).ts"), duration: 1) }, container: "ts", id: "x")]
+    }
+    /// Which piece somebody asks for, and a whole one to answer with.
+    private func number(_ r: RawServer.Request) -> Int { Int(r.head.dropFirst(5).prefix { $0.isNumber }) ?? -1 }
+    private func whole(_ r: RawServer.Request) -> RawServer.Step { .say(Data("HTTP/1.1 200 OK\r\nContent-Length: \(r.size)\r\n\r\n".utf8) + r.body) }
+
+    /// A piece comes as fast as the line can bring it, and can have a few megabytes. Whoever asks for many of them at once makes use of the whole line, and the
+    /// others that share the limit have to pay for it.
+    func testAVideoKeepsToTheLimit() async throws {
+        let limiter = RateLimiter(bytesPerSecond: 1_000_000), piece = Data(repeating: 200, count: 500_000), server = try FlexServer { _ in .init(status: 200, body: piece) }, other = try MiniServer(size: 30_000_000)
+        let file = SegmentedDownload(spec: RequestSpec(url: other.url), part: folder.appendingPathComponent("a.part"), state: folder.appendingPathComponent("a.state"), limiters: [limiter])
+        file.start()
+        while file.snapshot().received < 1_000_000 { try await Task.sleep(for: .milliseconds(20)) }
+        let job = PieceDownload(video(server.url("/"), 60), work: folder, connections: 32, proxy: nil, limiters: [limiter]), task = Task { try await job.run {} }, before = file.snapshot().received
+        try await Task.sleep(for: .seconds(5))
+        XCTAssertLessThan(server.log.count, 12, "that is more than six seconds’ worth")
+        XCTAssertGreaterThan(file.snapshot().received - before, 500_000, "the other one stands still")
+        task.cancel()
+        _ = await task.result
+        await withCheckedContinuation { c in file.stop { c.resume() } }
+    }
+
+    /// Everything that wires bring is saved on one queue. If one of them has to wait there because of a new limit, the others aren't dead.
+    func testALimitInTheMiddleOfAVideo() async throws {
+        let server = try RawServer(size: 1_000_000), limiter = RateLimiter()
+        server.speed = 400_000
+        server.answer = { [self] in [whole($0)] }
+        let job = PieceDownload(video(server.url.deletingLastPathComponent(), 13), work: folder, connections: 16, proxy: nil, limiters: [limiter], stall: 1.5), task = Task { try await job.run {} }
+        for _ in 0..<500 where server.requests.count < 13 { try await Task.sleep(for: .milliseconds(20)) }
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertGreaterThan(server.requests.count(where: \.isOverWire), 8)
+        limiter.limit = 2_000_000
+        job.limitChanged()
+        try await Task.sleep(for: .seconds(6))
+        XCTAssertEqual(server.requests.count, 13, "somebody was hung up on")
+        task.cancel()
+        _ = await task.result
+    }
+
+    /// On most lines it takes longer for the first pieces to come than to find out that one of them isn't there.
+    func testAMissingPieceBeforeTheOthersAreThere() async throws {
+        let piece = Data(repeating: 200, count: 200_000), server = try FlexServer { $0.path == "/3.ts" ? .init(status: 404) : .init(status: 200, body: piece, speed: 200_000) }
+        let job = PieceDownload(video(server.url("/"), 10), work: folder, connections: 16, proxy: nil, limiters: [], pause: 0.01), files = try await job.run {}
+        XCTAssertEqual(job.lost.0, 1)
+        XCTAssertEqual(PartFile.size(of: files), 1_800_000)
+        XCTAssertEqual(Set(server.log.map(\.path)).count, 10); XCTAssertEqual(server.log.count { $0.path == "/7.ts" }, 1, "the others were hung up on")
+    }
+
+    /// Nobody wants to wait for an hour, and then have nothing, because a server doesn't say anything when it is asked for one piece.
+    func testAPieceForWhichThereIsNoAnswer() async throws {
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for comesBack in [false, true] {
+                let server = try RawServer(size: 50_000), folder = folder.appendingPathComponent("\(comesBack)")
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                nonisolated(unsafe) var last = 0
+                // It can also be the network, and that comes back at the very moment in which somebody looks whether it is there.
+                server.answer = { [self] r in
+                    if number(r) == 9 { last += 1 }
+                    return number(r) == 5 && !(comesBack && last > 1) ? [.hangUp] : [whole(r)]
+                }
+                let job = PieceDownload(video(server.url.deletingLastPathComponent(), 10), work: folder, connections: 16, proxy: nil, limiters: [], patience: 6, pause: 0.02)
+                group.addTask {
+                    let files = try await job.run {}
+                    XCTAssertEqual(job.lost.0, comesBack ? 0 : 1, "\(comesBack)")
+                    XCTAssertEqual(PartFile.size(of: files), comesBack ? 500_000 : 450_000, "\(comesBack)")
+                    withExtendedLifetime(server) {}
+                }
+            }
+            try await group.waitForAll()
+        }
+    }
+
+    /// Many films are one file, and every piece is a part of it. If the server says something else for once, that isn't the end. Unless it never gives out parts.
+    func testSomethingElseThanAPartOfAFile() async throws {
+        let body = Data((0..<2_000_000).map { UInt8(truncatingIfNeeded: $0 &* 31 >> 7) }), page = FlexServer.Reply(status: 200, body: Data("<html>One moment, please".utf8), type: "text/html"), all = FlexServer.Reply(status: 200, body: body, type: "video/mp2t")
+        func track(_ server: FlexServer) -> [StreamPlan.Track] { [.init(isVideo: true, request: RequestSpec(url: server.url()), parts: (0..<20).map { .init(url: server.url(), range: Int64($0) * 100_000..<Int64($0 + 1) * 100_000) }, container: "ts", id: "x")] }
+        // With a limit, there are no wires, which would ask once more.
+        let server = try FlexServer { $0.number == 6 ? page : $0.number == 9 ? all : FlexServer.file(body, $0) }, limiter = RateLimiter(bytesPerSecond: 1 << 30)
+        let files = try await PieceDownload(track(server), work: folder, connections: 4, proxy: nil, limiters: [limiter], pause: 0.02, lull: 30).run {}
+        XCTAssertEqual(try Data(contentsOf: files[0]), body); XCTAssertEqual(server.log.count, 22, "only those two are asked for again")
+        let other = try FlexServer { _ in all }, work = folder.appendingPathComponent("other")
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        do { _ = try await PieceDownload(track(other), work: work, connections: 4, proxy: nil, limiters: [limiter]).run {}; XCTFail("it has no parts") } catch { if case .unsupported = error as? DownloadError {} else { XCTFail("\(error)") } }
+        XCTAssertLessThan(other.log.count, 5)
     }
 
     /// Of a stream, there is always another piece to ask for. That is no reason to ask for one after the other as fast as the server can say no.

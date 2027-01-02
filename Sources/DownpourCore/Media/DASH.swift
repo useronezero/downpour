@@ -217,11 +217,13 @@ public struct DASHManifest {
         if let start = attribute("initialization"), let url = expand(start, number: 0, time: 0) { parts.append(.init(url: url, isHead: true)) }
         // For a computer, 18.018 / 2.002 is a little more than 9. But no piece lasts only a few milliseconds.
         let seconds = duration - 0.005
+        /// Sound and picture rarely end at the same moment, so there may be no last piece if there would be hardly any film in it. With more, it is missed.
+        func isGuess(from begin: Double, lasting length: Double) -> Bool { seconds - begin < min(0.5, length / 2) }
 
         if let timeline = templates.reversed().compactMap({ $0.all("SegmentTimeline").first }).first {
             var now: Int64 = 0, number = first
-            let entries = timeline.all("S")
-            let end = (Int64(checked: (seconds * timescale).rounded(.up)) ?? 0).plus(time(attribute("presentationTimeOffset")) ?? 0)
+            let entries = timeline.all("S"), start = time(attribute("presentationTimeOffset")) ?? 0
+            let end = (Int64(checked: (seconds * timescale).rounded(.up)) ?? 0).plus(start)
             for (i, s) in entries.enumerated() {
                 if let t = time(s.value("t")) { now = t }
                 guard let d = time(s.value("d")), d > 0 else { continue }
@@ -232,14 +234,14 @@ public struct DASHManifest {
                     repeats = max(0, Int(until.plus(-now) / d + (until.plus(-now) % d > 0 ? 1 : 0)) - 1)
                 }
                 for n in 0...min(repeats, most) where parts.count < most {
-                    if let url = expand(media, number: number, time: now) { parts.append(.init(url: url, duration: Double(d) / timescale, isGuess: isOpen && n == repeats)) }
+                    if let url = expand(media, number: number, time: now) { parts.append(.init(url: url, duration: Double(d) / timescale, isGuess: isOpen && n == repeats && isGuess(from: Double(now.plus(-start)) / timescale, lasting: Double(d) / timescale))) }
                     now = now.plus(d); number += 1
                 }
             }
         } else if let d = attribute("duration").flatMap(Double.init)?.within(0...1e12), d > 0 {
             let length = d / timescale, count = duration > 0 ? Int((seconds / length).rounded(.up).within(1...Double(most))) : 0
             for i in 0..<count {
-                if let url = expand(media, number: first + i, time: Int64(Double(i) * d)) { parts.append(.init(url: url, duration: length, isGuess: i == count - 1)) }
+                if let url = expand(media, number: first + i, time: Int64(Double(i) * d)) { parts.append(.init(url: url, duration: length, isGuess: i == count - 1 && isGuess(from: Double(i) * length, lasting: length))) }
             }
         }
         return parts

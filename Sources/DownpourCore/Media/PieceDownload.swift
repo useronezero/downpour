@@ -9,8 +9,8 @@ import Foundation
 final class PieceDownload: PartJob, @unchecked Sendable {
     private enum Piece: Equatable { case waiting, active, here(Int64), added(Int64), missing }
     private struct Place: Hashable { var track: Int, index: Int }
-    /// How often a piece has been tried in vain, how often of that it did come but was no good, and when to try again.
-    private struct Trouble { var tries = 0, spoiled = 0, again = 0.0, print: SHA256.Digest? }
+    /// How often a piece has been tried in vain, how often of that it did come but was no good, when to try again, and whether another one could be had meanwhile.
+    private struct Trouble { var tries = 0, spoiled = 0, again = 0.0, isAlone = false, print: SHA256.Digest? }
 
     /// So little that nobody minds fetching it again.
     static let little: Int64 = 1 << 20
@@ -26,7 +26,7 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     private let keys: KeyCache
     /// The tracks of which some pieces are only encrypted inside. In those, every piece is looked at.
     private let isInside: [Bool]
-    private let patience: Double, isRenewed: Bool, pause: Double
+    private let patience: Double, isRenewed: Bool, pause: Double, lull: Double, stall: Double
 
     private let lock = NSLock()
     // Guarded by `lock`.
@@ -39,6 +39,8 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     private var left = 0, hasNews = false
     private var received: Int64 = 0
     private var meter = SpeedMeter()
+    /// How large a piece is, and how long the server takes for it, going by the last few. Zero if nobody knows, because the speed limit is all that they wait for.
+    private var usual = (size: 0.0, time: 0.0)
     private var trouble: [Place: Trouble] = [:]
     /// What looks like damage, but is how this site makes its pieces.
     private var habits = Set<PieceCheck.Flaw>()
@@ -51,6 +53,8 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     private var isOffline = false
     /// How many have come away with nothing since something last came, how often everybody has had a break since then, and how long this one lasts.
     private var inVain = 0, breaks = 0, breakUntil = 0.0
+    /// Whether the server has ever given out a part of a file.
+    private var hasRanges = false
     /// What the openings say about the encryption of the pieces that follow. Those that are on the disk don't say it any more.
     private var openings: [Place: MP4Joiner.Opening] = [:]
 
@@ -59,8 +63,10 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     ///   - patience: see `EngineOptions`.
     ///   - isRenewed: see `StreamPlan`.
     ///   - pause: half of what a piece has to wait after it has failed for the first time. It is twice as long every time. Tests are in a hurry.
-    init(_ tracks: [StreamPlan.Track], work: URL, connections: Int, proxy: ProxySettings?, limiters: [RateLimiter], patience: Double = 180, isRenewed: Bool = false, pause: Double = 0.25) {
-        self.tracks = tracks; self.work = work; self.connections = connections; self.proxy = proxy; self.limiters = limiters; self.patience = patience; self.isRenewed = isRenewed; self.pause = pause
+    ///   - lull: for how long nothing may come before nobody counts as getting through any more.
+    ///   - stall: for how long a wire may bring nothing.
+    init(_ tracks: [StreamPlan.Track], work: URL, connections: Int, proxy: ProxySettings?, limiters: [RateLimiter], patience: Double = 180, isRenewed: Bool = false, pause: Double = 0.25, lull: Double = 3, stall: Double = 25) {
+        self.tracks = tracks; self.work = work; self.connections = connections; self.proxy = proxy; self.limiters = limiters; self.patience = patience; self.isRenewed = isRenewed; self.pause = pause; self.lull = lull; self.stall = stall
         parts = tracks.map { $0.parts ?? [] }
         isInside = parts.map { $0.contains { $0.key?.method.isInside == true } }
         keys = KeyCache(Fetcher(tracks[0].request, proxy: proxy))
@@ -81,7 +87,7 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     func run(onReady: () throws -> Void) async throws -> [URL] {
         try restore()
         let who = tracks[0].request, cookies = Cookies(who), pump = Pump()
-        let crew = (0..<Self.most).map { Worker(who, index: $0, cookies: cookies, proxy: proxy, pump: pump, limiters: limiters) }
+        let crew = (0..<Self.most).map { Worker(who, index: $0, cookies: cookies, proxy: proxy, pump: pump, limiters: limiters, stall: stall) }
         lock.withLock { workers = crew }
         defer { crew.forEach { $0.close() } }
         let ticker = Task { [weak self] in
@@ -111,11 +117,11 @@ final class PieceDownload: PartJob, @unchecked Sendable {
 
     private func tick() {
         lock.withLock {
-            let now = monotonicNow(), isDiskBusy = workers.contains(where: \.isDiskBusy)
+            let now = monotonicNow(), isHeldUp = workers.contains(where: \.holdsUpOthers)
             if Reachability.shared.isOnline { silence += now - tickedAt }
             tickedAt = now
             meter.sample(received, at: now)
-            workers.forEach { $0.meter.sample($0.bytes, at: now); $0.look(at: now, isDiskBusy: isDiskBusy) }
+            workers.forEach { $0.meter.sample($0.bytes, at: now); $0.look(at: now, isHeldUp: isHeldUp) }
             proven = max(proven, workers.count { $0.isReceiving })
             // After a refusal, test now and then whether the server will allow one more.
             if allowed < Self.most, now > growAt, alive != nil { allowed += 1; growAt = now + 8 }
@@ -159,7 +165,7 @@ final class PieceDownload: PartJob, @unchecked Sendable {
             let layout = layout(t), noted = (try? String(contentsOf: ledger(t), encoding: .utf8)) ?? ""
             // Without its end, a line may be cut off.
             var lines = noted.split(separator: "\n", omittingEmptySubsequences: false).dropLast().map(String.init)
-            if lines.first != layout, parts[t].last?.isGuess != true || lines.first != self.layout(t, isOld: true) {
+            if lines.first != layout, lines.first != self.layout(t, isOld: true) {
                 if !noted.isEmpty || Self.size(file(t)) != nil { try clear(t) }
                 lines = []
             }
@@ -192,7 +198,8 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     /// Throws away what belongs to something else. Unless it is so much that the user should decide.
     private func clear(_ t: Int) throws {
         let files = ((try? FileManager.default.contentsOfDirectory(at: work, includingPropertiesForKeys: nil)) ?? []).filter { $0.lastPathComponent.hasPrefix(tracks[t].name + ".") }
-        guard files.reduce(0, { $0 + (Self.size($1) ?? 0) }) < Self.little else { throw DownloadError.fileChanged }
+        // What was on its way when the power went is no loss.
+        guard files.reduce(0, { $0 + ($1.pathExtension == "tmp" ? 0 : Self.size($1) ?? 0) }) < Self.little else { throw DownloadError.fileChanged }
         files.forEach { try? FileManager.default.removeItem(at: $0) }
     }
 
@@ -291,17 +298,30 @@ final class PieceDownload: PartJob, @unchecked Sendable {
                 }
                 lock.withLock {
                     pieces[place.track][place.index] = .here(size); trouble[place] = nil; left -= 1; hasNews = true
-                    if !parts[place.track][place.index].isHead { hear() }
+                    guard !parts[place.track][place.index].isHead else { return }
+                    hear()
+                    usual.size = usual.size == 0 ? Double(size) : usual.size + (Double(size) - usual.size) / 4
+                    if let time = worker.lasted { usual.time = usual.time == 0 ? time : usual.time + (time - usual.time) / 4 }
+                    // The server has become quicker, or so many have got theirs at once that it takes seconds to pay for them.
+                    else if worker.owed > 3 { usual.time /= 2 }
                 }
             } catch {
+                let isSilent = counted == 0 && !DownloadError(error).isPermanent
                 guard try lock.withLock({ received -= counted; return try failed(place, error, came: counted > 0) }) else { continue }
-                guard let sample = lock.withLock({ sample(of: place.track) }) else { throw error }
+                guard let sample = lock.withLock({ sample(of: place.track) }) else {
+                    // The others are still on their way. Once one of them is there, it will show.
+                    if lock.withLock({ alive != nil && pieces[place.track].contains(.active) }) { continue }
+                    throw error
+                }
                 do { _ = try await again(sample, using: worker) } catch {
-                    // For a while, that can be the network. After that, nothing works any more.
-                    if DownloadError(error).isPermanent || lock.withLock({ trouble[place]?.tries ?? 0 }) > 20 { throw error }
+                    // For a while, that can be the network. After that, nothing works any more. If this one doesn't say anything either, `failed` knows how long that is.
+                    if DownloadError(error).isPermanent || !isSilent && lock.withLock({ trouble[place]?.tries ?? 0 }) > 20 { throw error }
                     continue
                 }
-                try lock.withLock { try goWithout(place, or: error) }
+                try lock.withLock {
+                    // The network may have come back just in between. So if the server hasn't said anything, this one gets another chance.
+                    if isSilent, trouble[place]?.isAlone == false { trouble[place]!.isAlone = true } else { try goWithout(place, or: error) }
+                }
             }
         }
     }
@@ -321,9 +341,11 @@ final class PieceDownload: PartJob, @unchecked Sendable {
             let (place, isDone): (Place?, Bool) = lock.withLock {
                 isOffline = !isOnline
                 guard left > 0 else { return (nil, true) }
-                // Everybody waits after what they got, so with many a low speed limit would come too late.
-                let few = limiters.map(\.limit).filter { $0 > 0 }.min().map { max(1, Int($0 / (48 << 10))) } ?? .max
-                guard isOnline, now >= breakUntil, worker.index < min(connections, allowed, few) else { return (nil, false) }
+                // A piece comes as fast as the line can bring it, whatever the limit is. So nobody gets another one before the last ones are nearly paid for, and
+                // only so many are asked for at once as the limit allows in the time that they take, or in a second.
+                let limit = limiters.map(\.limit).filter { $0 > 0 }.min()
+                let few = limit.map { usual.size == 0 ? 1 : Int((Double($0) / usual.size * max(1, usual.time)).rounded().within(1...Double(Self.most))) } ?? .max
+                guard isOnline, now >= breakUntil, worker.index < min(connections, allowed, few), limit == nil || workers.allSatisfy({ $0.owes(at: now) < 1 }) else { return (nil, false) }
                 for t in pieces.indices {
                     for i in added[t]..<pieces[t].count where pieces[t][i] == .waiting {
                         let place = Place(track: t, index: i)
@@ -360,7 +382,7 @@ final class PieceDownload: PartJob, @unchecked Sendable {
             if inVain >= max(4, min(connections, allowed)) { inVain = 0; breakUntil = now + min(30, 0.5 * pow(2, Double(breaks))); breaks += 1 }
         }
         // Others are getting through, so it isn't the address, and the server just has a limit.
-        let othersWork = alive.map { now - $0 < 3 } ?? false
+        let othersWork = alive.map { now - $0 < lull } ?? false
         switch e {
         case .http(404) where canDoWithout(place): return t.tries > 3
         case .http(let code):
@@ -381,7 +403,8 @@ final class PieceDownload: PartJob, @unchecked Sendable {
         // As long as the regular engine would keep trying. Nobody wants to wait minutes for a server that doesn't exist.
         let most = switch e { case .network, .http(429), .http(503): patience; default: 180.0 }
         if e.isPermanent || t.tries > 3 && silence > (received > 0 ? most : 10) { throw e }
-        return false
+        // Hardly anything else is missing, and for a minute, nobody has got this one. One that is there will show whether it is the network.
+        return t.tries > 2 && canDoWithout(place) && isNearlyDone && (t.isAlone || silence > min(60, patience / 3))
     }
 
     /// Whether only so few fail again and again that one could do without them. With the lock.
@@ -423,7 +446,9 @@ final class PieceDownload: PartJob, @unchecked Sendable {
             opening = lock.withLock { openings[head] } ?? opening
         }
         let request = tracks[0].request.urlRequest(to: part.url, range: part.range.map { "bytes=\($0.lowerBound)-\($0.upperBound - 1)" })
-        try await worker.fetch(request, to: scratch, range: part.range, most: Self.largest / Int64(min(32, parts[place.track].count)), isKnown: lock.withLock { alive != nil }, onBytes: onBytes)
+        let (isKnown, hasRanges) = lock.withLock { (alive != nil, self.hasRanges) }
+        try await worker.fetch(request, to: scratch, range: part.range, most: Self.largest / Int64(min(32, parts[place.track].count)), isKnown: isKnown, hasRanges: hasRanges, onBytes: onBytes)
+        if part.range != nil { lock.withLock { self.hasRanges = true } }
         let raw = try Data(contentsOf: scratch, options: .mappedIfSafe)
         // A range of a file is what it says. Any other answer can be anything, and still be called a success.
         if part.range == nil {
@@ -516,7 +541,7 @@ final class PieceDownload: PartJob, @unchecked Sendable {
 /// Fetches one piece at a time into a file, over its own connection.
 private final class Worker: SessionGuard, URLSessionDataDelegate, WireUser, @unchecked Sendable {
     let index: Int
-    private let limiters: [RateLimiter], cookies: Cookies, proxy: ProxySettings?, pump: Pump
+    private let limiters: [RateLimiter], cookies: Cookies, proxy: ProxySettings?, pump: Pump, stall: Double
     private var session: URLSession?, jar: HTTPCookieStorage?
     private var wire: Wire?
     private let lock = NSLock()
@@ -531,18 +556,22 @@ private final class Worker: SessionGuard, URLSessionDataDelegate, WireUser, @unc
     private var failure: DownloadError?
     private var onBytes: ((Int) -> Void)?
     private var answered = false
-    private var range: Range<Int64>?
+    private var range: Range<Int64>?, hasRanges = false
     /// How many more bytes there may be.
     private var room: Int64 = 0
     private let interrupt = DispatchSemaphore(value: 0)
+    /// When all that it has brought is paid for, if there is a speed limit, whether it waits for that now, and how long it has done so for this piece.
+    private var paidAt = 0.0, isPaying = false, waited = 0.0
+    /// How many seconds that was in the end, and how long it took until the last piece was here. Nil if it was there long before it was paid for.
+    private(set) var owed = 0.0, lasted: Double?
 
     // Guarded by the job's lock, except for being bumped here.
     private(set) var bytes: Int64 = 0
     var meter = SpeedMeter()
 
-    init(_ spec: RequestSpec, index: Int, cookies: Cookies, proxy: ProxySettings?, pump: Pump, limiters: [RateLimiter]) {
+    init(_ spec: RequestSpec, index: Int, cookies: Cookies, proxy: ProxySettings?, pump: Pump, limiters: [RateLimiter], stall: Double) {
         self.index = index
-        self.limiters = limiters; self.cookies = cookies; self.proxy = proxy; self.pump = pump
+        self.limiters = limiters; self.cookies = cookies; self.proxy = proxy; self.pump = pump; self.stall = stall
         super.init(spec)
     }
 
@@ -573,31 +602,36 @@ private final class Worker: SessionGuard, URLSessionDataDelegate, WireUser, @unc
 
     func close() { session?.invalidateAndCancel(); wire?.close(); interrupt.signal() }
     func abort() { lock.withLock { request = nil; return task }?.cancel(); interrupt.signal() }
-    var isDiskBusy: Bool { lock.withLock { output }?.isBusy == true }
+    /// What a wire brings is saved on a queue that they all share. So if that has to wait, for the speed limit or for the disk, all of them do.
+    var holdsUpOthers: Bool { let (output, isPaying) = lock.withLock { (request == nil ? nil : self.output, request != nil && self.isPaying) }; return isPaying || output?.isBusy == true }
+    /// For how many seconds it has had more than the speed limit allows.
+    func owes(at now: Double) -> Double { lock.withLock { paidAt - now } }
     /// URLSession notices by itself when nothing comes any more. As long as no wire has got a piece from this server, it may be that none ever will.
-    /// - Parameter isDiskBusy: somebody waits for the disk, and all wires for him. That silence isn't the server's.
-    func look(at now: Double, isDiskBusy: Bool) {
+    /// - Parameter isHeldUp: all wires wait for one of them. That silence isn't the server's.
+    func look(at now: Double, isHeldUp: Bool) {
         lock.withLock {
-            if isDiskBusy { lastAt = now }
-            return request != nil && now - lastAt > (answered || site.map(Wire.isTrusted) == true ? 25 : 5) ? task : nil
+            if isHeldUp { lastAt = now }
+            return request != nil && now - lastAt > (answered || site.map(Wire.isTrusted) == true ? stall : min(5, stall)) ? task : nil
         }?.cancel()
     }
     /// Ends a pause that the speed limit has asked for.
-    func goOn() { interrupt.signal() }
+    func goOn() { lock.withLock { paidAt = 0 }; interrupt.signal() }
 
     /// - Parameters:
     ///   - range: what was asked for, if that isn't all of it.
     ///   - isKnown: the server has given out a piece before.
-    func fetch(_ request: URLRequest, to file: URL, range: Range<Int64>?, most: Int64, isKnown: Bool, onBytes: @escaping (Int) -> Void) async throws {
+    ///   - hasRanges: and it was a part of a file.
+    func fetch(_ request: URLRequest, to file: URL, range: Range<Int64>?, most: Int64, isKnown: Bool, hasRanges: Bool, onBytes: @escaping (Int) -> Void) async throws {
         let output = try PartFile(url: file, size: nil, startOver: true)
         var request = request
+        let began = monotonicNow()
         request.timeoutInterval = 25
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
                 let isInstead = lock.withLock { avoidsWire }, w = isKnown && !isInstead ? overWire(request, range) : nil, t = w ?? overSession(request)
                 let cancelled: Bool = lock.withLock {
                     if Task.isCancelled { return true }
-                    task = t; waiter = c; self.output = output; written = 0; failure = nil; self.onBytes = onBytes; answered = false; self.range = range; room = range.map { Int64($0.count) } ?? most
+                    task = t; waiter = c; self.output = output; written = 0; waited = 0; failure = nil; self.onBytes = onBytes; answered = false; self.range = range; self.hasRanges = hasRanges; room = range.map { Int64($0.count) } ?? most
                     self.request = w == nil ? nil : request; hasFailed = isInstead; isFirst = true; lastAt = monotonicNow(); site = w == nil && !isInstead ? nil : Site(request.url)
                     return false
                 }
@@ -605,6 +639,8 @@ private final class Worker: SessionGuard, URLSessionDataDelegate, WireUser, @unc
             }
         } onCancel: { settle(CancellationError(), cancel: true) }
         guard range == nil || lock.withLock({ room == 0 }) else { throw DownloadError.network("The connection was lost.") }
+        let time = monotonicNow() - began
+        lasted = lock.withLock { waited } < 0.9 * time ? time : nil
     }
 
     private func settle(_ error: Error?, cancel: Bool = false) {
@@ -625,8 +661,9 @@ private final class Worker: SessionGuard, URLSessionDataDelegate, WireUser, @unc
             answered = true
             lastAt = monotonicNow()
             if let range {
-                // A server that ignores the range would hand us the whole file for every piece.
-                if status == 200 { failure = .unsupported("This server only sends whole files, so Downpour can’t take parts of one.") }
+                // A page says that it is busy, or wants to see a login. One that has given out parts before can have a bad moment. And a server that ignores the range
+                // would hand us the whole file for every piece.
+                if status == 200 { failure = http?.mimeType == "text/html" ? .http(403) : hasRanges ? .http(503) : .unsupported("This server only sends whole files, so Downpour can’t take parts of one.") }
                 else if status == 206 { if ContentRange(http?.value(forHTTPHeaderField: "Content-Range"))?.start != range.lowerBound { failure = .network("The server sent the wrong part of the file.") } }
                 else { failure = .http(status) }
             } else if !(200..<300).contains(status) { failure = .http(status) }
@@ -654,9 +691,13 @@ private final class Worker: SessionGuard, URLSessionDataDelegate, WireUser, @unc
         bytes += Int64(data.count)
         report?(data.count)
         let wait = limiters.map { $0.charge(data.count) }.max() ?? 0
+        owed = wait
         if wait > 0.005 {
+            let from = monotonicNow()
             while interrupt.wait(timeout: .now()) == .success {}
-            _ = interrupt.wait(timeout: .now() + min(wait, 20))
+            lock.withLock { (paidAt, isPaying) = (from + wait, true) }
+            let isOver = interrupt.wait(timeout: .now() + min(wait, 20)) == .success
+            lock.withLock { isPaying = false; waited += monotonicNow() - from; if isOver { paidAt = 0 } }
         }
     }
 
