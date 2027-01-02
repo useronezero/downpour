@@ -122,6 +122,9 @@ extension ServiceProblem.Kind {
 }
 
 extension LinkService {
+    /// Most only have addresses, and those don't last.
+    func keeps(_ ticket: String) -> Bool { false }
+
     /// Keeps asking until it is there. A file that was ready once may have to be fetched again before the service can say where it is,
     /// and whoever goes on with a download has to wait for that.
     func wait(for first: ServiceAnswer, atMost seconds: Double = 300, _ again: (String) async throws -> ServiceAnswer) async throws -> [RemoteFile] {

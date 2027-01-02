@@ -75,6 +75,8 @@ struct Premiumize: LinkService {
         return ServiceTicket(["transfer": number, "name": a["name"].text])
     }
 
+    /// What it has fetched for a link lies in the user's cloud.
+    func keeps(_ ticket: String) -> Bool { ServiceTicket(ticket)["transfer"] != nil }
     func look(atLink ticket: String) async throws -> ServiceAnswer { try await look(ServiceTicket(ticket)) }
     func look(atTorrent ticket: String) async throws -> ServiceAnswer { try await look(ServiceTicket(ticket)) }
 
@@ -89,13 +91,17 @@ struct Premiumize: LinkService {
         }
         // There is no way to ask for a single one.
         guard let number = ticket["transfer"] else { throw ServiceProblem(.gone) }
+        // When the user clears up that list, the file is still in the cloud.
+        if let number = ticket["file"], let item = try await unlessGone({ try await ask("GET", "/item/details", query: ["id": number]) }) { return .ready(ticket: ticket.text, [file(item, number, "", ticket)]) }
         guard let t = try await ask("GET", "/transfer/list")["transfers"].list.first(where: { $0["id"].text == number }) else { return try missing(ticket, .init(stage: .queued, name: Loose(ticket["name"]).title, pause: pace)) }
-        let name = t["name"].text ?? ticket["name"], said = t["message"].text, known = ticket.found
+        let name = t["name"].text ?? ticket["name"], said = t["message"].text
+        var known = ticket.found
         var work = ServiceAnswer.Work(stage: .fetching, share: t["progress"].share(of: 1), name: Loose(name).title, pause: pace)
         // Outside, there is a "status" for the answer as well.
         switch t["status"].text?.lowercased() {
         case "finished", "seeding":
-            if let number = t["file_id"].text { return .ready(ticket: known.text, [file(try await ask("GET", "/item/details", query: ["id": number]), number, "", ticket)]) }
+            known["file"] = t["file_id"].text
+            if let number = known["file"] { return .ready(ticket: known.text, [file(try await ask("GET", "/item/details", query: ["id": number]), number, "", ticket)]) }
             if let folder = t["folder_id"].text {
                 let files = try await self.files(in: folder, of: name, ticket)
                 if !files.isEmpty { return .ready(ticket: known.text, files) }

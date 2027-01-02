@@ -227,9 +227,12 @@ final class ServiceDownload: DownloadJob, @unchecked Sendable {
         var answer: ServiceAnswer
         if let link {
             // What the service was still busy with when the app was closed may be ready by now. What was ready then has new
-            // addresses, and for those it has to be opened again.
-            let known = note.files.isEmpty ? note.ticket.flatMap { $0.isEmpty ? nil : $0 } : nil
-            if let known, let old = try? await client.look(atLink: known) { answer = old } else { answer = try await client.open(link, password: order.password) }
+            // addresses, and for those it has to be opened again. Unless the service has the file itself.
+            var old: ServiceAnswer?
+            if let ticket = note.ticket, !ticket.isEmpty, note.files.isEmpty || client.keeps(ticket) {
+                do { old = try await client.look(atLink: ticket) } catch let p as ServiceProblem where !Self.passing.contains(p.kind) {}
+            }
+            if let old { answer = old } else { answer = try await client.open(link, password: order.password) }
         } else {
             if note.ticket == nil {
                 note.ticket = try await client.add(source())

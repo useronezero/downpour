@@ -57,7 +57,9 @@ final class FlexServer: @unchecked Sendable {
 
 /// Says what a test wants in JSON. Nil for "there is no such thing".
 final class JSONServer: @unchecked Sendable {
-    private let listener: NWListener, queue = DispatchQueue(label: "json"), answer: (String, [String: String]) -> Any?
+    private let listener: NWListener, queue = DispatchQueue(label: "json"), answer: (String, [String: String]) -> Any?, lock = NSLock()
+    private var _asked: [String] = []
+    var asked: [String] { lock.withLock { _asked } }
     var url: URL { URL(string: "http://127.0.0.1:\(listener.port!.rawValue)")! }
     init(_ answer: @escaping (String, [String: String]) -> Any?) throws {
         self.answer = answer
@@ -79,6 +81,7 @@ final class JSONServer: @unchecked Sendable {
             guard body.count >= length else { return self.read(c, all) }
             let path = head.split(separator: " ")[1].split(separator: "?")[0]
             let form = URLComponents(string: "?" + String(decoding: body, as: UTF8.self))?.queryItems?.reduce(into: [String: String]()) { $0[$1.name] = $1.value } ?? [:]
+            self.lock.withLock { self._asked.append(String(path)) }
             let said = self.answer(String(path), form), text = said.map { try! JSONSerialization.data(withJSONObject: $0) } ?? Data("{\"error\":\"hoster_unsupported\",\"error_code\":16}".utf8)
             c.send(content: Data("HTTP/1.1 \(said == nil ? 503 : 200) X\r\nContent-Type: application/json\r\nContent-Length: \(text.count)\r\n\r\n".utf8) + text, completion: .contentProcessed { _ in self.read(c, Data()) })
         }
@@ -526,6 +529,44 @@ final class ServiceTroubleTests: XCTestCase {
         try await until { self.isOver(d) }
         XCTAssertEqual(d.status, .finished, "\(String(describing: d.record.error))")
         XCTAssertEqual([service!, second].map { $0.calls.filter { $0.hasPrefix("open") }.count }, [2, 1])
+    }
+
+    /// Premiumize has put the file into the user's cloud, and there it still is after a break. To ask for the link again would mean to fetch all of it once more.
+    func testWhatIsInTheCloudIsFetchedOnlyOnce() async throws {
+        let body = Self.noise(6_000_000, 1)
+        var speed = 50_000, isBusy = false, isThere = true, isListed = true
+        let server = try FlexServer { FlexServer.file(body, $0, speed: speed) }
+        let api = try JSONServer { path, _ in
+            switch path {
+            case "/services/list": return ["status": "success", "queue": ["hoster.test"]]
+            case "/transfer/create": (isThere, isListed) = (true, true); return ["status": "success", "id": "t1", "name": "video.mkv"]
+            case "/transfer/list": return ["status": "success", "transfers": isListed ? [["id": "t1", "name": "video.mkv", "status": "finished", "file_id": "i1"]] : []]
+            case "/item/details":
+                if isBusy { isBusy = false; return nil }
+                return isThere ? ["status": "success", "id": "i1", "name": "video.mkv", "size": body.count, "link": server.url("/video.mkv").absoluteString] : ["status": "error", "message": "No such file.", "code": "not_found"]
+            default: return ["status": "error", "message": "Not here.", "code": "service_unsupported"]
+            }
+        }
+        let c = center(.premiumize, at: api)
+        try await until { !c.desk.services(for: self.link).isEmpty }
+        func created() -> Int { api.asked.filter { $0 == "/transfer/create" }.count }
+        let d = c.add(.init(request: RequestSpec(url: link))); c.begin(d)
+        func rest() async throws { c.pause(d); try await until { d.live.phase == .stopped } }
+        try await until { d.live.received > 300_000 }
+        try await rest()
+        // It doesn't answer at once, which says nothing about the file. And it is no longer in the list, because the user has cleared that up.
+        (isBusy, isListed) = (true, false)
+        c.begin(d)
+        try await until { d.live.phase == .downloading && d.live.received > 600_000 || self.isOver(d) }
+        XCTAssertEqual(created(), 1, "fetched again: \(api.asked)")
+        XCTAssertFalse(isBusy, "wasn’t even asked")
+        // This time, they have thrown away the file as well.
+        try await rest()
+        (isThere, speed) = (false, 0)
+        c.begin(d)
+        try await until { self.isOver(d) }
+        XCTAssertEqual(d.status, .finished, "\(String(describing: d.record.error))"); XCTAssertEqual(created(), 2)
+        XCTAssertTrue((try? Data(contentsOf: file("video.mkv"))) == body)
     }
 
     /// The service calls a torrent finished, but has fewer links than files. What there is arrives, and the user hears about the rest.
