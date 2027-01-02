@@ -241,6 +241,20 @@ public struct SegmentMap: Equatable {
         compact()
     }
 
+    /// A stream goes on bringing what has been cut off its range in the meantime. If whoever got that leaves it without having fetched any of it, the stream
+    /// keeps it after all, and nobody has to ask again.
+    /// - Parameter reach: up to where a connection has asked.
+    public mutating func takeBack(reach: (Int) -> Int64) {
+        for i in segments.indices.reversed() {
+            guard let owner = segments[i].owner, segments[i].splittable > 0 else { continue }
+            let end = reach(owner)
+            while i + 1 < segments.count, case let next = segments[i + 1], next.owner == nil, !next.isDone, next.reserved == next.start, next.start != frontier, next.end <= end {
+                segments[i].end = next.end
+                segments.remove(at: i + 1)
+            }
+        }
+    }
+
     // MARK: Checking joins
 
     /// True if every byte of the range is in the file.

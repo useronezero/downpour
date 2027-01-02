@@ -2,7 +2,7 @@ import DownpourCore
 import Foundation
 
 // downpour-cli <url> -o <file> [-n connections] [-l bytes/s] [--header k=v] [--cookie n=v@domain]
-//   [--stop-after bytes] [--user u:p] [--timeline]
+//   [--stop-after bytes] [--wake-after bytes] [--user u:p] [--timeline]
 // Prints one line of JSON when done. Used by the test suite.
 
 var args = Array(CommandLine.arguments.dropFirst())
@@ -25,6 +25,7 @@ if let n = option("--attempts").flatMap(Int.init) { options.maxAttempts = n }
 if let n = option("--patience").flatMap(Double.init) { options.patience = n }
 let limit = option("-l").flatMap(Int64.init) ?? 0
 let stopAfter = option("--stop-after").flatMap(Int64.init)
+var wakeAfter = option("--wake-after").flatMap(Int64.init) // from then on, it is as if the Mac had just woken up
 let output = URL(fileURLWithPath: option("-o") ?? "download.out")
 let timeline = flag("--timeline")
 var headers: [String: String] = [:]
@@ -138,6 +139,7 @@ timer.setEventHandler {
         before = Dictionary(s.connections.map { ($0.id, $0.received) }) { $1 }
         FileHandle.standardError.write(Data(String(format: "%5.1fs %9lld %8.0f KB/s  %@  %@\n", Date().timeIntervalSince(started), s.received, s.speed / 1000, each, "\(s.phase)").utf8))
     }
+    if let at = wakeAfter, s.received >= at { wakeAfter = nil; job.reconnect() }
     if let stopAfter, s.received >= stopAfter { timer.cancel(); job.stop { report("stopped") } }
 }
 timer.resume()

@@ -1,6 +1,6 @@
 // Runs the engine against hostile servers, several at a time. Usage: node run.mjs [name filter]
 // OWN=no does it without the engine's own connections, so that everything goes through URLSession.
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -35,12 +35,13 @@ function run(name, args, { killAfterBytes, env } = {}) {
       }, 50);
     }
     const guard = setTimeout(() => p.kill('SIGKILL'), 40000 * slack);
-    p.on('close', () => { clearTimeout(guard); running.delete(name); let r; try { r = JSON.parse(text); } catch { r = { result: 'killed', err }; } wires += r.wires ?? 0; resolve({ ...r, out }); });
+    p.on('close', () => { clearTimeout(guard); running.delete(name); let r; try { r = JSON.parse(text); } catch { r = { result: 'killed', err }; } wires += r.wires ?? 0; resolve({ err, ...r, out }); });
   });
 }
 const sha = f => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
 const check = (ok, why) => { if (!ok) throw new Error(why); };
 const same = (r, want) => { check(r.result === 'finished', r.result + ' ' + (r.err ?? '')); check(sha(r.out) === want, 'CONTENT DIFFERS'); };
+const until = async what => { for (const end = Date.now() + 30000 * slack; !what();) { check(Date.now() < end, `it never came to ${what}`); await new Promise(r => setTimeout(r, 10)); } };
 
 const tests = {
   async 'fast: 200 MB, no limits'() {
@@ -429,12 +430,17 @@ const tests = {
     return `${r.seconds.toFixed(1)}s instead of 24s, ${s.stats.peak} at once`;
   },
   async 'FTP: only two allowed'() {
-    const s = await serveFTP({ size: 6 * MB, perConn: 1 * MB, maxConn: 2 });
-    const r = await run('ftp2', [s.url + '/f.bin']);
-    same(r, s.sha()); check(s.stats.refused < 20, `${s.stats.refused} refusals`);
-    return `${r.seconds.toFixed(1)}s, ${s.stats.refused} refusals`;
+    const all = await Promise.all([false, true].map(async atDoor => {
+      const s = await serveFTP({ size: 6 * MB, perConn: 1 * MB, maxConn: 2, atDoor }), r = await run(`ftp2-${atDoor}`, [s.url + '/f.bin']);
+      same(r, s.sha()); check(s.stats.refused < 20, `${s.stats.refused} refusals`); return `${r.seconds.toFixed(1)}s, ${s.stats.refused} refusals`;
+    }));
+    return all.join(', ');
   },
-  async 'FTP: cannot start in the middle'() { const s = await serveFTP({ size: 5 * MB, noRest: true }); same(await run('ftprest', [s.url + '/f.bin']), s.sha()); },
+  async 'FTP: cannot start in the middle'() {
+    // That shows as soon as the second one comes. The first one goes on, and from then on everybody knows that a pause would cost all of it.
+    const s = await serveFTP({ size: 5 * MB, perConn: 3 * MB, noRest: true }), r = await run('ftprest', [s.url + '/f.bin']);
+    same(r, s.sha()); check(r.resumable === false && s.stats.ranges.length === 1, `${r.resumable}, asked ${s.stats.ranges.length} times`);
+  },
   async 'FTP: does not know the size'() { const s = await serveFTP({ size: 5 * MB, noSize: true }); same(await run('ftpsize', [s.url + '/f.bin']), s.sha()); },
   async 'FTP: connections keep dropping'() { const s = await serveFTP({ size: 12 * MB, drop: 0.5 }); same(await run('ftpdrop', [s.url + '/f.bin']), s.sha()); return `${s.stats.logins} logins`; },
   async 'FTP: must start again, and keeps being cut off'() {
@@ -451,7 +457,7 @@ const tests = {
   async 'FTP: password, and a missing file'() {
     const s = await serveFTP({ size: 2 * MB, login: 'bob:se cret' });
     same(await run('ftpauth', [s.url + '/f.bin', '--user', 'bob:se cret']), s.sha());
-    const a = await run('ftpauth2', [s.url + '/f.bin']); check(a.result.includes('authRequired'), a.result);
+    const a = await run('ftpauth2', [s.url + '/f.bin']); check(a.result.includes('authRequired') && s.stats.denied === 1, `${a.result} ${s.stats.denied}`);
     const b = await run('ftpgone', [s.url + '/other.bin', '--user', 'bob:se cret']); check(b.result.includes('http(404)') && b.seconds < 3, `${b.result} ${b.seconds}`);
   },
   async 'FTP: pause and resume'() {
@@ -465,7 +471,65 @@ const tests = {
   },
   async 'FTP: speed limit'() {
     const s = await serveFTP({ size: 8 * MB }); const r = await run('ftplimit', [s.url + '/f.bin', '-l', String(2 * MB)]);
-    same(r, s.sha()); check(r.seconds > 2.8 && r.seconds < 6 * slack, `took ${r.seconds}`); return `${(8 / r.seconds).toFixed(2)} MB/s`;
+    same(r, s.sha()); check(r.seconds > 2.8 && r.seconds < 6 * slack, `took ${r.seconds}`);
+    // What comes first is enough for eight seconds.
+    const a = await run('ftplimit2', [s.url + '/f.bin', '-l', '500', '--stop-after', '1000']); check(a.result === 'stopped' && a.seconds < 5 * slack, `a pause took ${a.seconds}`); return `${(8 / r.seconds).toFixed(2)} MB/s`;
+  },
+  async 'FTP: another version comes while it downloads'() {
+    // Everybody has to ask again, and is given the new one. Both together would be neither.
+    const one = async (name, size, o) => {
+      const s = await serveFTP({ size: 12 * MB, perConn: 1 * MB, ...o }), old = s.sha(), job = run(name, [s.url + '/f.bin']);
+      await until(() => s.stats.sent > 3 * MB); if (size) s.replace(size); s.cut();
+      return { ...await job, old };
+    };
+    const all = await Promise.all([['as large', 12 * MB], ['larger', 14 * MB], ['smaller', 1 * MB], ['without a date', 14 * MB, { noDate: true }]].map(async ([name, ...o]) => [name, await one('ftp ' + name, ...o)]));
+    for (const [name, r] of all) check(r.result.includes('fileChanged'), `${name}: ${r.result}`);
+    const r = await one('ftp the same', 0, { noDate: true }); same(r, r.old);
+  },
+  async 'FTP: whoever has begun gets the rest of the old version'() {
+    // One is done sooner, and would like to help the other. All it gets is the new version, so the other one goes on alone, and not only up to where the help has begun.
+    const s = await serveFTP({ size: 14 * MB, perConn: [5 * MB, 1.8 * MB] }), old = s.sha(), job = run('ftpold', [s.url + '/f.bin', '-n', '2']);
+    await until(() => s.stats.served >= 2); s.replace(); s.options.holds = isOld => isOld && s.stats.ended === 1; // or it might be there before that
+    const r = await job; same(r, old); check(s.stats.ranges.length > 2, 'nobody wanted to help'); return `${r.seconds.toFixed(1)}s, asked ${s.stats.ranges.length} times`;
+  },
+  async 'FTP: another version comes before anything has arrived'() {
+    const s = await serveFTP({ size: 6 * MB }); let n = 0;
+    s.options.asked = () => { if (!n++) s.replace(7 * MB); };
+    same(await run('ftpnew', [s.url + '/f.bin']), s.sha());
+  },
+  async 'FTP: everybody is cut off at once'() {
+    const s = await serveFTP({ size: 24 * MB, perConn: 1 * MB }), job = run('ftpcut', [s.url + '/f.bin']);
+    await until(() => s.stats.sent > 6 * MB); s.cut(); s.stats.peak = 0;
+    const r = await job; same(r, s.sha()); check(s.stats.peak >= 6, `only ${s.stats.peak} came back, ${r.seconds} s`);
+    return `${r.seconds.toFixed(1)}s, ${s.stats.peak} came back`;
+  },
+  async 'FTP: the Mac wakes up'() {
+    // All connections are replaced. But what comes in one go would have to begin again, and its connection may well have survived.
+    const s = await serveFTP({ size: 16 * MB, perConn: 1 * MB }), t = await serveFTP({ size: 6 * MB, perConn: 3 * MB, noSize: true });
+    const [a, b] = await Promise.all([run('ftpwake', [s.url + '/f.bin', '--wake-after', String(4 * MB)]), run('ftpwake2', [t.url + '/f.bin', '--wake-after', String(2 * MB)])]);
+    same(a, s.sha()); check(s.stats.logins > 10, `${s.stats.logins} logins`); same(b, t.sha()); check(t.stats.ranges.length === 1, `asked ${t.stats.ranges.length} times`);
+  },
+  async 'FTP: going on before anybody can be reached'() {
+    const s = await serveFTP({ size: 8 * MB, perConn: 1 * MB }), a = await run('ftpaway', [s.url + '/f.bin', '--stop-after', String(3 * MB)]); check(a.result === 'stopped', a.result);
+    const n = s.stats.ranges.length; s.options.isAway = true; setTimeout(() => { s.options.isAway = false; }, 4500);
+    // Nobody waits that long for a server that has never been there.
+    const [b, c] = await Promise.all([run('ftpaway', [s.url + '/f.bin', '--patience', '60']), run('ftpnohost', ['ftp://127.0.0.1:9/f.bin', '--patience', '60'])]);
+    same(b, s.sha()); check(!s.stats.ranges.slice(n).includes(0), 'it has begun again'); check(c.result.startsWith('failed: network') && c.seconds < 8 * slack, `${c.result} ${c.seconds}`);
+  },
+  async 'FTP: a full server that says so as if the password were wrong'() {
+    // At first, and after everybody has been cut off: it still counts those who have gone.
+    const o = { size: 6 * MB, perConn: 1 * MB, full: '530 Sorry, the maximum number of clients (8) from your host are already connected.' }, s = await serveFTP({ ...o, maxConn: -1 }), job = run('ftpfull', [s.url + '/f.bin']);
+    await until(() => s.stats.refused > 0); s.options.maxConn = 8; await until(() => s.stats.sent > 2 * MB);
+    s.options.maxConn = -1; s.cut(); const n = s.stats.refused; await until(() => s.stats.refused > n); s.options.maxConn = 8; same(await job, s.sha());
+    // One that lets in a single guest, and takes a moment to notice that it has left. Before the first one comes for the file, somebody has looked how large it is.
+    const t = await serveFTP({ ...o, size: 1 * MB, maxConn: 1, linger: 200 }); same(await run('ftpfull2', [t.url + '/f.bin']), t.sha()); check(t.stats.refused > 0, 'it never said that');
+  },
+  async 'FTP: a slow disk, and one that has gone'() {
+    // The app asks all the time how far it is. It mustn't have to wait until the disk has written down what came last, so this disk is only done once there is an answer.
+    const lib = path.join(dir, 'slow-disk.dylib'); execFileSync('clang', ['-dynamiclib', '-o', lib, path.join(import.meta.dirname, 'slow-disk.c')]);
+    const s = await serveFTP({ size: 4 * MB }), r = await run('ftpslow', [s.url + '/f.bin', '--timeline'], { env: { DYLD_INSERT_LIBRARIES: lib } });
+    same(r, s.sha()); check(/KB\/s/.test(r.err) && !r.err.includes('not a word'), r.err);
+    const gone = await run('ftpgonedisk', [s.url + '/f.bin'], { env: { DYLD_INSERT_LIBRARIES: lib, DISK_HAS_GONE: '1' } }); check(gone.result.includes('cannotWrite'), gone.result);
   },
   async 'https'() {
     const s = await serve({ size: 60 * MB, tls: true, perConn: 3 * MB }), r = await run('https', [s.url + '/f.bin']);
