@@ -33,7 +33,7 @@ public final class DownloadCenter {
     /// Looks up a saved login for a server.
     @ObservationIgnored public var credentials: ((Site) -> (user: String, password: String)?)?
     /// Looks up the user's key for a link service.
-    @ObservationIgnored public var serviceKey: (@Sendable (ServiceID) -> String?)? { didSet { useServices() } }
+    @ObservationIgnored public var serviceKey: (@Sendable (ServiceID) throws -> String?)? { didSet { useServices() } }
     /// Knows which link service can fetch what.
     @ObservationIgnored public let desk: ServiceDesk
     /// How files are thrown away. The tests have a bin of their own.
@@ -983,7 +983,7 @@ public final class DownloadCenter {
     /// Hands the link services to those who need them, whenever the user has changed something about them.
     private func useServices() {
         guard let serviceKey else { return }
-        desk.use(settings.services.filter(\.isOn).map { s in (s.id, { serviceKey(s.id) }) }, proxy: settings.proxy)
+        desk.use(settings.services.filter(\.isOn).map { s in (s.id, { try serviceKey(s.id) }) }, proxy: settings.proxy)
     }
     /// The key of a service that is in use is another one now.
     public func servicesChanged() { useServices() }

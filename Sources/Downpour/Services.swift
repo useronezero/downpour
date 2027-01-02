@@ -13,20 +13,27 @@ enum ServiceKeys {
         set { if let testFile { try? JSONEncoder().encode(newValue).write(to: testFile, options: .atomic) } }
     }
 
-    static func save(_ key: String, for id: ServiceID) {
-        if testFile != nil { testKeys[id.rawValue] = key; return }
-        SecItemDelete(query(id) as CFDictionary)
+    /// - Returns: whether the keychain has taken it. One that takes nothing keeps the key from before.
+    static func save(_ key: String, for id: ServiceID) -> Bool {
+        if testFile != nil { testKeys[id.rawValue] = key; return true }
         var q = query(id)
         q[kSecAttrLabel] = "Downpour: \(id.name)"
         q[kSecValueData] = Data(key.utf8)
-        SecItemAdd(q as CFDictionary, nil)
+        var status = SecItemAdd(q as CFDictionary, nil)
+        // A new one belongs to this version of the app, which can read it without a question. One that is only changed still belongs to the version that has saved it.
+        if status == errSecDuplicateItem, SecItemDelete(query(id) as CFDictionary) == errSecSuccess { status = SecItemAdd(q as CFDictionary, nil) }
+        return status == errSecSuccess
     }
 
-    static func find(_ id: ServiceID) -> String? {
+    /// Nil if there is none.
+    /// - Throws: if macOS doesn't give it out, because the user has said no or the keychain is locked.
+    static func find(_ id: ServiceID) throws -> String? {
         if testFile != nil { return testKeys[id.rawValue] }
         var q = query(id), result: CFTypeRef?
         q[kSecReturnData] = true
-        guard SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess, let data = result as? Data else { return nil }
+        let status = SecItemCopyMatching(q as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = result as? Data else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
         return String(decoding: data, as: UTF8.self)
     }
 
@@ -42,31 +49,46 @@ final class ServicesModel {
     enum State: Equatable { case unknown, checking, good(ServiceAccount), bad(String) }
     private(set) var states: [ServiceID: State] = [:]
     @ObservationIgnored private let center: DownloadCenter
+    /// The questions that nobody has answered yet.
+    @ObservationIgnored private var asking: [ServiceID: Task<Void, Never>] = [:]
+    /// When the last answer came.
+    @ObservationIgnored private var answered: [ServiceID: Date] = [:]
     init(center: DownloadCenter) { self.center = center }
 
     #if DEBUG
     func pretend(_ states: [ServiceID: State]) { self.states = states }
     #endif
 
-    /// Asks each service in use how the account is doing.
-    func look() { for s in center.settings.services where s.isOn && states[s.id] ?? .unknown == .unknown { Task { await look(at: s.id) } } }
+    /// Asks each service in use how the account is doing, whenever somebody wants to see that. Until there is an answer, the last one stays.
+    func look() {
+        for id in center.settings.services.filter(\.isOn).map(\.id) where asking[id] == nil {
+            // What was fine a few minutes ago still is. Anything else can have changed in the meantime.
+            if case .good = states[id], let last = answered[id], (0..<300).contains(Date().timeIntervalSince(last)) { continue }
+            states[id] = states[id] ?? .checking
+            asking[id] = Task {
+                let result = await center.desk.check(id)
+                // By now it can have been removed, or have another key.
+                if !Task.isCancelled { learn(Self.state(result), of: id) }
+            }
+        }
+    }
 
-    private func look(at id: ServiceID) async {
-        guard let key = ServiceKeys.find(id) else { states[id] = .bad("Its key isn’t in your keychain any more."); return }
-        states[id] = .checking
-        states[id] = Self.state(await center.desk.check(id, key: key, proxy: center.settings.proxy))
+    private func learn(_ state: State?, of id: ServiceID) {
+        asking.removeValue(forKey: id)?.cancel()
+        (states[id], answered[id]) = (state, Date())
     }
 
     private static func state(_ r: Result<ServiceAccount, ServiceRefusal>) -> State {
         switch r { case .success(let a): .good(a); case .failure(let e): .bad(e.message) }
     }
 
-    /// Tries a key, and keeps it if it works. Returns what is wrong otherwise.
+    /// Tries a key, and keeps it if it works. Returns what is wrong otherwise. If this is cancelled, everything stays as it is.
     func setUp(_ id: ServiceID, key: String) async -> String? {
         let result = await center.desk.check(id, key: key, proxy: center.settings.proxy)
+        if Task.isCancelled { return nil }
         if case .failure(let e) = result { return e.message }
-        ServiceKeys.save(key, for: id)
-        states[id] = Self.state(result)
+        guard ServiceKeys.save(key, for: id) else { return "This key works, but macOS didn’t save it in your keychain. Try again, and allow it if macOS asks." }
+        learn(Self.state(result), of: id)
         let wasOn = center.settings.services.contains { $0.id == id && $0.isOn }
         if wasOn { center.servicesChanged() } else {
             // A new one is asked after those that are there already.
@@ -79,7 +101,7 @@ final class ServicesModel {
 
     func remove(_ id: ServiceID) {
         ServiceKeys.remove(id)
-        states[id] = nil
+        learn(nil, of: id)
         center.settings.services = center.settings.services.filter { $0.id != id } + [ServiceChoice(id)]
     }
 
@@ -190,7 +212,8 @@ private struct KeySheet: View {
     let done: () -> Void
     @State private var key = ""
     @State private var problem: String?
-    @State private var isChecking = false
+    /// While the key is being tried. Whoever leaves in the meantime doesn't want it any more.
+    @State private var check: Task<Void, Never>?
 
     private var clean: String { key.trimmingCharacters(in: .whitespacesAndNewlines) }
 
@@ -205,27 +228,34 @@ private struct KeySheet: View {
             }
             if let problem { Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Palette.clay).fixedSize(horizontal: false, vertical: true) }
             HStack {
-                if !isNew { Button("Remove", role: .destructive) { model.remove(id); done() } }
+                if !isNew { Button("Remove", role: .destructive) { leave(); model.remove(id) } }
                 Spacer()
-                if isChecking { ProgressView().controlSize(.small) }
-                Button("Cancel", role: .cancel, action: done).keyboardShortcut(.cancelAction)
-                Button("Save", action: save).primary().disabled(clean.isEmpty || isChecking)
+                if check != nil { ProgressView().controlSize(.small) }
+                Button("Cancel", role: .cancel, action: leave).keyboardShortcut(.cancelAction)
+                Button("Save", action: save).primary().disabled(clean.isEmpty || check != nil)
             }
         }
         .padding(20)
         .frame(width: 420)
         .tint(Palette.water)
         .onChange(of: problem) { if let problem { AccessibilityNotification.Announcement(problem).post() } }
+        .onDisappear { check?.cancel() }
+    }
+
+    private func leave() {
+        check?.cancel()
+        done()
     }
 
     private func save() {
-        guard !clean.isEmpty, !isChecking else { return }
-        isChecking = true
+        guard !clean.isEmpty, check == nil else { return }
         problem = nil
-        Task {
-            problem = await model.setUp(id, key: clean)
-            isChecking = false
-            if problem == nil { done() }
+        check = Task {
+            let why = await model.setUp(id, key: clean)
+            // The sheet of another service can be open by now.
+            guard !Task.isCancelled else { return }
+            (check, problem) = (nil, why)
+            if why == nil { done() }
         }
     }
 }
