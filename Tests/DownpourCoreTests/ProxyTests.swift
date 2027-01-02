@@ -10,6 +10,45 @@ final class ProxyTests: XCTestCase {
     }
     override func tearDown() async throws { try? FileManager.default.removeItem(at: folder) }
 
+    /// The Mac's settings can also name a file that says which proxy is for which address.
+    func testAProxyFromAConfigurationFile() async throws {
+        var port = 0
+        let server = try FlexServer {
+            let script = """
+            function FindProxyForURL(url, host) {
+              if (host == "here.example") return "DIRECT";
+              if (host == "sail.example") return "SOCKS 127.0.0.1:1081";
+              if (host == "home.example") return "PROXY 127.0.0.1:9; DIRECT";
+              if (host == "work.example") return "PROXY 127.0.0.1:9; PROXY 127.0.0.1:\(port); DIRECT";
+              return "PROXY proxy.example:3128";
+            }
+            """
+            return $0.path == "/proxy.pac" ? .init(status: 200, body: Data(script.utf8), type: "application/x-ns-proxy-autoconfig") : .init(status: 404)
+        }
+        port = server.url().port!
+        func proxy(_ address: String, _ settings: [String: Any]?) async -> String? { await ProxySettings.fromFile(for: URL(string: address)!, settings, within: 60)?.address }
+        func file(_ url: URL) -> [String: Any] { ["ProxyAutoConfigEnable": 1, "ProxyAutoConfigURLString": url.absoluteString] }
+        for (address, want) in [("https://video.example/watch?v=1", "http://proxy.example:3128"), ("http://video.example/", "http://proxy.example:3128"), ("https://sail.example/a", "socks5h://127.0.0.1:1081"), ("https://here.example/a", nil),
+                                // Nobody answers at the first one.
+                                ("https://home.example/a", nil), ("https://work.example/a", "http://127.0.0.1:\(port)")] as [(String, String?)] {
+            let got = await proxy(address, file(server.url("/proxy.pac")))
+            XCTAssertEqual(got, want, address)
+        }
+        // The file can't be had, or nobody is there.
+        for url in [server.url("/other.pac"), URL(string: "http://127.0.0.1:9/proxy.pac")!] {
+            let got = await proxy("https://video.example/", file(url))
+            XCTAssertNil(got, url.path)
+        }
+        // Without such a file, or with one that is turned off, nobody asks for anything.
+        let before = server.log.count
+        XCTAssertGreaterThan(before, 0)
+        for other in [nil, [:], ["ProxyAutoConfigEnable": 0, "ProxyAutoConfigURLString": server.url("/proxy.pac").absoluteString], ["HTTPSEnable": 1, "HTTPSProxy": "proxy.example", "HTTPSPort": 3128], ["SOCKSEnable": 1, "SOCKSProxy": "proxy.example", "SOCKSPort": 1080]] as [[String: Any]?] {
+            let got = await proxy("https://video.example/", other)
+            XCTAssertNil(got)
+        }
+        XCTAssertEqual(server.log.count, before)
+    }
+
     /// A proxy on another computer would look for what is on this Mac on itself, and not find it.
     func testWhatIsOnThisMacIsFetchedWithoutTheProxy() async throws {
         let body = Data((0..<300_000).map { UInt8(truncatingIfNeeded: $0 &* 31) })

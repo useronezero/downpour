@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import Observation
 
 /// What knows how YouTube and more than 1,000 other sites hide their videos: yt-dlp. It comes inside the app, and is
@@ -267,7 +268,9 @@ actor EngineRoom {
         // The user's own settings, plugins and programs for yt-dlp are none of this one's business.
         var arguments = ["--ignore-config", "--no-plugin-dirs", "--cache-dir", cache.path] + options
         if let solver { arguments += ["--no-js-runtimes", "--js-runtimes", "quickjs:" + solver.path] }
-        if let proxy = proxy ?? .system { arguments += ["--proxy", proxy.address] }
+        var way = proxy ?? .system
+        if way == nil { way = await .fromFile(for: page) }
+        if let way { arguments += ["--proxy", way.address] }
         if let visitor, !visitor.cookies.isEmpty {
             let jar = desk.appendingPathComponent("cookies")
             guard fm.createFile(atPath: jar.path, contents: Data(cookieFile(visitor.cookies).utf8), attributes: [.posixPermissions: 0o600]) else { throw DownloadError.cannotWrite("the disk may be full") }
@@ -364,5 +367,54 @@ extension ProxySettings {
         guard let all = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any], (all[kCFNetworkProxiesSOCKSEnable as String] as? NSNumber)?.boolValue == true,
               let host = all[kCFNetworkProxiesSOCKSProxy as String] as? String, !host.isEmpty else { return nil }
         return ProxySettings(kind: .socks, host: host, port: (all[kCFNetworkProxiesSOCKSPort as String] as? NSNumber)?.intValue ?? 1080)
+    }
+
+    /// In companies and universities, and with some apps that are proxies themselves, the Mac's settings only name a file that says which proxy is for which address. Python
+    /// doesn't know about these. Nil if there is no such file, if it can't be had in time, or if it says that this address needs no proxy.
+    static func fromFile(for url: URL, _ settings: [String: Any]? = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any], within seconds: Double = 5) async -> ProxySettings? {
+        guard let settings, (settings[kCFNetworkProxiesProxyAutoConfigEnable as String] as? NSNumber)?.boolValue == true else { return nil }
+        let list = CFNetworkCopyProxiesForURL(url as CFURL, settings as CFDictionary).takeRetainedValue() as? [[String: Any]] ?? []
+        guard let file = list.first?[kCFProxyAutoConfigurationURLKey as String] as? URL else { return nil }
+        return await withCheckedContinuation { done in Thread.detachNewThread { done.resume(returning: ask(file, about: url, seconds)) } }
+    }
+
+    private final class Answer { var list: [[String: Any]] = [], isThere = false }
+    private static func ask(_ file: URL, about url: URL, _ seconds: Double) -> ProxySettings? {
+        let answer = Answer(), end = monotonicNow() + seconds, mode = CFRunLoopMode("downpour.proxy" as CFString)
+        var context = CFStreamClientContext(version: 0, info: Unmanaged.passUnretained(answer).toOpaque(), retain: nil, release: nil, copyDescription: nil)
+        let source = CFNetworkExecuteProxyAutoConfigurationURL(file as CFURL, url as CFURL, { answer, list, error in
+            let answer = Unmanaged<Answer>.fromOpaque(answer).takeUnretainedValue()
+            // With an error, there is no list.
+            if error == nil { answer.list = list as? [[String: Any]] ?? [] }
+            answer.isThere = true
+        }, &context)
+        CFRunLoopAddSource(CFRunLoopGetCurrent(), source, mode)
+        while !answer.isThere, case let left = end - monotonicNow(), left > 0, CFRunLoopRunInMode(mode, left, true) != .finished {}
+        CFRunLoopSourceInvalidate(source)
+        let kinds = [kCFProxyTypeHTTP as String: Kind.http, kCFProxyTypeHTTPS as String: .http, kCFProxyTypeSOCKS as String: .socks]
+        for (n, way) in answer.list.enumerated() {
+            guard let kind = (way[kCFProxyTypeKey as String] as? String).flatMap({ kinds[$0] }), let host = way[kCFProxyHostNameKey as String] as? String, let port = (way[kCFProxyPortNumberKey as String] as? NSNumber)?.intValue else { return nil }
+            let proxy = ProxySettings(kind: kind, host: host, port: port)
+            // Often there is another way in case that one can't be reached, such as at home. A browser would try that by itself, but the engine doesn't.
+            if n == answer.list.count - 1 || proxy.answers(within: (end - monotonicNow()) / 2) { return proxy }
+        }
+        return nil
+    }
+    private func answers(within seconds: Double) -> Bool {
+        guard let port = NWEndpoint.Port(rawValue: UInt16(clamping: port)) else { return false }
+        let straight = NWParameters.tcp, known = DispatchSemaphore(value: 0)
+        straight.preferNoProxies = true
+        let line = NWConnection(host: .init(host), port: port, using: straight)
+        nonisolated(unsafe) var isThere = false
+        line.stateUpdateHandler = { state in
+            switch state {
+            case .ready: isThere = true; known.signal()
+            case .waiting, .failed: known.signal()
+            default: break
+            }
+        }
+        line.start(queue: .global())
+        defer { line.cancel() }
+        return known.wait(timeout: .now() + max(0, seconds)) == .success && isThere
     }
 }
