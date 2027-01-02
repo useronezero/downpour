@@ -53,6 +53,8 @@ final class PieceDownload: PartJob, @unchecked Sendable {
     private var isOffline = false
     /// How many have come away with nothing since something last came, how often everybody has had a break since then, and how long this one lasts.
     private var inVain = 0, breaks = 0, breakUntil = 0.0
+    /// Whether the server has ever given out a part of a file.
+    private var hasRanges = false
     /// What the openings say about the encryption of the pieces that follow. Those that are on the disk don't say it any more.
     private var openings: [Place: MP4Joiner.Opening] = [:]
 
@@ -431,7 +433,9 @@ final class PieceDownload: PartJob, @unchecked Sendable {
             opening = lock.withLock { openings[head] } ?? opening
         }
         let request = tracks[0].request.urlRequest(to: part.url, range: part.range.map { "bytes=\($0.lowerBound)-\($0.upperBound - 1)" })
-        try await worker.fetch(request, to: scratch, range: part.range, most: Self.largest / Int64(min(32, parts[place.track].count)), isKnown: lock.withLock { alive != nil }, onBytes: onBytes)
+        let (isKnown, hasRanges) = lock.withLock { (alive != nil, self.hasRanges) }
+        try await worker.fetch(request, to: scratch, range: part.range, most: Self.largest / Int64(min(32, parts[place.track].count)), isKnown: isKnown, hasRanges: hasRanges, onBytes: onBytes)
+        if part.range != nil { lock.withLock { self.hasRanges = true } }
         let raw = try Data(contentsOf: scratch, options: .mappedIfSafe)
         // A range of a file is what it says. Any other answer can be anything, and still be called a success.
         if part.range == nil {
@@ -539,7 +543,7 @@ private final class Worker: SessionGuard, URLSessionDataDelegate, WireUser, @unc
     private var failure: DownloadError?
     private var onBytes: ((Int) -> Void)?
     private var answered = false
-    private var range: Range<Int64>?
+    private var range: Range<Int64>?, hasRanges = false
     /// How many more bytes there may be.
     private var room: Int64 = 0
     private let interrupt = DispatchSemaphore(value: 0)
@@ -603,7 +607,8 @@ private final class Worker: SessionGuard, URLSessionDataDelegate, WireUser, @unc
     /// - Parameters:
     ///   - range: what was asked for, if that isn't all of it.
     ///   - isKnown: the server has given out a piece before.
-    func fetch(_ request: URLRequest, to file: URL, range: Range<Int64>?, most: Int64, isKnown: Bool, onBytes: @escaping (Int) -> Void) async throws {
+    ///   - hasRanges: and it was a part of a file.
+    func fetch(_ request: URLRequest, to file: URL, range: Range<Int64>?, most: Int64, isKnown: Bool, hasRanges: Bool, onBytes: @escaping (Int) -> Void) async throws {
         let output = try PartFile(url: file, size: nil, startOver: true)
         var request = request
         let began = monotonicNow()
@@ -613,7 +618,7 @@ private final class Worker: SessionGuard, URLSessionDataDelegate, WireUser, @unc
                 let isInstead = lock.withLock { avoidsWire }, w = isKnown && !isInstead ? overWire(request, range) : nil, t = w ?? overSession(request)
                 let cancelled: Bool = lock.withLock {
                     if Task.isCancelled { return true }
-                    task = t; waiter = c; self.output = output; written = 0; waited = 0; failure = nil; self.onBytes = onBytes; answered = false; self.range = range; room = range.map { Int64($0.count) } ?? most
+                    task = t; waiter = c; self.output = output; written = 0; waited = 0; failure = nil; self.onBytes = onBytes; answered = false; self.range = range; self.hasRanges = hasRanges; room = range.map { Int64($0.count) } ?? most
                     self.request = w == nil ? nil : request; hasFailed = isInstead; isFirst = true; lastAt = monotonicNow(); site = w == nil && !isInstead ? nil : Site(request.url)
                     return false
                 }
@@ -643,8 +648,9 @@ private final class Worker: SessionGuard, URLSessionDataDelegate, WireUser, @unc
             answered = true
             lastAt = monotonicNow()
             if let range {
-                // A server that ignores the range would hand us the whole file for every piece.
-                if status == 200 { failure = .unsupported("This server only sends whole files, so Downpour can’t take parts of one.") }
+                // A page says that it is busy, or wants to see a login. One that has given out parts before can have a bad moment. And a server that ignores the range
+                // would hand us the whole file for every piece.
+                if status == 200 { failure = http?.mimeType == "text/html" ? .http(403) : hasRanges ? .http(503) : .unsupported("This server only sends whole files, so Downpour can’t take parts of one.") }
                 else if status == 206 { if ContentRange(http?.value(forHTTPHeaderField: "Content-Range"))?.start != range.lowerBound { failure = .network("The server sent the wrong part of the file.") } }
                 else { failure = .http(status) }
             } else if !(200..<300).contains(status) { failure = .http(status) }

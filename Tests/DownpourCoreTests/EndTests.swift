@@ -223,6 +223,20 @@ final class EndTests: XCTestCase {
         }
     }
 
+    /// Many films are one file, and every piece is a part of it. If the server says something else for once, that isn't the end. Unless it never gives out parts.
+    func testSomethingElseThanAPartOfAFile() async throws {
+        let body = Data((0..<2_000_000).map { UInt8(truncatingIfNeeded: $0 &* 31 >> 7) }), page = FlexServer.Reply(status: 200, body: Data("<html>One moment, please".utf8), type: "text/html"), all = FlexServer.Reply(status: 200, body: body, type: "video/mp2t")
+        func track(_ server: FlexServer) -> [StreamPlan.Track] { [.init(isVideo: true, request: RequestSpec(url: server.url()), parts: (0..<20).map { .init(url: server.url(), range: Int64($0) * 100_000..<Int64($0 + 1) * 100_000) }, container: "ts", id: "x")] }
+        // With a limit, there are no wires, which would ask once more.
+        let server = try FlexServer { $0.number == 6 ? page : $0.number == 9 ? all : FlexServer.file(body, $0) }, limiter = RateLimiter(bytesPerSecond: 1 << 30)
+        let files = try await PieceDownload(track(server), work: folder, connections: 4, proxy: nil, limiters: [limiter], pause: 0.02, lull: 30).run {}
+        XCTAssertEqual(try Data(contentsOf: files[0]), body); XCTAssertEqual(server.log.count, 22, "only those two are asked for again")
+        let other = try FlexServer { _ in all }, work = folder.appendingPathComponent("other")
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
+        do { _ = try await PieceDownload(track(other), work: work, connections: 4, proxy: nil, limiters: [limiter]).run {}; XCTFail("it has no parts") } catch { if case .unsupported = error as? DownloadError {} else { XCTFail("\(error)") } }
+        XCTAssertLessThan(other.log.count, 5)
+    }
+
     /// Of a stream, there is always another piece to ask for. That is no reason to ask for one after the other as fast as the server can say no.
     func testAServerThatSaysNoIsLeftInPeace() async throws {
         for status in [503, 403] {
