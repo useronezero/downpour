@@ -771,7 +771,7 @@ public final class DownloadCenter {
         destinations[d.id] = replaces ? wanted : free
         d.isMoving = Self.volume(file) != Self.volume(folder)
         let source = d.record.request.url, page = d.record.page ?? d.record.request.referrer.flatMap(URL.init(string:)), old = d.record.savedAs, trash = trash
-        let work = d.record.source == nil ? nil : d.record.part, id = d.id, note = state(d)
+        let work = d.record.source == nil ? nil : d.record.part, id = d.id, note = state(d), isSure = d.record.note == nil
         // Between two disks this is a copy, which can take a while.
         DispatchQueue.global(qos: .userInitiated).async {
             var target = replaces ? wanted : free, problem: String?
@@ -779,9 +779,9 @@ public final class DownloadCenter {
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                 // Without the new one, the old one stays.
                 if replaces, FileManager.default.fileExists(atPath: target.path), FileManager.default.fileExists(atPath: file.path) {
-                    // An outdated copy that nobody has touched since isn't missed, unless there was much more in it. Anything else can be
-                    // fetched back out of the Trash. Where there is no Trash, both stay.
-                    if staysCurrent, let old, SavedFile(target) == old, let new = SavedFile(file), new.size > old.size / 2 { try FileManager.default.removeItem(at: target) }
+                    // An outdated copy that nobody has touched since isn't missed, unless there was much more in it, or the new one may not be
+                    // complete. Anything else can be fetched back out of the Trash. Where there is no Trash, both stay.
+                    if staysCurrent, isSure, let old, SavedFile(target) == old, let new = SavedFile(file), new.size > old.size / 2 { try FileManager.default.removeItem(at: target) }
                     else { do { try trash(target) } catch { target = free } }
                 }
                 Way(from: file, to: target).note(at: note)
@@ -1483,8 +1483,9 @@ public final class DownloadCenter {
     private func compare(_ download: UUID, _ now: ResourceInfo?, in id: String) {
         checking[id, default: 1] -= 1
         if let now, let d = self[download], d.status == .finished, let known = d.record.version {
-            // The file stays as it is then. Whoever wonders why there is never a newer one finds that next to it.
-            let isPage = isPageInstead(now, of: d)
+            // The file stays as it is then. Whoever wonders why there is never a newer one finds that next to it. Versions up to 1.4.0 haven't noted down
+            // that some servers call every list a page. Whether it is one shows once it is here.
+            let isPage = isPageInstead(now, of: d) && !(known.type == nil && Muxer.kind(of: d.record.file) == "text/plain")
             if isPage, d.record.note == nil { d.record.note = Self.noNews } else if !isPage, d.record.note == Self.noNews { d.record.note = nil }
             if !isPage, known.differs(from: FileVersion(etag: now.etag, lastModified: now.lastModified, size: now.total)) {
                 d.record.replaces = d.record.file

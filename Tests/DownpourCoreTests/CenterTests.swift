@@ -401,6 +401,43 @@ final class CenterTests: XCTestCase {
         XCTAssertEqual(notes, [note(d)], "it may still be wanted")
     }
 
+    /// A server that doesn't say how large a file is can break off, and nobody would know. Then the old version is only in the Trash.
+    func testAVersionThatMayNotBeAllOfIt() async throws {
+        let server = try RawServer(size: 900_000), c = center(), d = c.add(.init(request: RequestSpec(url: server.url)))
+        c.settings.queues[0].keepsUpToDate = true
+        func update() async throws { c.startQueue(); try await wait { !c.isRunning(queue: Queue.main) && d.record.ready == nil && !d.isRunning } }
+        c.enqueue([d])
+        try await update()
+        XCTAssertEqual(try Data(contentsOf: d.record.file), server.body)
+        let begun = Data("HTTP/1.1 200 OK\r\nETag: \"2\"\r\nConnection: close\r\n\r\n".utf8) + server.body.prefix(600_000)
+        server.answer = { _ in [.say(begun), .hangUp] }
+        try await update()
+        XCTAssertEqual(d.status, .finished, d.record.error?.message ?? ""); XCTAssertEqual(try Data(contentsOf: d.record.file).count, 600_000); XCTAssertNotNil(d.record.note)
+        XCTAssertEqual(thrownAway, ["file.zip"])
+    }
+
+    /// Some scripts call everything a page, and versions up to 1.4.0 haven't noted down that this one does.
+    func testAListThatItsServerCallsAPage() async throws {
+        func site(_ text: String) throws -> PageServer { try PageServer(["/list.txt": .init(body: Data(text.utf8))]) }
+        let old = try site("one\n"), newer = try site("one\ntwo\n"), closed = try site("<html>Please sign in</html>"), c = center()
+        let d = c.add(.init(request: RequestSpec(url: old.base.appendingPathComponent("list.txt"))))
+        c.settings.queues[0].keepsUpToDate = true
+        func look(at server: PageServer) async throws {
+            d.record.request.url = server.base.appendingPathComponent("list.txt")
+            c.startQueue()
+            try await wait { !c.isRunning(queue: Queue.main) && d.record.ready == nil && !d.isRunning }
+        }
+        c.enqueue([d])
+        try await look(at: old)
+        d.record.version?.type = nil
+        try await look(at: newer)
+        XCTAssertEqual(try String(contentsOf: d.record.file, encoding: .utf8), "one\ntwo\n"); XCTAssertNil(d.record.note)
+        // But not for a real one.
+        d.record.version?.type = nil
+        try await look(at: closed)
+        XCTAssertEqual(try String(contentsOf: d.record.file, encoding: .utf8), "one\ntwo\n"); XCTAssertEqual(thrownAway, [])
+    }
+
     /// Somebody tidies up in Finder while large files are still arriving.
     func testTidyingUpWhileItArrives() async throws {
         let server = try MiniServer(size: 6_000_000), fm = FileManager.default, c = center()
