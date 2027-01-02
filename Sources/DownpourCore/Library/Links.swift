@@ -261,7 +261,8 @@ public enum Links {
             return files.contains(ending) && (isLoose || !shown.contains(ending)) && !isAboutFile(u)
         }
         var seen = Set<URL>(), found: [Copied] = [], prose = 0
-        func add(_ u: URL, _ text: String?, isLoose: Bool) { if found.count < 2000, isWorthIt(u, isLoose: isLoose), seen.insert(u).inserted { found.append(Copied(url: u, text: text)) } }
+        // A card for more than that helps nobody. But whoever has opened a window for them wants them all.
+        func add(_ u: URL, _ text: String?, isLoose: Bool) { if isAsked || found.count < 2000, isWorthIt(u, isLoose: isLoose), seen.insert(u).inserted { found.append(Copied(url: u, text: text)) } }
         if let text {
             let words = read(text), plain = words.flatMap { $0.urls }
             prose = words.reduce(0) { $1.urls.isEmpty ? $0 + $1.word.utf16.count + 1 : $0 }

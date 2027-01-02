@@ -671,6 +671,9 @@ Object.assign(tests, {
       // What is wrong, and what is to be pasted.
       for (const [text, trouble] of [['sftp://example.org/a.zip', /begin with “sftp:”/], [magnet, /link service/], ['rain', /no link/], ['blob:https://example.org/1', /inside your browser/], ['https://example.org/a.zip', /^$/]]) { const w = await ask({ do: 'write', text }); check(trouble.test(w.trouble), `${text}: ${w.trouble}`); }
       copy(board, { text: 'Two, three and more', html }); check((await ask({ do: 'paste' })).links.length === 2, 'the links in what was pasted');
+      // A list from another download manager can be long, with more text in it than Downpour reads in passing.
+      sh('osascript', '-l', 'JavaScript', '-e', `ObjC.import('AppKit'); const b = $.NSPasteboard.pasteboardWithName(${JSON.stringify(board)}); b.clearContents; b.setStringForType(Array.from({ length: 2500 }, (_, i) => 'https://example.org/${'rain'.repeat(100)}/' + i + '.zip').join('\\n'), $.NSPasteboardTypeString)`);
+      await ask({ do: 'write', text: '' }); for (const how of ['look', 'paste']) { const w = await ask({ do: how }); check(w.links.length === 2500 && w.title === '2500 links', `${how}: ${w.links.length} links, “${w.title}”`); await ask({ do: 'write', text: '' }); }
       await sleep(500); check(!s.asked.length, 'asked a server before the user has said anything: ' + s.asked);
       // Return is all it takes. Then it is no news any more, until somebody copies it again.
       copy(board, { text: zip }); await open(); check(!(await ask({ do: 'return' })).isOpen, 'still open'); await a.said('panel New download'); await until('the server to hear of it', () => s.asked.includes('/rain.zip')); check((await open()).text === '', 'offered again'); copy(board, { text: zip }); check((await open()).text === zip, 'not offered after it was copied again');
