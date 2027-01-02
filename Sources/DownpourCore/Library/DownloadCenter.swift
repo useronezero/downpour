@@ -6,7 +6,7 @@ import Observation
 public final class DownloadCenter {
     public private(set) var downloads: [Download] = []
     /// The queues that are at work.
-    public private(set) var runningQueues = Set<String>()
+    public private(set) var runningQueues = Set<String>() { didSet { if runningQueues != oldValue { dirty = true } } }
     public private(set) var speed: Double = 0
     /// Total speed over the last minute and a half, oldest first.
     public private(set) var history: [Double] = []
@@ -100,6 +100,8 @@ public final class DownloadCenter {
                 try? data.write(to: self.home.appendingPathComponent("downloads-unreadable.json"))
             }
         }
+        // If the settings couldn't be read, their queues are gone. What waits in one that doesn't exist would be shown nowhere.
+        for d in downloads where !settings.queues.contains(where: { $0.id == d.record.queue }) { d.record.queue = Queue.main }
         limiter.limit = settings.limitOn ? settings.limit : 0
         ProxySettings.current = settings.proxy
         if let saved = (try? Data(contentsOf: self.home.appendingPathComponent("data-use.json"))).flatMap({ try? decoder.decode(DataUse.self, from: $0) }) { data = saved }
@@ -123,11 +125,27 @@ public final class DownloadCenter {
         clearStreams()
         // Complete, but the app was closed before they had been put in their place.
         downloads.filter { $0.status == .finished && $0.record.ready != nil }.forEach(settle)
-        let list = interrupted
+        let list = interrupted, notes = (try? Data(contentsOf: home.appendingPathComponent("queues.json"))).flatMap { try? JSONDecoder().decode(QueueNotes.self, from: $0) }
         interrupted = []
+        // The limit that they were waiting for is over.
+        if dataLimitUntil == nil { for d in list where d.record.waitsForData { d.record.waitsForData = false } }
+        // What was due while Downpour was closed counts as if the Mac had been asleep.
+        if let notes { lastScheduleCheck = min(notes.checked, clock()) }
+        let over = Set(settings.queues.filter { isDue($0) == false }.map(\.id))
+        checkSchedules()
+        // Older versions haven't noted down which queues were at work.
+        let atWork = notes?.running ?? Set(list.filter(\.record.inQueue).map(\.record.queue)), goOn = atWork.subtracting(over)
         guard settings.resumeAtLaunch else { return }
-        list.filter { !$0.record.inQueue }.forEach(begin)
-        Set(list.filter(\.record.inQueue).map(\.record.queue)).forEach { startQueue($0) }
+        // Somebody can have started one by hand whose queue wasn't at work. But what has to begin again does that with its queue.
+        list.filter { !$0.record.inQueue || !atWork.union(over).contains($0.record.queue) && $0.resumable != false }.forEach(begin)
+        goOn.forEach { startQueue($0) }
+    }
+
+    /// What the queues were doing when the list was last saved.
+    private struct QueueNotes: Codable {
+        /// Up to when everything has been done that was due.
+        var checked: Date
+        var running: Set<String>
     }
 
     /// Videos arrive in folders that nobody gets to see. After a crash, some of them belong to nothing in the list, such as a
@@ -535,6 +553,7 @@ public final class DownloadCenter {
         d.record.status = .finished
         d.record.finished = Date()
         d.record.error = nil
+        d.record.waitsForData = false // the limit may have come in the very same moment
         let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? Int64) ?? d.live.received
         d.record.total = size
         d.record.received = size
@@ -1166,11 +1185,15 @@ public final class DownloadCenter {
     private func checkSchedules() {
         let now = clock()
         defer { lastScheduleCheck = now }
-        for q in settings.queues {
-            // After a long sleep, both can have been missed. The later one counts.
-            let start = q.schedule.start(after: lastScheduleCheck, until: now), stop = q.schedule.stop(after: lastScheduleCheck, until: now)
-            if let stop, stop > start ?? .distantPast { stopQueue(q.id) } else if start != nil { startQueue(q.id) }
-        }
+        for q in settings.queues { if let begins = isDue(q) { if begins { startQueue(q.id) } else { stopQueue(q.id) } } }
+    }
+
+    /// Whether a queue should have begun since the last look, or stopped. Nil if neither.
+    private func isDue(_ q: Queue) -> Bool? {
+        // After a long sleep, both can have been missed. The later one counts. But a run isn't made up for days later, when nobody expects it any more.
+        let now = clock(), start = q.schedule.start(after: max(lastScheduleCheck, now.addingTimeInterval(-24 * 3600)), until: now), stop = q.schedule.stop(after: lastScheduleCheck, until: now)
+        if let stop, stop > start ?? .distantPast { return false }
+        return start == nil ? nil : true
     }
 
     // MARK: - Housekeeping
@@ -1196,7 +1219,8 @@ public final class DownloadCenter {
         if ticks % 4 == 0 { runningQueues.forEach(advance); updateActivity() }
         if !batches.isEmpty { closeBatches() }
         sayGoodbyeIfIdle()
-        if clock().timeIntervalSince(lastScheduleCheck) > 5 { checkSchedules() }
+        // Also if the clock was wrong, and has been put back.
+        if abs(clock().timeIntervalSince(lastScheduleCheck)) > 5 { checkSchedules() }
         // The engine keeps notes of its own about what has arrived. In the list, that can wait.
         let since = Date().timeIntervalSince(lastSave)
         if since > 2, dirty || downloads.contains(where: \.isUnsaved) || isMoving && since > 30 { save() }
@@ -1257,6 +1281,7 @@ public final class DownloadCenter {
         downloads.forEach { $0.isUnsaved = false }
         lastSave = Date()
         write(downloads.filter { !$0.isProvisional }.map(\.upToDate), to: "downloads.json")
+        write(QueueNotes(checked: lastScheduleCheck, running: runningQueues), to: "queues.json")
         if settings.quota.isOn { write(data, to: "data-use.json") }
     }
 

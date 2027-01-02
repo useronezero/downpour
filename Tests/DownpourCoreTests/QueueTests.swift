@@ -26,9 +26,27 @@ final class QueueTests: XCTestCase {
         c.startWorking()
         return c
     }
+    /// Closes Downpour, and opens it again at another time.
+    private func reopened(_ c: DownloadCenter, at time: Date? = nil, _ change: (inout Settings) -> Void = { _ in }) async -> DownloadCenter {
+        await withCheckedContinuation { done in c.shutDown { done.resume() } }
+        now = time ?? now
+        return center("support", change)
+    }
+    private func at(_ day: Int, _ h: Int, _ m: Int = 0) -> Date { Calendar.current.date(from: DateComponents(year: 2026, month: 12, day: day, hour: h, minute: m))! }
     private func add(_ c: DownloadCenter, _ server: MiniServer, _ count: Int = 1) -> [Download] { c.add((0..<count).map { _ in .init(request: RequestSpec(url: server.url)) }) }
+    private func serving(_ size: Int, speed: Int = 0, sendsAll: Bool = false) throws -> MiniServer { let s = try MiniServer(size: size); (s.speed, s.sendsAll) = (speed, sendsAll); return s }
+
+    private func wait(_ what: String, _ seconds: Double = 60, until done: () -> Bool) async throws {
+        let end = Date().addingTimeInterval(seconds)
+        while !done() { guard Date() < end else { return XCTFail("timed out waiting for \(what)") }; try await Task.sleep(for: .milliseconds(20)) }
+    }
+    /// Long enough for everything that looks around every second.
+    private func moment() async throws { try await Task.sleep(for: .milliseconds(1300)) }
+
+    // MARK: The order
+
     func testMovingWithinAQueue() throws {
-        let c = center { $0.queues.append(Queue(id: "night", name: "Night")) }, server = try MiniServer(size: 1000)
+        let c = center { $0.queues.append(Queue(id: "night", name: "Night")) }, server = try serving(1000)
         let list = add(c, server, 8), names = Dictionary(uniqueKeysWithValues: zip(list.map(\.id), "a1bx23cy".map(String.init)))
         func order(_ id: String = Queue.main) -> String { c.waiting(in: id).map { names[$0.id]! }.joined() }
         func move(_ which: String, _ offset: Int) -> String { c.move(Set(names.filter { which.contains($0.value) }.keys), by: offset); return order() }
@@ -45,5 +63,129 @@ final class QueueTests: XCTestCase {
         XCTAssertEqual(move("bc", 1), "abc")
         XCTAssertEqual(move("ab", 1), "cab")
         XCTAssertEqual(order("night"), "xy", "that is none of their business")
+    }
+
+    // MARK: Hours
+
+    /// The lid is closed in the evening, and opened after midnight.
+    func testHoursThatTheMacSleptThrough() async throws {
+        let server = try serving(3_000_000, speed: 20_000), c = center { $0.queues[0].schedule.isOn = true }
+        /// What the clock said when Downpour last looked at it, and what it says now.
+        func sleeps(from then: Date, to morning: Date) { now = then; c.clock = { [unowned self] in now }; now = morning }
+        c.enqueue(add(c, server, 2))
+        (c.settings.queues[0].schedule.start, c.settings.queues[0].schedule.stop) = (20 * 60, 23 * 60)
+        c.startQueue()
+        try await wait("the downloads") { c.active.count == 2 }
+        sleeps(from: at(2, 22), to: at(3, 9))
+        try await wait("the stop time") { !c.isRunning(queue: Queue.main) && c.active.isEmpty }
+
+        (c.settings.queues[0].schedule.start, c.settings.queues[0].schedule.stop) = (23 * 60, 7 * 60)
+        sleeps(from: at(3, 22, 30), to: at(4, 0, 30))
+        try await wait("the start") { c.isRunning(queue: Queue.main) && c.active.count == 2 }
+        c.stopQueue()
+        // All of it was slept through, so that run is over.
+        sleeps(from: at(4, 22, 30), to: at(5, 9))
+        try await moment()
+        XCTAssertFalse(c.isRunning(queue: Queue.main))
+        // The clock was wrong, and has been put right. On a slow Mac, it takes more than a moment until Downpour has looked at it.
+        sleeps(from: at(20, 12), to: at(6, 20))
+        for day in 7...12 where !c.isRunning(queue: Queue.main) { try await moment(); now = at(day, 23) }
+        try await wait("the next start") { c.isRunning(queue: Queue.main) }
+    }
+
+    /// Whether the Mac was asleep or Downpour was closed makes no difference.
+    func testHoursWhileDownpourWasClosed() async throws {
+        let server = try serving(3_000_000, speed: 20_000)
+        func isAtWork(_ c: DownloadCenter) -> Bool { c.isRunning(queue: Queue.main) }
+        now = at(2, 18)
+        var c = center { $0.queues[0].schedule.isOn = true; $0.queues[0].schedule.start = 9 * 60; $0.queues[0].schedule.stop = 17 * 60 }
+        c.enqueue(add(c, server, 2))
+        // It is opened at a quarter past nine.
+        c = await reopened(c, at: at(3, 9, 15))
+        XCTAssertTrue(isAtWork(c) && c.active.count == 2, "they would have to wait until the next day")
+        c = await reopened(c, at: at(3, 9, 20))
+        XCTAssertTrue(isAtWork(c) && c.active.count == 2, "it only was interrupted")
+        // Somebody has stopped it. That counts until the next start.
+        c.stopQueue()
+        c = await reopened(c, at: at(3, 9, 30))
+        try await moment()
+        XCTAssertFalse(isAtWork(c))
+        c = await reopened(c, at: at(4, 9, 10))
+        XCTAssertTrue(isAtWork(c))
+
+        // It was at work when Downpour was closed. By now, its hours are over.
+        c = await reopened(c, at: at(4, 20))
+        try await moment()
+        XCTAssertTrue(!isAtWork(c) && c.downloads.allSatisfy { $0.status == .queued }, "\(c.downloads.map(\.status))")
+        // Started by hand, it may also work outside of its hours.
+        c.startQueue()
+        c = await reopened(c, at: at(4, 20, 30))
+        XCTAssertTrue(isAtWork(c) && c.active.count == 2)
+        // Slept through the whole day, and also closed.
+        c = await reopened(c, at: at(6, 8))
+        XCTAssertFalse(isAtWork(c))
+
+        // Nothing of it is running at this moment. It is at work all the same.
+        c.settings.queues[0].maxActive = 0
+        c.startQueue()
+        c = await reopened(c, at: at(6, 8, 5)) { $0.queues[0].maxActive = 4 }
+        XCTAssertTrue(isAtWork(c) && c.active.count == 2)
+        c = await reopened(c, at: at(6, 8, 10)) { $0.resumeAtLaunch = false }
+        XCTAssertTrue(!isAtWork(c) && c.active.isEmpty, "nothing goes on by itself")
+
+        // It only works on one day of the week, and nothing stops it. On the evening of that day, it still begins, but not the day after.
+        c.stopQueue()
+        (c.settings.queues[0].schedule.stop, c.settings.queues[0].schedule.days) = (nil, [Calendar.current.component(.weekday, from: at(8, 12))])
+        for (day, hour, isLate) in [(8, 20, false), (9, 10, true)] {
+            c = await reopened(c, at: at(7, 12)); XCTAssertFalse(isAtWork(c))
+            c = await reopened(c, at: at(day, hour)); XCTAssertEqual(isAtWork(c), !isLate, "\(day), \(hour)")
+            c.stopQueue()
+        }
+    }
+
+    /// Lists that an older version has left behind say nothing about when it was closed, or which queues were at work.
+    func testAListWithoutNotes() async throws {
+        let server = try serving(3_000_000, speed: 20_000), support = home.appendingPathComponent("support")
+        now = at(2, 20)
+        var c = center { $0.queues[0].schedule.isOn = true; $0.queues[0].maxActive = 1; $0.queues.append(Queue(id: "night", name: "Night")) }
+        c.enqueue(add(c, server, 2)); c.startQueue()
+        let later = add(c, server)
+        c.enqueue(later, to: "night")
+        await withCheckedContinuation { done in c.shutDown { done.resume() } }
+        try FileManager.default.removeItem(at: support.appendingPathComponent("queues.json"))
+        now = at(3, 9)
+        c = center()
+        XCTAssertTrue(c.isRunning(queue: Queue.main) && c.active.count == 1 && !c.isRunning(queue: "night"))
+        // Without the settings, there is only the main queue. What was in others has to be somewhere.
+        await withCheckedContinuation { done in c.shutDown { done.resume() } }
+        try Data("nonsense".utf8).write(to: support.appendingPathComponent("settings.json"))
+        XCTAssertEqual(DownloadCenter(home: support, startsWorking: false)[later[0].id]?.record.queue, Queue.main)
+    }
+
+    // MARK: Waiting for better times
+
+    /// The data limit is over by the time Downpour is opened again, and nothing goes on by itself there.
+    func testNothingIsHeldBackByALimitThatIsOver() async throws {
+        let server = try serving(100_000)
+        for isOver in [true, false] {
+            let c = center("\(isOver)") { $0.resumeAtLaunch = false; $0.quota.isOn = true; $0.quota.bytes = 1000 }
+            let held = add(c, server)[0], file = home.appendingPathComponent("\(isOver)/data-use.json")
+            (held.record.status, held.record.waitsForData) = (.paused, true)
+            await withCheckedContinuation { done in c.shutDown { done.resume() } }
+            try JSONEncoder().encode(DownloadCenter.DataUse(began: Date().addingTimeInterval(isOver ? -48 * 3600 : 0), used: 5000)).write(to: file)
+            let again = center("\(isOver)") { _ in }, same = again[held.id]!
+            XCTAssertEqual(again.dataLimitUntil == nil, isOver)
+            XCTAssertEqual(same.record.waitsForData, !isOver, "it goes on once the limit is over")
+            XCTAssertEqual(same.status, .paused)
+            guard isOver else { continue }
+            again.settings.quota.isOn = false
+            var goodbye: WhenDone?
+            again.onAllDone = { goodbye = $0 }
+            let other = add(again, server)[0]
+            again.setAfter(.shutDown, for: other); again.begin(other)
+            other.record.waitsForData = true // as if the limit had stopped it in the very moment in which it was done
+            try await wait("the goodbye") { goodbye == .shutDown }
+            XCTAssertFalse(other.record.waitsForData)
+        }
     }
 }

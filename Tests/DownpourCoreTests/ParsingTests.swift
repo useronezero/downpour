@@ -467,6 +467,49 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(stop, at(2, 7))
     }
 
+    /// Runs that begin in the evening, and Macs that are only looked at again after midnight.
+    func testSchedulesAcrossMidnight() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Europe/Berlin")!
+        func at(_ day: Int, _ h: Int, _ m: Int = 0) -> Date { calendar.date(from: DateComponents(year: 2026, month: 3, day: day, hour: h, minute: m))! } // 1 March 2026 is a Sunday
+        var s = Schedule()
+        s.isOn = true; s.start = 23 * 60; s.stop = 7 * 60
+        func start(_ last: Date, _ now: Date) -> Date? { s.start(after: last, until: now, calendar: calendar) }
+        func stop(_ last: Date, _ now: Date) -> Date? { s.stop(after: last, until: now, calendar: calendar) }
+        func next(_ now: Date) -> Date? { s.next(after: now, calendar: calendar) }
+        XCTAssertEqual(start(at(2, 22, 30), at(3, 0, 30)), at(2, 23), "asleep when it was due")
+        XCTAssertNil(start(at(2, 23), at(3, 0, 30)), "only once")
+        XCTAssertEqual(start(at(2, 22, 30), at(3, 9)), at(2, 23)); XCTAssertEqual(stop(at(2, 22, 30), at(3, 9)), at(3, 7), "the later one counts")
+        XCTAssertEqual(stop(at(2, 23, 30), at(4, 9)), at(4, 7), "the last one")
+        s.stop = nil
+        XCTAssertEqual(start(at(2, 22, 30), at(3, 8)), at(2, 23))
+        s.start = 20 * 60; s.stop = 23 * 60
+        XCTAssertEqual(stop(at(2, 22), at(3, 9)), at(2, 23))
+        XCTAssertNil(start(at(2, 22), at(3, 9)))
+        // Over a weekend without runs: 6 March is a Friday.
+        s.days = [2, 3, 4, 5, 6]
+        XCTAssertEqual(stop(at(6, 22), at(9, 9)), at(6, 23))
+        XCTAssertNil(stop(at(7, 22), at(9, 9)))
+        s.days = []
+        XCTAssertNil(start(at(1, 0), at(9, 9))); XCTAssertNil(stop(at(1, 0), at(9, 9))); XCTAssertNil(next(at(1, 0)))
+
+        // Every hour, from Monday evening until Tuesday morning.
+        s.days = [2]; s.start = 22 * 60; s.stop = 6 * 60; s.every = 60
+        let from = at(1, 12), runs = (1...48 * 60).compactMap { start(from.addingTimeInterval(Double($0 - 1) * 60), from.addingTimeInterval(Double($0) * 60)) }
+        XCTAssertEqual(runs, [at(2, 22), at(2, 23)] + (0...5).map { at(3, $0) })
+        XCTAssertEqual([at(2, 21), at(2, 22), at(2, 23, 30), at(3, 4, 59)].map(next), [at(2, 22), at(2, 23), at(3, 0), at(3, 5)])
+        XCTAssertNil(next(at(3, 5)), "over at six, and not before next Monday")
+        XCTAssertEqual(start(at(2, 12), at(3, 3, 30)), at(3, 3))
+        XCTAssertNil(start(at(3, 5, 59), at(3, 6)))
+        // Around the clock.
+        s.days = [1, 2, 3, 4, 5, 6, 7]; s.start = 7 * 60; s.stop = 7 * 60; s.every = 8 * 60
+        XCTAssertEqual([at(2, 8), at(2, 16), at(2, 23), at(3, 6)].map(next), [at(2, 15), at(2, 23), at(3, 7), at(3, 7)])
+        XCTAssertEqual(start(at(2, 20), at(3, 2)), at(2, 23))
+        // In the night of 29 March, there is no half past two.
+        s.every = nil; s.start = 150; s.stop = 420
+        XCTAssertNotNil(start(at(29, 1, 59), at(29, 3, 30))); XCTAssertNil(start(at(29, 3, 30), at(29, 6)))
+    }
+
     func testSiteRules() {
         var s = Settings()
         s.connections = 16
