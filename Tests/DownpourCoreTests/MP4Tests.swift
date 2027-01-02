@@ -284,6 +284,40 @@ final class MP4Tests: XCTestCase {
         }
     }
 
+    /// A recorder that was told to expect sound, but there was none. The film is whole, so nobody should read that it is damaged.
+    func testATrackWithoutAnythingInIt() async throws {
+        setenv("DOWNPOUR_NO_TOOLS", "1", 1)
+        defer { unsetenv("DOWNPOUR_NO_TOOLS") }
+        var said: [String] = []
+        func mux(_ files: [Data], soundOnly: Bool = false) async throws -> Data {
+            var inputs: [Muxer.Input] = []
+            for d in files { let url = folder.appendingPathComponent(UUID().uuidString); try d.write(to: url); inputs.append(.init(url: url, container: "mp4", isVideo: inputs.isEmpty)) }
+            said = []
+            let result = try await Muxer.mux(inputs, in: folder, soundOnly: soundOnly) { said.append($0) }
+            return try Data(contentsOf: result)
+        }
+        let picture = Reel.picture(), sound = Reel.sound()
+        var nothing = sound, black = picture
+        nothing.moments = []; black.moments = []
+        let quiet = Reel.together(picture, nothing, usesOffsets: true, isOldStyle: false), blind = Reel.together(black, sound, usesOffsets: true, isOldStyle: false)
+        let film = try await Film(mux([quiet]))
+        XCTAssertEqual(film.tracks.count, 1)
+        try check(film.tracks[0], picture)
+        XCTAssertEqual(said, [])
+        do { _ = try await mux([quiet], soundOnly: true); XCTFail("there is no sound") } catch { XCTAssertEqual(error as? DownloadError, .unsupported("This video has no sound.")) }
+        // The other way round, as a radio station may have it.
+        let radio = try await Film(mux([blind]))
+        XCTAssertEqual(radio.tracks.count, 1)
+        try check(radio.tracks[0], sound)
+        XCTAssertEqual(said, [])
+        // Where the sound has a file of its own, there has to be some. Nobody wants to find out after the download.
+        for silent in [quiet, Reel.together(nothing, nothing, usesOffsets: true, isOldStyle: false), sound.head] {
+            do { _ = try await mux([picture.inPieces, silent]); XCTFail("made a film without its sound") } catch { XCTAssertTrue(error is DownloadError, "\(error)") }
+        }
+        // A front without anything behind it is only the beginning of a file.
+        for front in [picture.head, sound.head] { XCTAssertThrowsError(try joined(front)) { XCTAssertEqual($0 as? DownloadError, .damaged) } }
+    }
+
     /// An encoder that makes each piece on its own begins it with a little of what was in the one before.
     func testSoundThatOverlaps() throws {
         for overlap in 1...5 {

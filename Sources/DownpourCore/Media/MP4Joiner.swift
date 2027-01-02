@@ -454,7 +454,8 @@ enum MP4Joiner {
                     (damaged, lost, last, at) = (damaged + 1, lost + max(0, next - 4 - at), next, next - 4)
                 }
             }
-            if kinds.isEmpty { return nil }
+            // Some recorders announce a sound that never comes. But a header with nothing at all behind it is only the beginning of a file.
+            if kinds.isEmpty || seen == 0 && damaged == 0 && lost == 0 && (isInPieces || usual.isEmpty) { return nil }
             isDamaged = damaged > 0
             guard !samples.isEmpty, samples.count > seen / 10 * 9, damaged <= max(1, pieces / 10), lost <= file.count / 8 else { throw DownloadError.damaged }
             // Every track has as many parts as the others, also if it ends before them.

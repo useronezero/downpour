@@ -142,7 +142,7 @@ enum Muxer {
             let types: [AVMediaType] = inputs.count == 1 ? [.video, .audio] : [input.isVideo ? .video : .audio]
             for type in types {
                 guard let track = try? await asset.loadTracks(withMediaType: type).first,
-                      let range = try? await track.load(.timeRange),
+                      let range = try? await track.load(.timeRange), range.duration > .zero,
                       let target = composition.addMutableTrack(withMediaType: type, preferredTrackID: kCMPersistentTrackID_Invalid) else { continue }
                 try target.insertTimeRange(range, of: track, at: .zero)
             }
