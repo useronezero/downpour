@@ -305,8 +305,12 @@ enum Logins {
     /// can take so long that the browser gives up. Nil as long as the keychain hasn't said. Those that were saved since then are in the second one.
     private nonisolated(unsafe) static var known: Set<Site>?, saved = Set<Site>()
     private static let lock = NSLock()
+    /// Is over once the keychain has said so. Right after Downpour has been opened, whoever needs to know waits for that, but not for long.
+    private static let learning = DispatchGroup()
+    private nonisolated(unsafe) static var until = DispatchTime.now()
     static func learn() {
-        DispatchQueue.global(qos: .userInitiated).async {
+        until = .now() + 3
+        DispatchQueue.global(qos: .userInitiated).async(group: learning) {
             guard let list = list() else { return }
             lock.withLock { known = Set(list.map(\.site)) }
         }
@@ -322,7 +326,8 @@ enum Logins {
     }
 
     static func find(_ site: Site) -> (user: String, password: String)? {
-        guard lock.withLock({ known?.union(saved).contains(site) ?? true }) else { return nil }
+        let hasAnswered = learning.wait(timeout: until) == .success
+        guard lock.withLock({ known?.union(saved).contains(site) ?? hasAnswered }) else { return nil }
         var q = query(site)
         q[kSecReturnAttributes] = true
         q[kSecReturnData] = true
