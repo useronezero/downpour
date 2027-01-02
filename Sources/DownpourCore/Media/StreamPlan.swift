@@ -31,6 +31,8 @@ struct StreamPlan: Equatable {
         var duration: Double = 0
         /// The playlist had it in it, so there is nothing to fetch.
         var bytes: Data?
+        /// Nobody has said how many pieces there are. Going by how long it all lasts there should be this one, but it may not exist.
+        var isGuess = false
         /// Says how to read what follows, which is worth nothing without it.
         var isHead = false
     }
@@ -66,6 +68,8 @@ struct StreamPlan: Equatable {
     var title: String?
     /// What the user should know, because they had chosen something else.
     var note: String?
+    /// It was looked up once more, because somebody had been turned away.
+    var isRenewed = false
 }
 
 /// Small requests: playlists, manifests and keys.
@@ -164,7 +168,8 @@ extension StreamPlan {
                 let (data, http) = try await fetcher.get(manifest), mpd = try DASHManifest(data, base: http.url ?? manifest)
                 if mpd.isLive { throw DownloadError.unsupported("This is a live stream. Only finished videos can be downloaded.") }
                 let tracks = try [(video, true), (audio, false)].compactMap { id, isVideo -> Track? in
-                    guard let id, let r = mpd.representations.first(where: { $0.id == id && ($0.kind == .video) == isVideo }) else { return nil }
+                    guard let id else { return nil }
+                    guard let r = mpd.representations.first(where: { $0.id == id && ($0.kind == .video) == isVideo }) else { throw gone }
                     if r.isProtected { throw DownloadError.protected }
                     return Track(isVideo: isVideo, request: r.singleFile.map(visitor.fetching) ?? visitor, parts: r.singleFile == nil ? r.parts : nil, container: r.mime.contains("webm") ? "webm" : "mp4", id: id,
                                  size: Int64(checked: Double(r.bandwidth) / 8 * mpd.duration).flatMap { $0 > 0 ? $0 : nil })

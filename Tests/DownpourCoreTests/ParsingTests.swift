@@ -257,6 +257,24 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(MediaInspector.label(height: 2160, width: 3840, fps: nil), "4K")
     }
 
+    /// A manifest can say how long the film is, and how long a piece, but not how many there are. For a computer, 18.018 / 2.002 is a little more than 9.
+    func testHowManyPiecesThereAre() throws {
+        func read(_ periods: [(seconds: String, template: String, timeline: String)]) throws -> [StreamPlan.Part] {
+            let list = periods.map { "<Period duration='PT\($0.seconds)S'><AdaptationSet mimeType='video/mp4'><SegmentTemplate initialization='i' media='$Number$' \($0.template)>\($0.timeline)</SegmentTemplate><Representation id='v' bandwidth='9'/></AdaptationSet></Period>" }
+            return try DASHManifest(Data("<MPD>\(list.joined())</MPD>".utf8), base: URL(string: "https://x.com/a.mpd")!).video[0].parts
+        }
+        func count(_ seconds: String, _ template: String, _ timeline: String = "") throws -> Int { try read([(seconds, template, timeline)]).count - 1 }
+        for (seconds, length, expected) in [("6.006", 2002, 3), ("18.018", 2002, 9), ("600.6", 2002, 300), ("10", 2000, 5), ("10.5", 2000, 6), ("10.021", 2000, 6), ("0.5", 2000, 1), ("0.001", 2000, 1), ("0", 2000, 0)] {
+            XCTAssertEqual(try count(seconds, "timescale='1000' duration='\(length)'"), expected, seconds)
+            XCTAssertEqual(try count(seconds, "timescale='90000'", "<SegmentTimeline><S t='0' d='\(length * 90)' r='-1'/></SegmentTimeline>"), max(1, expected), "\(seconds), up to the end")
+        }
+        for n in 1...300 { XCTAssertEqual(try count(String(format: "%.3f", Double(n) * 2.002), "timescale='1000' duration='2002'"), n); XCTAssertEqual(try count(String(format: "%.3f", Double(n) * 2.002), "timescale='90000'", "<SegmentTimeline><S t='0' d='180180' r='-1'/></SegmentTimeline>"), n, "\(n), up to the end") }
+        // The last one may not exist, unless somebody says so: a complete timeline, or the next period, which begins with it.
+        func guesses(_ periods: (String, String, String)...) throws -> [String] { try read(periods.map { ($0.0, $0.1, $0.2) }).filter(\.isGuess).map(\.url.lastPathComponent) }
+        XCTAssertEqual(try guesses(("10.5", "duration='2'", "")), ["6"]); XCTAssertEqual(try guesses(("10.5", "", "<SegmentTimeline><S t='0' d='2' r='-1'/></SegmentTimeline>")), ["6"]); XCTAssertEqual(try guesses(("10.5", "", "<SegmentTimeline><S t='0' d='2' r='5'/></SegmentTimeline>")), [])
+        XCTAssertEqual(try guesses(("7", "duration='2'", ""), ("6", "duration='2' startNumber='4' presentationTimeOffset='7'", "")), ["6"])
+    }
+
     /// What a DRM system protects is left out, wherever the manifest says so.
     func testProtectedManifests() async throws {
         let base = URL(string: "https://x.com/a.mpd")!, lock = "<ContentProtection schemeIdUri='urn:mpeg:dash:mp4protection:2011' value='cenc'/>", system = "<cp:ContentProtection xmlns:cp='urn:mpeg:dash:schema:mpd:2011' schemeIdUri='urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed'/>"
@@ -305,6 +323,47 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(twice.map(\.label), ["720p", "Audio only"])
         XCTAssertEqual(twice[0].source, .dash(manifest: twice[0].url, video: "1", audio: "2"))
         XCTAssertEqual(inside.map(\.label), ["720p"], "the sound may be in the same file")
+    }
+
+    /// A film with several sounds. Each has a bitrate of its own by chance, and that of a dub, or of somebody who describes the pictures, can be the highest.
+    func testTheSoundThatBelongsToTheFilm() async throws {
+        setenv("DOWNPOUR_NO_TOOLS", "1", 1)
+        defer { unsetenv("DOWNPOUR_NO_TOOLS") }
+        func set(_ id: String, _ bandwidth: Int, _ language: String? = nil, role: String? = nil, help: String? = nil, channels: String? = nil, _ more: String = "") -> String {
+            "<AdaptationSet mimeType='audio/mp4'\(language.map { " lang='\($0)'" } ?? "")>\(help.map { "<Accessibility schemeIdUri='urn:tva:metadata:cs:AudioPurposeCS:2007' value='\($0)'/>" } ?? "")\(role.map { "<Role schemeIdUri='urn:mpeg:dash:role:2011' value='\($0)'/>" } ?? "")\(channels.map { "<AudioChannelConfiguration schemeIdUri='urn:mpeg:dash:23003:3:audio_channel_configuration:2011' value='\($0)'/>" } ?? "")<Representation id='\(id)' bandwidth='\(bandwidth)'><BaseURL>\(id)</BaseURL></Representation>\(more)</AdaptationSet>"
+        }
+        let base = URL(string: "https://x.com/a.mpd")!, low = "<Representation id='low' bandwidth='64000'><BaseURL>low</BaseURL></Representation>"
+        for (name, sets) in [
+            ("a dub and a description", [set("film", 128_000, "en", role: "main"), set("dub", 128_900, "de", role: "dub"), set("described", 129_400, "en", role: "description")]),
+            ("only the order tells", [set("film", 128_000, "en"), set("other", 129_000, "de")]), ("the main one isn’t the first", [set("other", 129_000, "de"), set("film", 128_000, "en", role: "main")]),
+            ("all of them are main ones", [set("film", 128_000, "en", role: "main"), set("other", 129_000, "de", role: "main")]), ("another way to say that it is a description", [set("film", 128_000, "en", role: "main"), set("described", 129_400, "en", role: "main", help: "1")]),
+            ("the better of two qualities", [set("film", 128_000, "en", role: "main", low), set("other", 192_000, "de", role: "alternate")]), ("the better one in a set of its own", [set("low", 64_000, "en", role: "main"), set("dub", 130_000, "de", role: "dub"), set("film", 128_000, "en", role: "main")]),
+            ("nothing is said at all", [set("low", 64_000), set("film", 128_000)]), ("a dub with more loudspeakers", [set("film", 192_000, "en"), set("dub", 384_000, "de", channels: "6")]),
+            ("more loudspeakers than most people have", [set("film", 128_000, "en", channels: "2"), set("many", 384_000, "en", channels: "6"), set("dolby", 640_000, "en", channels: "F801")]), ("only the dub is in stereo", [set("film", 384_000, "en", role: "main", channels: "F801"), set("dub", 128_000, "de", role: "dub", channels: "2")]),
+            ("nothing but extras", [set("film", 96_000, "en", role: "commentary"), set("other", 128_000, "de", role: "dub")]), ("the main one is protected", [set("locked", 128_000, "en", role: "main", "<ContentProtection schemeIdUri='urn:mpeg:dash:mp4protection:2011' value='cenc'/>"), set("film", 129_000, "de", role: "dub")]),
+        ] {
+            let xml = "<MPD mediaPresentationDuration='PT60S'><Period><AdaptationSet mimeType='video/mp4'><Representation id='v' bandwidth='9' height='720'><BaseURL>v</BaseURL></Representation></AdaptationSet>\(sets.joined())</Period></MPD>"
+            let menu = try await MediaInspector.stream(RequestSpec(url: base), proxy: nil, border: nil, known: (Data(xml.utf8), base)).offer.choices
+            XCTAssertEqual(menu.map(\.source), ["v", nil].map { .dash(manifest: base, video: $0, audio: "film") }, name)
+        }
+    }
+
+    /// Only the qualities say how good a sound is, and the worst is often listed first. Which language it is, the playlist says itself.
+    func testTheBestSoundOfAPlaylist() async throws {
+        func sound(_ url: String?, _ group: String, _ name: String, isDefault: Bool = false, channels: String? = nil) -> String { "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"\(group)\",NAME=\"\(name)\",DEFAULT=\(isDefault ? "YES" : "NO")\(channels.map { ",CHANNELS=\"\($0)\"" } ?? "")\(url.map { ",URI=\"\($0)\"" } ?? "")" }
+        func quality(_ url: String, _ bandwidth: Int, _ codecs: String = "avc1.4d401f,mp4a.40.2", group: String? = nil, height: Int? = nil) -> String { "#EXT-X-STREAM-INF:BANDWIDTH=\(bandwidth),CODECS=\"\(codecs)\"\(height.map { ",RESOLUTION=640x\($0)" } ?? "")\(group.map { ",AUDIO=\"\($0)\"" } ?? "")\n\(url)" }
+        let list = PageServer.Reply(type: "application/vnd.apple.mpegurl", body: Data("#EXTM3U\n#EXTINF:4,\na.ts\n#EXT-X-ENDLIST\n".utf8)), server = try PageServer(Dictionary(uniqueKeysWithValues: ["best", "v1", "v2", "v3"].map { ("/\($0)", list) })), base = server.base.appendingPathComponent("all.m3u8"), best = server.base.appendingPathComponent("best")
+        for (name, lines) in [
+            ("a radio", [quality("low", 48_000, "mp4a.40.5"), quality("best", 320_000, "mp4a.40.2"), quality("middle", 128_000, "mp4a.40.2")]),
+            ("groups", [sound("low", "a", "English", isDefault: true), sound("fr", "b", "Français"), sound("best", "b", "English", isDefault: true), quality("v1", 500_000, group: "a", height: 360), quality("v2", 3_000_000, group: "b", height: 720)]),
+            ("its own sound has no address", [sound(nil, "a", "English", isDefault: true), sound("de", "a", "Deutsch"), quality("v1", 500_000, group: "a", height: 360), quality("low", 64_000, "mp4a.40.2", group: "a"), quality("best", 128_000, "mp4a.40.2", group: "a")]),
+            ("more loudspeakers than most people have", [sound("best", "a", "English", isDefault: true, channels: "2"), sound("many", "b", "English", isDefault: true, channels: "6"), sound("atmos", "c", "English", isDefault: true, channels: "16/JOC"), quality("v1", 3_000_000, group: "a", height: 720), quality("v2", 3_300_000, "avc1.4d401f,ac-3", group: "b", height: 720), quality("v3", 3_500_000, "avc1.4d401f,ec-3", group: "c", height: 720)]),
+            ("nobody names the group", [sound("de", "a", "Deutsch"), sound("best", "a", "English", isDefault: true), quality("v1", 3_000_000, height: 720)]),
+        ] {
+            let menu = try await MediaInspector.stream(RequestSpec(url: base), proxy: nil, border: nil, known: (Data((["#EXTM3U"] + lines).joined(separator: "\n").utf8), base)).offer.choices
+            XCTAssertEqual(menu.last?.label, "Audio only", name)
+            XCTAssertEqual(menu.last?.source, MediaSource.hls(playlist: best, audio: nil), name)
+        }
     }
 
     func testLinks() {
