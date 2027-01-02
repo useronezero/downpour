@@ -336,6 +336,32 @@ final class ZipTests: XCTestCase {
         while d.status != .failed, d.status != .finished || d.record.ready != nil { guard Date() < late else { return XCTFail("timed out, \(d.status)") }; try await Task.sleep(for: .milliseconds(20)) }
     }
 
+    /// What a Mac knows about a file besides its contents goes into a second one next to it, “._name”. In an app, that is one file too many, and macOS calls it damaged.
+    func testWhatAMacKnowsAboutAFileStaysWithIt() async throws {
+        let app = folder.appendingPathComponent("Tool.app/Contents"), fm = FileManager.default, note = "com.example.note"
+        try fm.createDirectory(at: app, withIntermediateDirectories: true)
+        for name in ["Info.plist", "notes"] { try name.write(to: app.appendingPathComponent(name), atomically: true, encoding: .utf8) }
+        for file in [app, app.appendingPathComponent("Info.plist")] { XCTAssertEqual(setxattr(file.path, note, "hello", 5, 0, 0), 0) }
+        try run("/bin/chmod", ["+a", "everyone allow write", app.appendingPathComponent("Info.plist").path])
+        try run("/usr/bin/ditto", ["-c", "-k", "--keepParent", "Tool.app", "all.zip"])
+        let site = try PageServer(["/all.zip": .init(type: "application/zip", body: try Data(contentsOf: folder.appendingPathComponent("all.zip")))]), spec = RequestSpec(url: site.base.appendingPathComponent("all.zip"))
+        let entries = try await ZipIndex.read(spec).entries
+        XCTAssertTrue(Set(entries.map(\.path)).isSuperset(of: ["Tool.app/._Contents", "Tool.app/Contents/._Info.plist"]), "\(entries.map(\.path))")
+        let place = try await StreamDownload(spec: spec, source: .zip(entries: entries), work: folder.appendingPathComponent("work")).run().appendingPathComponent("Tool.app")
+        for twin in ["._Contents", "Contents/._Info.plist"] { XCTAssertFalse(fm.fileExists(atPath: place.appendingPathComponent(twin).path), twin) }
+        for file in ["Contents", "Contents/Info.plist"] {
+            var value = [CChar](repeating: 0, count: 6)
+            XCTAssertEqual(getxattr(place.appendingPathComponent(file).path, note, &value, 5, 0, 0), 5, file)
+            XCTAssertEqual(String(cString: value), "hello", file)
+            XCTAssertNil(acl_get_link_np(place.appendingPathComponent(file).path, ACL_TYPE_EXTENDED), "what others may do comes along")
+        }
+        // Some only look like it: what belongs to nobody, and a file that is just called like that.
+        let odd = ["._", "._.", "._..", "._nobody", "Contents/._notes"].map { place.appendingPathComponent($0) }
+        for file in odd { try (file == odd.last ? Data("hello".utf8) : Data([0, 5, 0x16, 7])).write(to: file) }
+        Unzip.joinTwins(odd)
+        for file in odd { XCTAssertTrue(fm.fileExists(atPath: file.path), file.lastPathComponent) }
+    }
+
     /// The window has a field for the name, and it is there as well while somebody picks files.
     @MainActor
     func testAPickHasTheNameThatWasTyped() async throws {

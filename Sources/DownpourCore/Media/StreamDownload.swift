@@ -257,6 +257,7 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
             throw DownloadError.unsupported("“\(entries[0].name)” is only a link to \(goal). Pick that one instead, or take the whole file.")
         }
         let left = Unzip.makeLinks(plan.tracks.flatMap(\.entries), at: files, below: folder)
+        Unzip.joinTwins(files)
         if let one = left.first { lock.withLock { note = left.count == 1 ? "“\(one.name)” is a link that leads out of this ZIP, so it was left out." : "\(left.count) links lead out of this ZIP, so they were left out." } }
         return folder
     }
