@@ -7,7 +7,7 @@ import Foundation
 /// notes down about an unfinished film can be wrong, so that whole stretches are missing if it goes on from there. That is why it has to keep
 /// every piece until the end. Whenever it starts, it puts the film together anew from those that are there.
 final class ToolDownload: PartJob, @unchecked Sendable {
-    private let page: URL
+    private let page: URL, item: Int
     private let visitor: RequestSpec
     private let tracks: [StreamPlan.Track], files: [URL]
     private let work: URL
@@ -37,10 +37,11 @@ final class ToolDownload: PartJob, @unchecked Sendable {
     private var verdict: DownloadError?, stop: (() -> Void)?
 
     /// - Parameters:
+    ///   - item: which of the videos on the page.
     ///   - files: where to put each of the tracks. What is there already isn't fetched again.
     ///   - patience: see `EngineOptions`.
-    init(page: URL, as visitor: RequestSpec, _ tracks: [StreamPlan.Track], to files: [URL], work: URL, connections: Int, proxy: ProxySettings?, limiters: [RateLimiter], patience: Double) {
-        self.page = page; self.visitor = visitor; self.tracks = tracks; self.files = files
+    init(page: URL, item: Int, as visitor: RequestSpec, _ tracks: [StreamPlan.Track], to files: [URL], work: URL, connections: Int, proxy: ProxySettings?, limiters: [RateLimiter], patience: Double) {
+        self.page = page; self.item = item; self.visitor = visitor; self.tracks = tracks; self.files = files
         self.work = work; self.connections = connections; self.proxy = proxy; self.limiters = limiters; self.patience = patience
         state.phase = .connecting
         state.resumable = true
@@ -142,7 +143,7 @@ final class ToolDownload: PartJob, @unchecked Sendable {
     ///   - isNew: nothing has ever come from there.
     private func fetch(_ left: [Int], over connections: Int, leavesOut: Bool, isNew: Bool) async throws -> Tool.Result {
         var options = [
-            "--no-playlist", "--playlist-items", "1", "--newline", "--no-color", "--no-mtime", "--continue", "--no-warnings", "--no-quiet",
+            "--no-playlist", "--playlist-items", "\(item)", "--newline", "--no-color", "--no-mtime", "--continue", "--no-warnings", "--no-quiet",
             // Each by itself, with a comma. Downpour joins them, and also does what yt-dlp would have ffmpeg do.
             "-f", left.map { tracks[$0].id }.joined(separator: ","), "-o", work.appendingPathComponent("video.%(format_id)s.%(ext)s").path, "--fixup", "never", "--progress",
             "--progress-template", "download:DP|%(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.fragment_index)s|%(progress.fragment_count)s|%(progress.filename)s",

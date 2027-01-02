@@ -155,6 +155,11 @@ const tests = {
     // A file that comes as a whole has only one of them.
     w = await world('slow2', c => c.args.includes('-J') ? both(w) : brought, { refuse: () => 403 }); done(await w.run([...a, '-o', out('slow2.mp4')])); check(speed(w).join() === '1,2000000', speed(w).join()); w.close();
   },
+  async 'a post that begins with a photo'() {
+    // For the photo, yt-dlp has nothing but an error. The video behind it is as good as any.
+    let w; w = await world('post', c => c.args.includes('-J') ? { info: { _type: 'playlist', title: 'Post by me', entries: [null, { ...both(w).info, title: 'Video by me', playlist_index: 2 }, null] }, error: '[Instagram] C1: No video formats found!' } : brought, { page: 'https://www.instagram.com/p/C1/', refuse: () => 403 });
+    const l = await w.run(['--inspect', '--cookie', 'login=abc@.instagram.com']); check(l.startsWith('720p |') && w.calls.length === 1, l + asks(w)); done(await w.run(['--pick', '720p', '-o', out('post.mp4')])); check(option(w.calls.at(-1), '--playlist-items') === '2', w.calls.at(-1).args.join(' ')); w.close(); return good(out('post.mp4'));
+  },
   async 'one stray 404, and one 503 at the start'() {
     let w, n = 0, stray = false; w = await world('stray', () => one(w.url), { speed: 1 << 14, refuse: (u, q) => { if (++n === 1) return 503; if (!stray && !/=0-/.test(q.headers.range)) { stray = true; return 404; } } }); done(await w.run(['--pick', '720p', '-o', out('stray.mp4')])); check(stray && asks(w) === 'ask', `${n} ${asks(w)}`); w.close(); original('stray.mp4', 'src720.mp4');
   },

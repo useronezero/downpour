@@ -188,9 +188,8 @@ public enum MediaInspector {
         if !isKnown, await !isForEngine(page, as: visitor ?? RequestSpec(url: page), proxy: proxy, border) { return MediaOffer(choices: [], problem: "No downloadable video was found on this page.") }
         for attempt in 0... {
             do {
-                var info = try await EngineRoom.shared.read(page, as: visitor, ["--no-playlist", "--playlist-items", "1"] + border.options(isRead: !isKnown))
-                if let first = (info["entries"] as? [[String: Any]])?.first { info = first }
-                return offer(info, page: page)
+                let answer = try await EngineRoom.shared.read(page, as: visitor, EngineRoom.oneVideo(on: page) + border.options(isRead: !isKnown))
+                return offer(EngineRoom.firstVideo(in: answer).info, page: page)
             } catch let problem as EngineRoom.Problem {
                 if attempt == 0, !problem.isUnknownPage, let renew, await renew() { continue }
                 return MediaOffer(choices: [], problem: problem.text)

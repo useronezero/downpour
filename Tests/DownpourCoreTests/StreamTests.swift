@@ -228,7 +228,7 @@ final class StreamTests: XCTestCase {
         defer { Reachability.shared.become(true) }
         func fetch(_ name: String) -> Task<Void, Error> {
             let track = StreamPlan.Track(isVideo: true, request: RequestSpec(url: page), parts: [], container: "mp4", id: "v")
-            let job = ToolDownload(page: page, as: RequestSpec(url: page), [track], to: [home.appendingPathComponent(name)], work: home.appendingPathComponent(name + "-work"), connections: 4, proxy: nil, limiters: [], patience: 0.5)
+            let job = ToolDownload(page: page, item: 1, as: RequestSpec(url: page), [track], to: [home.appendingPathComponent(name)], work: home.appendingPathComponent(name + "-work"), connections: 4, proxy: nil, limiters: [], patience: 0.5)
             return Task { try await job.run() }
         }
         let refusal = "printf 'ERROR: \\r[download] Got error: [Errno 61] Connection refused. Giving up after 10 retries\\nERROR: fragment 1 not found, unable to continue\\n' >&2; exit 1"
@@ -248,6 +248,24 @@ final class StreamTests: XCTestCase {
         try pretend(refusal)
         do { try await fetch("never.mp4").value; XCTFail("there is nothing") } catch { XCTAssertEqual(error as? DownloadError, .network("The site can’t be reached at the moment.")) }
         XCTAssertLessThan(asked, 4)
+    }
+
+    /// For a photo, the engine has nothing but an error. The videos in the same post are there all the same.
+    func testAPostWithPhotosInIt() async throws {
+        let who = RequestSpec(url: page, cookies: [.init(name: "login", value: "x", domain: "site.example")]), error = "echo 'ERROR: [Instagram] C1: No video formats found!' >&2\nexit 1"
+        func read(_ path: String) async throws -> [String: Any] { try await EngineRoom.shared.read(page.appendingPathComponent(path), as: who, []) }
+        try pretend("echo '{\"entries\":[null,{\"id\":\"b\",\"formats\":[{\"url\":\"https://cdn.example/b.mp4\"}]},null]}'\n" + error)
+        let (info, item) = EngineRoom.firstVideo(in: try await read("mixed"))
+        XCTAssertEqual(info["id"] as? String, "b")
+        XCTAssertEqual(item, 2)
+        XCTAssertEqual(asked, 1, "a stranger wouldn't get to see more")
+        for (path, nothing) in [("none", "null"), ("photos", "{\"entries\":[null,null]}")] {
+            try pretend("echo '\(nothing)'\n" + error)
+            do { _ = try await read(path); XCTFail(path) } catch { XCTAssertEqual((error as? EngineRoom.Problem)?.text, "The site says: No video formats found!") }
+            XCTAssertEqual(asked, 2, "the cookies could be in the way")
+        }
+        XCTAssertEqual(EngineRoom.oneVideo(on: URL(string: "https://www.instagram.com/me/p/C1/")!).last, "1:20")
+        XCTAssertEqual(EngineRoom.oneVideo(on: URL(string: "https://www.instagram.com/reel/C1/")!).last, "1")
     }
 
     /// For a video that was found on a page, "1080p" is what the user would like. What it has is only known now.

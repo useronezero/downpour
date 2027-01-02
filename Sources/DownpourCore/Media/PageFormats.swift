@@ -186,16 +186,16 @@ extension StreamPlan {
     static func page(_ page: URL, _ format: String, _ quality: String, as visitor: RequestSpec, isFresh: Bool, proxy: ProxySettings?) async throws -> StreamPlan {
         let ids = format.split(separator: "+").map(String.init), wanted = quality.hasPrefix("max") ? Int(quality.dropFirst(3)) : nil
         /// What there was at first, if that was less than wanted. It is better than nothing.
-        var less: (option: MediaInspector.Option, info: [String: Any])?
+        var less: (option: MediaInspector.Option, info: [String: Any], item: Int)?
         // YouTube sometimes offers less than it has.
         for attempt in 0..<3 {
             let isFresh = isFresh || attempt > 0
             var found = less
             do {
-                let answer = try await EngineRoom.shared.read(page, as: visitor, ["--no-playlist", "--playlist-items", "1"], isFresh: isFresh), info = (answer["entries"] as? [[String: Any]])?.first ?? answer
-                if let option = MediaInspector.option(ids, quality, in: info) { found = (option, info) }
+                let (info, item) = EngineRoom.firstVideo(in: try await EngineRoom.shared.read(page, as: visitor, EngineRoom.oneVideo(on: page), isFresh: isFresh))
+                if let option = MediaInspector.option(ids, quality, in: info) { found = (option, info, item) }
             } catch let problem as EngineRoom.Problem { if less == nil { throw problem.asDownloadError } }
-            guard let (option, info) = found else { continue }
+            guard let (option, info, item) = found else { continue }
             let lines = option.picture?.lines
             if attempt == 0, let wanted, let lines, lines < wanted { less = found; continue }
             // How long it is, or nil if it may still be going on.
@@ -203,6 +203,7 @@ extension StreamPlan {
 
             func forTheEngine(_ f: PageFormat) -> Track { Track(isVideo: f.hasPicture, request: visitor, parts: f.isFile ? nil : [], container: f.ext, id: f.id) }
             var plan = StreamPlan(tracks: [], isSoundOnly: option.isTakenOut, format: option.files.map(\.id).joined(separator: "+"), quality: option.id)
+            plan.item = item
             plan.title = (info["title"] as? String).flatMap { $0.isEmpty ? nil : $0 }
             if let wanted, let lines, lines != wanted, let name = MediaInspector.label(height: lines, width: nil, fps: nil) { plan.note = "\(wanted)p wasn’t on offer, so this is \(name)." }
             do {

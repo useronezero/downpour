@@ -198,7 +198,7 @@ actor EngineRoom {
             try await ready()
             let work = SharedWork { () -> Data in
                 let result = try await Self.attempt(page, as: visitor) { try await Self.run(page, as: $0, ["-J", "--no-warnings", "--socket-timeout", "15"] + options, deadline: 120) }
-                guard result.status == 0, result.output.count > 2 else { throw Self.explain(result.errors) }
+                guard Self.isAnswer(result), result.output.count > 2 else { throw Self.explain(result.errors) }
                 return result.output
             }
             asking[key] = work
@@ -224,10 +224,29 @@ actor EngineRoom {
             return try await body(visitor)
         }
         let result = try await body(visitor)
-        if result.status == 0 || explain(result.errors).isUnknownPage { return result }
+        if isAnswer(result) || explain(result.errors).isUnknownPage { return result }
         // Cookies can also be in the way.
         let other = try await body(nil)
-        return other.status == 0 ? other : result
+        return isAnswer(other) ? other : result
+    }
+
+    /// Whether it has found something out. A photo among the videos of a post counts as a failure, but the videos are there all the same.
+    private static func isAnswer(_ result: Tool.Result) -> Bool {
+        if result.status == 0 { return true }
+        guard result.output.first == UInt8(ascii: "{"), let info = (try? JSONSerialization.jsonObject(with: result.output)) as? [String: Any] else { return false }
+        return [info["formats"], info["entries"]].contains { ($0 as? [Any])?.contains { ($0 as? [String: Any])?.isEmpty == false } == true }
+    }
+
+    /// What to ask when one video is wanted. A post on Instagram can begin with photos, and comes as a whole anyway.
+    static func oneVideo(on page: URL) -> [String] {
+        let isPost = ["instagram.com", "www.instagram.com"].contains(page.host?.lowercased()) && page.pathComponents.contains("p")
+        return ["--no-playlist", "--playlist-items", isPost ? "1:20" : "1"]
+    }
+
+    /// The first of several that there is something to play of, and its number on the page.
+    static func firstVideo(in answer: [String: Any]) -> (info: [String: Any], item: Int) {
+        let all = (answer["entries"] as? [Any] ?? []).enumerated().compactMap { n, e in (e as? [String: Any]).map { (info: $0, item: ($0["playlist_index"] as? NSNumber)?.intValue ?? n + 1) } }
+        return all.first { ($0.info["formats"] as? [Any])?.isEmpty == false } ?? all.first ?? (answer, 1)
     }
 
     static func isYouTube(_ page: URL) -> Bool { ["youtube.com", "youtu.be"].contains { page.host?.lowercased() == $0 || page.host?.lowercased().hasSuffix("." + $0) == true } }

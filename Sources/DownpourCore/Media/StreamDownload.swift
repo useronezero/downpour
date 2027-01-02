@@ -138,7 +138,7 @@ public final class StreamDownload: DownloadJob, @unchecked Sendable {
     private func fetch(_ plan: StreamPlan) async throws -> [URL] {
         if !plan.isOurs, case .tool(let page, _, _, _) = source {
             let files = plan.tracks.map { work.appendingPathComponent($0.name + "." + $0.container) }
-            let job = ToolDownload(page: page, as: spec, plan.tracks, to: files, work: work.appendingPathComponent("engine", isDirectory: true), connections: lock.withLock { connections }, proxy: options.proxy, limiters: limiters, patience: options.patience)
+            let job = ToolDownload(page: page, item: plan.item, as: spec, plan.tracks, to: files, work: work.appendingPathComponent("engine", isDirectory: true), connections: lock.withLock { connections }, proxy: options.proxy, limiters: limiters, patience: options.patience)
             lock.withLock { phase = .downloading; parts = [JobSnapshot()]; current = (0, job) }
             announce()
             try await job.run()
