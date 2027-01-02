@@ -103,6 +103,9 @@ public final class DownloadCenter {
                 // Never lose the list to a damaged file: set it aside.
                 try? data.write(to: self.home.appendingPathComponent("downloads-unreadable.json"))
             }
+        } else {
+            // Nor to one that is there, but closed to us. Usually, there is just none yet.
+            try? FileManager.default.moveItem(at: self.home.appendingPathComponent("downloads.json"), to: self.home.appendingPathComponent("downloads-unreadable.json"))
         }
         limiter.limit = settings.limitOn ? settings.limit : 0
         ProxySettings.current = settings.proxy

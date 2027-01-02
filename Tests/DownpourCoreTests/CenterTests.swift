@@ -383,6 +383,23 @@ final class CenterTests: XCTestCase {
         XCTAssertTrue(c.downloads.isEmpty && isThere(mine))
     }
 
+    /// Somebody has started the app as another user once, and the files that it made then are closed to this one.
+    func testAListThatCannotBeReadIsKept() async throws {
+        let support = home.appendingPathComponent("support"), file = support.appendingPathComponent("downloads.json"), fm = FileManager.default
+        var c = center()
+        let d = c.add(.init(request: RequestSpec(url: URL(string: "https://site.example/a.zip")!)))
+        c.save()
+        try Data("{}".utf8).write(to: support.appendingPathComponent("State/" + note(d)))
+        try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: file.path)
+        c = DownloadCenter(home: support)
+        try await Task.sleep(for: .milliseconds(300))
+        c.save()
+        let old = support.appendingPathComponent("downloads-unreadable.json")
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: old.path)
+        XCTAssertEqual(try JSONDecoder().decode([Record].self, from: Data(contentsOf: old)).map(\.id), [d.id])
+        XCTAssertEqual(notes, [note(d)], "it may still be wanted")
+    }
+
     /// What has arrived of each file is noted down in a place of its own, with the address, which can have a secret in it.
     private var notes: Set<String> { Set((try? FileManager.default.contentsOfDirectory(atPath: home.appendingPathComponent("support/State").path)) ?? []) }
     private func note(_ d: Download) -> String { d.id.uuidString + ".json" }
