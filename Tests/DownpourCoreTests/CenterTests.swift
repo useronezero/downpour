@@ -1379,6 +1379,97 @@ final class CenterTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: blocked.appendingPathComponent("file.zip")), server.body)
     }
 
+    /// Its disk is gone for good, or macOS doesn't let Downpour into the folder any more. Then it has to be able to go on in another one.
+    func testAFolderThatIsLostForGood() async throws {
+        let server = try MiniServer(size: 2_000_000), c = center(), other = home.appendingPathComponent("Other")
+        var folders = 0
+        defer { for n in 0...folders { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: home.appendingPathComponent("Locked \(n)").path) } }
+        func lock(_ isLocked: Bool, _ d: Download) throws {
+            if FileManager.default.fileExists(atPath: d.record.part.path) { try FileManager.default.setAttributes([.posixPermissions: isLocked ? 0o444 : 0o644], ofItemAtPath: d.record.part.path) }
+            try FileManager.default.setAttributes([.posixPermissions: isLocked ? 0o555 : 0o755], ofItemAtPath: d.record.part.deletingLastPathComponent().path)
+        }
+        /// One that can't go on where it is, with something there or nothing.
+        func stuck(_ hasSome: Bool) async throws -> Download {
+            folders += 1
+            let folder = home.appendingPathComponent("Locked \(folders)"), d = c.add(.init(request: RequestSpec(url: server.url), folder: folder))
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            if hasSome {
+                server.speed = 200_000
+                c.begin(d)
+                try await wait(60, "some of it") { d.received > 300_000 }
+                c.pause(d)
+                try await wait(60, "the pause") { d.live.phase == .stopped }
+                server.speed = 0
+            }
+            try lock(true, d)
+            c.begin(d)
+            try await wait(60, "the failure") { d.status == .failed }
+            guard case .cannotWrite = d.record.error else { XCTFail("\(String(describing: d.record.error))"); return d }
+            XCTAssertEqual(d.record.received > 0, hasSome)
+            return d
+        }
+        func arrives(_ d: Download, _ what: String) async throws {
+            try await wait(60, what) { d.status == .failed || d.status == .finished && d.record.ready == nil }
+            XCTAssertNil(d.record.error, what)
+            XCTAssertEqual(d.record.folder.path, other.path, what)
+            XCTAssertEqual(try? Data(contentsOf: d.record.file), server.body, what)
+        }
+        // “Move to…”, and “Try again”. Or “Resume” for one that waits since before its disk was gone.
+        let new = try await stuck(false), waiting = c.add(.init(request: RequestSpec(url: server.url), folder: URL(fileURLWithPath: "/Volumes/\(UUID())/Films")))
+        for d in [new, waiting] { c.move(d, to: other); c.begin(d) }
+        try await arrives(new, "moved with nothing there"); try await arrives(waiting, "moved before it began")
+        // What can't go on begins again anyway. So it does that in the new folder, and leaves nothing in the old one.
+        let whole = c.add(.init(request: RequestSpec(url: server.url), folder: home.appendingPathComponent("Old")))
+        server.sendsAll = true; server.speed = 200_000
+        c.begin(whole)
+        try await wait(60, "some of it") { whole.received > 100_000 }
+        c.pause(whole)
+        try await wait(60, "the pause") { whole.live.phase == .stopped }
+        server.sendsAll = false; server.speed = 0
+        c.move(whole, to: other); c.begin(whole)
+        try await arrives(whole, "one that can't go on")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: home.appendingPathComponent("Old").path), [])
+        // “Choose another folder…” in its window.
+        for hasSome in [false, true] {
+            let d = try await stuck(hasSome)
+            c.begin(d, in: other)
+            try await arrives(d, "another folder, \(hasSome)")
+        }
+        // Nothing is thrown away without a word. The disk may come back, and what is there goes on.
+        let back = try await stuck(true), had = back.record.received
+        c.move(back, to: other)
+        XCTAssertEqual(back.record.received, had)
+        try lock(false, back)
+        c.begin(back)
+        try await wait(60, "it to go on") { back.live.phase == .downloading || back.status != .running }
+        XCTAssertGreaterThanOrEqual(back.received, had / 2, "began again")
+        try await arrives(back, "moved, and the folder is back")
+        // But whoever starts over wants to have it where it is meant to be, and so does whoever chooses that folder once more.
+        for startsOver in [true, false] {
+            let d = try await stuck(true)
+            c.move(d, to: other)
+            if startsOver { c.startOver(d) } else { c.begin(d, in: other) }
+            try await arrives(d, "moved, and starting over: \(startsOver)")
+        }
+    }
+
+    /// All of it is here, but it couldn't be put where it was meant to be. Another folder will do, and nothing has to be fetched again.
+    func testAnotherFolderForWhatIsComplete() async throws {
+        let server = try MiniServer(size: 400_000), c = center(), blocked = home.appendingPathComponent("Blocked"), other = home.appendingPathComponent("Other")
+        try Data().write(to: blocked)
+        let d = c.add(.init(request: RequestSpec(url: server.url)), provisional: true)
+        c.begin(d)
+        try await wait { d.status == .finished }
+        c.confirm(d, name: "file.zip", folder: blocked, later: false)
+        try await wait { d.status == .failed }
+        XCTAssertNotNil(d.record.ready)
+        server.status = 500
+        c.begin(d, in: other)
+        try await wait { d.status == .failed || d.status == .finished && d.record.ready == nil }
+        XCTAssertNil(d.record.error)
+        XCTAssertEqual(try? Data(contentsOf: other.appendingPathComponent("file.zip")), server.body)
+    }
+
     /// As on a disk that isn't there. The unfinished file has to go along, or it would fail there again.
     func testAnotherFolderIfNothingCanBeSavedInTheFirst() async throws {
         let server = try MiniServer(size: 400_000), c = center(), locked = home.appendingPathComponent("Locked"), other = home.appendingPathComponent("Other")

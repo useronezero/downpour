@@ -330,10 +330,11 @@ public final class DownloadCenter {
         } else if d.status != .running { begin(d) }
     }
 
-    /// Where there is no room for a file, there may be some in another folder.
+    /// Where there is no room for a file, or nothing can be saved, another folder may do.
     public func begin(_ d: Download, in folder: URL) {
-        guard d.record.source == nil else { return }
-        let isElsewhere = isOnAnotherDisk(d, than: folder)
+        guard d.record.source == nil || d.record.ready != nil else { return }
+        // What is complete only has to be put there.
+        let isElsewhere = d.record.ready == nil && isOnAnotherDisk(d, than: folder)
         d.record.folder = folder
         dirty = true
         if isElsewhere { takeAlong(d, to: folder) { [self] in begin(d) } } else { begin(d) }
@@ -341,8 +342,8 @@ public final class DownloadCenter {
 
     /// Whether it is under way on another disk than the one where it is meant to be now.
     private func isOnAnotherDisk(_ d: Download, than folder: URL) -> Bool {
-        // Where nothing could be saved, nothing will be, although it may be on the same disk.
-        if d.record.source == nil, d.status == .failed, case .cannotWrite? = d.record.error, d.record.received == 0 { return folder != d.record.folder }
+        // Where nothing could be saved, nothing will be, although it may be on the same disk. That is where the unfinished file is, whatever folder has been chosen since.
+        if d.record.source == nil, d.status == .failed, case .cannotWrite? = d.record.error { return !grows(d, in: folder) }
         // The disk that is full is the one with the unfinished file on it, whatever folder has been chosen since.
         return d.growsInItsFolder && Self.volume(folder) != Self.volume(d.record.source == nil && d.lacksRoom != nil ? d.record.part : d.record.folder)
     }
@@ -375,6 +376,9 @@ public final class DownloadCenter {
         }
     }
 
+    /// Whether the unfinished file is in this folder. It stays where it is when somebody chooses another one.
+    private func grows(_ d: Download, in folder: URL) -> Bool { d.record.part.deletingLastPathComponent().path == folder.path }
+
     /// How much room there is in a folder, which may not be there yet: right now, and once macOS has cleared away what it doesn't need. And how much of
     /// that the downloads that are under way will still take. Nil if the disk doesn't say.
     public nonisolated static func room(in folder: URL) -> (now: Int64, most: Int64, taken: Int64)? {
@@ -386,18 +390,18 @@ public final class DownloadCenter {
     }
 
     /// The user only wants some of the files in a ZIP. What has arrived of the archive is of no use for that.
-    public func confirm(_ d: Download, picking entries: [ZipIndex.Entry], folder: URL, later: Bool, queue: String = Queue.main) {
+    /// - Parameter name: what the window says. Unless somebody has typed another there, that is the name of the archive.
+    public func confirm(_ d: Download, picking entries: [ZipIndex.Entry], name: String? = nil, folder: URL, later: Bool, queue: String = Queue.main) {
         guard !entries.isEmpty else { return }
         d.isProvisional = false
-        let old = d.record.part
+        let old = d.record.part, typed = name == d.record.name ? nil : name
         halt(d) { [self] in
             try? FileManager.default.removeItem(at: old)
             try? FileManager.default.removeItem(at: state(d))
             if let whole = d.record.ready { try? FileManager.default.removeItem(at: whole) }
             d.record.ready = nil
             d.record.replaces = nil
-            // One file goes by its own name, several into a folder named after the archive.
-            d.record.name = entries.count == 1 ? FileNaming.sanitize(entries[0].name) : (d.record.name as NSString).deletingPathExtension
+            d.record.name = self.name(of: entries, in: d.record.name, typed: typed)
             d.record.category = settings.category(for: d.record.name).id
             d.record.source = .zip(entries: entries)
             d.record.part = home.appendingPathComponent("Streams/\(d.id.uuidString)", isDirectory: true)
@@ -410,6 +414,25 @@ public final class DownloadCenter {
             if later { enqueue([d], to: queue) } else { begin(d) }
         }
         dirty = true
+    }
+
+    /// One file goes by its own name, several into a folder named after the archive. Or by what somebody has typed, but the “.zip” behind that is only what was there before.
+    private func name(of entries: [ZipIndex.Entry], in archive: String, typed: String?) -> String {
+        var new = (typed ?? "").trimmingCharacters(in: .whitespacesAndNewlines), folder = (archive as NSString).deletingPathExtension
+        if new.lowercased().hasSuffix(".zip") { new.removeLast(4) }
+        if entries.count == 1 { return FileNaming.sanitize(FileNaming.renaming(entries[0].name, to: new, types: settings.categories)) }
+        // “Tool.app.zip” has an app in it. A folder called “Tool.app” would be taken for that, and couldn’t be opened.
+        if folder.lowercased().hasSuffix(".app"), !entries.contains(where: { $0.path.hasPrefix("Contents/") }) { folder.removeLast(4) }
+        return new.allSatisfy { ". ".contains($0) } ? folder : FileNaming.sanitize(new.replacingOccurrences(of: "/", with: "-"))
+    }
+
+    /// What is in an archive that is on its way. Some servers count the connections, and the download usually has all that there are. So for as long as this takes,
+    /// it makes do with one less.
+    public func lookInside(_ d: Download) async throws -> ZipIndex {
+        let most = d.live.allowed ?? 1
+        if most > 1 { d.job?.setConnections(most - 1) }
+        defer { if most > 1 { d.job?.setConnections(d.record.connections ?? settings.connections(for: d.record.request.url.host)) } }
+        return try await ZipIndex.read(d.record.request, proxy: settings.proxy)
     }
 
     /// Which disk something is on, or will be on once it exists.
@@ -442,6 +465,11 @@ public final class DownloadCenter {
         }
         d.record.waitsForData = false
         d.record.notBefore = nil
+        // With nothing noted down, it begins from the beginning. So it does that where it is meant to be by now, and not in the folder that it had at first, which may be gone.
+        if d.record.source == nil, d.record.ready == nil, !grows(d, in: d.record.folder), SegmentedDownload.received(state(d)) == 0 {
+            unlink(d.record.part.path)
+            d.record.part = freePart(d.record.name, in: d.record.folder)
+        }
         useSavedLogin(d)
         var options = EngineOptions()
         options.connections = d.record.connections ?? settings.connections(for: d.record.request.url.host)
@@ -1692,11 +1720,14 @@ public final class DownloadCenter {
 /// show where a file came from.
 enum Provenance {
     static func mark(_ file: URL, source: URL, page: URL?) {
-        if (try? file.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
-            let inside = FileManager.default.enumerator(at: file, includingPropertiesForKeys: [.isRegularFileKey])
-            while let next = inside?.nextObject() as? URL { if (try? next.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true { mark(next, source: source, page: page) } }
-            return
-        }
+        put(on: file, source, page)
+        guard (try? file.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return }
+        let inside = FileManager.default.enumerator(at: file, includingPropertiesForKeys: [.isSymbolicLinkKey])
+        // The folders as well, because an app is one, and that is where macOS looks. But nothing that a link leads to.
+        while let next = inside?.nextObject() as? URL { if (try? next.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false { put(on: next, source, page) } }
+    }
+
+    private static func put(on file: URL, _ source: URL, _ page: URL?) {
         var url = file
         var values = URLResourceValues()
         var info: [String: Any] = [kLSQuarantineTypeKey as String: kLSQuarantineTypeWebDownload, kLSQuarantineAgentNameKey as String: "Downpour",

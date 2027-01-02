@@ -177,17 +177,19 @@ const copy = (board, { text, html, marks = [], picture, file }) => sh('osascript
   ${file ? `b.writeObjects($([$.NSURL.fileURLWithPath(${JSON.stringify(file)})]));` : ''} ${text ? `b.setStringForType(${JSON.stringify(text)}, $.NSPasteboardTypeString);` : ''} ${html ? `b.setStringForType(${JSON.stringify(html)}, $.NSPasteboardTypeHTML);` : ''}
   ${picture ? `b.setDataForType($.NSImage.imageNamed('NSApplicationIcon').TIFFRepresentation, $.NSPasteboardTypeTIFF);` : ''} ${marks.map(m => `b.setStringForType('', ${JSON.stringify(m)});`).join(' ')}`);
 const quietly = { askBeforeDownload: false, showProgressWindow: false, showCompleteWindow: false, playSound: false };
-/** A site with what makes life hard: /slow/ stops half way until somebody says so, /whole/ does that and only ever sends a file from the beginning. */
+/** A site with what makes life hard: /slow/ stops half way until somebody says so, /whole/ does that and only ever sends a file from the beginning. /members/ is for
+ *  those who have signed in, /other/ has a file that is different, and /later/ thinks for two seconds. */
 async function site() {
-  const file = Buffer.alloc(3_000_000, 7), waiting = []; let isOpen = false, isGone = false;
-  const s = http.createServer((q, r) => {
-    const kind = q.url.split('/')[1]; if (isGone && kind !== 'quick') { r.writeHead(404); return r.end(); }
-    const g = kind === 'whole' ? null : /bytes=(\d+)-(\d*)/.exec(q.headers.range ?? ''), part = file.subarray(g ? +g[1] : 0, g?.[2] ? +g[2] + 1 : file.length), half = kind === 'quick' || isOpen ? part.length : part.length * 0.7 | 0;
+  const all = Buffer.alloc(3_000_000, 7), other = Buffer.alloc(1_000_000, 8), waiting = []; let isOpen = false, isGone = false, isMember = false;
+  const s = http.createServer(async (q, r) => {
+    const kind = q.url.split('/')[1], file = kind === 'other' ? other : all; if (kind === 'later') await sleep(2000); if (kind === 'members' && !isMember) { r.writeHead(403); return r.end(); }
+    if (isGone && ['slow', 'whole'].includes(kind)) { r.writeHead(404); return r.end(); }
+    const g = kind === 'whole' ? null : /bytes=(\d+)-(\d*)/.exec(q.headers.range ?? ''), part = file.subarray(g ? +g[1] : 0, g?.[2] ? +g[2] + 1 : file.length), half = !['slow', 'whole'].includes(kind) || isOpen ? part.length : part.length * 0.7 | 0;
     r.writeHead(g ? 206 : 200, { 'content-length': part.length, 'accept-ranges': kind === 'whole' ? 'none' : 'bytes', etag: '"1"', ...(g ? { 'content-range': `bytes ${g[1]}-${+g[1] + part.length - 1}/${file.length}` } : {}) });
     r.write(part.subarray(0, half)); if (half === part.length) r.end(); else waiting.push(() => r.end(part.subarray(half)));
   });
   await new Promise(ok => s.listen(0, '127.0.0.1', ok));
-  return { file, url: p => `http://127.0.0.1:${s.address().port}/${p}`, open() { isOpen = true; waiting.splice(0).forEach(f => f()); }, vanish() { isGone = true; s.closeAllConnections(); }, close() { s.closeAllConnections(); s.close(); } };
+  return { file: all, other, signIn() { isMember = true; }, url: p => `http://127.0.0.1:${s.address().port}/${p}`, open() { isOpen = true; waiting.splice(0).forEach(f => f()); }, vanish() { isGone = true; s.closeAllConnections(); }, close() { s.closeAllConnections(); s.close(); } };
 }
 /** Speaks to the app and hears what it says. `card` does what a button in the window of a download does, and tells what is there now. */
 function talk(a) {
@@ -360,6 +362,33 @@ Object.assign(tests, {
       const answer = await t.ask({ type: 'download', url: s.url('quick/another-address'), name, size: s.file.length, page }); check(answer.taken, JSON.stringify(answer));
       const c = await until('the rest', async () => { const c = await t.card(name); return c.status === 'finished' && c; }, 20); check(c.asks && c.isOpen && c.count === 1, JSON.stringify(c));
       await t.card(name, 'accept'); await until('the file', () => fs.readFileSync(path.join(a.app, '../Compressed', name)).equals(s.file));
+    } finally { t.end(); a.kill(); s.close(); }
+  },
+  async 'a link that was refused once can still be the right one'() {
+    const s = await site(), a = await fresh(() => ({ ...noSound, askBeforeDownload: false, showCompleteWindow: false })), t = talk(a), page = 'https://video.example/1', card = () => t.card('film.zip'), at = f => path.join(a.app, '../Compressed', f);
+    const click = (p, more) => t.ask({ type: 'download', url: s.url(p), page, ...more });
+    try {
+      t.say({ type: 'hello', browser: 'Chrome', version: '0' }); click('slow/film.zip'); await until('some of it', async () => (await card()).status === 'running'); await sleep(1000);
+      s.vanish(); await until('it to fail', async () => (await card()).status === 'failed', 20); await t.card('film.zip', 'open page');
+      // Somebody clicks before they have signed in. The address stays the same after that.
+      const no = await click('members/film.zip', { isFirst: true }); check(no.taken === false && no.kind === 'refused', JSON.stringify(no)); s.signIn();
+      // Another file, of which the browser doesn't know how large it is. It is tried once, and then it is a download of its own.
+      const wrong = await click('other/notes.zip', { isFirst: true }); check(wrong.taken === false, JSON.stringify(wrong)); check((await card()).count === 1, 'a second one too soon');
+      check((await click('other/notes.zip', { name: 'notes.zip', size: s.other.length })).taken, 'not taken'); await until('the other file', () => fs.readFileSync(at('notes.zip')).equals(s.other));
+      check((await card()).status === 'failed', 'the first one has taken it');
+      const yes = await click('members/film.zip', { name: 'film.zip', size: s.file.length }); check(yes.taken, JSON.stringify(yes));
+      await until('the rest', async () => { const c = await card(); check(c.count === 2, `${c.count} downloads`); return c.status === 'finished'; }, 20); await until('it to be in place', () => fs.readFileSync(at('film.zip')).equals(s.file));
+    } finally { t.end(); a.kill(); s.close(); }
+  },
+  async 'the time for an answer begins anew with each link'() {
+    const s = await site(), a = await fresh(() => ({ ...noSound, askBeforeDownload: false, showCompleteWindow: false }), { DOWNPOUR_PATIENCE: '4' }), t = talk(a), card = () => t.card('film.zip');
+    const click = (p, more) => t.ask({ type: 'download', url: s.url(p), page: 'https://video.example/1', ...more });
+    try {
+      t.say({ type: 'hello', browser: 'Chrome', version: '0' }); click('slow/film.zip'); await until('some of it', async () => (await card()).status === 'running'); await sleep(1000);
+      s.vanish(); await until('it to fail', async () => (await card()).status === 'failed', 20); await t.card('film.zip', 'open page');
+      // The first one is refused at once. The time that it had is over while the server still thinks about the second.
+      const no = await click('members/film.zip'); check(!no.taken, JSON.stringify(no)); await sleep(2500);
+      const yes = await click('later/film.zip', { name: 'film.zip', size: s.file.length }); check(yes.taken, JSON.stringify(yes));
     } finally { t.end(); a.kill(); s.close(); }
   },
   async 'asks before quitting or updating throws something away'() {

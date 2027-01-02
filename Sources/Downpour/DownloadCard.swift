@@ -35,7 +35,7 @@ struct DownloadCard: View {
     @State private var folderIsMine = false
     @State private var showsConnections = false
 
-    private enum Inside { case closed, looking, open(ZipIndex), failed(String) }
+    private enum Inside { case closed, looking, open(ZipIndex), failed(String, isFinal: Bool) }
     @State private var inside = Inside.closed
     /// Which files of the ZIP to take.
     @State private var picked = Set<Int64>()
@@ -50,8 +50,9 @@ struct DownloadCard: View {
     /// All of it came while the window was asking. So the only question left is where to keep it.
     private var isHere: Bool { d.status == .finished && picking == nil }
 
-    /// Where there has to be room for it, if there wasn't enough. Other things than files are put together on the startup disk first.
-    private var tightPlace: URL? { d.lacksRoom == nil ? nil : !d.growsInItsFolder ? DownloadCenter.defaultHome : stage == .asking ? folder : d.record.folder }
+    /// Where there has to be room for it, if there wasn't enough. Other things than files are put together on the startup disk first. And once there is something of a
+    /// file, the rest has to go to the same place, also if somebody has chosen another folder since.
+    private var tightPlace: URL? { d.lacksRoom == nil ? nil : !d.growsInItsFolder ? DownloadCenter.defaultHome : stage == .asking ? folder : d.received == 0 ? d.record.folder : d.record.part.deletingLastPathComponent() }
     /// Whether it is worth another try. Before anybody has looked, it isn't.
     private var isWorthATry: Bool {
         // Nothing can be saved there, but perhaps in the folder that has been chosen since.
@@ -262,7 +263,9 @@ struct DownloadCard: View {
                 switch inside {
                 case .closed: Button("Look inside", action: look).buttonStyle(.plain).foregroundStyle(Palette.waterText).fontWeight(.medium).help("Shows the files in this ZIP, so you can take only the ones you need")
                 case .looking: Text("Looking inside")
-                case .failed(let why): Text(why).lineLimit(1).help(why)
+                case .failed(let why, let isFinal):
+                    Text(isFinal ? why : "Couldn’t look inside").lineLimit(1).help(why)
+                    if !isFinal { Button("Try again", action: look).buttonStyle(.plain).foregroundStyle(Palette.waterText).fontWeight(.medium).fixedSize() }
                 case .open: Button("Take the whole file") { inside = .closed }.buttonStyle(.plain).foregroundStyle(Palette.waterText).fontWeight(.medium)
                 }
             }
@@ -271,17 +274,20 @@ struct DownloadCard: View {
         .font(.callout).foregroundStyle(.secondary)
     }
 
-    private var isZip: Bool { d.record.source == nil && (fullName as NSString).pathExtension.lowercased() == "zip" && d.status != .failed && d.resumable != false }
+    private var isZip: Bool { d.record.source == nil && (fullName as NSString).pathExtension.lowercased() == "zip" && d.status != .failed && d.resumable != false && d.record.request.url.scheme?.lowercased().hasPrefix("http") == true }
 
     private func look() {
         inside = .looking
-        let request = d.record.request, proxy = center.settings.proxy
         Task {
             do {
-                let index = try await ZipIndex.read(request, proxy: proxy)
+                let index = try await center.lookInside(d)
                 picked = Set(index.entries.filter(\.canBePicked).prefix(Snapshots.isRunning ? 3 : .max).map(\.id))
-                inside = index.entries.isEmpty ? .failed("This ZIP is empty") : .open(index)
-            } catch { inside = .failed((error as? DownloadError)?.message ?? "Downpour can’t look inside this file.") }
+                inside = index.entries.isEmpty ? .failed("This ZIP is empty", isFinal: true) : .open(index)
+            } catch {
+                // A server that is busy has time later. But one that only sends whole files goes on doing that, and what isn't a ZIP never will be one.
+                let why = DownloadError(error), isFinal = if case .unsupported = why { true } else { false }
+                inside = .failed(why.message, isFinal: isFinal)
+            }
         }
     }
 
@@ -331,6 +337,8 @@ struct DownloadCard: View {
             // As soon as there is enough, there is nothing to say about it any more.
             let isSolved = room.map { $0.folder == tightPlace && $0.takes(need) } ?? false
             if stage != .asking || !isSolved { noRoom(need) }
+        } else if stage == .running, case .cannotWrite? = d.record.error, d.record.source == nil || d.record.ready != nil {
+            locked
         } else if d.record.error == .passwordRequired {
             Panel {
                 Text("This file has a password. The page that the link is from usually says which.").fixedSize(horizontal: false, vertical: true)
@@ -373,6 +381,16 @@ struct DownloadCard: View {
                 Text(canMove ? begins : "Make some room, and it can go on.").foregroundStyle(.secondary)
                 if canMove { if d.received > 1_000_000 { Button("Choose another folder…", action: choose) } else { primary("Choose another folder…", choose) } }
             } else if canMove, stage == .running { Button("Choose another folder…", action: choose) }
+        }
+    }
+
+    /// Nothing can be saved in its folder, perhaps because the disk isn't connected. That may change, but it doesn't have to wait for that.
+    private var locked: some View {
+        Panel {
+            Label(Words.problem(d) ?? "", systemImage: "exclamationmark.triangle.fill").foregroundStyle(d.ink).fixedSize(horizontal: false, vertical: true)
+            if d.record.ready != nil { Text("All of it has arrived. It only has to be put somewhere.").foregroundStyle(.secondary) }
+            else if d.received > 1_000_000 { Text("Once \(Words.folder(d.record.part.deletingLastPathComponent())) can be used again, it goes on there. In another folder, it begins again.").foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+            Button("Choose another folder…", action: choose)
         }
     }
 
@@ -444,7 +462,7 @@ struct DownloadCard: View {
     private var place: some View {
         HStack(spacing: 10) {
             Text("Save to")
-            Picker("Type", selection: Binding { category } set: { category = $0; folderIsMine = false; folder = center.settings.folder(for: center.settings.category(id: $0)) }) {
+            Picker("Type", selection: Binding { category } set: { category = $0; folderIsMine = true; folder = center.settings.folder(for: center.settings.category(id: $0)) }) {
                 ForEach(center.settings.categories) { Label($0.name, systemImage: $0.symbol).tag($0.id) }
             }
             .labelsHidden().fixedSize()
@@ -532,7 +550,7 @@ struct DownloadCard: View {
         else if d.canResume {
             let title = d.status == .failed ? "Try again" : "Resume"
             // The same link won't do, or the user wants another one. Then the way on is further up.
-            if d.record.error?.needsFreshLink == true || d.isRefused || d.wantsPassword || d.lacksRoom != nil && !isWorthATry || state.isUpdatingLink { Button(title) { center.begin(d) } } else { primary(title) { center.begin(d) } }
+            if d.record.error?.needsFreshLink == true || d.isRefused || d.wantsPassword || d.lacksRoom != nil && !isWorthATry || state.isUpdatingLink { Button(title) { state.isUpdatingLink = false; center.begin(d) } } else { primary(title) { center.begin(d) } }
         }
     }
 

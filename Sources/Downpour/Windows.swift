@@ -203,6 +203,11 @@ final class WindowManager: NSObject, NSWindowDelegate {
         showProgress(d)
         cards[d.id]?.isUpdatingLink = true
     }
+    /// It goes on with another link, so its window doesn't have to ask for one any more. If that is no good either, the download itself says so.
+    func showRenewed(_ d: Download) {
+        cards[d.id]?.isUpdatingLink = false
+        showProgress(d, takesKeyboard: false)
+    }
 
     private func showCard(_ d: Download, floating: Bool, takesKeyboard: Bool = true) {
         let key = "card-\(d.id)", state = cards[d.id] ?? CardState(d)
@@ -221,7 +226,7 @@ final class WindowManager: NSObject, NSWindowDelegate {
     func accept(_ d: Download, name: String, folder: URL, later: Bool, queue: String = Queue.main, picking: [ZipIndex.Entry]? = nil, files: [String]? = nil) {
         let isHere = d.status == .finished && picking == nil
         if isHere { saved.insert(d.id) }
-        if let picking { center.confirm(d, picking: picking, folder: folder, later: later, queue: queue) }
+        if let picking { center.confirm(d, picking: picking, name: name, folder: folder, later: later, queue: queue) }
         else { center.confirm(d, name: name, folder: folder, later: later, queue: queue, files: files) }
         guard !later, !isHere, center.settings.showProgressWindow, let w = open["card-\(d.id)"] as? FloatingPanel else { return closeCard(d) }
         w.title = d.record.name
