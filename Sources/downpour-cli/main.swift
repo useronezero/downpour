@@ -101,6 +101,7 @@ if inspecting || pick != nil {
     guard let choice = offer.choices.first(where: { $0.label == pick }), let source = choice.source else { print("no such choice"); exit(1) }
     let work = output.appendingPathExtension("work")
     let limiters = [RateLimiter(bytesPerSecond: limit)]
+    options.isListed = false // as in the app, where the files of a video are nobody else's business
     job = StreamDownload(spec: spec, source: source, work: work, options: options, limiters: limiters)
 }
 let started = Date()
