@@ -501,6 +501,15 @@ const tests = {
     s.options.asked = () => { if (!n++) s.replace(7 * MB); };
     same(await run('ftpnew', [s.url + '/f.bin']), s.sha());
   },
+  async 'FTP: somebody is still writing it'() {
+    // A log, or a recording. Far away, it has grown again every time before its first byte comes. What was there a moment ago is enough, but that has to be right.
+    const s = await serveFTP({ size: 3 * MB, trip: 80 }); let size = 3 * MB; const writer = setInterval(() => s.replace(size += 1000, 5), 100);
+    const r = await run('ftpgrow', [s.url + '/f.bin']); clearInterval(writer); check(r.result === 'finished', r.result);
+    const n = fs.statSync(r.out).size; same(r, new Content(n, 5).sha()); check(n > 3 * MB && n <= size, `${n} bytes of ${size}`);
+    // If it gets shorter instead, just as somebody comes for all of it, nobody knows what that is.
+    const t = await serveFTP({ size: 3 * MB }); let asked = 0; t.options.asked = () => { if (++asked < 8) t.replace(3 * MB - asked * 1000); };
+    const c = await run('ftpshrink', [t.url + '/f.bin', '-n', '1']); check(c.result === 'failed: fileChanged', `${c.result}, asked ${asked} times`); return `${r.seconds.toFixed(1)}s, ${n - 3 * MB} bytes more`;
+  },
   async 'FTP: everybody is cut off at once'() {
     const s = await serveFTP({ size: 24 * MB, perConn: 1 * MB }), job = run('ftpcut', [s.url + '/f.bin']);
     await until(() => s.stats.sent > 6 * MB); s.cut(); s.stats.peak = 0;

@@ -32,6 +32,8 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
     private var renewals = 0
     /// Somebody has been given another version. From then on, whoever is still getting this one is left in peace.
     private var isOutdated = false
+    /// It is another version every time, so somebody is still writing it.
+    private var isGrowing = false
     private var isRunning = false
     private var phase = JobPhase.idle
     private var modified: String?
@@ -113,7 +115,12 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
                 if !isRunning { return .stop }
                 if map?.isComplete == true, workers.isEmpty { return .done }
                 // Nothing of the old version is there yet, so it may as well be the new one.
-                if lastProblem == .fileChanged, workers.isEmpty, map?.received == 0, renewals < 3 { renewals += 1; lastProblem = nil; failures = 0; isOutdated = false; file = nil; return .again }
+                if lastProblem == .fileChanged, workers.isEmpty, map?.received == 0, !isGrowing {
+                    renewals += 1; lastProblem = nil; failures = 0; isOutdated = false
+                    if renewals <= 3 { file = nil; return .again }
+                    // What comes in one go can't be a mixture of two versions. So that is how to get what was there a moment ago, whatever is added meanwhile.
+                    isGrowing = true; canResume = false
+                }
                 if let lastProblem, workers.isEmpty, lastProblem.isPermanent || failures > 8 && now - lastNews > options.patience || starts > 5 { return .fail(lastProblem) }
                 // One too many may have been a passing problem. Try again now and then.
                 if wanted < most, now > growAt { wanted += 1; growAt = now + 10 }
@@ -308,7 +315,8 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
                 if !workers.isEmpty { wanted = min(wanted, workers.count); growAt = monotonicNow() + 10; return }
                 // Nobody is, so it wasn't that.
                 wanted = max(wanted, min(most, proven))
-                lastProblem = w.problem ?? (result.has_changed ? .fileChanged : error(for: result, wasIn: true))
+                // If all went well, and still something is missing, it has become shorter.
+                lastProblem = w.problem ?? (result.has_changed || result.code == 0 ? .fileChanged : error(for: result, wasIn: true))
                 failures = w.bytes > 0 ? 1 : failures + 1
             }
             return
@@ -320,8 +328,8 @@ public final class FTPDownload: DownloadJob, @unchecked Sendable {
         let proxy = options.proxy?.address
         return withExtendedLifetime(w) {
             spec.url.absoluteString.withCString { url in with(user) { user in with(password) { password in with(proxy) { proxy in
-                // Whatever comes as a whole may have another date, but not another size.
-                let size = onlyLook ? nil : lock.withLock { map?.total }, date = count < 0 || options.ignoresDates ? nil : lock.withLock { modified }.flatMap(Int64.init)
+                // Whatever comes as a whole may have another date, but not another size, unless it has one every time.
+                let size = onlyLook ? nil : lock.withLock { isGrowing ? nil : map?.total }, date = count < 0 || options.ignoresDates ? nil : lock.withLock { modified }.flatMap(Int64.init)
                 var request = ftp_request(session: w.session, url: url, user: user, password: password, proxy: proxy, from: from, count: count, size: size ?? -1, modified: date ?? -1, only_look: onlyLook, skip_size: lock.withLock { isBlind }, patience: 25,
                     receive: { data, n, context in Unmanaged<Worker>.fromOpaque(context!).takeUnretainedValue().take(data!, n) },
                     go_on: { context in let w = Unmanaged<Worker>.fromOpaque(context!).takeUnretainedValue(); return w.job.lock.withLock { w.job.isRunning && !w.isCancelled } },
